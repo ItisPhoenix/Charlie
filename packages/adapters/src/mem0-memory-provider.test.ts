@@ -24,8 +24,18 @@ const context: AdapterContext = {
 };
 
 const provider = new Mem0MemoryProvider();
-const recall = { query: "How did we resolve the issue?", scope: "isolated" as const, botId: "bot-1", limit: 5 };
-const durable = { content: "Verified reusable outcome", scope: "isolated" as const, botId: "bot-1", source: { kind: "durable" as const } };
+const recall = {
+  query: "How did we resolve the issue?",
+  scope: "isolated" as const,
+  botId: "bot-1",
+  limit: 5,
+};
+const durable = {
+  content: "Verified reusable outcome",
+  scope: "isolated" as const,
+  botId: "bot-1",
+  source: { kind: "durable" as const },
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -36,8 +46,12 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
   it("rejects empty and oversized queries without contacting the gateway", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await expect(provider.recall({ ...recall, query: " " }, context)).resolves.toMatchObject({ ok: false });
-    await expect(provider.recall({ ...recall, query: "x".repeat(3001) }, context)).resolves.toMatchObject({ ok: false });
+    await expect(provider.recall({ ...recall, query: " " }, context)).resolves.toMatchObject({
+      ok: false,
+    });
+    await expect(
+      provider.recall({ ...recall, query: "x".repeat(3001) }, context),
+    ).resolves.toMatchObject({ ok: false });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -45,15 +59,20 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const result = await provider.recall({ ...recall, botId: "another-bot" }, context);
-    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/identity unavailable/) });
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/identity unavailable/),
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("sends private reads with a signed scoped identity, no shared-write grant", async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) => Response.json({
-      ok: true,
-      results: [{ id: "fact-1", memory: "Use a bounded retry", score: 0.9 }],
-    }));
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) =>
+      Response.json({
+        ok: true,
+        results: [{ id: "fact-1", memory: "Use a bounded retry", score: 0.9 }],
+      }),
+    );
     vi.stubGlobal("fetch", fetchMock);
     const result = await provider.recall(recall, context);
     expect(result).toMatchObject({
@@ -68,7 +87,9 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
     expect(JSON.parse(String(init.body))).toEqual({ query: recall.query, scope: "private" });
     const bearer = String((init.headers as Record<string, string>).Authorization);
     expect(bearer.startsWith("Bearer ")).toBe(true);
-    const claims = JSON.parse(Buffer.from(bearer.slice(7).split(".")[1]!, "base64url").toString("utf8"));
+    const claims = JSON.parse(
+      Buffer.from(bearer.slice(7).split(".")[1]!, "base64url").toString("utf8"),
+    );
     expect(claims).toMatchObject({
       sid: context.spaceId,
       bid: context.botId,
@@ -84,9 +105,13 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
       const scope = JSON.parse(String(init.body)).scope;
       return Response.json({
         ok: true,
-        results: scope === "private"
-          ? [{ id: "a", memory: "private", score: 0.5 }]
-          : [{ id: "a", memory: "duplicate", score: 0.99 }, { id: "b", memory: "shared", score: 0.8 }],
+        results:
+          scope === "private"
+            ? [{ id: "a", memory: "private", score: 0.5 }]
+            : [
+                { id: "a", memory: "duplicate", score: 0.99 },
+                { id: "b", memory: "shared", score: 0.8 },
+              ],
       });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -99,7 +124,9 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
   });
 
   it("saves private facts but refuses unauthorized shared writes", async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) => Response.json({ ok: true }));
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) =>
+      Response.json({ ok: true }),
+    );
     vi.stubGlobal("fetch", fetchMock);
     await expect(provider.save(durable, context)).resolves.toEqual({ ok: true, value: undefined });
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -117,32 +144,53 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
   it("keeps history generations in Rakazo rather than duplicating them in Mem0", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await expect(provider.save({
-      ...durable,
-      source: { kind: "history", generation: 1 },
-    }, context)).resolves.toEqual({ ok: true, value: undefined });
+    await expect(
+      provider.save(
+        {
+          ...durable,
+          source: { kind: "history", generation: 1 },
+        },
+        context,
+      ),
+    ).resolves.toEqual({ ok: true, value: undefined });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("refuses shared deletion without verified authority and preserves private deletion", async () => {
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
-    await expect(provider.forget({
-      id: "fact-a", entity: "rakazo-shared", scope: "shared", botId: "bot-1",
-    }, context)).resolves.toMatchObject({ ok: false });
+    await expect(
+      provider.forget(
+        {
+          id: "fact-a",
+          entity: "rakazo-shared",
+          scope: "shared",
+          botId: "bot-1",
+        },
+        context,
+      ),
+    ).resolves.toMatchObject({ ok: false });
     expect(fetchMock).not.toHaveBeenCalled();
-    await expect(provider.forget({
-      id: "fact-a", entity: "bot-bot-1", scope: "isolated", botId: "bot-1",
-    }, context)).resolves.toMatchObject({ ok: true, value: { expired: true } });
+    await expect(
+      provider.forget(
+        {
+          id: "fact-a",
+          entity: "bot-bot-1",
+          scope: "isolated",
+          botId: "bot-1",
+        },
+        context,
+      ),
+    ).resolves.toMatchObject({ ok: true, value: { expired: true } });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("fails closed on gateway errors and malformed replies without legacy fallback", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(
-      Response.json({ ok: false }, { status: 503 }),
-    ).mockResolvedValueOnce(
-      Response.json({ unexpected: true }),
-    ).mockRejectedValueOnce(new Error("gateway offline"));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ unexpected: true }))
+      .mockRejectedValueOnce(new Error("gateway offline"));
     vi.stubGlobal("fetch", fetchMock);
     for (let i = 0; i < 3; i++) {
       await expect(provider.recall(recall, context)).resolves.toMatchObject({ ok: false });
