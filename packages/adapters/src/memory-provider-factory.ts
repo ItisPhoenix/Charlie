@@ -7,6 +7,7 @@ import {
   honchoRequiresPrivateEndpoint,
   prepareHonchoConnection,
 } from "./honcho-memory-provider.js";
+import { Mem0MemoryProvider } from "./mem0-memory-provider.js";
 import { revalidateLocalServiceSettings } from "./local-service-endpoint.js";
 import {
   classifySerenityConnectionSettings,
@@ -175,6 +176,10 @@ export class SpaceMemoryProviderResolver implements MemoryProviderResolver {
   ) {}
 
   async resolve(spaceId: string): Promise<ConfiguredMemoryProvider | null> {
+    if (process.env.CHARLIE_MEMORY_BACKEND === "mem0") {
+      return { provider: new Mem0MemoryProvider(), defaultScope: "isolated" };
+    }
+    if (process.env.CHARLIE_MEMORY_BACKEND) return null;
     const config = await this.prisma.spaceMemoryConfig.findUnique({
       where: { spaceId },
       include: { secret: true },
