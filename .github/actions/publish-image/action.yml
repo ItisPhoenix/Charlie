@@ -26,6 +26,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
         IMAGE: ${{ inputs.image }}
         DIGESTS_DIRECTORY: ${{ inputs.digests-directory }}
         TAGS: ${{ steps.meta.outputs.tags }}
