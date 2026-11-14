@@ -14,30 +14,20 @@ type Identity = {
   groupId: string | null;
 };
 
-type Result =
-  | { ok: true; path: string; revision: number }
-  | { error: string };
+type Result = { ok: true; path: string; revision: number } | { error: string };
 
-const BASE =
-  (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744")
-    .replace(/\/+$/, "");
+const BASE = (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744").replace(
+  /\/+$/,
+  "",
+);
 const SECRET_FILE = "/run/secrets/charlie-mem0-gateway";
 
 function encode(value: unknown): string {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
-function signedToken(
-  context: AdapterContext,
-  botId: string,
-  write: boolean,
-): string {
-  if (
-    !botId ||
-    !context.botId ||
-    !context.spaceId ||
-    context.botId !== botId
-  ) {
+function signedToken(context: AdapterContext, botId: string, write: boolean): string {
+  if (!botId || !context.botId || !context.spaceId || context.botId !== botId) {
     throw new Error("Mem0 authenticated agent identity is unavailable");
   }
 
@@ -61,10 +51,9 @@ function signedToken(
     }),
   ].join(".");
 
-  const signature = createHmac(
-    "sha256",
-    Buffer.from(key, "hex"),
-  ).update(message).digest("base64url");
+  const signature = createHmac("sha256", Buffer.from(key, "hex"))
+    .update(message)
+    .digest("base64url");
 
   return message + "." + signature;
 }
@@ -78,18 +67,12 @@ async function documentCall(
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: "Bearer " + signedToken(
-        identity.context,
-        identity.botId,
-        endpoint === "/v1/document/save",
-      ),
+      Authorization:
+        "Bearer " + signedToken(identity.context, identity.botId, endpoint === "/v1/document/save"),
     },
     body: JSON.stringify(body),
     redirect: "error",
-    signal: AbortSignal.any([
-      identity.context.signal,
-      AbortSignal.timeout(30000),
-    ]),
+    signal: AbortSignal.any([identity.context.signal, AbortSignal.timeout(30000)]),
   });
 
   const parsed: unknown = await response.json();
@@ -113,8 +96,7 @@ export async function mem0SaveSharedDocument(
   // independent authority remains a separate deployment gate.
   if (
     identity.ownerStartedRun !== true ||
-    (identity.trigger !== "user" &&
-     identity.trigger !== "follow_up") ||
+    (identity.trigger !== "user" && identity.trigger !== "follow_up") ||
     identity.groupId !== null
   ) {
     return { error: "Shared memory write requires a direct owner run" };
@@ -147,9 +129,7 @@ export async function mem0SaveSharedDocument(
   }
 
   try {
-    const previous = await documentCall(
-      "/v1/document/read", { path }, identity,
-    );
+    const previous = await documentCall("/v1/document/read", { path }, identity);
 
     let revision = 0;
 
@@ -175,14 +155,16 @@ export async function mem0SaveSharedDocument(
 
     // Deterministic operation key for exact request retries.
     const operationId = createHash("sha256")
-      .update(JSON.stringify([
-        identity.runId,
-        identity.threadId,
-        identity.botId,
-        path,
-        content,
-        revision,
-      ]))
+      .update(
+        JSON.stringify([
+          identity.runId,
+          identity.threadId,
+          identity.botId,
+          path,
+          content,
+          revision,
+        ]),
+      )
       .digest("hex");
 
     const written = await documentCall(

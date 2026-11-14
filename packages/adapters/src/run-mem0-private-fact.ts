@@ -1,12 +1,12 @@
-
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { RunContext } from "./run-context.js";
 import type { ToolCall } from "./run-tool-gate.js";
 
-const GATEWAY =
-  (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744")
-    .replace(/\/+$/, "");
+const GATEWAY = (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744").replace(
+  /\/+$/,
+  "",
+);
 const SECRET_FILE = "/run/secrets/charlie-mem0-gateway";
 const MAX_FACT_CHARS = 10000;
 
@@ -18,8 +18,7 @@ type Fact = {
 
 type Reply = Record<string, unknown>;
 
-const digest = (value: string) =>
-  createHash("sha256").update(value).digest("hex");
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 function identityToken(ctx: RunContext): string {
   const { run, bot, context, runId } = ctx;
@@ -44,8 +43,7 @@ function identityToken(ctx: RunContext): string {
     throw new Error("Mem0 signing secret unavailable");
   }
 
-  const encode = (value: unknown) =>
-    Buffer.from(JSON.stringify(value)).toString("base64url");
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
   const now = Math.floor(Date.now() / 1000);
   const message = [
@@ -62,10 +60,9 @@ function identityToken(ctx: RunContext): string {
     }),
   ].join(".");
 
-  const signature = createHmac(
-    "sha256",
-    Buffer.from(secret, "hex"),
-  ).update(message).digest("base64url");
+  const signature = createHmac("sha256", Buffer.from(secret, "hex"))
+    .update(message)
+    .digest("base64url");
 
   return `${message}.${signature}`;
 }
@@ -95,11 +92,7 @@ async function request(
 
   const value: unknown = JSON.parse(text);
 
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value)
-  ) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("Invalid Mem0 private-memory response");
   }
 
@@ -107,11 +100,7 @@ async function request(
 }
 
 function parsedFact(value: unknown): Fact {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value)
-  ) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("Invalid private-memory record");
   }
 
@@ -144,11 +133,7 @@ async function findMatchingFact(
   let count = 0;
 
   while (true) {
-    const response = await request(
-      ctx,
-      "/v1/private-facts/list",
-      { after, limit: 50 },
-    );
+    const response = await request(ctx, "/v1/private-facts/list", { after, limit: 50 });
 
     if (response.status !== 200) {
       throw new Error("Mem0 private-memory listing unavailable");
@@ -172,10 +157,7 @@ async function findMatchingFact(
 
     if (!has_more) return { matches, count };
 
-    if (
-      typeof next_after !== "string" ||
-      (after !== null && next_after <= after)
-    ) {
+    if (typeof next_after !== "string" || (after !== null && next_after <= after)) {
       throw new Error("Invalid private-memory pagination cursor");
     }
 
@@ -188,9 +170,7 @@ function generatedId(ctx: RunContext, call: ToolCall): string {
     throw new Error("Mem0 memory effect identity missing");
   }
 
-  const value = digest(
-    `${ctx.runId}\u0000${call.effectKey}\u0000${ctx.bot.id}`,
-  );
+  const value = digest(`${ctx.runId}\u0000${call.effectKey}\u0000${ctx.bot.id}`);
 
   return [
     value.slice(0, 8),
@@ -201,20 +181,14 @@ function generatedId(ctx: RunContext, call: ToolCall): string {
   ].join("-");
 }
 
-function effectOperationId(
-  ctx: RunContext,
-  call: ToolCall,
-): string {
+function effectOperationId(ctx: RunContext, call: ToolCall): string {
   if (!call.effectKey) {
     throw new Error("Private memory tool effect identity missing");
   }
 
-  return digest(JSON.stringify([
-    "charlie-private-memory-effect-v2",
-    ctx.runId,
-    ctx.bot.id,
-    call.effectKey,
-  ]));
+  return digest(
+    JSON.stringify(["charlie-private-memory-effect-v2", ctx.runId, ctx.bot.id, call.effectKey]),
+  );
 }
 
 async function writeFact(
@@ -236,9 +210,7 @@ async function writeFact(
   });
 }
 
-function validResult(
-  result: { status: number; value: Reply },
-): Reply {
+function validResult(result: { status: number; value: Reply }): Reply {
   const { value } = result;
 
   if (
@@ -266,15 +238,11 @@ function validResult(
   };
 }
 
-export async function mem0RememberPrivateFact(
-  ctx: RunContext,
-  call: ToolCall,
-): Promise<unknown> {
+export async function mem0RememberPrivateFact(ctx: RunContext, call: ToolCall): Promise<unknown> {
   try {
     if (
       typeof call.args.content !== "string" ||
-      (call.args.old_text != null &&
-        typeof call.args.old_text !== "string")
+      (call.args.old_text != null && typeof call.args.old_text !== "string")
     ) {
       return call.finish({ error: "Invalid memory arguments" });
     }
@@ -298,17 +266,11 @@ export async function mem0RememberPrivateFact(
     identityToken(ctx);
 
     // Recover committed effects before attempting another edit.
-    const prior = await request(
-      ctx,
-      "/v1/private-facts/operation",
-      { operation_id: effectOperationId(ctx, call) },
-    );
+    const prior = await request(ctx, "/v1/private-facts/operation", {
+      operation_id: effectOperationId(ctx, call),
+    });
 
-    if (
-      prior.status !== 200 ||
-      prior.value.ok !== true ||
-      typeof prior.value.found !== "boolean"
-    ) {
+    if (prior.status !== 200 || prior.value.ok !== true || typeof prior.value.found !== "boolean") {
       throw new Error("Private memory effect recovery unavailable");
     }
 
@@ -335,82 +297,70 @@ export async function mem0RememberPrivateFact(
     }
 
     if (!oldText) {
-      const result = await writeFact(
-        ctx, call, "add", generatedId(ctx, call), content, 0,
-      );
+      const result = await writeFact(ctx, call, "add", generatedId(ctx, call), content, 0);
 
       return call.finish(validResult(result));
     }
 
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const { matches } = await findMatchingFact(ctx, oldText);
+    const { matches } = await findMatchingFact(ctx, oldText);
 
-      if (matches.length === 0) {
-        return call.finish({
-          error: "No private memory fact contains old_text.",
-        });
-      }
-
-      if (matches.length !== 1) {
-        return call.finish({
-          error: "old_text matches multiple facts. Supply a more specific value.",
-        });
-      }
-
-      const match = matches[0]!;
-      const original = match.content.replace(/\r\n/g, "\n");
-      const first = original.indexOf(oldText);
-
-      if (first === -1 || original.indexOf(
-        oldText, first + oldText.length,
-      ) !== -1) {
-        return call.finish({
-          error: "old_text is ambiguous within the selected fact.",
-        });
-      }
-
-      const next = (
-        original.slice(0, first) +
-        content +
-        original.slice(first + oldText.length)
-      ).trim();
-
-      if (next.length > MAX_FACT_CHARS) {
-        return call.finish({
-          error: "Edited fact exceeds 10000 characters.",
-        });
-      }
-
-      if (next === original) {
-        return call.finish({ ok: true, outcome: "unchanged" });
-      }
-
-      const result = await writeFact(
-        ctx,
-        call,
-        next ? "replace" : "delete",
-        match.id,
-        next || null,
-        match.revision,
-      );
-
-      if (result.status === 409 && attempt < 3) {
-        return call.finish({
-          error: "Memory revision or effect conflict; no automatic retargeting",
-        });
-      }
-
-      return call.finish(validResult(result));
+    if (matches.length === 0) {
+      return call.finish({
+        error: "No private memory fact contains old_text.",
+      });
     }
 
-    return call.finish({
-      error: "Private memory changed concurrently; retry the request.",
-    });
+    if (matches.length !== 1) {
+      return call.finish({
+        error: "old_text matches multiple facts. Supply a more specific value.",
+      });
+    }
+
+    const match = matches[0]!;
+    const original = match.content.replace(/\r\n/g, "\n");
+    const first = original.indexOf(oldText);
+
+    if (first === -1 || original.indexOf(oldText, first + oldText.length) !== -1) {
+      return call.finish({
+        error: "old_text is ambiguous within the selected fact.",
+      });
+    }
+
+    const next = (
+      original.slice(0, first) +
+      content +
+      original.slice(first + oldText.length)
+    ).trim();
+
+    if (next.length > MAX_FACT_CHARS) {
+      return call.finish({
+        error: "Edited fact exceeds 10000 characters.",
+      });
+    }
+
+    if (next === original) {
+      return call.finish({ ok: true, outcome: "unchanged" });
+    }
+
+    const result = await writeFact(
+      ctx,
+      call,
+      next ? "replace" : "delete",
+      match.id,
+      next || null,
+      match.revision,
+    );
+
+    if (result.status === 409) {
+      return call.finish({
+        error: "Memory revision or effect conflict; no automatic retargeting",
+      });
+    }
+
+    return call.finish(validResult(result));
   } catch (error) {
     return call.finish({
-      error: error instanceof Error
-        ? error.message
-        : "Mem0 private-memory operation failed",
+      error: error instanceof Error ? error.message : "Mem0 private-memory operation failed",
     });
   }
 }

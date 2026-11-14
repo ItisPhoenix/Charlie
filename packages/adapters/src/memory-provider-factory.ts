@@ -1,4 +1,3 @@
-import { Mem0MemoryProvider } from "./mem0-memory-provider.js";
 import type { DurableMemoryScope, SecretStore, SemanticMemoryProvider } from "@rakazo/adapter-kit";
 import type { PrismaClient } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
@@ -9,6 +8,7 @@ import {
   prepareHonchoConnection,
 } from "./honcho-memory-provider.js";
 import { revalidateLocalServiceSettings } from "./local-service-endpoint.js";
+import { Mem0MemoryProvider } from "./mem0-memory-provider.js";
 import {
   classifySerenityConnectionSettings,
   createSerenityProvider,

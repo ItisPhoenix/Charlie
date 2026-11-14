@@ -11,6 +11,8 @@ x-app-environment: &app-environment
   DB_POOL_MAX:
   DATA_DIR: /data
   # Charlie-owned mission, source and host-routing settings.
+  CHARLIE_MEMORY_BACKEND:
+  CHARLIE_MEM0_GATEWAY_URL:
   CHARLIE_OWNER_CHIEF_BOT_ID:
   CHARLIE_OWNER_GORDON_BOT_ID:
   CHARLIE_GORDON_HOST_SOCKET:

@@ -2,13 +2,13 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
   AdapterContext,
-  SemanticMemoryProvider,
-  SemanticMemoryRecallRequest,
-  SemanticMemorySaveRequest,
   SemanticMemoryForgetRequest,
+  SemanticMemoryProvider,
   SemanticMemoryPurgeHistoryRequest,
+  SemanticMemoryRecallRequest,
   SemanticMemoryResponse,
   SemanticMemoryResult,
+  SemanticMemorySaveRequest,
 } from "@rakazo/adapter-kit";
 
 type Scope = "private" | "shared";
@@ -22,14 +22,10 @@ type GatewayReply = {
 
 const SECRET_FILE = "/run/secrets/charlie-mem0-gateway";
 const GATEWAY =
-  (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744")
-    .replace(/\/+$/, "") + "/v1/memory/";
+  (process.env.CHARLIE_MEM0_GATEWAY_URL?.trim() || "http://gateway:18744").replace(/\/+$/, "") +
+  "/v1/memory/";
 
-function sign(
-  context: AdapterContext,
-  botId: string,
-  sharedWrite: boolean,
-): string {
+function sign(context: AdapterContext, botId: string, sharedWrite: boolean): string {
   // A bot identity cannot be supplied by model-authored arguments.
   if (!context.botId || context.botId !== botId) {
     throw new Error("Mem0 authenticated agent identity is unavailable");
@@ -40,8 +36,7 @@ function sign(
     throw new Error("Mem0 signing secret missing or invalid");
   }
 
-  const encode = (value: unknown) =>
-    Buffer.from(JSON.stringify(value)).toString("base64url");
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
   const now = Math.floor(Date.now() / 1000);
   const message = [
@@ -58,10 +53,9 @@ function sign(
     }),
   ].join(".");
 
-  const signature = createHmac(
-    "sha256",
-    Buffer.from(secret, "hex"),
-  ).update(message).digest("base64url");
+  const signature = createHmac("sha256", Buffer.from(secret, "hex"))
+    .update(message)
+    .digest("base64url");
 
   return message + "." + signature;
 }
@@ -84,10 +78,7 @@ async function gatewayRequest(
       },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal: AbortSignal.any([
-        context.signal,
-        AbortSignal.timeout(30_000),
-      ]),
+      signal: AbortSignal.any([context.signal, AbortSignal.timeout(30_000)]),
     });
 
     const result: unknown = await response.json();
@@ -138,16 +129,13 @@ export class Mem0MemoryProvider implements SemanticMemoryProvider {
       return { ok: false, error: "Invalid Mem0 query" };
     }
 
-    const scopes: Scope[] =
-      request.scope === "shared" ? ["private", "shared"] : ["private"];
+    const scopes: Scope[] = request.scope === "shared" ? ["private", "shared"] : ["private"];
 
     const records: SemanticMemoryResult[] = [];
     const seen = new Set<string>();
 
     for (const scope of scopes) {
-      const reply = await gatewayRequest(
-        "recall", { query, scope }, request.botId, context
-      );
+      const reply = await gatewayRequest("recall", { query, scope }, request.botId, context);
 
       if (!reply.ok) return reply;
       if (!Array.isArray(reply.value.results)) {
@@ -160,11 +148,8 @@ export class Mem0MemoryProvider implements SemanticMemoryProvider {
         }
 
         const item = raw as Record<string, unknown>;
-        if (
-          typeof item.memory !== "string" ||
-          typeof item.id !== "string" ||
-          seen.has(item.id)
-        ) continue;
+        if (typeof item.memory !== "string" || typeof item.id !== "string" || seen.has(item.id))
+          continue;
 
         seen.add(item.id);
         records.push({
@@ -172,8 +157,7 @@ export class Mem0MemoryProvider implements SemanticMemoryProvider {
           memory: item.memory,
           score: typeof item.score === "number" ? item.score : 0,
           provenance: "mem0",
-          entity: scope === "shared"
-            ? "rakazo-shared" : `bot-${request.botId}`,
+          entity: scope === "shared" ? "rakazo-shared" : `bot-${request.botId}`,
         });
       }
     }
@@ -195,8 +179,7 @@ export class Mem0MemoryProvider implements SemanticMemoryProvider {
       return { ok: true, value: undefined };
     }
 
-    const scope: Scope =
-      request.scope === "shared" ? "shared" : "private";
+    const scope: Scope = request.scope === "shared" ? "shared" : "private";
 
     if (scope === "shared") {
       return {
@@ -213,31 +196,26 @@ export class Mem0MemoryProvider implements SemanticMemoryProvider {
       false, // Shared writes are rejected above; never mint a shared-write grant.
     );
 
-    return response.ok
-      ? { ok: true, value: undefined }
-      : response;
+    return response.ok ? { ok: true, value: undefined } : response;
   }
 
   async forget(
     request: SemanticMemoryForgetRequest,
     context: AdapterContext,
-  ): Promise<SemanticMemoryResponse<{
-    id: string;
-    expired: boolean;
-    reason: string | null;
-  }>> {
+  ): Promise<
+    SemanticMemoryResponse<{
+      id: string;
+      expired: boolean;
+      reason: string | null;
+    }>
+  > {
     const privateEntity = `bot-${request.botId}`;
 
-    if (
-      request.entity &&
-      request.entity !== privateEntity &&
-      request.entity !== "rakazo-shared"
-    ) {
+    if (request.entity && request.entity !== privateEntity && request.entity !== "rakazo-shared") {
       return { ok: false, error: "Invalid memory namespace" };
     }
 
-    const scope: Scope =
-      request.entity === "rakazo-shared" ? "shared" : "private";
+    const scope: Scope = request.entity === "rakazo-shared" ? "shared" : "private";
 
     if (scope === "shared" && request.scope !== "shared") {
       return { ok: false, error: "Shared deletion not authorized" };
