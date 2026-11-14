@@ -26,7 +26,17 @@ done
 # It must not move edge backward. The caller holds the same image lock through this check and push.
 current_main=""
 if [[ "${GITHUB_REF:-}" == refs/heads/main ]]; then
-  current_main="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+  # Checkout intentionally has no persisted credentials. Resolve the private repository's
+  # main branch through the authenticated GitHub API instead of git ls-remote.
+  : "${GH_TOKEN:?Missing GitHub Actions token for image publish}"
+  current_main="$(
+    curl --fail --silent --show-error --location \
+      --header "Accept: application/vnd.github+json" \
+      --header "Authorization: Bearer ${GH_TOKEN}" \
+      --header "X-GitHub-Api-Version: 2022-11-28" \
+      "${GITHUB_API_URL:?}/repos/${GITHUB_REPOSITORY:?}/branches/main" |
+      jq -r '.commit.sha // empty'
+  )"
   [[ "$current_main" =~ ^[a-f0-9]{40}$ ]] || { echo "Could not resolve main." >&2; exit 1; }
 fi
 tag_args=()
