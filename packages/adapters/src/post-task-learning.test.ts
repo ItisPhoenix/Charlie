@@ -100,10 +100,18 @@ describe("post-task learning", () => {
             ? []
             : [
                 {
-                  id: "completion-event",
+                  id: "unmarked-event",
                   createdAt: new Date(0),
+                  runId: "non-eligible-run",
+                  spaceId: source.spaceId,
+                  payload: { result: "not an eligible review" },
+                },
+                {
+                  id: "completion-event",
+                  createdAt: new Date(1),
                   runId: source.id,
                   spaceId: source.spaceId,
+                  payload: { learningReview: true },
                 },
               ],
         ),
@@ -122,6 +130,13 @@ describe("post-task learning", () => {
     const reconcile = createPostTaskReviewReconciler({ prisma, jobs });
     await reconcile();
     expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(prisma.run.findFirst).toHaveBeenCalledTimes(1);
+    expect(prisma.event.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.not.objectContaining({ payload: expect.anything() }),
+        select: expect.objectContaining({ payload: true }),
+      }),
+    );
   });
 
   it("creates a durable, space-scoped, at-most-once review and queues it", async () => {
