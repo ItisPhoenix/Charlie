@@ -14,6 +14,7 @@ import { countUnreadInboxChats, membersSnoozing } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
 import type { ExecutorDeps } from "./executor-deps.js";
 import { notificationIdentity } from "./notification-identity.js";
+import { isPostTaskReview } from "./post-task-learning.js";
 import { messageBlocksText } from "./run-replies.js";
 
 const COMPLETION_NOTIFICATION_MAX_CHARS = 180;
@@ -67,11 +68,15 @@ export async function notifyRun(
     botId: string;
     threadId: string;
     trigger: string;
+    clientNonce?: string | null;
     routineId?: string | null;
   },
   message: NotificationMessage,
   options: { retryOnFailure?: boolean } = {},
 ) {
+  // Internal learning is never an owner-facing notification, even if its model
+  // unexpectedly asks for input or a future caller supplies completion text.
+  if (isPostTaskReview(run)) return;
   if (
     (!deps.notifications && !deps.events.publishChatAlert) ||
     (isBackgroundRunTrigger(run.trigger) && message.kind !== "help" && message.kind !== "takeover")
