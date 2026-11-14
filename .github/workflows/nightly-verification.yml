@@ -1,8 +1,7 @@
 name: nightly verification
 
+# Pause automatic visual runs; manual release validation remains available.
 on:
-  schedule:
-    - cron: "23 2 * * *"
   workflow_dispatch:
 
 permissions:
