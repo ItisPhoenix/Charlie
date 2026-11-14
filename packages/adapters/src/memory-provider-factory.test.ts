@@ -44,6 +44,24 @@ afterEach(() => {
 });
 
 describe("SpaceMemoryProviderResolver", () => {
+  it("selects scoped Mem0 without reading legacy configurations or secrets", async () => {
+    vi.stubEnv("CHARLIE_MEMORY_BACKEND", "mem0");
+    const { resolver, prisma, secrets } = resolverFor("unused");
+    const selected = await resolver.resolve("workspace-1");
+    expect(selected?.provider.describe().id).toBe("mem0");
+    expect(selected?.defaultScope).toBe("isolated");
+    expect(prisma.spaceMemoryConfig.findUnique).not.toHaveBeenCalled();
+    expect(secrets.load).not.toHaveBeenCalled();
+  });
+
+  it("fails closed for unknown operator-selected memory backends", async () => {
+    vi.stubEnv("CHARLIE_MEMORY_BACKEND", "unsupported-backend");
+    const { resolver, prisma, secrets } = resolverFor("unused");
+    await expect(resolver.resolve("workspace-1")).resolves.toBeNull();
+    expect(prisma.spaceMemoryConfig.findUnique).not.toHaveBeenCalled();
+    expect(secrets.load).not.toHaveBeenCalled();
+  });
+
   it.each(["honcho", "supermemory"])(
     "disables %s without loading credentials when local DNS revalidation fails",
     async (provider) => {
