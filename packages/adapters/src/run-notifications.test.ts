@@ -66,6 +66,30 @@ function deps({
 }
 
 describe("notifyRun chat alerts", () => {
+  it("never pushes, alerts or prompts for internal post-task reviews", async () => {
+    for (const kind of ["completion", "failure", "help", "takeover"] as const) {
+      const { value, publish, send } = deps();
+      await notifyRun(
+        value,
+        { ...run, trigger: "routine", clientNonce: "post-task-review:source-run" },
+        { ...message, kind },
+      );
+      expect(publish).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+
+  it("preserves real routine notifications", async () => {
+    const { value, publish, send } = deps();
+    await notifyRun(
+      value,
+      { ...run, trigger: "routine", clientNonce: "timer:real-routine" },
+      { ...message, kind: "completion" },
+    );
+    expect(publish).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("publishes the alert for open apps alongside the push", async () => {
     const { value, publish, send } = deps();
     await notifyRun(value, run, message);
