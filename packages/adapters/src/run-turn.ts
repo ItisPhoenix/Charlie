@@ -42,6 +42,7 @@ import { connectorStepNames } from "./pi-runtime-tools.js";
 import {
   isPostTaskReview,
   postTaskReviewEligible,
+  queuePostTaskReview,
 } from "./post-task-learning.js";
 import {
   backOffRoutineAfterAccountError,
@@ -915,9 +916,19 @@ export async function completeRun(ctx: RunContext) {
   });
   if (!completed) return;
   ctx.stopHeartbeatAfterCompletion();
-  // The atomic learningReview event is the durable hand-off. The worker's
-  // reconciliation loop creates and enqueues the review, keeping DB evidence
-  // collection and model spending off the owner's completion critical path.
+  // Never delay a completed user request to perform learning. The background
+  // review is its own durable run and cannot fail or duplicate the original.
+  if (shouldReview) {
+    await queuePostTaskReview(
+      { prisma: deps.prisma, jobs: deps.jobs },
+      {
+        run,
+        didUsefulWork: reply.toolCalls.length > 0,
+        handedOff: ctx.state.handedOff,
+        resultText: text,
+      },
+    ).catch((error) => getLogger().error("post-task review scheduling", error));
+  }
   if (run.trigger === "routine" && run.routineId) {
     await clearRoutineBackoff(deps, { routineId: run.routineId, userId: run.userId });
   }
@@ -1066,8 +1077,12 @@ export async function failRun(
     ...(partialReply.length > 0 ? { partialReply } : {}),
   });
   if (!failed) return;
-  // Failed-task learning is reconciled from the same terminal marker. Never
-  // delay a failed-run response or turn recovery by scheduling a model review.
+  if (shouldReview) {
+    await queuePostTaskReview(
+      { prisma: deps.prisma, jobs: deps.jobs },
+      { run, didUsefulWork: true, handedOff: false, resultText: message },
+    ).catch((reviewError) => getLogger().error("failed-task review scheduling", reviewError));
+  }
   if (
     error instanceof TransientModelError ||
     error instanceof ModelAccountError ||
