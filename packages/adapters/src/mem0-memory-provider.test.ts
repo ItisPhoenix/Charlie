@@ -50,7 +50,7 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
   });
 
   it("sends private reads with a signed scoped identity, no shared-write grant", async () => {
-    const fetchMock = vi.fn(async () => Response.json({
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) => Response.json({
       ok: true,
       results: [{ id: "fact-1", memory: "Use a bounded retry", score: 0.9 }],
     }));
@@ -66,7 +66,7 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
     expect(init.method).toBe("POST");
     expect(init.redirect).toBe("error");
     expect(JSON.parse(String(init.body))).toEqual({ query: recall.query, scope: "private" });
-    const bearer = String(init.headers.Authorization);
+    const bearer = String((init.headers as Record<string, string>).Authorization);
     expect(bearer.startsWith("Bearer ")).toBe(true);
     const claims = JSON.parse(Buffer.from(bearer.slice(7).split(".")[1]!, "base64url").toString("utf8"));
     expect(claims).toMatchObject({
@@ -99,7 +99,7 @@ describe("Mem0MemoryProvider isolated gateway integration", () => {
   });
 
   it("saves private facts but refuses unauthorized shared writes", async () => {
-    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init: RequestInit) => Response.json({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(provider.save(durable, context)).resolves.toEqual({ ok: true, value: undefined });
     expect(fetchMock).toHaveBeenCalledTimes(1);
