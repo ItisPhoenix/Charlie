@@ -268,7 +268,6 @@ export function createPostTaskReviewReconciler(
       where: {
         type: { in: ["run.completed", "run.failed"] },
         runId: { not: null },
-        payload: { path: ["learningReview"], equals: true },
         ...(cursor
           ? {
               OR: [
@@ -280,11 +279,25 @@ export function createPostTaskReviewReconciler(
       },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       take: batchSize,
-      select: { id: true, createdAt: true, runId: true, spaceId: true },
+      // The content-encryption Prisma extension opens sealed payloads on reads,
+      // but PostgreSQL cannot filter the ciphertext by its original JSON keys.
+      select: { id: true, createdAt: true, runId: true, spaceId: true, payload: true },
     });
     let repaired = 0;
     for (const event of events) {
-      if (!event.runId) continue;
+      // Apply the eligibility marker after decryption, never in the SQL WHERE.
+      // Do not infer eligibility from completion status or tool activity alone.
+      const payload = event.payload;
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        Array.isArray(payload) ||
+        !("learningReview" in payload) ||
+        payload.learningReview !== true ||
+        !event.runId
+      ) {
+        continue;
+      }
       const source = await deps.prisma.run.findFirst({
         where: {
           id: event.runId,
