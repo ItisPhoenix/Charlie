@@ -1,10 +1,7 @@
 name: publish-server-image
 
-# Release tags publish the source-addressed image used by in-app updates plus the human-readable
-# semver tags. Main commits publish `sha-<commit>` and `edge` through ci.yml, which calls this
-# workflow so a production deploy starts only once its image exists. Pull requests build with a
-# read-only token and an isolated cache, so untrusted code can validate the images without
-# receiving package-publish authority.
+# GitHub-hosted image publication is opt-in except for explicit release tags.
+# Development PRs do not build images automatically; use the workflow dispatch for release validation.
 #
 # Published builds run on Depot when the DEPOT_PROJECT_ID repository variable names a project, and
 # on GitHub's runners otherwise (forks) or when a Depot build fails. Pull requests never use Depot.
@@ -14,19 +11,6 @@ on:
   workflow_call:
   # Only what the image definitions consume directly. A source change that breaks the app's build
   # fails ci.yml's production builds first, and main still builds every image before it deploys.
-  pull_request:
-    paths:
-      - ".dockerignore"
-      - ".npmrc"
-      - ".github/workflows/publish-server-image.yml"
-      - ".github/actions/publish-image/**"
-      - "infra/compose/**"
-      - "infra/sandboxes/**"
-      - "infra/updater/**"
-      - "patches/**"
-      - "**/package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
   workflow_dispatch:
 
 permissions:

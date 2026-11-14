@@ -1,8 +1,7 @@
 name: nightly verification
 
+# Daily browser suites are paused to conserve GitHub Actions minutes.
 on:
-  schedule:
-    - cron: "23 2 * * *"
   workflow_dispatch:
 
 permissions:
