@@ -1,5 +1,6 @@
 import type { SkillRecord, SkillSource } from "@rakazo/core";
 import {
+  archiveSkillContent,
   buildSkillMd,
   findSkillByName,
   isSkillReadOnly,
@@ -52,7 +53,7 @@ function toRecord(row: AgentSkillRow): SkillRecord & { id: string } {
   };
 }
 
-function builtinRecords(): Array<SkillRecord & { id: string }> {
+export function builtinAgentSkillRecords(): Array<SkillRecord & { id: string }> {
   return BUILTIN_AGENT_SKILLS.map((skill) => ({
     id: `builtin:${skill.name}`,
     name: skill.name,
@@ -108,7 +109,7 @@ export async function listAgentSkillRecords(
     omit: { files: true },
     orderBy: [{ name: "asc" }, { id: "asc" }],
   });
-  return mergeBuiltinSkills(builtinRecords(), rows.map(toRecord));
+  return mergeBuiltinSkills(builtinAgentSkillRecords(), rows.map(toRecord));
 }
 
 async function findOwnedSkill(
@@ -169,7 +170,13 @@ export async function skillReadFromTool(
 export async function skillCreateFromTool(
   prisma: PrismaClient,
   owner: SkillOwner,
-  input: { name?: string; description?: string; body?: string; content?: string },
+  input: {
+    name?: string;
+    description?: string;
+    body?: string;
+    content?: string;
+    sourceRunId?: string;
+  },
 ): Promise<Record<string, unknown>> {
   let name = "";
   let description = "";
@@ -209,6 +216,16 @@ export async function skillCreateFromTool(
         description,
         content,
         source: "user",
+        ...(input.sourceRunId
+          ? {
+              files: {
+                "metadata/learning.json": JSON.stringify({
+                  sourceRunId: input.sourceRunId,
+                  status: "candidate",
+                }),
+              },
+            }
+          : {}),
       },
     });
     return {
@@ -285,16 +302,35 @@ export async function skillUpdateFromTool(
   }
 
   try {
-    // Re-scope mutate to owner + user source so a stale id cannot cross tenants.
-    const updated = await prisma.agentSkill.updateMany({
+    // Keep the previous working version and refuse races, rather than overwriting
+    // changes made by another member while the model was planning this edit.
+    const current = await prisma.agentSkill.findFirst({
       where: { id: existing.id, ...onlyInSpace(owner), source: "user" },
+      select: { content: true, files: true, updatedAt: true },
+    });
+    if (!current) return { error: SHARED_SKILL_ERROR };
+    if (current.content !== existing.content) {
+      return {
+        error: "Skill changed while this edit was prepared. Read it again before retrying.",
+      };
+    }
+    const updated = await prisma.agentSkill.updateMany({
+      where: {
+        id: existing.id,
+        ...onlyInSpace(owner),
+        source: "user",
+        updatedAt: current.updatedAt,
+      },
       data: {
         name: nextName,
         description: nextDescription,
         content: nextContent,
+        files: archiveSkillContent(current.files, current.content),
       },
     });
-    if (updated.count !== 1) return { error: SHARED_SKILL_ERROR };
+    if (updated.count !== 1) {
+      return { error: "Skill changed during this edit. Read it again before retrying." };
+    }
     return { ok: true, id: existing.id, name: nextName, description: nextDescription };
   } catch {
     return { error: "Could not update skill." };

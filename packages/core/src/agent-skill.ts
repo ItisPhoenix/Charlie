@@ -1,5 +1,5 @@
 /**
- * Claude Agent Skills: reusable SKILL.md recipes shared across assistants.
+ * Portable agent skills: reusable SKILL.md recipes shared across assistants.
  * The Pi runtime already understands this format; we persist and inject them.
  * Distinct from taught skills (demo/record playbooks on a single bot).
  */
@@ -14,7 +14,7 @@ export type ParsedSkillMd = {
   body: string;
   /**
    * All frontmatter keys as parsed scalars/structures. Unknown keys are preserved
-   * so Claude Agent Skills with extra fields round-trip safely.
+   * so Portable agent skills with extra fields round-trip safely.
    */
   frontmatter: Record<string, unknown>;
 };
@@ -118,6 +118,25 @@ export function buildSkillMd(input: {
   return `---\n${lines.join("\n")}\n---\n${body.startsWith("\n") ? body : `\n${body}`}`;
 }
 
+/** Preserve the previous usable procedure on every change, so it can be restored. */
+export function archiveSkillContent(
+  files: unknown,
+  previousContent: string,
+): Record<string, string> {
+  const stored: Record<string, string> =
+    files && typeof files === "object" && !Array.isArray(files)
+      ? Object.fromEntries(
+          Object.entries(files).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+        )
+      : {};
+  const revisions = Object.keys(stored)
+    .map((name) => /^history\/([0-9]+)\.md$/.exec(name))
+    .filter((match): match is RegExpExecArray => match !== null)
+    .map((match) => Number(match[1]));
+  const next = Math.max(0, ...revisions) + 1;
+  return { ...stored, [`history/${next}.md`]: previousContent };
+}
+
 export function skillCatalogLine(entry: Pick<SkillCatalogEntry, "name" | "description">): string {
   return `- ${entry.name}: ${entry.description}`;
 }
@@ -126,7 +145,7 @@ export function formatSkillsCatalogInstruction(entries: SkillCatalogEntry[]): st
   if (entries.length === 0) return undefined;
   const lines = entries.slice(0, 50).map(skillCatalogLine).join("\n");
   return [
-    "Available Claude Agent Skills (SKILL.md recipes shared across assistants; generic how-tos, not account-specific routines). The Pi runtime already understands this format; we persist and inject them:",
+    "Available Portable agent skills (SKILL.md recipes shared across assistants; generic how-tos, not account-specific routines). The Pi runtime already understands this format; we persist and inject them:",
     lines,
     "When a skill matches the user's request, call skill_read for that name and follow it immediately. Prefer matching skills over improvising multi-step recipes.",
     "Users can force a skill with /Name in the composer. Routines may mention a skill as @Name — that loads the skill at fire time.",
@@ -329,7 +348,7 @@ type YamlBlockScalarHeader = {
 };
 
 function parseYamlBlockScalarHeader(raw: string): YamlBlockScalarHeader | null {
-  const match = /^([>|])(?:([1-9]\d*)([+-]?)|([+-])([1-9]\d*)?)?$/.exec(raw);
+  const match = /^([>|])(?:([1-9]\d*)([+-]?)|([+-])([1-9]\d*)?)?(?:[ \t]+(?:#.*)?)?$/.exec(raw);
   if (!match) return null;
   const style = match[1] as "|" | ">";
   const indentToken = match[2] ?? match[5] ?? "";
@@ -477,9 +496,7 @@ function parseSimpleYamlObject(text: string): Record<string, unknown> {
       continue;
     }
     if (raw.startsWith("[") && raw.endsWith("]")) {
-      result[key] = raw
-        .slice(1, -1)
-        .split(",")
+      result[key] = splitYamlInlineArray(raw.slice(1, -1))
         .map((part) => parseYamlScalar(part.trim()))
         .filter((part) => part !== "");
       i += 1;
@@ -489,6 +506,31 @@ function parseSimpleYamlObject(text: string): Record<string, unknown> {
     i += 1;
   }
   return result;
+}
+
+function splitYamlInlineArray(raw: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i];
+    if (quote === '"' && char === "\\") {
+      i += 1;
+    } else if (quote === "'" && char === "'" && raw[i + 1] === "'") {
+      i += 1;
+    } else if (quote && char === quote) {
+      quote = null;
+    } else if (!quote && (char === '"' || char === "'") && raw.slice(start, i).trim() === "") {
+      quote = char;
+    } else if (!quote && char === ",") {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  // Keep the prior behavior for malformed, unclosed quoted entries.
+  if (quote) return raw.split(",");
+  parts.push(raw.slice(start));
+  return parts;
 }
 
 function parseYamlScalar(raw: string): string | number | boolean {

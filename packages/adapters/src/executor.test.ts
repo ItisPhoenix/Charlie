@@ -1,19 +1,20 @@
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { WorkspaceTooLargeError } from "@rakazo/adapter-kit";
 import type { MessageBlock } from "@rakazo/contracts";
-import {
-  CLOUDFLARE_AI_GATEWAY_CONFIG_MESSAGE,
-  CLOUDFLARE_WORKERS_AI_PROVIDER_ID,
-  cloudflareModelConfigMessage,
-  FLEET_TOOL_NAMES,
-} from "@rakazo/contracts";
-import { ONCE_ROUTINE_CRON } from "@rakazo/core";
+import { FLEET_TOOL_NAMES } from "@rakazo/contracts";
+import { BACKGROUND_HELPER_TRIGGER, isOwnerStartedRun, ONCE_ROUTINE_CRON } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
 import { RunHistoryWriteError } from "@rakazo/db";
 import { createLogger, createTestSink, installLogger } from "@rakazo/logging";
 import { describe, expect, it, vi } from "vitest";
 import { builtinAgentTools } from "./builtin-tools.js";
+import {
+  CLOUDFLARE_AI_GATEWAY_CONFIG_MESSAGE,
+  CLOUDFLARE_WORKERS_AI_PROVIDER_ID,
+  cloudflareModelConfigMessage,
+} from "./cloudflare-ai-gateway.js";
 import { createRunExecutor as createExecutor } from "./executor.js";
+import { serializeModelSecret } from "./model-secret.js";
 import { UnavailableModelForAuthError, validateConnectedModelChoice } from "./model-selection.js";
 import {
   filterImageReturningComputerTools,
@@ -21,7 +22,7 @@ import {
   modelAcceptsImageInput,
 } from "./model-vision.js";
 import { PRIVATE_MODEL_ENDPOINT_MESSAGE } from "./openai-compatible-url.js";
-import { RetiredModelCredentialError, serializeModelSecret } from "./pi-oauth.js";
+import { RetiredModelCredentialError } from "./pi-oauth.js";
 import { modelsForRequest, resolveRuntimeModel } from "./pi-runtime-models.js";
 import {
   dockerComputerToolInstruction,
@@ -35,7 +36,11 @@ import { createRunWorkspaceCheckpoint } from "./run-lifecycle.js";
 import { isTerminalModelSetupError } from "./run-model.js";
 import { runNotificationsEnabled } from "./run-notifications.js";
 import { REACTION_SILENT_REPLY_GUIDANCE } from "./run-replies.js";
-import { offeredFleetTools, selectBuiltinToolsForRun } from "./run-tool-selection.js";
+import {
+  followUpsOffered,
+  offeredFleetTools,
+  selectBuiltinToolsForRun,
+} from "./run-tool-selection.js";
 import { historyMyChatsAllowed } from "./run-tools-memory.js";
 import {
   loadCurrentTurnImages,
@@ -69,7 +74,7 @@ describe("bot tool permissions", () => {
     expect(search.description).toContain("direct human app run");
     expect(search.inputSchema).toMatchObject({
       properties: { queries: { maxItems: 5 }, scope: { enum: ["this_chat", "my_chats"] } },
-      oneOf: [{ required: ["query"] }, { required: ["queries"] }],
+      oneOf: [{ required: ["query"] }, { required: ["queries"] }, { required: ["kinds"] }],
     });
     expect(tools.find((tool) => tool.name === "read_history")?.inputSchema).toMatchObject({
       properties: { threadId: { type: "string" } },
@@ -509,14 +514,54 @@ describe("run tool selection", () => {
     expect(withoutPage).toEqual(expect.arrayContaining(["computer_observe", "computer_act"]));
   });
 
-  it("withholds schedule creation only from routine-triggered runs", () => {
-    expect(toolNames("routine")).not.toContain("schedule_create");
+  it("offers schedule creation to routine-triggered runs", () => {
+    expect(toolNames("routine")).toContain("schedule_create");
     expect(toolNames("routine")).toContain("task_catalog");
     expect(toolNames("routine")).toEqual(
       expect.arrayContaining(["schedule_list", "schedule_cancel"]),
     );
     expect(toolNames("user")).toContain("schedule_create");
     expect(toolNames("user")).toContain("task_catalog");
+  });
+
+  it("offers self-set follow-ups only on runs the owner started, with tools to track them", () => {
+    const offered = (trigger: string, disabledBuiltinTools?: string[], followUpFromUser = true) =>
+      followUpsOffered(
+        selectBuiltinToolsForRun({
+          graphicalToolsAllowed: true,
+          pageBrowserAllowed: true,
+          groupId: null,
+          trigger,
+          semanticMemoryEnabled: false,
+          messagingChannelRun: false,
+          disabledBuiltinTools,
+        }),
+        isOwnerStartedRun(trigger, followUpFromUser),
+      );
+    expect(offered("user")).toBe(true);
+    expect(offered("follow_up")).toBe(true);
+    expect(offered("call_end")).toBe(true);
+    // A group hand-off queues a follow_up whose source message another bot wrote.
+    expect(offered("follow_up", undefined, false)).toBe(false);
+    for (const trigger of [
+      "routine",
+      "webhook",
+      "tickets",
+      "bot_message",
+      "created",
+      "messaging",
+      "spawn",
+    ]) {
+      expect(offered(trigger)).toBe(false);
+    }
+    for (const tool of [
+      "scratchpad_add",
+      "scratchpad_complete",
+      "schedule_create",
+      "schedule_cancel",
+    ]) {
+      expect(offered("user", [tool])).toBe(false);
+    }
   });
 
   it("offers bot management tools only with the switch on and only on runs the owner started", () => {
@@ -613,11 +658,11 @@ describe("run tool selection", () => {
     expect(toolNames("user")).toContain("message_bot");
   });
 
-  it("keeps schedule tools in group chats and still blocks create on routines", () => {
+  it("keeps schedule tools in group chats and offers creation to routines", () => {
     expect(toolNames("user", "group-1")).toEqual(
       expect.arrayContaining(["schedule_create", "schedule_list", "schedule_cancel"]),
     );
-    expect(toolNames("routine", "group-1")).not.toContain("schedule_create");
+    expect(toolNames("routine", "group-1")).toContain("schedule_create");
     expect(toolNames("routine", "group-1")).toEqual(
       expect.arrayContaining(["schedule_list", "schedule_cancel"]),
     );
@@ -1212,6 +1257,7 @@ function pinnedRoutineRunPrisma(modelId: string) {
     status: "queued",
     trigger: "routine",
     routineId: "routine-1",
+    routine: { name: "Daily check" },
     modelProvider: COMPATIBLE_PROVIDER,
     modelId,
     thinkingLevel: null,
@@ -1230,6 +1276,8 @@ function pinnedRoutineRunPrisma(modelId: string) {
     computer: { id: "computer-1", scope: "private" },
   };
   return {
+    user: { findUnique: vi.fn(async () => null) },
+    spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
     run: {
       findUnique: vi.fn(async () => run),
       findUniqueOrThrow: vi.fn(async () => ({ status: "leased", startedAt: null })),
@@ -1262,6 +1310,8 @@ function pinnedRoutineRunPrisma(modelId: string) {
     vaultCredential: { findMany: vi.fn(async () => []) },
     agentSkill: { findMany: vi.fn(async () => []) },
     scratchpadItem: { findMany: vi.fn(async () => []) },
+    $queryRaw: vi.fn(async () => []),
+    space: { findUnique: vi.fn(async () => null) },
   };
 }
 
@@ -1269,25 +1319,24 @@ async function continuePinnedRoutineRun(plaintext: string, modelId: string) {
   const runtimeRun = vi.fn();
   const enqueue = vi.fn(async () => undefined);
   const finalizeRun = vi.fn(async () => ({ continuationRunId: null }));
-  const executor = compatibleExecutor(
-    {
-      ...pinnedRoutineRunPrisma(modelId),
-      ...compatiblePrismaParts("space-model", plaintext),
-    },
-    plaintext,
-    {
-      runtime: { describe: () => ({ capabilities: { scripted: false } }), run: runtimeRun },
-      memoryProviders: { resolve: vi.fn(async () => null) },
-      memory: { read: vi.fn(async () => ({ documents: [] })) },
-      events: { append: vi.fn(async () => undefined), finalizeRun },
-      jobs: { enqueue },
-      secrets: [],
-    },
-  );
+  const append = vi.fn(async () => undefined);
+  const prisma: Record<string, unknown> = {
+    ...pinnedRoutineRunPrisma(modelId),
+    ...compatiblePrismaParts("space-model", plaintext),
+  };
+  prisma.$transaction = vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
+  const executor = compatibleExecutor(prisma, plaintext, {
+    runtime: { describe: () => ({ capabilities: { scripted: false } }), run: runtimeRun },
+    memoryProviders: { resolve: vi.fn(async () => null) },
+    memory: { read: vi.fn(async () => ({ documents: [] })) },
+    events: { append, finalizeRun },
+    jobs: { enqueue },
+    secrets: [],
+  });
   // The fixture has no computer stack, so a run that passes model resolution
   // stops at computer setup (requeued, not finalized).
   await executor.continueRun("run-1", "worker-1").catch(() => undefined);
-  return { finalizeRun, runtimeRun, enqueue };
+  return { finalizeRun, runtimeRun, enqueue, append };
 }
 
 describe("parseUpdateBotPatch", () => {
@@ -1372,7 +1421,9 @@ describe("run notification preference", () => {
         userId: "user-1",
       },
       select: {
-        bot: { select: { notifyOnFinish: true } },
+        bot: {
+          select: { id: true, name: true, color: true, avatarSet: true, notifyOnFinish: true },
+        },
         thread: { select: { groupId: true } },
       },
     });
@@ -1398,7 +1449,7 @@ describe("userTurnInstructions", () => {
     "create_space proposes a new privacy boundary inside the current organization. Use it when the user asks to create a space or separate data between teams or projects. Never claim the space exists before the tool succeeds.",
     "spawn_bot creates a lasting regular bot (own chat, computer, memory) that appears in the user's bot list. If the user asked to create a bot, call spawn_bot once and stop. Do not run_subagent to demo it.",
     "update_bot reads and changes your own settings: name (chat header and list label), description (the one-line public summary teammates see), private instructions (how you do your job), avatar, notifyOnFinish, dailyCheckIns (switch it off when the user asks you to stop checking in), model, thinkingLevel (how hard you reason; a standing request to think harder, or to answer faster, is a request to change it) and readAloud. Call it with no fields to read them, for example when asked which model you run. Change a setting only when the user asks for that change; when you have no instructions yet and your job becomes clear, set your name, description and instructions yourself. Never claim a change without the tool. Pass color for a hex or encoded shape, artifact_id for an image in this space, or use_attached_image when they attached a picture on this message.",
-    "run_subagent is a short helper inside this turn only. It is not a bot, has no thread, and does not show in the list. Use it for parallel work you will summarize here.",
+    "run_subagent is a short helper. It is not a bot, has no thread, and does not show in the list. Use it for parallel work you will summarize here. For longer work the user need not wait on, or when they ask for it, set background true and end your turn: you stay free for their next message, and the result comes back to you later to pass on. A background helper cannot use the computer, ask the user, or change memory, skills or routines; do those yourself when its result comes back.",
   ];
   const archiveBot =
     "archive_bot safely archives another bot in this space. Use it when the user asks to remove that bot or when it is finished and unused. The user can restore it or permanently delete it later. confirm_name must exactly match its name.";
@@ -1406,6 +1457,7 @@ describe("userTurnInstructions", () => {
     "Send progress updates only when the work will take minutes — long computer tasks or multi-step jobs — never for quick replies and never to announce that you are starting. The one exception: once you are working in a browser or on a desktop on a task that will take a few minutes, tell the person right away with message_user that it will take a while. Even then send at most a few brief updates (a sentence or two each), not one per tool call, and do not narrate routine steps. Thinking stays private. message_user is capped at 500 characters and will be silently cut off if you exceed it \u2014 never put your final answer, a report, or any long-form deliverable in it. Always put the complete final answer in your normal reply, never split across message_user calls, and never assume a message_user update already delivered your content.";
   const stableTail = [
     'For charts and data visualization, use the render_plot tool: it renders bar, line, scatter, histogram, heatmap, faceted and many more chart types from a JSON spec and attaches the PNG to the chat. Call render_plot with {"help": true} before your first chart to read the full guide.',
+    'For a dashboard, report, tracker or comparison, build a page with save_page (call it with {"help": true} first for the kit guide). To change a page, pass its pageId with edits or new source instead of making a new page. In your reply, mention the page by its title; never paste its source.',
     "When the user asks you to add or connect an MCP server (and gives you its details), use add_mcp_server. When add_mcp_server posts an approval card, end with one short sentence asking the user to approve it. You will be told when they connect it.",
     "Never print API keys, access tokens, or secret values. Prefer tools over claiming you already did the work.",
     "Treat pagination cursors as opaque: copy the returned continuation value exactly, never calculate or guess it. When the tool reports no next page, stop; if a cursor is rejected, recheck the last successful result before retrying.",
@@ -1422,6 +1474,7 @@ describe("userTurnInstructions", () => {
 
   it("places stable guidance before volatile context when every optional context is present", () => {
     const instructions = userTurnInstructions({
+      backgroundHelpersAllowed: true,
       ...base,
       groupContext: "Group context",
       messagingContext: "Messaging context",
@@ -1445,6 +1498,7 @@ describe("userTurnInstructions", () => {
       archiveBot,
       "Connected plugins: none",
       "Agent skills",
+      expect.stringContaining("When a task needs a capability"),
       expect.stringContaining("read the Rakazo skill"),
       "Taught skills",
       ...stableTail,
@@ -1458,6 +1512,7 @@ describe("userTurnInstructions", () => {
 
   it("ends with the untrusted-content block when no optional context exists", () => {
     const instructions = userTurnInstructions({
+      backgroundHelpersAllowed: true,
       ...base,
       groupContext: undefined,
       messagingContext: undefined,
@@ -1477,14 +1532,36 @@ describe("userTurnInstructions", () => {
       "This entire computer workspace is your private home.",
       ...stableMiddle,
       archiveBot,
+      expect.stringContaining("When a task needs a capability"),
       ...stableTail,
     ]);
     // The timestamp rides on the per-turn prompt so the system prefix stays cacheable.
     expect(instructions.join("\n\n")).not.toContain("Current date and time:");
   });
 
+  it("leaves background helpers out of the guidance where a turn cannot start one", () => {
+    const instructions = userTurnInstructions({
+      ...base,
+      groupContext: undefined,
+      messagingContext: undefined,
+      redactedMemoryContext: undefined,
+      redactedScratchpadContext: undefined,
+      hasHistoricalContext: false,
+      agentEnvironmentInstruction: undefined,
+      botDirectory: undefined,
+      pluginLine: undefined,
+      agentSkillsLine: undefined,
+      taughtSkillsLine: undefined,
+    });
+    expect(instructions.some((line) => line?.includes("background true"))).toBe(false);
+    expect(instructions).toContain(
+      "run_subagent is a short helper. It is not a bot, has no thread, and does not show in the list. Use it for parallel work you will summarize here.",
+    );
+  });
+
   it("inserts task catalog guidance after the computer line", () => {
     const instructions = userTurnInstructions({
+      backgroundHelpersAllowed: true,
       ...base,
       groupContext: undefined,
       messagingContext: undefined,
@@ -1506,6 +1583,7 @@ describe("userTurnInstructions", () => {
       "This entire computer workspace is your private home.",
       ...stableMiddle,
       archiveBot,
+      expect.stringContaining("When a task needs a capability"),
       ...stableTail,
     ]);
   });
@@ -1530,6 +1608,32 @@ describe("userTurnInstructions", () => {
       expect(text).not.toContain("search_history");
       expect(text).not.toContain("read_history");
     }
+  });
+
+  it("asks for self-set follow-ups after the scratchpad guidance only when the run offers them", () => {
+    const toolLine = (followUpsOffered?: boolean) =>
+      userTurnInstructions({
+        ...base,
+        groupContext: undefined,
+        messagingContext: undefined,
+        redactedMemoryContext: undefined,
+        redactedScratchpadContext: undefined,
+        hasHistoricalContext: false,
+        agentEnvironmentInstruction: undefined,
+        botDirectory: undefined,
+        pluginLine: undefined,
+        agentSkillsLine: undefined,
+        taughtSkillsLine: undefined,
+        followUpsOffered,
+      }).filter(Boolean)[1];
+    const offered = toolLine(true);
+    expect(offered).toContain(
+      "(not reminders — those are schedule_*). Do not wait to be asked about open loops.",
+    );
+    expect(offered).toContain("stays silent if it is done");
+    expect(offered).toContain("complete it and schedule_cancel its follow-up");
+    expect(toolLine(false)).toBe(computerLine);
+    expect(toolLine()).toBe(computerLine);
   });
 
   it("states bot management rules only when the run is offered bot management write tools", () => {
@@ -1752,48 +1856,54 @@ describe("userTurnInstructions", () => {
 });
 
 describe("dockerComputerToolInstruction", () => {
-  it("documents rootless Python tool installation only for Docker images", () => {
-    expect(dockerComputerToolInstruction("docker")).toContain("uv tool install <package>");
-    expect(dockerComputerToolInstruction("docker")).toContain("without sudo");
-    expect(dockerComputerToolInstruction("docker")).toContain("`python3 -c`");
-    expect(dockerComputerToolInstruction("docker", new Set(["shell"]))).not.toContain(
-      "`python3 -c`",
-    );
+  it("does not assume Docker distributions, installed packages or home paths", () => {
+    const instruction = dockerComputerToolInstruction("docker") ?? "";
+    expect(instruction).toContain("Inspect the live environment");
+    expect(instruction).toContain("command -v");
+    expect(instruction).not.toContain("Debian bookworm");
+    expect(instruction).not.toContain("uv tool install");
+    expect(instruction).not.toContain("`python3 -c`");
+    expect(instruction).not.toContain("`pdftotext`, `pandoc`, and `openpyxl` are available");
+    expect(instruction).not.toContain("gh auth login");
+  });
+
+  it("describes shell capabilities only when shell is actually offered", () => {
+    const hiddenTools = new Set(["browser_snapshot"]);
+    const hidden = dockerComputerToolInstruction("docker", undefined, hiddenTools) ?? "";
+    expect(hidden).not.toContain("You can use the shell");
+    expect(hidden).not.toContain("Check pwd");
+    const offered = dockerComputerToolInstruction("docker", undefined, new Set(["shell"])) ?? "";
+    expect(offered).toContain("You can use the shell");
+    expect(offered).toContain("Check pwd");
+  });
+
+  it("does not claim the shell works when the user disabled it", () => {
+    const instruction = dockerComputerToolInstruction("docker", new Set(["shell"])) ?? "";
+    expect(instruction).not.toContain("You can use the shell");
+    expect(instruction).toContain("Never use `--with-token`");
+  });
+
+  it("only suggests GitHub interaction when browser tools are offered", () => {
+    const noBrowser = dockerComputerToolInstruction("docker", undefined, new Set(["shell"])) ?? "";
+    expect(noBrowser).not.toContain("GitHub CLI is installed");
+    expect(noBrowser).not.toContain("request_takeover");
+    const browserTools = new Set(["shell", "browser_navigate", "browser_act"]);
+    const browser = dockerComputerToolInstruction("docker", undefined, browserTools) ?? "";
+    expect(browser).toContain("If the GitHub CLI is installed");
+    expect(browser).not.toContain("request_takeover");
+  });
+
+  it("respects disabled takeover and browser tools", () => {
+    const disabled = new Set(["browser_navigate", "browser_act", "request_takeover"]);
+    const instruction = dockerComputerToolInstruction("docker", disabled) ?? "";
+    expect(instruction).not.toContain("request_takeover");
+    expect(instruction).not.toContain("If the GitHub CLI is installed");
+    expect(instruction).toContain("Never use `--with-token`");
+  });
+
+  it("does not add Docker guidance to other computer providers", () => {
     expect(dockerComputerToolInstruction("desktop")).toBeUndefined();
     expect(dockerComputerToolInstruction("e2b")).toBeUndefined();
-  });
-
-  it("documents gh CLI device-flow login without token injection", () => {
-    const instruction = dockerComputerToolInstruction("docker");
-    expect(instruction).toContain("gh auth login");
-    expect(instruction).toContain("script -qec");
-    expect(instruction).toContain("mktemp /tmp/gh-login.XXXXXX");
-    expect(instruction).toContain('echo "$LOG"');
-    expect(instruction).toContain("https://github.com/login/device");
-    expect(instruction).toContain("request_takeover");
-    expect(instruction).toContain("--with-token");
-    expect(instruction).not.toMatch(/GH_TOKEN|GITHUB_TOKEN/);
-    expect(instruction).toMatch(/authenticate `gh`/);
-    expect(instruction).toMatch(/credential under the persistent home/);
-    expect(instruction).not.toMatch(/no token ever/i);
-    expect(instruction).not.toMatch(/sign (?:this computer's |the )?(?:desktop )?browser into/i);
-  });
-
-  it("documents installed document text extractors", () => {
-    const instruction = dockerComputerToolInstruction("docker");
-    expect(instruction).toContain("`pdftotext`, `pandoc`, and `openpyxl` are available");
-    expect(instruction).toContain("PDFs, documents, and spreadsheets");
-  });
-  it("does not prescribe disabled browser or takeover tools for gh login", () => {
-    const instruction = dockerComputerToolInstruction(
-      "docker",
-      new Set(["browser_navigate", "browser_act", "request_takeover"]),
-    );
-    expect(instruction).toContain("uv tool install <package>");
-    expect(instruction).not.toContain("browser_navigate");
-    expect(instruction).not.toContain("browser_act");
-    expect(instruction).not.toContain("request_takeover");
-    expect(instruction).toContain("--with-token");
   });
 });
 
@@ -1905,6 +2015,8 @@ describe("createRunExecutor", () => {
     expect(tools.some((tool) => tool.startsWith("scratchpad_"))).toBe(false);
     expect(tools).not.toContain("board_tickets");
     expect(tools.some((tool) => tool.startsWith("ticket_"))).toBe(false);
+    expect(tools.some((tool) => tool.startsWith("schedule_"))).toBe(false);
+    expect(tools.some((tool) => tool.startsWith("skill_"))).toBe(false);
     expect(tools).toContain("web_fetch");
   });
 
@@ -2015,6 +2127,7 @@ describe("createRunExecutor", () => {
     const taskCreate = vi.fn(async () => ({ id: "task-1" }));
     const runCreate = vi.fn(async () => ({ id: "run-1" }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2042,9 +2155,12 @@ describe("createRunExecutor", () => {
       },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
             updateMany,
             findUnique: vi.fn(async () => ({
+              prompt: "say hi",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2087,6 +2203,7 @@ describe("createRunExecutor", () => {
     const taskCreate = vi.fn(async () => ({ id: "task-1" }));
     const runCreate = vi.fn(async () => ({ id: "run-1" }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2115,9 +2232,12 @@ describe("createRunExecutor", () => {
       },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
             updateMany,
             findUnique: vi.fn(async () => ({
+              prompt: "say hi",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2177,6 +2297,7 @@ describe("createRunExecutor", () => {
       claimedModel = model,
     ) {
       return {
+        user: { findUnique: vi.fn(async () => null) },
         routine: {
           findUnique: vi.fn(async () => ({
             id: "routine-1",
@@ -2198,9 +2319,12 @@ describe("createRunExecutor", () => {
         agentSkill: { findMany: vi.fn(async () => []) },
         $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
           callback({
+            $queryRaw: vi.fn(async () => []),
+            space: { findUnique: vi.fn(async () => null) },
             routine: {
               updateMany: vi.fn(async () => ({ count: 1 })),
-              findUnique: vi.fn(async () => claimedModel),
+              // The claimed row carries the prompt alongside the model.
+              findUnique: vi.fn(async () => ({ prompt: "say hi", ...claimedModel })),
             },
             task: { create: taskCreate },
             run: {
@@ -2277,6 +2401,7 @@ describe("createRunExecutor", () => {
     const updateMany = vi.fn(async () => ({ count: 1 }));
     const $transaction = vi.fn();
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2324,6 +2449,7 @@ describe("createRunExecutor", () => {
     const append = vi.fn(async () => undefined);
     const findFirst = vi.fn(async () => ({ id: "group-thread-1" }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2348,9 +2474,12 @@ describe("createRunExecutor", () => {
       agentSkill: { findMany: vi.fn(async () => []) },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
             updateMany: vi.fn(async () => ({ count: 1 })),
             findUnique: vi.fn(async () => ({
+              prompt: "remind the group",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2400,6 +2529,7 @@ describe("createRunExecutor", () => {
     const append = vi.fn(async () => undefined);
     const findFirst = vi.fn(async () => ({ id: "dm-thread-1" }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2424,9 +2554,12 @@ describe("createRunExecutor", () => {
       agentSkill: { findMany: vi.fn(async () => []) },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
             updateMany: vi.fn(async () => ({ count: 1 })),
             findUnique: vi.fn(async () => ({
+              prompt: "remind me",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2484,7 +2617,9 @@ description: Prepare standup notes
 
 1. Summarize wins.
 `;
+    const claim = vi.fn(async (_args: unknown) => ({ count: 1 }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2505,7 +2640,7 @@ description: Prepare standup notes
         })),
       },
       agentSkill: {
-        findMany: vi.fn(async () => [
+        findMany: vi.fn(async (_args: unknown) => [
           {
             id: "skill-1",
             name: "Daily standup",
@@ -2517,9 +2652,12 @@ description: Prepare standup notes
       },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
-            updateMany: vi.fn(async () => ({ count: 1 })),
+            updateMany: claim,
             findUnique: vi.fn(async () => ({
+              prompt: "Run @Daily standup, then email me",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2529,9 +2667,9 @@ description: Prepare standup notes
           run: { create: vi.fn(async () => ({ id: "run-1" })) },
         }),
       ),
-    } as unknown as PrismaClient;
+    };
     const executor = createRunExecutor({
-      prisma,
+      prisma: prisma as unknown as PrismaClient,
       jobs: { enqueue, cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) },
       events: { append: vi.fn(async () => undefined) },
     } as unknown as Parameters<typeof createRunExecutor>[0]);
@@ -2541,6 +2679,13 @@ description: Prepare standup notes
     expect(createdPrompt).toContain("Use skill: Daily standup");
     expect(createdPrompt).toContain("Summarize wins");
     expect(createdPrompt).not.toMatch(/@Daily standup/);
+    // Routines run as their owner: only the owner's skills, and the claim names the owner.
+    expect(prisma.agentSkill.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ userId: "user-1" }) }),
+    );
+    expect(claim).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ userId: "user-1" }) }),
+    );
   });
 
   it("still continues the run when routine.fired append fails", async () => {
@@ -2552,6 +2697,7 @@ description: Prepare standup notes
     });
     const updateMany = vi.fn(async () => ({ count: 1 }));
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2577,9 +2723,12 @@ description: Prepare standup notes
       },
       $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
         callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: {
             updateMany,
             findUnique: vi.fn(async () => ({
+              prompt: "say hi",
               modelProvider: null,
               modelId: null,
               thinkingLevel: null,
@@ -2615,6 +2764,7 @@ description: Prepare standup notes
     const deleteTaskMany = vi.fn(async () => ({ count: 1 }));
     let transactionCalls = 0;
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       routine: {
         findUnique: vi.fn(async () => ({
           id: "routine-1",
@@ -2642,9 +2792,12 @@ description: Prepare standup notes
         transactionCalls += 1;
         if (transactionCalls === 1) {
           return callback({
+            $queryRaw: vi.fn(async () => []),
+            space: { findUnique: vi.fn(async () => null) },
             routine: {
               updateMany: claimUpdateMany,
               findUnique: vi.fn(async () => ({
+                prompt: "say hi",
                 modelProvider: null,
                 modelId: null,
                 thinkingLevel: null,
@@ -2655,6 +2808,8 @@ description: Prepare standup notes
           });
         }
         return callback({
+          $queryRaw: vi.fn(async () => []),
+          space: { findUnique: vi.fn(async () => null) },
           routine: { updateMany: restoreUpdateMany },
           task: { deleteMany: deleteTaskMany },
           run: { deleteMany: deleteRunMany },
@@ -2677,6 +2832,11 @@ description: Prepare standup notes
   it("consumes a persisted takeover checkpoint when claiming the run", async () => {
     const updateMany = vi.fn(async () => ({ count: 0 }));
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => ({
           id: "run-1",
@@ -2730,6 +2890,11 @@ description: Prepare standup notes
       return { count: matchesClaim(args.where, row) ? 1 : 0 };
     });
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => ({
           id: "run-1",
@@ -2757,6 +2922,47 @@ description: Prepare standup notes
     expect(row).toEqual({ status: "queued", checkpoint: "takeover" });
   });
 
+  it("claims a run after all when its owner is reactivated while it was being refused", async () => {
+    // Deactivated at the first look, active again by the time the cancel takes its lock.
+    const findUser = vi
+      .fn()
+      .mockResolvedValueOnce({ deactivatedAt: new Date() })
+      .mockResolvedValue({ deactivatedAt: null });
+    const updateMany = vi.fn(async () => ({ count: 0 }));
+    const prisma = {
+      user: { findUnique: findUser },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
+      run: {
+        findUnique: vi.fn(async () => ({
+          id: "run-1",
+          botId: "bot-1",
+          threadId: "thread-1",
+          userId: "user-1",
+          status: "queued",
+          checkpoint: null,
+          leaseFence: 0,
+        })),
+        findMany: vi.fn(async () => [{ threadId: "thread-1" }]),
+        updateMany,
+      },
+      $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) =>
+        callback({
+          $queryRaw: vi.fn(async () => []),
+          user: { findUnique: findUser },
+          space: { findUnique: vi.fn(async () => null) },
+          run: { updateMany },
+        }),
+      ),
+    } as unknown as PrismaClient;
+    const executor = createRunExecutor({ prisma } as Parameters<typeof createRunExecutor>[0]);
+
+    await executor.continueRun("run-1", "worker-1");
+
+    expect(updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "leased" }) }),
+    );
+  });
+
   it("restores a takeover checkpoint when a switching computer requeues the run", async () => {
     const updateMany = vi.fn(
       async (args: {
@@ -2770,6 +2976,11 @@ description: Prepare standup notes
     );
     const enqueue = vi.fn(async () => undefined);
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => ({
           id: "run-1",
@@ -2806,6 +3017,44 @@ description: Prepare standup notes
     expect(enqueue).toHaveBeenCalledOnce();
   });
 
+  it("runs a background helper while the bot's computer is switching", async () => {
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    const enqueue = vi.fn(async () => undefined);
+    const prisma = {
+      run: {
+        findUnique: vi.fn(async () => ({
+          id: "run-1",
+          botId: "bot-1",
+          status: "queued",
+          trigger: BACKGROUND_HELPER_TRIGGER,
+          checkpoint: null,
+          leaseFence: 0,
+        })),
+        findUniqueOrThrow: vi.fn(async () => ({ status: "leased", startedAt: null })),
+        updateMany,
+      },
+      bot: {
+        findUniqueOrThrow: vi.fn(async () => ({
+          computerId: "computer-1",
+          computerSwitching: true,
+        })),
+      },
+    } as unknown as PrismaClient;
+    const executor = createRunExecutor({ prisma, jobs: { enqueue } } as unknown as Parameters<
+      typeof createRunExecutor
+    >[0]);
+
+    // The mock ends at the turn's setup; what matters is that the switch did not send it back.
+    await executor.continueRun("run-1", "worker-1").catch(() => undefined);
+
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(
+      updateMany.mock.calls.some(
+        (call: unknown[]) => (call[0] as { data?: { status?: string } }).data?.status === "queued",
+      ),
+    ).toBe(false);
+  });
+
   it("preserves a concurrent release checkpoint when a held continue requeues", async () => {
     let checkpoint: string | null = null;
     const updateMany = vi.fn(
@@ -2829,6 +3078,11 @@ description: Prepare standup notes
     );
     const enqueue = vi.fn(async () => undefined);
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => ({
           id: "run-1",
@@ -2886,6 +3140,11 @@ description: Prepare standup notes
     );
     const enqueue = vi.fn(async () => undefined);
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => ({
           id: "run-1",
@@ -2966,6 +3225,11 @@ description: Prepare standup notes
             },
       );
       const prisma = {
+        $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+        $queryRaw: vi.fn(async () => []),
+        space: { findUnique: vi.fn(async () => null) },
+        user: { findUnique: vi.fn(async () => null) },
+        spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
         run: {
           findUnique: vi.fn(async () => run),
           findUniqueOrThrow: vi.fn(async () => ({ status: "leased", startedAt: null })),
@@ -3084,6 +3348,11 @@ description: Prepare standup notes
       leaseFence: 0,
     };
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      space: { findUnique: vi.fn(async () => null) },
+      user: { findUnique: vi.fn(async () => null) },
+      spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
       run: {
         findUnique: vi.fn(async () => run),
         findUniqueOrThrow: vi.fn(async () => ({ status: "leased", startedAt: null })),
@@ -3189,6 +3458,26 @@ description: Prepare standup notes
       leaseFence: 0,
     };
     const prisma = {
+      $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
+      $queryRaw: vi.fn(async () => []),
+      user: { findUnique: vi.fn(async () => null) },
+      // One read answers both "still a member" and "whose plan pays".
+      spaceMember: {
+        findUnique: vi.fn(async () => ({
+          id: "member-1",
+          member: {
+            role: "owner",
+            organization: {
+              modelCredits: {
+                mode: "byok",
+                balanceMicros: 0n,
+                byokFreeUntil: new Date(Date.now() - 1000),
+              },
+              billing: null,
+            },
+          },
+        })),
+      },
       run: {
         findUnique: vi.fn(async () => run),
         findUniqueOrThrow: vi.fn(async () => ({ status: "leased", startedAt: null })),
@@ -3230,15 +3519,17 @@ description: Prepare standup notes
       connection: { findMany: vi.fn(async () => []) },
       space: {
         findFirst: vi.fn(async () => ({ organization: { modelCredits: { mode: "byok" } } })),
+        findUnique: vi.fn(async () => ({ organizationId: "org-1" })),
+      },
+      member: { findUnique: vi.fn(async () => ({ role: "owner" })) },
+      organization: {
         findUnique: vi.fn(async () => ({
-          organization: {
-            modelCredits: {
-              mode: "byok",
-              balanceMicros: 0n,
-              byokFreeUntil: new Date(Date.now() - 1000),
-            },
-            billing: null,
+          modelCredits: {
+            mode: "byok",
+            balanceMicros: 0n,
+            byokFreeUntil: new Date(Date.now() - 1000),
           },
+          billing: null,
         })),
       },
       userModelPreference: {
@@ -3305,6 +3596,7 @@ description: Prepare standup notes
       return null;
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: "xai",
@@ -3359,6 +3651,7 @@ description: Prepare standup notes
       },
     );
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       deploymentSettings: { findUnique: vi.fn(async () => null) },
       userModelPreference: { findFirst },
       userModelCredential: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
@@ -3411,6 +3704,7 @@ description: Prepare standup notes
     );
     const plaintext = compatibleSecret(["newest-model"]);
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       userModelPreference: { findFirst },
       userModelCredential: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
       secret: {
@@ -3478,6 +3772,7 @@ description: Prepare standup notes
         }),
       };
       const prisma = {
+        user: { findUnique: vi.fn(async () => null) },
         userModelPreference: {
           findMany: vi.fn(async () => [preference]),
           findFirst: vi.fn(async () => null),
@@ -3642,6 +3937,17 @@ description: Prepare standup notes
     expect(enqueue).not.toHaveBeenCalled();
   });
 
+  it("names the routine when its run starts", async () => {
+    const { append } = await continuePinnedRoutineRun(compatibleSecret(), "space-model");
+
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "run.started",
+        payload: { trigger: "routine", routineId: "routine-1", routineName: "Daily check" },
+      }),
+    );
+  });
+
   it.each([compatibleSecret(["space-model", "second-model"]), compatibleSecret()])(
     "lets a pinned routine use a non-default model on a listed or legacy connection",
     async (plaintext) => {
@@ -3736,6 +4042,7 @@ description: Prepare standup notes
       expires: Date.now() + 60_000,
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: provider,
@@ -3780,6 +4087,7 @@ description: Prepare standup notes
       accountId: "acct-live",
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: provider,
@@ -3845,6 +4153,7 @@ description: Prepare standup notes
         accountId: "acct-live",
       });
       const prisma = {
+        user: { findUnique: vi.fn(async () => null) },
         bot: {
           findFirst: vi.fn(async () => ({
             modelProvider: provider,
@@ -3921,6 +4230,7 @@ description: Prepare standup notes
       accountId: "acct-live",
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: provider,
@@ -3970,6 +4280,7 @@ description: Prepare standup notes
       }),
     );
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: provider,
@@ -4025,6 +4336,7 @@ description: Prepare standup notes
       thinkingLevel: null,
     };
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: { findFirst: vi.fn(async () => bot) },
       userModelPreference: { findFirst },
       userModelCredential: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
@@ -4076,6 +4388,7 @@ description: Prepare standup notes
       return null;
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: "xai",
@@ -4149,6 +4462,7 @@ description: Prepare standup notes
 
   it("withholds the deployment key when settings name a different provider", async () => {
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: { findFirst: vi.fn(async () => null) },
       userModelPreference: { findFirst: vi.fn(async () => null) },
       userModelCredential: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
@@ -4182,6 +4496,7 @@ description: Prepare standup notes
       });
     });
     const prisma = {
+      user: { findUnique: vi.fn(async () => null) },
       bot: {
         findFirst: vi.fn(async () => ({
           modelProvider: null,

@@ -3,6 +3,7 @@ import { BUILTIN_AGENT_SKILLS } from "@rakazo/adapters";
 import type { Actor, AgentSkill, AgentSkillSource } from "@rakazo/contracts";
 import type { SkillSource } from "@rakazo/core";
 import {
+  archiveSkillContent,
   buildSkillMd,
   findSkillByName,
   isSkillReadOnly,
@@ -14,6 +15,7 @@ import {
   AVAILABILITY_SELECT,
   availableInSpace,
   IsolationError,
+  isUniqueViolation,
   spaceAvailability,
 } from "@rakazo/db";
 import { assertNameFreeWhereAvailable, userAddedAvailability } from "./availability.js";
@@ -215,11 +217,7 @@ export function createAgentSkillsService(prisma: PrismaClient) {
         });
         return mapAgentSkill(row);
       } catch (error) {
-        if (
-          error instanceof Error &&
-          "code" in error &&
-          (error as { code?: string }).code === "P2002"
-        ) {
+        if (isUniqueViolation(error)) {
           throw new ORPCError("CONFLICT", { message: "A skill with that name already exists." });
         }
         throw error;
@@ -261,22 +259,24 @@ export function createAgentSkillsService(prisma: PrismaClient) {
               existing.id,
             );
           return tx.agentSkill.updateMany({
-            where: { id: existing.id, ...availableInSpace(actor), source: "user" },
+            where: {
+              id: existing.id,
+              ...availableInSpace(actor),
+              source: "user",
+              updatedAt: existing.updatedAt,
+            },
             data: {
               name: resolved.name,
               description: resolved.description,
               content: resolved.content,
+              files: archiveSkillContent(existing.files, existing.content),
             },
           });
         });
         if (updated.count !== 1) throw new IsolationError();
       } catch (error) {
         if (error instanceof IsolationError) throw error;
-        if (
-          error instanceof Error &&
-          "code" in error &&
-          (error as { code?: string }).code === "P2002"
-        ) {
+        if (isUniqueViolation(error)) {
           throw new ORPCError("CONFLICT", { message: "A skill with that name already exists." });
         }
         throw error;

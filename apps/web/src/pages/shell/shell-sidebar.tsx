@@ -1,5 +1,5 @@
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { Bot, NavLink } from "@rakazo/contracts";
+import type { Bot, Group, NavLink } from "@rakazo/contracts";
 import { accountDisplay } from "@rakazo/core";
 import {
   Button,
@@ -10,7 +10,7 @@ import {
   Sidebar,
 } from "@rakazo/ui-web";
 import { Search, SlidersHorizontal } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactNode, UIEvent } from "react";
 import { useState } from "react";
 import { InviteDialog } from "../../components/InviteDialog";
 import { PasskeyOffer } from "../../components/PasskeyOffer";
@@ -18,6 +18,8 @@ import { SidebarFooter } from "../../components/SidebarFooter";
 import { useBilling } from "../../components/SubscriptionGate";
 import { formatBillingDate } from "../../lib/billing";
 import type { BotsSidebarDensity } from "../../lib/bots-sidebar-density-pref";
+import { switchOrganization, useOrganizations } from "../../lib/organizations";
+import { useQueryUserId } from "../../lib/query";
 import type { Panel } from "../../lib/right-panel-state";
 import { useSignOut } from "../../lib/sign-out";
 import { ActivityList } from "../ActivityList";
@@ -35,6 +37,19 @@ export function focusSidebarSearch() {
   });
 }
 
+/**
+ * Chromium keeps the top fade drawn when collapsing sections shrinks a scrolled list until it no
+ * longer scrolls; replaying the fade's scroll-driven animations lets it settle at the top.
+ */
+function resetFadeWhenUnscrollable(event: UIEvent<HTMLDivElement>) {
+  const list = event.currentTarget;
+  if (list.scrollHeight > list.clientHeight) return;
+  for (const animation of list.getAnimations()) {
+    animation.cancel();
+    animation.play();
+  }
+}
+
 type User = { name?: string | null; email?: string; image?: string | null };
 
 /** The bots sidebar: a drawer on phones, collapsible to icons elsewhere. */
@@ -50,6 +65,9 @@ export function ShellSidebar({
   setCreateMenuOpen,
   search,
   bots,
+  groups,
+  collapsedSidebarSections,
+  toggleSidebarSection,
   setPanel,
   navigate,
   setNewSpaceOpen,
@@ -63,6 +81,7 @@ export function ShellSidebar({
   openSettings,
   openIntegrations,
   openSkills,
+  openSpaceChat,
 }: {
   isMobile: boolean;
   mobileOpen: boolean;
@@ -75,6 +94,9 @@ export function ShellSidebar({
   setCreateMenuOpen: (open: boolean) => void;
   search: SidebarSearch;
   bots: Bot[];
+  groups: Group[];
+  collapsedSidebarSections: ReadonlySet<string>;
+  toggleSidebarSection: (key: string) => void;
   setPanel: (panel: Panel) => void;
   navigate: (path: string) => void;
   setNewSpaceOpen: (open: boolean) => void;
@@ -88,6 +110,7 @@ export function ShellSidebar({
   openSettings: (section: SettingsSection) => void;
   openIntegrations: () => void;
   openSkills: () => void;
+  openSpaceChat: (spaceId: string, path: string) => void;
 }) {
   const { t } = useLingui();
   const {
@@ -148,20 +171,17 @@ export function ShellSidebar({
             toggleActivityMode();
           }}
           searchOpen={searchOpen && !mini}
-          onSearch={
-            activityMode && !mini
-              ? undefined
-              : () => {
-                  if (searchOpen && !mini) {
-                    setQuery("");
-                    setSearchOpen(false);
-                    return;
-                  }
-                  if (mini) setCollapsedPref(false);
-                  setSearchOpen(true);
-                  focusSidebarSearch();
-                }
-          }
+          onSearch={() => {
+            if (searchOpen && !mini) {
+              if (activityMode) setActivityFilters({ ...activityFilters, query: "" });
+              else setQuery("");
+              setSearchOpen(false);
+              return;
+            }
+            if (mini) setCollapsedPref(false);
+            setSearchOpen(true);
+            focusSidebarSearch();
+          }}
           setBotsSidebarCollapsedPref={setCollapsedPref}
           bots={bots}
           setMobileSidebarOpen={setMobileOpen}
@@ -170,7 +190,12 @@ export function ShellSidebar({
           setNewSpaceOpen={setNewSpaceOpen}
           setCreateBotOpen={setCreateBotOpen}
         />
-        {mini || !(activityMode || searchOpen || query) ? null : (
+        {mini ||
+        !(
+          searchOpen ||
+          query ||
+          (activityMode && (activityFilterCount > 0 || activityFiltersExpanded))
+        ) ? null : (
           <InputGroup
             data-testid="sidebar-search"
             className="mx-2.5 mb-3 w-auto rounded-xl bg-card dark:bg-input border border-border text-muted-foreground focus-within:border-ring"
@@ -191,11 +216,8 @@ export function ShellSidebar({
                   event.keyCode === 229
                 )
                   return;
-                if (activityMode) {
-                  setActivityFilters({ ...activityFilters, query: "" });
-                  return;
-                }
-                setQuery("");
+                if (activityMode) setActivityFilters({ ...activityFilters, query: "" });
+                else setQuery("");
                 setSearchOpen(false);
               }}
               placeholder={activityMode ? t`Search runs` : t`Search`}
@@ -226,7 +248,10 @@ export function ShellSidebar({
             ) : null}
           </InputGroup>
         )}
-        <div className="rk-scroll scroll-fade-y scroll-fade-12 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2.5">
+        <div
+          onScroll={resetFadeWhenUnscrollable}
+          className="rk-scroll scroll-fade-y scroll-fade-12 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2.5"
+        >
           {showSpaceSearch && !mini ? (
             <SpaceSearchResults
               hits={searchHits}
@@ -235,25 +260,43 @@ export function ShellSidebar({
               onRetry={retrySearch}
               onSelect={(hit) => jumpToSearchHit(hit)}
             />
+          ) : activityMode && !mini ? (
+            <ActivityList
+              bots={bots}
+              groups={groups}
+              toggledSections={collapsedSidebarSections}
+              onToggleSection={toggleSidebarSection}
+              onOpenBot={(bot) => {
+                setMobileOpen(false);
+                navigate(`/app/${bot.id}`);
+              }}
+              onOpenGroup={(group) => {
+                setMobileOpen(false);
+                navigate(`/app/g/${group.id}`);
+              }}
+              filters={activityFilters}
+              onFiltersChange={setActivityFilters}
+              filtersExpanded={activityFiltersExpanded}
+              filtersId={activityFiltersId}
+              onOpenRun={(run) => {
+                setMobileOpen(false);
+                if (run.groupId) navigate(`/app/g/${run.groupId}`);
+                else navigate(`/app/${run.botId}`);
+              }}
+            />
           ) : (
-            <>
-              {activityMode && !mini ? (
-                <ActivityList
-                  filters={activityFilters}
-                  onFiltersChange={setActivityFilters}
-                  filtersExpanded={activityFiltersExpanded}
-                  filtersId={activityFiltersId}
-                  onOpenRun={(run) => {
-                    setMobileOpen(false);
-                    if (run.groupId) navigate(`/app/g/${run.groupId}`);
-                    else navigate(`/app/${run.botId}`);
-                  }}
-                />
-              ) : null}
-              {roster}
-            </>
+            roster
           )}
-          <div className={mini ? "hidden" : "contents"}>{archived}</div>
+        </div>
+        {/* One height limit for every shelf, so open shelves never squeeze out the chat list. */}
+        <div
+          className={
+            mini || activityMode
+              ? "hidden"
+              : "rk-scroll flex max-h-[40vh] shrink-0 flex-col overflow-y-auto px-2.5 pb-1"
+          }
+        >
+          {archived}
         </div>
         <div className={mini ? "hidden" : "contents"}>
           <PasskeyOffer />
@@ -269,6 +312,7 @@ export function ShellSidebar({
           openSettings={openSettings}
           openIntegrations={openIntegrations}
           openSkills={openSkills}
+          openSpaceChat={openSpaceChat}
         />
       </Sidebar>
     </>
@@ -286,6 +330,7 @@ function ShellSidebarFooter({
   openSettings,
   openIntegrations,
   openSkills,
+  openSpaceChat,
 }: {
   mini: boolean;
   logos: Array<{ name: string; logo?: string | null }>;
@@ -297,8 +342,11 @@ function ShellSidebarFooter({
   openSettings: (section: SettingsSection) => void;
   openIntegrations: () => void;
   openSkills: () => void;
+  openSpaceChat: (spaceId: string, path: string) => void;
 }) {
   const { t, i18n } = useLingui();
+  const userId = useQueryUserId();
+  const { organizations, activeOrganizationId } = useOrganizations();
   const { status: billing, showPlans } = useBilling();
   const freeUntil =
     billing?.funding === "byok" &&
@@ -320,7 +368,7 @@ function ShellSidebarFooter({
   return (
     <>
       {freeUntil && !mini ? (
-        <div className="mx-2.5 flex items-center justify-between gap-2 ps-2.5 text-sm text-muted-foreground">
+        <div className="mx-2.5 flex items-center justify-between gap-2 ps-2.5 text-body text-muted-foreground">
           <span className="min-w-0 truncate">
             <Trans>Free plan ends {day}</Trans>
           </span>
@@ -375,10 +423,6 @@ function ShellSidebarFooter({
           setMenuOpen(false);
           openSettings("general");
         }}
-        onUsage={() => {
-          setMenuOpen(false);
-          openSettings("usage");
-        }}
         onInvite={
           referral
             ? () => {
@@ -393,6 +437,13 @@ function ShellSidebarFooter({
         }}
         signingOut={signingOut}
         logOutError={logOutError}
+        organizations={organizations}
+        activeOrganizationId={activeOrganizationId}
+        onSwitchOrganization={(organization) => {
+          setMenuOpen(false);
+          if (organization.id !== activeOrganizationId)
+            void switchOrganization(userId, organization, openSpaceChat);
+        }}
       />
       {referral ? (
         <InviteDialog referral={referral} open={inviteOpen} onOpenChange={setInviteOpen} />

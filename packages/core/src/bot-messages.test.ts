@@ -38,12 +38,12 @@ describe("bot message text", () => {
 describe("Unicode boundaries", () => {
   it("keeps surrogate pairs intact within the bot message limit", () => {
     const emoji = "\u{1f600}";
-    expect(clampBotMessage("a".repeat(7998) + emoji)).toBe("a".repeat(7998) + emoji);
-    expect(clampBotMessage("a".repeat(7998) + emoji + "x")).toBe("a".repeat(7998) + "\u2026");
-    expect(clampBotMessage("a".repeat(7997) + emoji + "xx")).toBe(
-      "a".repeat(7997) + emoji + "\u2026",
-    );
-    expect(clampBotMessage("a".repeat(7998) + "  xx")).toBe("a".repeat(7998) + "\u2026");
+    const a7998 = "a".repeat(7998);
+    const a7997 = "a".repeat(7997);
+    expect(clampBotMessage(`${a7998}${emoji}`)).toBe(`${a7998}${emoji}`);
+    expect(clampBotMessage(`${a7998}${emoji}x`)).toBe(`${a7998}\u2026`);
+    expect(clampBotMessage(`${a7997}${emoji}xx`)).toBe(`${a7997}${emoji}\u2026`);
+    expect(clampBotMessage(`${a7998}  xx`)).toBe(`${a7998}\u2026`);
   });
 
   it("keeps descriptions well formed at individual and shared roster limits", () => {
@@ -56,9 +56,10 @@ describe("Unicode boundaries", () => {
     ]);
     expect(lines[2]).toBe("- C (id: c)");
     expect(lines[3]).toBe("- D (id: d): z");
-    expect(
-      formatBotRosterLines([{ id: "a", name: "A", description: "a".repeat(3999) + emoji }])[0],
-    ).toBe("- A (id: a): " + "a".repeat(3999));
+    const a3999 = "a".repeat(3999);
+    expect(formatBotRosterLines([{ id: "a", name: "A", description: `${a3999}${emoji}` }])[0]).toBe(
+      `- A (id: a): ${a3999}`,
+    );
   });
 });
 
@@ -66,6 +67,13 @@ describe("bot message silence", () => {
   it("surfaces an FYI when it replies to a delegated request", () => {
     expect(botMessageAllowsSilence("fyi", true)).toBe(false);
     expect(botMessageAllowsSilence("fyi")).toBe(true);
+  });
+
+  it("permits quiet status updates and delayed result consolidation", () => {
+    expect(botMessageAllowsSilence("status", true)).toBe(true);
+    expect(botMessageAllowsSilence("result", true)).toBe(true);
+    expect(botMessageAllowsSilence("question", true)).toBe(false);
+    expect(botMessageAllowsSilence("request")).toBe(false);
   });
 });
 
@@ -136,14 +144,34 @@ describe("addressing", () => {
     expect(resolveBotAddress(bots, { name: "  analyst " })?.id).toBe("b_2");
   });
 
-  it("refuses an ambiguous name rather than guessing", () => {
+  it("rejects ambiguous names regardless of exact casing or candidate order", () => {
     const twins = [
       { id: "b_1", name: "Ana" },
       { id: "b_2", name: "ana" },
     ];
-    expect(resolveBotAddress(twins, { name: "ANA" })).toBeUndefined();
-    // An exact match still wins over the ambiguity.
-    expect(resolveBotAddress(twins, { name: "ana" })?.id).toBe("b_2");
+    for (const candidates of [twins, [...twins].reverse()]) {
+      expect(resolveBotAddress(candidates, { name: "ANA" })).toBeUndefined();
+      expect(resolveBotAddress(candidates, { name: "ana" })).toBeUndefined();
+      expect(resolveBotAddress(candidates, { name: "Ana" })).toBeUndefined();
+    }
+    expect(resolveBotAddress(twins, { botId: "b_2" })?.id).toBe("b_2");
+    expect(resolveBotAddress(twins, { botId: "b_2", name: "ana" })?.id).toBe("b_2");
+  });
+
+  it("refuses duplicate exact names unless an id disambiguates them", () => {
+    const twins = [
+      { id: "b_1", name: "Gary" },
+      { id: "b_2", name: "Gary" },
+    ];
+    expect(resolveBotAddress(twins, { name: "Gary" })).toBeUndefined();
+    expect(resolveBotAddress([...twins].reverse(), { name: "Gary" })).toBeUndefined();
+    expect(resolveBotAddress(twins, { botId: "b_2", name: "Gary" })?.id).toBe("b_2");
+  });
+
+  it("refuses a conflicting bot id and name instead of messaging the wrong specialist", () => {
+    expect(resolveBotAddress(bots, { botId: "b_1", name: "Analyst" })).toBeUndefined();
+    expect(resolveBotAddress(bots, { botId: "b_2", name: "Researcher" })).toBeUndefined();
+    expect(resolveBotAddress(bots, { botId: "b_2", name: "analyst" })?.id).toBe("b_2");
   });
 
   it("returns nothing for an unknown target", () => {
@@ -417,6 +445,28 @@ describe("inbound wake prompt", () => {
       );
     }
     expect(prompt).toContain("unless you believe its premise is wrong");
+  });
+
+  it("keeps intermediate statuses internal", () => {
+    const status = buildBotMessageWakePrompt({
+      from: bots[0]!,
+      text: "Checking versions",
+      intent: "status",
+    });
+    expect(status).toContain("NO_RESPONSE");
+    expect(status).toContain("intermediate delegated-work status");
+    expect(status).not.toContain("Relay it to the user now");
+  });
+
+  it("collects delegated results for a single consolidated answer", () => {
+    const result = buildBotMessageWakePrompt({
+      from: bots[0]!,
+      text: "Audit complete",
+      intent: "result",
+    });
+    expect(result).toContain("ONE consolidated final answer");
+    expect(result).toContain("NO_RESPONSE");
+    expect(result).not.toContain("Relay it to the user now");
   });
 
   it("leaves an FYI free to go unanswered", () => {

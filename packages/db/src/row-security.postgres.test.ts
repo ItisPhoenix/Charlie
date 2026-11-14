@@ -22,7 +22,7 @@ const runtimeUrl = process.env.DATABASE_URL;
 const migrationUrl = process.env.DATABASE_MIGRATION_URL;
 const describePostgres =
   process.env.VERIFY_DATABASE && runtimeUrl && migrationUrl && runtimeUrl !== migrationUrl
-    ? describe.sequential
+    ? describe
     : describe.skip;
 
 type Tenant = {
@@ -103,6 +103,20 @@ function rowsFor(t: Tenant, tag: string): Array<[string, Record<string, unknown>
     ],
     ["userVoiceCredential", { userId: t.userId, provider: "p", secretId: t.personalSecretId }],
     ["trustedLinkSite", { userId: t.userId, site: `${tag}.example.test` }],
+    ["spendingLimit", { userId: t.userId, amount: 100, currency: "usd", period: "month" }],
+    [
+      "payment",
+      {
+        operationKey: `rls-payment-${tag}-${t.userId}`,
+        userId: t.userId,
+        spaceId: t.spaceId,
+        botId: t.botId,
+        threadId: "thread",
+        site: "shop.example.test",
+        amount: 100,
+        currency: "usd",
+      },
+    ],
   ];
 }
 
@@ -607,22 +621,11 @@ describePostgres("row-level security (PostgreSQL)", () => {
       SELECT policyname, qual, with_check FROM pg_policies WHERE schemaname = 'public'
         AND (policyname LIKE '%\\_system' OR qual LIKE '%rls\\_%' OR with_check LIKE '%rls\\_%')`;
     expect(policies.length).toBeGreaterThan(50);
-    // Charlie missions have an owner-scoped policy that also permits a keyed
-    // system bypass. It must retain BOTH owner predicates and the key check.
-    const missionsOwner = policies.find((p) => p.policyname === "charlie_missions_owner");
-    expect(missionsOwner?.qual).toContain("app_rls_bypass()");
-    expect(missionsOwner?.qual).toContain("spaceId");
-    expect(missionsOwner?.qual).toContain("userId");
-    expect(missionsOwner?.with_check).toContain("app_rls_bypass()");
-    const systemPolicies = policies.filter((p) => p.policyname !== "charlie_missions_owner");
     expect(
-      systemPolicies.filter(
+      policies.filter(
         (p) => p.qual !== "( SELECT app_rls_bypass() AS app_rls_bypass)" || p.with_check !== null,
       ),
     ).toEqual([]);
-    expect(systemPolicies.some((p) => p.policyname === "charlie_owner_origin_proofs_system")).toBe(
-      true,
-    );
   });
 
   it("lets a system step inside a tenant transaction across tenants and back", async () => {
@@ -848,8 +851,6 @@ describePostgres("row-level security (PostgreSQL)", () => {
       db as unknown as { _runtimeDataModel: { models: Record<string, { dbName: string | null }> } }
     )._runtimeDataModel;
     const mapped = [...ROW_SECURITY_MODELS].map((name) => models[name]?.dbName ?? name);
-    // These Charlie tables use raw-SQL migrations instead of Prisma models,
-    // but must still have RLS. Do not exempt them from the protection check.
-    expect(tables).toEqual([...mapped, "charlie_owner_origin_proofs", "charlie_missions"].sort());
+    expect(tables).toEqual(mapped.sort());
   });
 });

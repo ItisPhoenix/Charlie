@@ -5,6 +5,7 @@ import { withAutomatedLabels } from "./automated-messages.js";
 import { DELEGATION_TOOL_NAMES } from "./builtin-tools.js";
 import { withCloudflareAuth } from "./cloudflare-ai-gateway.js";
 import { estimatePiImageTokens } from "./pi-image-context.js";
+import { COMPUTER_MODE_TOOLS } from "./pi-runtime-computer-mode.js";
 import {
   assistantText,
   providerFailureText,
@@ -50,27 +51,6 @@ export async function executeSubagent(
   args: Record<string, unknown>,
 ) {
   if (host.depth > 0) return "Subagents cannot nest further.";
-
-  const requestedTools = args.tools ?? [];
-  if (
-    !Array.isArray(requestedTools) ||
-    requestedTools.length > 12 ||
-    requestedTools.some((name) => typeof name !== "string" || !name.trim() || name.length > 128)
-  ) {
-    return "Subagent refused: invalid tool selection.";
-  }
-
-  const availableTools = new Map(
-    host.request.tools
-      .filter((tool) => !DELEGATION_TOOL_NAMES.has(tool.name) && tool.name !== "update_bot")
-      .map((tool) => [tool.name, tool] as const),
-  );
-
-  const unavailable = requestedTools.filter((name) => !availableTools.has(name));
-  if (unavailable.length) {
-    return `Subagent refused unavailable tools: ${unavailable.join(", ")}`;
-  }
-
   await host.subagentGate.acquire();
   const agentId = executionId;
   const name =
@@ -139,7 +119,12 @@ export async function executeSubagent(
   }
   const subagentModel = modelForCompletion(selectedModel.model, requestModel.maxTokens);
 
-  const childDefs = [...new Set(requestedTools)].map((name) => availableTools.get(name)!);
+  // With a computer-use model, the screen belongs to top-level computer mode only.
+  const childDefs = host.request.tools.filter(
+    (tool) =>
+      !DELEGATION_TOOL_NAMES.has(tool.name) &&
+      !(host.computerModeAllowed && COMPUTER_MODE_TOOLS.has(tool.name)),
+  );
   const nestedHost: ToolHost = {
     ...host,
     activeModel: {
@@ -252,7 +237,7 @@ export async function executeSubagent(
     finishTurn: async (turn, turnSignal) => {
       await deliverFinishedShells(
         (text) => {
-          nested.followUp({
+          nested.steer({
             role: "user",
             content: text,
             timestamp: Date.now(),
@@ -410,7 +395,6 @@ export async function executeSubagent(
       name,
       task,
       status: "completed",
-      tools: requestedTools,
       result: clipped,
     });
     // The parent bot reads this as a tool result; say plainly that it is the helper talking.

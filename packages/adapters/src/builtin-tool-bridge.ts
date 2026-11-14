@@ -27,6 +27,8 @@ export const CORE_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "attach_file",
   "web_search",
   "web_fetch",
+  "service_search",
+  "service_call",
   "computer_observe",
   "computer_act",
   "browser_navigate",
@@ -48,6 +50,8 @@ export const CORE_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "schedule_list",
   "search_history",
   "read_history",
+  "read_email",
+  "send_email",
   "end_call",
 ]);
 
@@ -61,13 +65,16 @@ const AREAS: Array<[area: string, matches: (name: string) => boolean]> = [
     (name) =>
       /^(scratchpad_|ticket_)/.test(name) || ["board_tickets", "task_catalog"].includes(name),
   ],
-  ["missions", (name) => name.startsWith("mission_")],
   ["skills", (name) => name.startsWith("skill_")],
   ["schedules", (name) => name.startsWith("schedule_")],
   ["memory", (name) => name.includes("memory")],
-  ["media", (name) => name.startsWith("generate_") || name === "render_plot"],
+  [
+    "media",
+    (name) => name.startsWith("generate_") || name === "render_plot" || name === "save_page",
+  ],
   ["cloud agents", (name) => name.startsWith("cloud_agent_")],
   ["purchases", (name) => name.includes("purchase") || name === "paid_request"],
+  ["email", (name) => name.includes("email")],
 ];
 
 export function isDeferredTool(name: string): boolean {
@@ -131,11 +138,7 @@ function bridgeTools(deferred: readonly ConnectorTool[]): ConnectorTool[] {
 }
 
 /** Full definitions of the deferred tools named, or the best matches for a query. */
-export function findTools(
-  deferred: readonly ConnectorTool[],
-  args: Record<string, unknown>,
-  offered: readonly ConnectorTool[] = [],
-) {
+export function findTools(deferred: readonly ConnectorTool[], args: Record<string, unknown>) {
   const names = Array.isArray(args.names) ? args.names.map(String) : [];
   const query = String(args.query ?? "")
     .trim()
@@ -147,27 +150,10 @@ export function findTools(
           (entry) => deferred.find((tool) => tool.name === entry.id)!,
         )
       : [];
-  const directlyOffered = offered.filter((tool) => !isDeferredTool(tool.name));
-  const directlyAvailable = names.length
-    ? directlyOffered.filter((tool) => names.includes(tool.name)).map((tool) => tool.name)
-    : query
-      ? rankCatalogEntries(searchEntries(directlyOffered), query, FIND_TOOL_LIMIT).hits.map(
-          (entry) => entry.tool.name,
-        )
-      : [];
-  const unknown = names.filter(
-    (name) => !found.some((tool) => tool.name === name) && !directlyAvailable.includes(name),
-  );
+  const unknown = names.filter((name) => !found.some((tool) => tool.name === name));
   return {
     tools: found.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
-    ...(directlyAvailable.length ? { directlyAvailable } : {}),
     ...(unknown.length ? { unknown } : {}),
-    ...(directlyAvailable.length
-      ? {
-          hint: "Tools in directlyAvailable are already offered to you. Call them directly, not through use_tool.",
-        }
-      : found.length
-        ? {}
-        : { hint: "Pass names from this tool's list or other words." }),
+    ...(found.length ? {} : { hint: "Pass names from this tool's list or other words." }),
   };
 }

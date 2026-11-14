@@ -56,6 +56,7 @@ const NOT_PASSED: Record<string, string> = {
   COMPOSE_PROJECT_NAME: "read by the updater sidecar, which has its own environment",
   RAKAZO_COMPOSE_PROJECT_NAME: "read by the updater sidecar, which has its own environment",
   RAKAZO_IMAGE_TAG: "read by deployment tooling and the updater sidecar, not app processes",
+  RAKAZO_DEPLOYED_MIGRATIONS: "passed only to the migration CLI by the production deploy script",
   RAKAZO_IMAGE_TAG_PREVIOUS: "read by the updater sidecar, which has its own environment",
   KUBERNETES_SANDBOX_COMPUTER_IMAGE: KUBERNETES_SANDBOX,
   KUBERNETES_SANDBOX_HOME_CLAIM: KUBERNETES_SANDBOX,
@@ -223,12 +224,7 @@ describe("api and worker environment allowlists", () => {
       for (const service of ["api", "worker"] as const) {
         for (const file of files) expect(loadServices(file)[service]?.env_file).toBeUndefined();
         const keys = Object.keys(stackEnvironment(files, service)).sort();
-        const expected = expectedKeys(service);
-        expect({
-          service,
-          missing: expected.filter((key) => !keys.includes(key)),
-          unexpected: keys.filter((key) => !expected.includes(key)),
-        }).toEqual({ service, missing: [], unexpected: [] });
+        expect({ service, keys }).toEqual({ service, keys: expectedKeys(service) });
       }
     },
   );
