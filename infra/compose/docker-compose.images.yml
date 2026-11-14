@@ -20,6 +20,10 @@ x-app-environment: &app-environment # Runtime
   REALTIME_DATABASE_URL:
   DB_POOL_MAX:
   DATA_DIR: /data
+  # Charlie's memory backend and background learning are configurable per deployment.
+  CHARLIE_MEMORY_BACKEND:
+  CHARLIE_MEM0_GATEWAY_URL:
+  POST_TASK_LEARNING_ENABLED:
   ENCRYPTION_KEY:
   ENCRYPTION_MASTER_KEYS:
   MASTER_KEY_PROVIDER:
