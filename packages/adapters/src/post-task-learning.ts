@@ -173,12 +173,10 @@ export async function queuePostTaskReview(
   const { run } = input;
   // Observational evidence is best-effort; a failure must not invalidate the
   // original completed task or prevent a learning attempt.
-  const history = await recentSkillEvidence(deps.prisma, run.spaceId, run.userId).catch(
-    (error) => {
-      getLogger().error("post-task evidence lookup", error);
-      return "";
-    },
-  );
+  const history = await recentSkillEvidence(deps.prisma, run.spaceId, run.userId).catch((error) => {
+    getLogger().error("post-task evidence lookup", error);
+    return "";
+  });
   const nonce = `${REVIEW_NONCE_PREFIX}${run.id}`;
   let reviewRunId: string;
   try {
