@@ -6,7 +6,6 @@ import {
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
 import { postTaskReviewSourceRunId } from "./post-task-learning.js";
-import { announceSkillChange } from "./skill-change-announcement.js";
 import type { RunContext } from "./run-context.js";
 import type { ToolHandlers } from "./run-tool-gate.js";
 import {
@@ -28,6 +27,7 @@ import {
   removeScratchpadItemFromTool,
   updateScratchpadItemFromTool,
 } from "./scratchpad-tools.js";
+import { announceSkillChange } from "./skill-change-announcement.js";
 import {
   listAgentSkillRecords,
   skillCreateFromTool,
@@ -307,9 +307,7 @@ export const taskTools: ToolHandlers = {
         spaceId: run.spaceId,
         userId: run.userId,
       });
-      const skill = records.find(
-        (entry) => entry.name.toLowerCase() === skillName.toLowerCase(),
-      );
+      const skill = records.find((entry) => entry.name.toLowerCase() === skillName.toLowerCase());
       if (skill) {
         await recordSkillEvidence(ctx, "skill.consulted", { skillId: skill.id });
       }

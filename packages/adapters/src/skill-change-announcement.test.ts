@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { announceSkillChange, skillChangeBlock } from "./skill-change-announcement.js";
 import { publishMessage } from "./run-messages.js";
+import { announceSkillChange, skillChangeBlock } from "./skill-change-announcement.js";
 
 vi.mock("@rakazo/logging", () => ({ getLogger: () => ({ error: vi.fn() }) }));
 

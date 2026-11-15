@@ -18,6 +18,7 @@ import { CollaborationMarker } from "../../components/ai/CollaborationMarker";
 import { CloudAgentCard } from "../../components/CloudAgentCard";
 import { McpAppCard } from "../../components/McpAppCard";
 import { PageBlockCard } from "../../components/pages/PageBlockCard";
+import { SkillChangeCard } from "../../components/SkillChangeCard";
 import { SubagentCard } from "../../components/SubagentCard";
 import {
   LIVE_TOOL_STEP_WINDOW,
@@ -26,7 +27,6 @@ import {
   ToolOnlyNarration,
   ToolSteps,
 } from "../../components/ToolActivityDisclosure";
-import { SkillChangeCard } from "../../components/SkillChangeCard";
 import { SkillDraftCard } from "../../components/teach/SkillDraftCard";
 import type { ArtifactTarget } from "../../lib/artifact-open";
 import { messageProviderLabel } from "../../lib/messaging";

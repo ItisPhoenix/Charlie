@@ -34,10 +34,7 @@ export function SkillChangeCard({ block }: { block: SkillChangeBlock }) {
           {block.action === "created" ? t("New skill created") : t("Skill updated")}
         </Text>
       </View>
-      <Text
-        style={{ ...typeScale.cardTitle, color: tokens.foreground }}
-        numberOfLines={3}
-      >
+      <Text style={{ ...typeScale.cardTitle, color: tokens.foreground }} numberOfLines={3}>
         {block.name}
       </Text>
       {block.description ? (
