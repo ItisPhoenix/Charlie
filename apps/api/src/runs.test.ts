@@ -188,15 +188,15 @@ describe("internal post-task learning Activity isolation", () => {
         row("internal", "post-task-review:source-run"),
         row("routine", "timer:real-routine"),
       ]);
-      const queryRaw = vi.fn(async (_query: unknown) => [{ id: "routine" }]);
+      const queryRaw = vi.fn(async (..._args: unknown[]) => [{ id: "routine" }]);
       const prisma = { run: { findMany }, $queryRaw: queryRaw } as unknown as PrismaClient;
       const result = await listSpaceRuns(prisma, { spaceId: "space-a" } as Actor, filter);
       expect(result.map((item) => item.runId)).toEqual(["routine"]);
       expect(result[0]?.promptSnippet).toBe("Daily summary");
       if (filter === "recent") {
         expect(queryRaw).toHaveBeenCalledOnce();
-        const query = queryRaw.mock.calls[0]?.[0] as unknown as { values: unknown[] };
-        expect(query.values).toContain("post-task-review:%");
+        // Prisma.$queryRaw is a tagged-template call: interpolations are separate arguments.
+        expect(queryRaw.mock.calls[0]).toContain("post-task-review:%");
       }
     },
   );
