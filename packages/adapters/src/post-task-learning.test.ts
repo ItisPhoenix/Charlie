@@ -88,7 +88,7 @@ describe("post-task learning", () => {
   it("keeps verification commands in results within the evidence cap", () => {
     const result = [
       "Reboot readiness: core services should restart, but readiness is not guaranteed.",
-      "Details: " + "observed configuration and restart policies. ".repeat(68),
+      `Details: ${"observed configuration and restart policies. ".repeat(68)}`,
       "After-reboot checks:",
       "systemctl --failed",
       "docker ps -a",
