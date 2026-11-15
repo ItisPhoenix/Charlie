@@ -411,3 +411,38 @@ it("stops a background helper from its saved running card, never a turn's live o
     messageId: "card-1",
   });
 });
+
+it("shows persisted skill creation as a chat card rather than a normal reply", () => {
+  renderView("bot", [
+    {
+      kind: "skill_change",
+      action: "created",
+      skillId: "skill-1",
+      name: "Docker Reliability Audit",
+      description: "Verify restart and recovery readiness",
+      background: true,
+    },
+  ]);
+  const card = container.querySelector('[data-testid="skill-change-card"]');
+  expect(card).not.toBeNull();
+  expect(card?.textContent).toContain("New skill created");
+  expect(card?.textContent).toContain("Docker Reliability Audit");
+  expect(card?.textContent).toContain("Saved from background learning");
+  expect(container.querySelector('[data-testid="message-bot-bubble"]')).toBeNull();
+});
+
+it("announces a skill update without implying a new skill", () => {
+  renderView("bot", [
+    {
+      kind: "skill_change",
+      action: "updated",
+      skillId: "skill-2",
+      name: "Backup Audit",
+      description: "",
+      background: false,
+    },
+  ]);
+  const card = container.querySelector('[data-testid="skill-change-card"]');
+  expect(card?.textContent).toContain("Skill updated");
+  expect(card?.textContent).toContain("Saved in this space");
+});
