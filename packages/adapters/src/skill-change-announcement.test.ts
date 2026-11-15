@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { announceSkillChange, skillChangeBlock } from "./skill-change-announcement.js";
 import { publishMessage } from "./run-messages.js";
 
+vi.mock("@rakazo/logging", () => ({ getLogger: () => ({ error: vi.fn() }) }));
+
 vi.mock("./run-messages.js", () => ({
   publishMessage: vi.fn(async () => ({ id: "saved-message" })),
 }));
@@ -31,7 +33,7 @@ describe("durable skill change chat announcements", () => {
   beforeEach(() => vi.clearAllMocks());
 
   it("requires a verified, named persisted skill result", () => {
-    expect(skillChangeBlock("created", { ok: false, ...saved, ok: false }, true)).toBeNull();
+    expect(skillChangeBlock("created", { ...saved, ok: false }, true)).toBeNull();
     expect(skillChangeBlock("created", { ok: true, name: "Untitled" }, true)).toBeNull();
     expect(skillChangeBlock("updated", { ok: true, id: "x", name: "" }, false)).toBeNull();
     expect(skillChangeBlock("created", saved, true)).toMatchObject({
