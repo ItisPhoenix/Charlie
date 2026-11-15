@@ -58,6 +58,20 @@ describe("post-task learning", () => {
     const eligible = { run: source, didUsefulWork: true, handedOff: false, resultText: "Done" };
     expect(postTaskReviewEligible(eligible)).toBe(true);
     expect(postTaskReviewEligible({ ...eligible, didUsefulWork: false })).toBe(false);
+    expect(
+      postTaskReviewEligible({
+        ...eligible,
+        didUsefulWork: false,
+        sourceGoal: "From now on, verify the actual response, not just process state.",
+      }),
+    ).toBe(true);
+    expect(
+      postTaskReviewEligible({
+        ...eligible,
+        didUsefulWork: false,
+        resultText: "A".repeat(400),
+      }),
+    ).toBe(true);
     expect(postTaskReviewEligible({ ...eligible, resultText: "  " })).toBe(false);
     expect(postTaskReviewEligible({ ...eligible, handedOff: true })).toBe(false);
     expect(
@@ -83,6 +97,24 @@ describe("post-task learning", () => {
     expect(text).toContain("This review has no conversation history.");
     expect(text).toContain("find_tool by exact name");
     expect(text).toContain("NO_RESPONSE");
+    expect(text).toContain("ACTIVE LEARNING");
+    expect(text).toContain("Read-before-write");
+  });
+
+  it("ranks relevant existing skills within the bounded review prompt", () => {
+    const prompt = postTaskReviewPrompt({
+      sourceRunId: "task-1",
+      sourceGoal: "Diagnose a Nextcloud storage issue",
+      resultText: "Verified Nextcloud file retrieval.",
+      skillCatalog: [
+        { name: "email-style", description: "Format marketing email" },
+        { name: "nextcloud-troubleshooting", description: "Recover Nextcloud file access" },
+      ],
+    });
+    expect(prompt).toContain("nextcloud-troubleshooting");
+    expect(prompt.indexOf("nextcloud-troubleshooting")).toBeLessThan(
+      prompt.indexOf("email-style"),
+    );
   });
 
   it("keeps verification commands in results within the evidence cap", () => {
@@ -218,6 +250,17 @@ describe("post-task learning", () => {
       },
     };
     const prisma = {
+      agentSkill: {
+        findMany: vi.fn(async () => [
+          {
+            id: "skill-nextcloud",
+            name: "nextcloud-diagnostics",
+            description: "Check Nextcloud health and file access.",
+            content: "---\\nname: nextcloud-diagnostics\\ndescription: Check Nextcloud health.\\n---\\nSteps",
+            source: "user",
+          },
+        ]),
+      },
       $transaction: vi.fn(async (callback: (x: typeof tx) => Promise<unknown>) => callback(tx)),
     } as unknown as PrismaClient;
     const jobs = { enqueue } as unknown as JobPublisher;
@@ -238,6 +281,7 @@ describe("post-task learning", () => {
     ]);
     expect(tasks[0]?.data.prompt).toContain("Original task: verify service recovery");
     expect(tasks[0]?.data.prompt).toContain("Verified.");
+    expect(tasks[0]?.data.prompt).toContain("nextcloud-diagnostics");
     expect(enqueue).toHaveBeenCalledTimes(1);
   });
 });
