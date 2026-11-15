@@ -83,6 +83,11 @@ describe("Hermes native curator", () => {
     await reconciler();
     await reconciler();
     expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(tx.bot.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ name: { in: ["Charlie", "Chief"] } }),
+      }),
+    );
     expect(tx.run.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
