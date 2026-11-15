@@ -1,7 +1,7 @@
 import type { JobPublisher } from "@rakazo/adapter-kit";
 import { runContinueJob } from "@rakazo/adapter-kit";
 import type { MessageBlock } from "@rakazo/contracts";
-import { escapePromptData, truncatePlainText } from "@rakazo/core";
+import { escapePromptData, textBoundary, truncatePlainText } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
 import { isUniqueViolation } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
@@ -72,6 +72,20 @@ export function postTaskReviewEligible(input: {
   );
 }
 
+/** Preserve the actionable end of long results without making review prompts unbounded. */
+const REVIEW_RESULT_MAX_CHARS = 4_800;
+const REVIEW_RESULT_HEAD_CHARS = 1_600;
+const REVIEW_RESULT_OMISSION = "\n[Middle of reported result omitted; do not infer its contents.]\n";
+
+function boundedReviewResult(resultText: string): string {
+  if (resultText.length <= REVIEW_RESULT_MAX_CHARS) return resultText;
+  const head = truncatePlainText(resultText, REVIEW_RESULT_HEAD_CHARS);
+  // Reserve one UTF-16 code unit so a surrogate-pair boundary remains within the cap.
+  const tailLength = REVIEW_RESULT_MAX_CHARS - head.length - REVIEW_RESULT_OMISSION.length - 1;
+  const tailStart = textBoundary(resultText, resultText.length - tailLength);
+  return `${head}${REVIEW_RESULT_OMISSION}${resultText.slice(tailStart)}`;
+}
+
 export function postTaskReviewPrompt(input: {
   sourceRunId: string;
   sourceGoal?: string;
@@ -81,7 +95,7 @@ export function postTaskReviewPrompt(input: {
   const goal = input.sourceGoal?.trim()
     ? escapePromptData(truncatePlainText(input.sourceGoal, 1200))
     : "";
-  const outcome = escapePromptData(truncatePlainText(input.resultText, 1800));
+  const outcome = escapePromptData(boundedReviewResult(input.resultText));
   return [
     "Internal post-task learning review. Do not answer the user, send messages, use a computer, or change external systems.",
     "This review has no conversation history. Use only the bounded source goal, reported result and skill-use signals supplied below; never assume unseen evidence.",
