@@ -33,12 +33,12 @@ import { returnBotMessageOutcome } from "./bot-messages.js";
 import { scheduleComputerSleep } from "./computer-idle.js";
 import { holdComputerExecutionLeaseForTakeover } from "./computer-lifecycle.js";
 import { resolveBotWorkspacePath } from "./computer-support.js";
+import { hermesLearningDecision } from "./hermes-native-learning.js";
 import {
   COMPACTION_BATCH_SIZE,
   HISTORY_WINDOW_SIZE,
   shouldEnqueueCompaction,
 } from "./history-compaction.js";
-import { hermesLearningDecision } from "./hermes-native-learning.js";
 import { connectorStepNames } from "./pi-runtime-tools.js";
 import {
   isInternalLearningRun,
@@ -1105,7 +1105,13 @@ export async function failRun(
   if (shouldReview) {
     await queuePostTaskReview(
       { prisma: deps.prisma, jobs: deps.jobs },
-      { run, didUsefulWork: true, handedOff: false, resultText: message, sourceGoal: ctx.task.prompt },
+      {
+        run,
+        didUsefulWork: true,
+        handedOff: false,
+        resultText: message,
+        sourceGoal: ctx.task.prompt,
+      },
     ).catch((reviewError) => getLogger().error("failed-task review scheduling", reviewError));
   }
   if (

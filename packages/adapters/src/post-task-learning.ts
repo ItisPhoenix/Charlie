@@ -5,10 +5,10 @@ import { escapePromptData, textBoundary, truncatePlainText } from "@rakazo/core"
 import type { PrismaClient } from "@rakazo/db";
 import { isUniqueViolation } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
+import type { LearningCatalogSkill } from "./hermes-native-learning.js";
 import {
   HERMES_NATIVE_REVIEW_POLICY,
   hermesLearningCatalogContext,
-  type LearningCatalogSkill,
 } from "./hermes-native-learning.js";
 import { messageBlocksText } from "./run-replies.js";
 import { listAgentSkillRecords } from "./skill-tools.js";
@@ -43,8 +43,7 @@ export const HERMES_CURATOR_NONCE_PREFIX = "hermes-skill-curation:";
 
 export function isHermesSkillCuratorRun(run: { trigger: string; clientNonce?: string | null }) {
   return (
-    run.trigger === "routine" &&
-    Boolean(run.clientNonce?.startsWith(HERMES_CURATOR_NONCE_PREFIX))
+    run.trigger === "routine" && Boolean(run.clientNonce?.startsWith(HERMES_CURATOR_NONCE_PREFIX))
   );
 }
 
@@ -74,8 +73,7 @@ export function filterPostTaskReviewTools<T extends { name: string }>(
   return tools.filter(
     (tool) =>
       postTaskReviewToolAllowed(tool.name) &&
-      (!isHermesSkillCuratorRun(run) ||
-        (tool.name === "skill_read" || tool.name === "skill_update")),
+      (!isHermesSkillCuratorRun(run) || tool.name === "skill_read" || tool.name === "skill_update"),
   );
 }
 
@@ -95,8 +93,7 @@ export function postTaskReviewEligible(input: {
 }) {
   const substantiveUserTurn =
     input.run.trigger === "user" &&
-    (input.resultText.trim().length >= 360 ||
-      hasLearningCorrectionSignal(input.sourceGoal ?? ""));
+    (input.resultText.trim().length >= 360 || hasLearningCorrectionSignal(input.sourceGoal ?? ""));
   return (
     postTaskLearningEnabled() &&
     !isInternalLearningRun(input.run) &&

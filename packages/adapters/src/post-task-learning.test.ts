@@ -112,9 +112,7 @@ describe("post-task learning", () => {
       ],
     });
     expect(prompt).toContain("nextcloud-troubleshooting");
-    expect(prompt.indexOf("nextcloud-troubleshooting")).toBeLessThan(
-      prompt.indexOf("email-style"),
-    );
+    expect(prompt.indexOf("nextcloud-troubleshooting")).toBeLessThan(prompt.indexOf("email-style"));
   });
 
   it("keeps verification commands in results within the evidence cap", () => {
@@ -256,7 +254,8 @@ describe("post-task learning", () => {
             id: "skill-nextcloud",
             name: "nextcloud-diagnostics",
             description: "Check Nextcloud health and file access.",
-            content: "---\\nname: nextcloud-diagnostics\\ndescription: Check Nextcloud health.\\n---\\nSteps",
+            content:
+              "---\\nname: nextcloud-diagnostics\\ndescription: Check Nextcloud health.\\n---\\nSteps",
             source: "user",
           },
         ]),

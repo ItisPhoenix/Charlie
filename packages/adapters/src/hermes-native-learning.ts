@@ -43,17 +43,59 @@ export function hermesLearningDecision(text: string): HermesLearningDecision {
 }
 
 const COMMON_WORDS = new Set([
-  "about", "after", "again", "also", "been", "before", "being", "check", "could",
-  "does", "from", "have", "into", "just", "like", "make", "more", "need",
-  "only", "other", "should", "some", "that", "them", "there", "these", "this",
-  "those", "through", "using", "very", "what", "when", "where", "which",
-  "with", "would", "your", "their", "than", "then", "they", "were", "work",
+  "about",
+  "after",
+  "again",
+  "also",
+  "been",
+  "before",
+  "being",
+  "check",
+  "could",
+  "does",
+  "from",
+  "have",
+  "into",
+  "just",
+  "like",
+  "make",
+  "more",
+  "need",
+  "only",
+  "other",
+  "should",
+  "some",
+  "that",
+  "them",
+  "there",
+  "these",
+  "this",
+  "those",
+  "through",
+  "using",
+  "very",
+  "what",
+  "when",
+  "where",
+  "which",
+  "with",
+  "would",
+  "your",
+  "their",
+  "than",
+  "then",
+  "they",
+  "were",
+  "work",
 ]);
 
 function searchTerms(text: string): Set<string> {
   return new Set(
-    text.toLowerCase().split(/[^\p{L}\p{N}]+/u)
-      .filter((token) => token.length > 2 && !COMMON_WORDS.has(token)).slice(0, 160),
+    text
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter((token) => token.length > 2 && !COMMON_WORDS.has(token))
+      .slice(0, 160),
   );
 }
 

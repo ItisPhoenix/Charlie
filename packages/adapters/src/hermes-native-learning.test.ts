@@ -95,9 +95,7 @@ describe("Hermes-derived native learning policy", () => {
   });
 
   it("records only bounded decisions and registers their private event", () => {
-    expect(ProductEventType.parse("learning.review.decision")).toBe(
-      "learning.review.decision",
-    );
+    expect(ProductEventType.parse("learning.review.decision")).toBe("learning.review.decision");
     expect(hermesLearningDecision("LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED")).toBe(
       "SKILL_CHANGE_ATTEMPTED",
     );
@@ -114,8 +112,6 @@ describe("Hermes-derived native learning policy", () => {
   });
 
   it("does not invent catalog entries when no accessible skill exists", () => {
-    expect(hermesLearningCatalogContext([], "", "")).toContain(
-      "No existing skills were found",
-    );
+    expect(hermesLearningCatalogContext([], "", "")).toContain("No existing skills were found");
   });
 });

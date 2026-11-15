@@ -1336,9 +1336,7 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
         // The creation intro only asks what the bot is for (see selectBuiltinToolsForRun),
         // so it gets no connector tools either.
         const tools =
-          run.trigger === "created"
-            ? reviewBuiltins
-            : [...reviewBuiltins, ...reviewConnectorTools];
+          run.trigger === "created" ? reviewBuiltins : [...reviewBuiltins, ...reviewConnectorTools];
         const taskCatalogInstruction = tools.some((tool) => tool.name === "task_catalog")
           ? TASK_CATALOG_GUIDANCE
           : undefined;

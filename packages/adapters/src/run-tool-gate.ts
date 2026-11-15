@@ -211,11 +211,7 @@ export async function gateToolCall(
   }
   // The native curator may only inspect and evolve agent-created skills,
   // never create unrelated skills, change memory or access external systems.
-  if (
-    isHermesSkillCuratorRun(run) &&
-    name !== "skill_read" &&
-    name !== "skill_update"
-  ) {
+  if (isHermesSkillCuratorRun(run) && name !== "skill_read" && name !== "skill_update") {
     return { result: { error: "Curator can only read and update local skills." } };
   }
   // An internal review may only maintain local knowledge and reusable skills.
