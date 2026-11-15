@@ -899,6 +899,7 @@ export async function completeRun(ctx: RunContext) {
     didUsefulWork: reply.toolCalls.length > 0,
     handedOff: ctx.state.handedOff,
     resultText: text,
+    sourceGoal: ctx.task.prompt,
   });
   const completed = await deps.events.finalizeRun({
     spaceId: run.spaceId,
@@ -926,6 +927,7 @@ export async function completeRun(ctx: RunContext) {
         didUsefulWork: reply.toolCalls.length > 0,
         handedOff: ctx.state.handedOff,
         resultText: text,
+        sourceGoal: ctx.task.prompt,
       },
     ).catch((error) => getLogger().error("post-task review scheduling", error));
   }
@@ -1061,6 +1063,7 @@ export async function failRun(
     didUsefulWork: reply.toolCalls.length > 0,
     handedOff: ctx.state.handedOff,
     resultText: message,
+    sourceGoal: ctx.task.prompt,
   });
   const failed = await deps.events.finalizeRun({
     spaceId: run.spaceId,
@@ -1080,7 +1083,7 @@ export async function failRun(
   if (shouldReview) {
     await queuePostTaskReview(
       { prisma: deps.prisma, jobs: deps.jobs },
-      { run, didUsefulWork: true, handedOff: false, resultText: message },
+      { run, didUsefulWork: true, handedOff: false, resultText: message, sourceGoal: ctx.task.prompt },
     ).catch((reviewError) => getLogger().error("failed-task review scheduling", reviewError));
   }
   if (
