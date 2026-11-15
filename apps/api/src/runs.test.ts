@@ -1,7 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
 import type { Actor } from "@rakazo/contracts";
 import type { PrismaClient } from "@rakazo/db";
-import { activityNotificationsEnabled, activityPreview, listSpaceRuns, ownerVisibleRun } from "./runs.js";
+import { describe, expect, it, vi } from "vitest";
+import {
+  activityNotificationsEnabled,
+  activityPreview,
+  listSpaceRuns,
+  ownerVisibleRun,
+} from "./runs.js";
 
 describe("run activity copy", () => {
   it.each([
@@ -148,10 +153,14 @@ it("hides opaque sender names in Activity previews", () => {
 
 describe("internal post-task learning Activity isolation", () => {
   it("hides only internal review runs, not normal routines or user requests", () => {
-    expect(ownerVisibleRun({ trigger: "routine", clientNonce: "post-task-review:source-run" })).toBe(false);
+    expect(
+      ownerVisibleRun({ trigger: "routine", clientNonce: "post-task-review:source-run" }),
+    ).toBe(false);
     expect(ownerVisibleRun({ trigger: "routine", clientNonce: "timer:real-routine" })).toBe(true);
     expect(ownerVisibleRun({ trigger: "routine", clientNonce: null })).toBe(true);
-    expect(ownerVisibleRun({ trigger: "user", clientNonce: "post-task-review:source-run" })).toBe(true);
+    expect(ownerVisibleRun({ trigger: "user", clientNonce: "post-task-review:source-run" })).toBe(
+      true,
+    );
   });
 
   it.each(["active", "recent"] as const)(
@@ -166,7 +175,11 @@ describe("internal post-task learning Activity isolation", () => {
         trigger: "routine",
         clientNonce: nonce,
         bot: { name: "Chief", notifyOnFinish: true },
-        task: { prompt: nonce?.startsWith("post-task-review:") ? "Internal post-task learning review." : "Daily summary" },
+        task: {
+          prompt: nonce?.startsWith("post-task-review:")
+            ? "Internal post-task learning review."
+            : "Daily summary",
+        },
         sourceMessage: null,
         thread: { groupId: null, group: null },
         updatedAt: now,
@@ -176,7 +189,7 @@ describe("internal post-task learning Activity isolation", () => {
         row("internal", "post-task-review:source-run"),
         row("routine", "timer:real-routine"),
       ]);
-      const queryRaw = vi.fn(async () => [{ id: "routine" }]);
+      const queryRaw = vi.fn(async (_query: unknown) => [{ id: "routine" }]);
       const prisma = { run: { findMany }, $queryRaw: queryRaw } as unknown as PrismaClient;
       const result = await listSpaceRuns(prisma, { spaceId: "space-a" } as Actor, filter);
       expect(result.map((item) => item.runId)).toEqual(["routine"]);

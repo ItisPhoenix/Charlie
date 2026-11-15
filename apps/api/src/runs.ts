@@ -15,10 +15,6 @@ import { Prisma } from "@rakazo/db";
 const RECENT_LIMIT = 20;
 const INTERNAL_LEARNING_NONCE_PREFIX = "post-task-review:";
 
-/** Post-task reviews are durable internal jobs, not owner-visible Activity entries. */
-export function ownerVisibleRun(run: { trigger: string; clientNonce?: string | null }): boolean {
-  return run.trigger !== "routine" || !run.clientNonce?.startsWith(INTERNAL_LEARNING_NONCE_PREFIX);
-}
 // Background ticket work belongs on the board, not in the activity list. A background helper and
 // the turn passing on its result show in the chat, on the helper's card.
 const ACTIVITY_HIDDEN_TRIGGERS = [
@@ -27,6 +23,11 @@ const ACTIVITY_HIDDEN_TRIGGERS = [
   HELPER_RESULT_TRIGGER,
 ] as const;
 const TERMINAL_STATUSES = ["completed", "failed", "cancelled"] as const;
+
+/** Post-task reviews are durable internal jobs, not owner-visible Activity entries. */
+export function ownerVisibleRun(run: { trigger: string; clientNonce?: string | null }): boolean {
+  return run.trigger !== "routine" || !run.clientNonce?.startsWith(INTERNAL_LEARNING_NONCE_PREFIX);
+}
 
 function promptSnippet(prompt: string, max = 120): string {
   const oneLine = prompt.replace(/\s+/g, " ").trim();
