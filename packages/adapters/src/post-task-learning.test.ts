@@ -1,4 +1,5 @@
 import type { JobPublisher } from "@rakazo/adapter-kit";
+import { ProductEventType } from "@rakazo/contracts";
 import type { PrismaClient } from "@rakazo/db";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -24,6 +25,10 @@ const source = {
 };
 
 describe("post-task learning", () => {
+  it("registers the private decision event type for durable event writes", () => {
+    expect(ProductEventType.parse("learning.review.decision")).toBe("learning.review.decision");
+  });
+
   it("recognizes review runs by both routine trigger and durable nonce", () => {
     const input = { trigger: "routine", clientNonce: "post-task-review:source-run" };
     expect(isPostTaskReview(input)).toBe(true);
