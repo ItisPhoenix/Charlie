@@ -25,6 +25,7 @@ import type { RemoteConnectorDependencies } from "./installed-connectors.js";
 import { InstalledConnectorProvider } from "./installed-connectors.js";
 import { IntegrationProviderSettings } from "./integration-provider-settings.js";
 import { createJobReconciler } from "./job-reconciler.js";
+import { createHermesNativeCuratorReconciler } from "./hermes-native-curator.js";
 import { createPostTaskReviewReconciler } from "./post-task-learning.js";
 import { McpConnector, mcpStdioOptionsFromEnv } from "./mcp-connector.js";
 import { McpOAuthBroker } from "./mcp-oauth.js";
@@ -269,6 +270,7 @@ export function createRunReconciler(
       billingEnabled: deps.billingEnabled,
     }),
     reconcilePostTaskReviews: createPostTaskReviewReconciler({ prisma, jobs }),
+    reconcileHermesSkillCurator: createHermesNativeCuratorReconciler({ prisma, jobs }),
     reconcileCloudAgents: () => reconcileCloudAgents({ prisma, jobs, cloudAgent }),
     reconcilePurchases: () => reconcilePurchases({ prisma, jobs, paymentWallet }),
     reconcileMediaVideos: () => reconcileMediaVideos({ prisma, jobs, mediaGeneration }),
