@@ -141,7 +141,7 @@ export function createHermesNativeCuratorReconciler(
           if (exists) return exists.status === "queued" ? exists.id : null;
           const bot = await tx.bot.findFirst({
             where: {
-              name: "Charlie",
+              name: { in: ["Charlie", "Chief"] },
               spaceId: group.spaceId,
               userId: group.userId,
               archivedAt: null,
