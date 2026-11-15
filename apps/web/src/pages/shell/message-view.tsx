@@ -26,6 +26,7 @@ import {
   ToolOnlyNarration,
   ToolSteps,
 } from "../../components/ToolActivityDisclosure";
+import { SkillChangeCard } from "../../components/SkillChangeCard";
 import { SkillDraftCard } from "../../components/teach/SkillDraftCard";
 import type { ArtifactTarget } from "../../lib/artifact-open";
 import { messageProviderLabel } from "../../lib/messaging";
@@ -649,6 +650,9 @@ export const MessageView = memo(function MessageView({
             );
           }
           if (block.kind === "cloud_agent") return <CloudAgentCard key={i} block={block} />;
+          if (block.kind === "skill_change") {
+            return <SkillChangeCard key={i} block={block} />;
+          }
           if (block.kind === "skill_draft") {
             return (
               <div key={i} className="flex justify-start">
