@@ -39,6 +39,20 @@ export function isPostTaskReview(run: { trigger: string; clientNonce?: string | 
   return run.trigger === "routine" && Boolean(run.clientNonce?.startsWith(REVIEW_NONCE_PREFIX));
 }
 
+export const HERMES_CURATOR_NONCE_PREFIX = "hermes-skill-curation:";
+
+export function isHermesSkillCuratorRun(run: { trigger: string; clientNonce?: string | null }) {
+  return (
+    run.trigger === "routine" &&
+    Boolean(run.clientNonce?.startsWith(HERMES_CURATOR_NONCE_PREFIX))
+  );
+}
+
+/** Both internal phases use the same narrow tool/visibility boundary. */
+export function isInternalLearningRun(run: { trigger: string; clientNonce?: string | null }) {
+  return isPostTaskReview(run) || isHermesSkillCuratorRun(run);
+}
+
 /** The source is supplied by the runtime, never taken from model-authored arguments. */
 export function postTaskReviewSourceRunId(run: {
   trigger: string;
@@ -56,8 +70,13 @@ export function filterPostTaskReviewTools<T extends { name: string }>(
   tools: readonly T[],
   run: { trigger: string; clientNonce?: string | null },
 ): T[] {
-  if (!isPostTaskReview(run)) return [...tools];
-  return tools.filter((tool) => postTaskReviewToolAllowed(tool.name));
+  if (!isInternalLearningRun(run)) return [...tools];
+  return tools.filter(
+    (tool) =>
+      postTaskReviewToolAllowed(tool.name) &&
+      (!isHermesSkillCuratorRun(run) ||
+        (tool.name === "skill_read" || tool.name === "skill_update")),
+  );
 }
 
 /** Hermes reviews explicit corrections even without tools, not just completed tool work. */
@@ -80,7 +99,7 @@ export function postTaskReviewEligible(input: {
       hasLearningCorrectionSignal(input.sourceGoal ?? ""));
   return (
     postTaskLearningEnabled() &&
-    !isPostTaskReview(input.run) &&
+    !isInternalLearningRun(input.run) &&
     input.run.trigger !== "reaction" &&
     input.run.trigger !== "created" &&
     (input.didUsefulWork || substantiveUserTurn) &&
@@ -175,7 +194,7 @@ async function recentSkillEvidence(prisma: PrismaClient, spaceId: string, userId
   for (const event of events) {
     if (!event.runId) continue;
     const run = byId.get(event.runId);
-    if (!run || isPostTaskReview(run)) continue;
+    if (!run || isInternalLearningRun(run)) continue;
     const data = event.payload;
     if (!data || typeof data !== "object" || Array.isArray(data)) continue;
     const skillId = "skillId" in data && typeof data.skillId === "string" ? data.skillId : "";
@@ -372,7 +391,7 @@ export function createPostTaskReviewReconciler(
           task: { select: { prompt: true } },
         },
       });
-      if (!source || isPostTaskReview(source)) continue;
+      if (!source || isInternalLearningRun(source)) continue;
       const exists = await deps.prisma.run.findUnique({
         where: {
           spaceId_clientNonce: {
