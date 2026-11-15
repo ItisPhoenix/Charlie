@@ -179,7 +179,7 @@ export const HERMES_NATIVE_REVIEW_POLICY = [
   "If overlapping skills exist, prefer one coherent umbrella with concise sections rather than many narrow duplicates; consolidation must not delete or silently replace user-owned material.",
   "The user's standing facts and project state belong in existing Charlie/Mem0 memory, not in procedural skills. Never duplicate one fact across both stores or persist credentials, identifiers, private transcripts or unsupported conclusions.",
   "Verified evidence beats a claimed successful tool call. Include the difference between checked and assumed outcomes. Never execute host/system/external actions during this review.",
-  "If a change is justified, discover skill_create or skill_update with find_tool and execute through use_tool. A skill tool returning success is not proof that the procedure works; store only verified steps.",
+  "If a change is justified, first find_tool by exact name (skill_create or skill_update), then use_tool with the returned schema. A skill tool returning success is not proof that the procedure works; store only verified steps.",
   "This is an internal background run. After deciding and any warranted tool calls, finish with ONE of these exact decision codes and no explanation:",
   "LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED",
   "LEARNING_DECISION: EXISTING_SKILL_SUFFICIENT",
