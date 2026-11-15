@@ -294,6 +294,15 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     latestRunId: z.string().optional(),
   }),
   z.object({
+    /** A durable in-chat acknowledgement of a committed skill change, never an alert. */
+    kind: z.literal("skill_change"),
+    action: z.enum(["created", "updated"]),
+    skillId: Id,
+    name: z.string().min(1).max(160),
+    description: z.string().max(600),
+    background: z.boolean(),
+  }),
+  z.object({
     kind: z.literal("skill_draft"),
     skillId: Id,
     name: z.string(),
