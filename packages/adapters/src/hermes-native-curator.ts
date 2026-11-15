@@ -45,8 +45,8 @@ export function hermesCuratorPrompt(skills: readonly { name: string; description
     .slice(0, 40)
     .map(
       (skill) =>
-        `- ${escapePromptData(truncatePlainText(skill.name, 80))}: ${escapePromptData(
-          truncatePlainText(skill.description, 160),
+        `- ${escapePromptData(truncatePlainText(skill.name.replace(/\\s+/g, " "), 80))}: ${escapePromptData(
+          truncatePlainText(skill.description.replace(/\\s+/g, " "), 160),
         )}`,
     )
     .join("\n");
@@ -136,9 +136,9 @@ export function createHermesNativeCuratorReconciler(
         const created = await deps.prisma.$transaction(async (tx) => {
           const exists = await tx.run.findUnique({
             where: { spaceId_clientNonce: { spaceId: group.spaceId, clientNonce: nonce } },
-            select: { id: true },
+            select: { id: true, status: true },
           });
-          if (exists) return null;
+          if (exists) return exists.status === "queued" ? exists.id : null;
           const bot = await tx.bot.findFirst({
             where: {
               name: "Charlie",
