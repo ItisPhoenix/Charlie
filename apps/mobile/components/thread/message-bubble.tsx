@@ -48,6 +48,7 @@ import type { ImageArtifactPreviewTarget } from "../image-artifact-viewer";
 import { InlineImageAttachment } from "../inline-image-attachment";
 import { McpApprovalCard } from "../McpApprovalCard";
 import { MessageCaption } from "../message-caption";
+import { SkillChangeCard } from "../SkillChangeCard";
 import { NativeSymbol } from "../native-symbol";
 import { PageCard } from "../pages/page-card";
 import { PeerReceiptLine } from "../peer-receipt-line";
@@ -140,7 +141,12 @@ function MessageBubbleWithMentions({
 
 /** Blocks drawn as their own card between the message's text pieces. */
 function isOwnCardBlock(block: MessageBlock): boolean {
-  return isSpecialMessageBlock(block) || block.kind === "page" || block.kind === "app";
+  return (
+    isSpecialMessageBlock(block) ||
+    block.kind === "page" ||
+    block.kind === "app" ||
+    block.kind === "skill_change"
+  );
 }
 
 function MessageBubbleBody(props: ComponentProps<typeof MessageBubbleContent>) {
@@ -168,6 +174,9 @@ function MessageBubbleBody(props: ComponentProps<typeof MessageBubbleContent>) {
           target={props.groupId ? { groupId: props.groupId } : { botId: props.botId }}
         />
       );
+    if (first.kind === "skill_change") {
+      return <SkillChangeCard key={`skill-${index}`} block={first} />;
+    }
     return isSpecialMessageBlock(first) ? (
       <SpecialMessageCard
         key={first.kind === "subagent" ? first.agentId : `${first.kind}-${index}`}
