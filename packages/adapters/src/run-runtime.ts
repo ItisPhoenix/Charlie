@@ -21,12 +21,11 @@ import { deploymentModelUsageLookup, resolveDeploymentModel } from "./deployment
 import { createRunExecutor } from "./executor.js";
 import type { ExecutorDeps } from "./executor-deps.js";
 import { ExpoPushProvider } from "./expo-push.js";
+import { createHermesNativeCuratorReconciler } from "./hermes-native-curator.js";
 import type { RemoteConnectorDependencies } from "./installed-connectors.js";
 import { InstalledConnectorProvider } from "./installed-connectors.js";
 import { IntegrationProviderSettings } from "./integration-provider-settings.js";
 import { createJobReconciler } from "./job-reconciler.js";
-import { createHermesNativeCuratorReconciler } from "./hermes-native-curator.js";
-import { createPostTaskReviewReconciler } from "./post-task-learning.js";
 import { McpConnector, mcpStdioOptionsFromEnv } from "./mcp-connector.js";
 import { McpOAuthBroker } from "./mcp-oauth.js";
 import { reconcileMediaVideos } from "./media-video-poll.js";
@@ -39,6 +38,7 @@ import {
   PipedreamConnector,
   pipedreamConfigFromEnv,
 } from "./pipedream-connector.js";
+import { createPostTaskReviewReconciler } from "./post-task-learning.js";
 import { reconcilePurchases } from "./purchase-poll.js";
 import { createStrategicInitiativeReconciler } from "./strategic-initiative.js";
 import { createWebProvider } from "./web-provider-factory.js";
