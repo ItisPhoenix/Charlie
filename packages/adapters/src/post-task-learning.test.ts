@@ -96,7 +96,7 @@ describe("post-task learning", () => {
     expect(text).toContain("&lt;/result&gt;");
     expect(text).toContain("This review has no conversation history.");
     expect(text).toContain("find_tool by exact name");
-    expect(text).toContain("NO_RESPONSE");
+    expect(text).toContain("LEARNING_DECISION: INSUFFICIENT_EVIDENCE");
     expect(text).toContain("ACTIVE LEARNING");
     expect(text).toContain("Read-before-write");
   });
