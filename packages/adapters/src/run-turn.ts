@@ -41,7 +41,9 @@ import {
 import { connectorStepNames } from "./pi-runtime-tools.js";
 import {
   isPostTaskReview,
+  postTaskLearningDecision,
   postTaskReviewEligible,
+  postTaskReviewSourceRunId,
   queuePostTaskReview,
 } from "./post-task-learning.js";
 import {
@@ -916,6 +918,24 @@ export async function completeRun(ctx: RunContext) {
   });
   if (!completed) return;
   ctx.stopHeartbeatAfterCompletion();
+  if (internalLearningReview) {
+    // Record the model-declared reason, not its reasoning or unverified claims.
+    // The review is already finalized; audit failures cannot change its outcome.
+    await deps.events
+      .append({
+        spaceId: run.spaceId,
+        threadId: thread.id,
+        botId: bot.id,
+        runId,
+        type: "learning.review.decision",
+        payload: {
+          sourceRunId: postTaskReviewSourceRunId(run) ?? null,
+          decision: postTaskLearningDecision(reply.assembled),
+          toolStepCount: reply.toolCalls.length,
+        },
+      })
+      .catch((error) => getLogger().error("post-task review decision audit", error));
+  }
   // Never delay a completed user request to perform learning. The background
   // review is its own durable run and cannot fail or duplicate the original.
   if (shouldReview) {
