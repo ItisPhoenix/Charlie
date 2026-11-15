@@ -6,6 +6,7 @@ import {
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
 import { postTaskReviewSourceRunId } from "./post-task-learning.js";
+import { announceSkillChange } from "./skill-change-announcement.js";
 import type { RunContext } from "./run-context.js";
 import type { ToolHandlers } from "./run-tool-gate.js";
 import {
@@ -332,7 +333,10 @@ export const taskTools: ToolHandlers = {
       ),
     );
     const created = successfulSkillChange(result);
-    if (created) await recordSkillEvidence(ctx, "skill.created", created);
+    if (created) {
+      await recordSkillEvidence(ctx, "skill.created", created);
+      await announceSkillChange(ctx, "created", result);
+    }
     return result;
   },
   async skill_update(ctx, call) {
@@ -353,7 +357,10 @@ export const taskTools: ToolHandlers = {
       ),
     );
     const updated = successfulSkillChange(result);
-    if (updated) await recordSkillEvidence(ctx, "skill.updated", updated);
+    if (updated) {
+      await recordSkillEvidence(ctx, "skill.updated", updated);
+      await announceSkillChange(ctx, "updated", result);
+    }
     return result;
   },
   async skill_delete(ctx, call) {
