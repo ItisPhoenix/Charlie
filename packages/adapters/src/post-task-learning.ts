@@ -60,18 +60,30 @@ export function filterPostTaskReviewTools<T extends { name: string }>(
   return tools.filter((tool) => postTaskReviewToolAllowed(tool.name));
 }
 
+/** Hermes reviews explicit corrections even without tools, not just completed tool work. */
+export function hasLearningCorrectionSignal(goal: string): boolean {
+  return /\b(?:remember|from now on|always|never|stop doing|do not|don't|instead|i prefer|you forgot|that is wrong|not correct)\b/i.test(
+    goal.slice(0, 1_200),
+  );
+}
+
 export function postTaskReviewEligible(input: {
   run: { id: string; trigger: string; clientNonce?: string | null };
   didUsefulWork: boolean;
   handedOff: boolean;
   resultText: string;
+  sourceGoal?: string;
 }) {
+  const substantiveUserTurn =
+    input.run.trigger === "user" &&
+    (input.resultText.trim().length >= 360 ||
+      hasLearningCorrectionSignal(input.sourceGoal ?? ""));
   return (
     postTaskLearningEnabled() &&
     !isPostTaskReview(input.run) &&
     input.run.trigger !== "reaction" &&
     input.run.trigger !== "created" &&
-    input.didUsefulWork &&
+    (input.didUsefulWork || substantiveUserTurn) &&
     !input.handedOff &&
     input.resultText.trim().length > 0
   );
@@ -201,6 +213,7 @@ export async function queuePostTaskReview(
     didUsefulWork: boolean;
     handedOff: boolean;
     resultText: string;
+    sourceGoal?: string;
   },
 ): Promise<boolean> {
   if (!postTaskReviewEligible(input)) return false;
@@ -356,6 +369,7 @@ export function createPostTaskReviewReconciler(
           clientNonce: true,
           status: true,
           error: true,
+          task: { select: { prompt: true } },
         },
       });
       if (!source || isPostTaskReview(source)) continue;
@@ -392,6 +406,7 @@ export function createPostTaskReviewReconciler(
           didUsefulWork: true,
           handedOff: false,
           resultText,
+          sourceGoal: source.task?.prompt,
         })
       ) {
         repaired += 1;
