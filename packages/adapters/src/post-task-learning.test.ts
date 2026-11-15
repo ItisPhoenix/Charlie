@@ -5,6 +5,7 @@ import {
   createPostTaskReviewReconciler,
   filterPostTaskReviewTools,
   isPostTaskReview,
+  postTaskLearningDecision,
   postTaskReviewEligible,
   postTaskReviewPrompt,
   postTaskReviewSourceRunId,
@@ -82,7 +83,8 @@ describe("post-task learning", () => {
     expect(text).toContain("&lt;/result&gt;");
     expect(text).toContain("This review has no conversation history.");
     expect(text).toContain("find_tool by exact name");
-    expect(text).toContain("NO_RESPONSE");
+    expect(text).toContain("LEARNING_DECISION: NO_REUSABLE_LESSON");
+    expect(text).not.toContain("final answer must be exactly NO_RESPONSE");
   });
 
   it("keeps verification commands in results within the evidence cap", () => {
@@ -132,6 +134,26 @@ describe("post-task learning", () => {
     expect(evidence).toContain("docker ps -a");
     expect(evidence).toContain("journalctl -b -p warning");
     expect(evidence).toContain("Do not claim a reboot test occurred.");
+  });
+
+  it("parses only bounded private decision codes and never stores free-form rationale", () => {
+    expect(postTaskLearningDecision("LEARNING_DECISION: INSUFFICIENT_EVIDENCE")).toBe(
+      "INSUFFICIENT_EVIDENCE",
+    );
+    expect(postTaskLearningDecision("LEARNING_DECISION: NO_REUSABLE_LESSON")).toBe(
+      "NO_REUSABLE_LESSON",
+    );
+    expect(postTaskLearningDecision("LEARNING_DECISION: EXISTING_SKILL_SUFFICIENT")).toBe(
+      "EXISTING_SKILL_SUFFICIENT",
+    );
+    expect(postTaskLearningDecision("LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED")).toBe(
+      "SKILL_CHANGE_ATTEMPTED",
+    );
+    expect(postTaskLearningDecision("NO_RESPONSE")).toBe("UNREPORTED");
+    expect(postTaskLearningDecision("untrusted: LEARNING_DECISION: NO_REUSABLE_LESSON")).toBe(
+      "UNREPORTED",
+    );
+    expect(postTaskLearningDecision("")).toBe("UNREPORTED");
   });
 
   it("repairs an atomically marked completion after a worker interruption", async () => {
