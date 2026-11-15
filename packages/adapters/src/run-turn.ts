@@ -862,15 +862,17 @@ export async function completeRun(ctx: RunContext) {
     });
   }
   const internalLearningReview = isPostTaskReview(run);
-  const blocks = ctx.state.handedOff || internalLearningReview
-    ? []
-    : finalBlocksAfterMidTurnProgress(
-        redactBlocks(completionBlocks, ctx.secrets),
-        reply.publishedMidTurnUserMessage || runAllowsSilentEmpty(run.trigger),
-      );
-  const text = ctx.state.handedOff || internalLearningReview
-    ? ""
-    : redactSecrets(completionNotificationBody(silentReply.assembled, blocks), ctx.secrets);
+  const blocks =
+    ctx.state.handedOff || internalLearningReview
+      ? []
+      : finalBlocksAfterMidTurnProgress(
+          redactBlocks(completionBlocks, ctx.secrets),
+          reply.publishedMidTurnUserMessage || runAllowsSilentEmpty(run.trigger),
+        );
+  const text =
+    ctx.state.handedOff || internalLearningReview
+      ? ""
+      : redactSecrets(completionNotificationBody(silentReply.assembled, blocks), ctx.secrets);
   if (containsSecret(text, ctx.secrets)) {
     throw new Error("refusing to persist a secret in the thread");
   }
