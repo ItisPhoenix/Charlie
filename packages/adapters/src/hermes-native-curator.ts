@@ -45,8 +45,8 @@ export function hermesCuratorPrompt(skills: readonly { name: string; description
     .slice(0, 40)
     .map(
       (skill) =>
-        `- ${escapePromptData(truncatePlainText(skill.name.replace(/\\s+/g, " "), 80))}: ${escapePromptData(
-          truncatePlainText(skill.description.replace(/\\s+/g, " "), 160),
+        `- ${escapePromptData(truncatePlainText(skill.name.replace(/\s+/g, " "), 80))}: ${escapePromptData(
+          truncatePlainText(skill.description.replace(/\s+/g, " "), 160),
         )}`,
     )
     .join("\n");
