@@ -18,6 +18,30 @@ export interface LearningCatalogSkill {
   readOnly?: boolean;
 }
 
+/** Model-declared decision code, not a claim that a skill write persisted. */
+export type HermesLearningDecision =
+  | "SKILL_CHANGE_ATTEMPTED"
+  | "EXISTING_SKILL_SUFFICIENT"
+  | "INSUFFICIENT_EVIDENCE"
+  | "NO_REUSABLE_LESSON"
+  | "UNREPORTED";
+
+export function hermesLearningDecision(text: string): HermesLearningDecision {
+  const last = text.trim().split(/\r?\n/).at(-1)?.trim() ?? "";
+  switch (last) {
+    case "LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED":
+      return "SKILL_CHANGE_ATTEMPTED";
+    case "LEARNING_DECISION: EXISTING_SKILL_SUFFICIENT":
+      return "EXISTING_SKILL_SUFFICIENT";
+    case "LEARNING_DECISION: INSUFFICIENT_EVIDENCE":
+      return "INSUFFICIENT_EVIDENCE";
+    case "LEARNING_DECISION: NO_REUSABLE_LESSON":
+      return "NO_REUSABLE_LESSON";
+    default:
+      return "UNREPORTED";
+  }
+}
+
 const COMMON_WORDS = new Set([
   "about", "after", "again", "also", "been", "before", "being", "check", "could",
   "does", "from", "have", "into", "just", "like", "make", "more", "need",
@@ -155,5 +179,11 @@ export const HERMES_NATIVE_REVIEW_POLICY = [
   "If overlapping skills exist, prefer one coherent umbrella with concise sections rather than many narrow duplicates; consolidation must not delete or silently replace user-owned material.",
   "The user's standing facts and project state belong in existing Charlie/Mem0 memory, not in procedural skills. Never duplicate one fact across both stores or persist credentials, identifiers, private transcripts or unsupported conclusions.",
   "Verified evidence beats a claimed successful tool call. Include the difference between checked and assumed outcomes. Never execute host/system/external actions during this review.",
-  "If a change is justified, discover skill_create or skill_update with find_tool and execute through use_tool. The review is internal; finish with exactly NO_RESPONSE, regardless of whether you changed a skill.",
+  "If a change is justified, discover skill_create or skill_update with find_tool and execute through use_tool. A skill tool returning success is not proof that the procedure works; store only verified steps.",
+  "This is an internal background run. After deciding and any warranted tool calls, finish with ONE of these exact decision codes and no explanation:",
+  "LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED",
+  "LEARNING_DECISION: EXISTING_SKILL_SUFFICIENT",
+  "LEARNING_DECISION: INSUFFICIENT_EVIDENCE",
+  "LEARNING_DECISION: NO_REUSABLE_LESSON",
+  "Only use SKILL_CHANGE_ATTEMPTED if you actually called a skill mutation tool. These codes are private audit metadata, not a user response.",
 ].join("\n");
