@@ -44,6 +44,8 @@ export const ProductEventType = z.enum([
   "skill.created",
   "skill.updated",
   "skill.deleted",
+  /** Internal, content-free learning outcome after a completed background review. */
+  "learning.review.decision",
   "effect.recorded",
   "agent.tool.called",
   "agent.tool.completed",
