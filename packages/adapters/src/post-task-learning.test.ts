@@ -85,7 +85,7 @@ describe("post-task learning", () => {
     expect(text).toContain("NO_RESPONSE");
   });
 
-  it("preserves complete verification commands when the reported result fits the bounded review", () => {
+  it("keeps verification commands in results within the evidence cap", () => {
     const result = [
       "Reboot readiness: core services should restart, but readiness is not guaranteed.",
       "Details: " + "observed configuration and restart policies. ".repeat(68),
@@ -109,7 +109,7 @@ describe("post-task learning", () => {
     expect(prompt).not.toContain("Middle of reported result omitted");
   });
 
-  it("retains beginning and end of oversized results while clearly marking missing evidence", () => {
+  it("keeps the head and tail and marks missing middle evidence", () => {
     const result = [
       "Verified status: database healthy; no configuration changed.",
       "A".repeat(2300),
