@@ -118,7 +118,7 @@ import { usesNativeShell } from "./native-shell.js";
 import { createPaidServiceProvider } from "./paid-services-factory.js";
 import { paymentWalletConnected } from "./payment-wallets.js";
 import { restoreComputerModels } from "./pi-runtime-computer-mode.js";
-import { filterPostTaskReviewTools, isPostTaskReview } from "./post-task-learning.js";
+import { filterPostTaskReviewTools, isInternalLearningRun } from "./post-task-learning.js";
 import { loadPurchaseRedactions } from "./purchase-service.js";
 import { loadReplyContext, messageToAgentHistoryText } from "./reply-context.js";
 import { backOffRoutineAfterAccountError } from "./routine-backoff.js";
@@ -1314,7 +1314,7 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
           trigger: run.trigger,
           clientNonce: run.clientNonce,
         });
-        const reviewConnectorTools = isPostTaskReview(run) ? [] : strategicConnectorTools;
+        const reviewConnectorTools = isInternalLearningRun(run) ? [] : strategicConnectorTools;
         const connectorTools = new Map(
           reviewConnectorTools.map((tool) => [tool.name, tool] as const),
         );
@@ -1816,7 +1816,7 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
                 // These runs get a narrow tool set, so guidance names only the tools they have.
                 disabledBuiltinTools:
                   isStrategicInitiativeRun(run) ||
-                  isPostTaskReview(run) ||
+                  isInternalLearningRun(run) ||
                   run.trigger === BACKGROUND_HELPER_TRIGGER
                     ? new Set(
                         builtinAgentTools
