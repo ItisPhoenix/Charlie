@@ -75,7 +75,8 @@ export function postTaskReviewEligible(input: {
 /** Preserve the actionable end of long results without making review prompts unbounded. */
 const REVIEW_RESULT_MAX_CHARS = 4_800;
 const REVIEW_RESULT_HEAD_CHARS = 1_600;
-const REVIEW_RESULT_OMISSION = "\n[Middle of reported result omitted; do not infer its contents.]\n";
+const REVIEW_RESULT_OMISSION =
+  "\n[Middle of reported result omitted; do not infer its contents.]\n";
 
 function boundedReviewResult(resultText: string): string {
   if (resultText.length <= REVIEW_RESULT_MAX_CHARS) return resultText;
