@@ -38,10 +38,12 @@ import {
   HISTORY_WINDOW_SIZE,
   shouldEnqueueCompaction,
 } from "./history-compaction.js";
+import { hermesLearningDecision } from "./hermes-native-learning.js";
 import { connectorStepNames } from "./pi-runtime-tools.js";
 import {
   isPostTaskReview,
   postTaskReviewEligible,
+  postTaskReviewSourceRunId,
   queuePostTaskReview,
 } from "./post-task-learning.js";
 import {
@@ -917,6 +919,24 @@ export async function completeRun(ctx: RunContext) {
   });
   if (!completed) return;
   ctx.stopHeartbeatAfterCompletion();
+  if (isPostTaskReview(run)) {
+    // Preserve only an enumerated decision code, never the model's private reasoning.
+    // The review is already complete; audit failures cannot change its outcome.
+    await deps.events
+      .append({
+        spaceId: run.spaceId,
+        threadId: thread.id,
+        botId: bot.id,
+        runId,
+        type: "learning.review.decision",
+        payload: {
+          sourceRunId: postTaskReviewSourceRunId(run) ?? null,
+          decision: hermesLearningDecision(reply.assembled),
+          toolStepCount: reply.toolCalls.length,
+        },
+      })
+      .catch((error) => getLogger().error("Hermes-native learning decision audit", error));
+  }
   // Never delay a completed user request to perform learning. The background
   // review is its own durable run and cannot fail or duplicate the original.
   if (shouldReview) {
