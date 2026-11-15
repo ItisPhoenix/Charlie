@@ -229,6 +229,17 @@ const visibleBlocks: Array<[MessageBlock, string]> = [
   ],
   [
     {
+      kind: "skill_change",
+      action: "created",
+      skillId: "skill-one",
+      name: "Docker Reliability Audit",
+      description: "Check Docker failures",
+      background: true,
+    },
+    "Docker Reliability Audit",
+  ],
+  [
+    {
       kind: "skill_draft",
       skillId: "skill",
       name: "Release",

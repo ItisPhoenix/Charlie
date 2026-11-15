@@ -170,6 +170,7 @@ function replyBlockText(block: MessageBlock): string {
       return block.name || block.task;
     case "child_bot":
     case "skill_draft":
+    case "skill_change":
     case "connect":
     case "app_connect":
     case "mcp_approval":
