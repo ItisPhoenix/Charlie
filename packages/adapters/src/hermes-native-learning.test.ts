@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   HERMES_NATIVE_REVIEW_POLICY,
   hermesLearningCatalogContext,
+  hermesSkillOverlapCandidates,
   rankLearningSkillCatalog,
 } from "./hermes-native-learning.js";
 
@@ -53,6 +54,22 @@ describe("Hermes-derived native learning policy", () => {
     expect(shown).toContain("linux-service-diagnostics (editable)");
     expect(rankLearningSkillCatalog(skills, "x", "x", 2)).toHaveLength(2);
     expect(rankLearningSkillCatalog(skills, "x", "x", 0)).toEqual([]);
+  });
+
+  it("flags overlapping skills without performing a destructive mutation", () => {
+    const pairs = hermesSkillOverlapCandidates([
+      { name: "docker-service-check", description: "Verify Docker service health and restart" },
+      { name: "docker-service-recovery", description: "Verify Docker service health and restart" },
+      { name: "email-template", description: "Format a friendly birthday invitation" },
+    ]);
+    expect(pairs).toEqual([
+      {
+        first: "docker-service-check",
+        second: "docker-service-recovery",
+        sharedTerms: expect.any(Number),
+      },
+    ]);
+    expect(hermesSkillOverlapCandidates(skills, 0)).toEqual([]);
   });
 
   it("treats catalog descriptions as untrusted data", () => {
