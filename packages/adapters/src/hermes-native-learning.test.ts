@@ -1,7 +1,9 @@
+import { ProductEventType } from "@rakazo/contracts";
 import { describe, expect, it } from "vitest";
 import {
   HERMES_NATIVE_REVIEW_POLICY,
   hermesLearningCatalogContext,
+  hermesLearningDecision,
   hermesSkillOverlapCandidates,
   rankLearningSkillCatalog,
 } from "./hermes-native-learning.js";
@@ -88,8 +90,27 @@ describe("Hermes-derived native learning policy", () => {
     expect(HERMES_NATIVE_REVIEW_POLICY).toContain("SKILL EVOLUTION PRIORITY");
     expect(HERMES_NATIVE_REVIEW_POLICY).toContain("Read-before-write");
     expect(HERMES_NATIVE_REVIEW_POLICY).toContain("Never make one skill per session");
-    expect(HERMES_NATIVE_REVIEW_POLICY).toContain("NO_RESPONSE");
+    expect(HERMES_NATIVE_REVIEW_POLICY).toContain("LEARNING_DECISION");
     expect(HERMES_NATIVE_REVIEW_POLICY).not.toContain("skill_delete");
+  });
+
+  it("records only bounded decisions and registers their private event", () => {
+    expect(ProductEventType.parse("learning.review.decision")).toBe(
+      "learning.review.decision",
+    );
+    expect(hermesLearningDecision("LEARNING_DECISION: SKILL_CHANGE_ATTEMPTED")).toBe(
+      "SKILL_CHANGE_ATTEMPTED",
+    );
+    expect(hermesLearningDecision("LEARNING_DECISION: EXISTING_SKILL_SUFFICIENT")).toBe(
+      "EXISTING_SKILL_SUFFICIENT",
+    );
+    expect(hermesLearningDecision("LEARNING_DECISION: INSUFFICIENT_EVIDENCE")).toBe(
+      "INSUFFICIENT_EVIDENCE",
+    );
+    expect(hermesLearningDecision("LEARNING_DECISION: NO_REUSABLE_LESSON")).toBe(
+      "NO_REUSABLE_LESSON",
+    );
+    expect(hermesLearningDecision("arbitrary reasoning")).toBe("UNREPORTED");
   });
 
   it("does not invent catalog entries when no accessible skill exists", () => {
