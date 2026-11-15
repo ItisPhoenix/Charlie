@@ -13,6 +13,12 @@ import type { PrismaClient } from "@rakazo/db";
 import { Prisma } from "@rakazo/db";
 
 const RECENT_LIMIT = 20;
+const INTERNAL_LEARNING_NONCE_PREFIX = "post-task-review:";
+
+/** Post-task reviews are durable internal jobs, not owner-visible Activity entries. */
+export function ownerVisibleRun(run: { trigger: string; clientNonce?: string | null }): boolean {
+  return run.trigger !== "routine" || !run.clientNonce?.startsWith(INTERNAL_LEARNING_NONCE_PREFIX);
+}
 // Background ticket work belongs on the board, not in the activity list. A background helper and
 // the turn passing on its result show in the chat, on the helper's card.
 const ACTIVITY_HIDDEN_TRIGGERS = [
@@ -97,7 +103,7 @@ export async function listSpaceRuns(
         : [{ completedAt: "desc" }, { updatedAt: "desc" }, { id: "desc" }],
   });
 
-  return rows.map((row) => ({
+  return rows.filter(ownerVisibleRun).map((row) => ({
     runId: row.id,
     botId: row.botId,
     botName: row.bot.name,
@@ -130,6 +136,7 @@ async function latestFinishedRunPerChat(prisma: PrismaClient, actor: Actor): Pro
       WHERE r."spaceId" = ${actor.spaceId}
         AND b."archivedAt" IS NULL
         AND r.trigger NOT IN (${Prisma.join([...ACTIVITY_HIDDEN_TRIGGERS])})
+        AND (r.trigger <> 'routine' OR COALESCE(r."clientNonce", '') NOT LIKE ${`${INTERNAL_LEARNING_NONCE_PREFIX}%`})
         AND r.status IN (${Prisma.join([...TERMINAL_STATUSES])})
       ORDER BY COALESCE('group:' || t."groupId", 'bot:' || r."botId"), r."completedAt" DESC, r."updatedAt" DESC, r.id DESC
     ) latest

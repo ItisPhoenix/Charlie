@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { activityNotificationsEnabled, activityPreview } from "./runs.js";
+import { describe, expect, it, vi } from "vitest";
+import type { Actor } from "@rakazo/contracts";
+import type { PrismaClient } from "@rakazo/db";
+import { activityNotificationsEnabled, activityPreview, listSpaceRuns, ownerVisibleRun } from "./runs.js";
 
 describe("run activity copy", () => {
   it.each([
@@ -141,4 +143,49 @@ it("hides opaque sender names in Activity previews", () => {
     promptSnippet: "Update from Another agent: Ready",
     agentMessage: { fromBotName: "", kind: "update", text: "Ready" },
   });
+});
+
+
+describe("internal post-task learning Activity isolation", () => {
+  it("hides only internal review runs, not normal routines or user requests", () => {
+    expect(ownerVisibleRun({ trigger: "routine", clientNonce: "post-task-review:source-run" })).toBe(false);
+    expect(ownerVisibleRun({ trigger: "routine", clientNonce: "timer:real-routine" })).toBe(true);
+    expect(ownerVisibleRun({ trigger: "routine", clientNonce: null })).toBe(true);
+    expect(ownerVisibleRun({ trigger: "user", clientNonce: "post-task-review:source-run" })).toBe(true);
+  });
+
+  it.each(["active", "recent"] as const)(
+    "filters internal review runs out of %s owner Activity",
+    async (filter) => {
+      const now = new Date("2026-11-15T00:00:00.000Z");
+      const row = (id: string, nonce: string | null) => ({
+        id,
+        botId: "bot-a",
+        threadId: "thread-a",
+        status: filter === "active" ? "running" : "completed",
+        trigger: "routine",
+        clientNonce: nonce,
+        bot: { name: "Chief", notifyOnFinish: true },
+        task: { prompt: nonce?.startsWith("post-task-review:") ? "Internal post-task learning review." : "Daily summary" },
+        sourceMessage: null,
+        thread: { groupId: null, group: null },
+        updatedAt: now,
+        completedAt: now,
+      });
+      const findMany = vi.fn(async () => [
+        row("internal", "post-task-review:source-run"),
+        row("routine", "timer:real-routine"),
+      ]);
+      const queryRaw = vi.fn(async () => [{ id: "routine" }]);
+      const prisma = { run: { findMany }, $queryRaw: queryRaw } as unknown as PrismaClient;
+      const result = await listSpaceRuns(prisma, { spaceId: "space-a" } as Actor, filter);
+      expect(result.map((item) => item.runId)).toEqual(["routine"]);
+      expect(result[0]?.promptSnippet).toBe("Daily summary");
+      if (filter === "recent") {
+        expect(queryRaw).toHaveBeenCalledOnce();
+        const query = queryRaw.mock.calls[0]?.[0] as unknown as { values: unknown[] };
+        expect(query.values).toContain("post-task-review:%");
+      }
+    },
+  );
 });
