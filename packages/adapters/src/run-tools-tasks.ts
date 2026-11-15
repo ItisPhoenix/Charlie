@@ -370,7 +370,7 @@ export const taskTools: ToolHandlers = {
           files !== null && typeof files === "object" && !Array.isArray(files)
             ? files["metadata/learning.json"]
             : undefined;
-        let provenance: unknown;
+        let provenance: unknown = null;
         if (typeof marker === "string") {
           try {
             provenance = JSON.parse(marker);
