@@ -44,6 +44,8 @@ export const ProductEventType = z.enum([
   "skill.created",
   "skill.updated",
   "skill.deleted",
+  /** Internal learning decision code; never contains model reasoning or source text. */
+  "learning.review.decision",
   "effect.recorded",
   "agent.tool.called",
   "agent.tool.completed",
