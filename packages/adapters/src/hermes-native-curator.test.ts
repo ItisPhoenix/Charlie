@@ -73,7 +73,7 @@ describe("Hermes native curator", () => {
         ]),
       },
       run: { findFirst: vi.fn(async () => null) },
-      $transaction: vi.fn(async (work: (tx: typeof tx) => Promise<unknown>) => work(tx)),
+      $transaction: vi.fn(async (work: (transaction: typeof tx) => Promise<unknown>) => work(tx)),
     } as unknown as PrismaClient;
     const now = 2_000_000_000_000;
     const reconciler = createHermesNativeCuratorReconciler(
