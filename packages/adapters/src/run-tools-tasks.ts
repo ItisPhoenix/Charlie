@@ -5,7 +5,7 @@ import {
   desktopProtectionGuardMessage,
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
-import { postTaskReviewSourceRunId } from "./post-task-learning.js";
+import { isPostTaskReview, postTaskReviewSourceRunId } from "./post-task-learning.js";
 import type { RunContext } from "./run-context.js";
 import type { ToolHandlers } from "./run-tool-gate.js";
 import {
@@ -340,6 +340,39 @@ export const taskTools: ToolHandlers = {
   async skill_update(ctx, call) {
     const { deps, run } = ctx;
     const { args } = call;
+    // Hermes' read-before-write invariant, scoped strictly to unattended reviews.
+    // Explicit owner-directed skill updates retain their existing behavior.
+    if (isPostTaskReview(run)) {
+      const catalog = await listAgentSkillRecords(deps.prisma, {
+        spaceId: run.spaceId,
+        userId: run.userId,
+      });
+      const target = catalog.find((skill) =>
+        args.skillId
+          ? skill.id === String(args.skillId)
+          : skill.name.toLowerCase() === String(args.name ?? "").toLowerCase(),
+      );
+      if (!target) return { error: "Skill not found in this Space." };
+      if (target.readOnly) return { error: "This skill is read-only." };
+      const reviews = await deps.prisma.event.findMany({
+        where: { spaceId: run.spaceId, runId: run.id, type: "skill.consulted" },
+        select: { payload: true },
+        take: 100,
+      });
+      const readThisReview = reviews.some((event) => {
+        const payload = event.payload;
+        return (
+          payload !== null &&
+          typeof payload === "object" &&
+          !Array.isArray(payload) &&
+          "skillId" in payload &&
+          payload.skillId === target.id
+        );
+      });
+      if (!readThisReview) {
+        return { error: "Read this skill with skill_read during this review before updating it." };
+      }
+    }
     const result = await call.finish(
       await skillUpdateFromTool(
         deps.prisma,
