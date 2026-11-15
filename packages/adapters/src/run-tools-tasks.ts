@@ -5,7 +5,11 @@ import {
   desktopProtectionGuardMessage,
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
-import { isPostTaskReview, postTaskReviewSourceRunId } from "./post-task-learning.js";
+import {
+  isHermesSkillCuratorRun,
+  isInternalLearningRun,
+  postTaskReviewSourceRunId,
+} from "./post-task-learning.js";
 import type { RunContext } from "./run-context.js";
 import type { ToolHandlers } from "./run-tool-gate.js";
 import {
@@ -342,7 +346,7 @@ export const taskTools: ToolHandlers = {
     const { args } = call;
     // Hermes' read-before-write invariant, scoped strictly to unattended reviews.
     // Explicit owner-directed skill updates retain their existing behavior.
-    if (isPostTaskReview(run)) {
+    if (isInternalLearningRun(run)) {
       const catalog = await listAgentSkillRecords(deps.prisma, {
         spaceId: run.spaceId,
         userId: run.userId,
@@ -354,6 +358,35 @@ export const taskTools: ToolHandlers = {
       );
       if (!target) return { error: "Skill not found in this Space." };
       if (target.readOnly) return { error: "This skill is read-only." };
+      if (isHermesSkillCuratorRun(run)) {
+        // The weekly curator may touch only skills created by an unattended
+        // learning review, never user-authored or shared skills.
+        const stored = await deps.prisma.agentSkill.findFirst({
+          where: { id: target.id, spaceId: run.spaceId, userId: run.userId, source: "user" },
+          select: { files: true, allSpaces: true },
+        });
+        const files = stored?.files;
+        const marker =
+          files !== null && typeof files === "object" && !Array.isArray(files)
+            ? files["metadata/learning.json"]
+            : undefined;
+        let provenance: unknown;
+        if (typeof marker === "string") {
+          try {
+            provenance = JSON.parse(marker);
+          } catch {
+            provenance = null;
+          }
+        }
+        const agentCreated =
+          provenance !== null &&
+          typeof provenance === "object" &&
+          "sourceRunId" in provenance &&
+          typeof provenance.sourceRunId === "string";
+        if (!stored || stored.allSpaces || !agentCreated) {
+          return { error: "Curator cannot alter user-authored or shared skills." };
+        }
+      }
       const reviews = await deps.prisma.event.findMany({
         where: { spaceId: run.spaceId, runId: run.id, type: "skill.consulted" },
         select: { payload: true },
