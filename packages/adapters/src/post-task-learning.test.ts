@@ -85,6 +85,55 @@ describe("post-task learning", () => {
     expect(text).toContain("NO_RESPONSE");
   });
 
+  it("preserves complete verification commands when the reported result fits the bounded review", () => {
+    const result = [
+      "Reboot readiness: core services should restart, but readiness is not guaranteed.",
+      "Details: " + "observed configuration and restart policies. ".repeat(68),
+      "After-reboot checks:",
+      "systemctl --failed",
+      "docker ps -a",
+      "journalctl -b -p warning",
+      "Verify Nextcloud login and Mem0 recall from a client.",
+    ].join("\n");
+    expect(result.length).toBeGreaterThan(1800);
+    expect(result.length).toBeLessThan(4800);
+    const prompt = postTaskReviewPrompt({
+      sourceRunId: "reboot-check",
+      sourceGoal: "What will recover after an unexpected reboot?",
+      resultText: result,
+    });
+    expect(prompt).toContain("systemctl --failed");
+    expect(prompt).toContain("docker ps -a");
+    expect(prompt).toContain("journalctl -b -p warning");
+    expect(prompt).toContain("Verify Nextcloud login");
+    expect(prompt).not.toContain("Middle of reported result omitted");
+  });
+
+  it("retains beginning and end of oversized results while clearly marking missing evidence", () => {
+    const result = [
+      "Verified status: database healthy; no configuration changed.",
+      "A".repeat(2300),
+      "MIDDLE_ONLY_EVIDENCE_NOT_AVAILABLE",
+      "B".repeat(9000),
+      "After-reboot checks: systemctl --failed; docker ps -a; journalctl -b -p warning",
+      "Do not claim a reboot test occurred.",
+    ].join("\n");
+    const prompt = postTaskReviewPrompt({
+      sourceRunId: "large-result",
+      resultText: result,
+    });
+    const evidence = prompt.split("<result>\n")[1]?.split("\n</result>")[0];
+    expect(evidence).toBeDefined();
+    expect(evidence?.length).toBeLessThanOrEqual(4800);
+    expect(evidence).toContain("Verified status: database healthy");
+    expect(evidence).toContain("Middle of reported result omitted");
+    expect(evidence).not.toContain("MIDDLE_ONLY_EVIDENCE_NOT_AVAILABLE");
+    expect(evidence).toContain("systemctl --failed");
+    expect(evidence).toContain("docker ps -a");
+    expect(evidence).toContain("journalctl -b -p warning");
+    expect(evidence).toContain("Do not claim a reboot test occurred.");
+  });
+
   it("repairs an atomically marked completion after a worker interruption", async () => {
     const enqueue = vi.fn(async () => undefined);
     const tx = {
