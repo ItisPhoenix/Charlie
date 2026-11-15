@@ -41,7 +41,7 @@ import {
 import { hermesLearningDecision } from "./hermes-native-learning.js";
 import { connectorStepNames } from "./pi-runtime-tools.js";
 import {
-  isPostTaskReview,
+  isInternalLearningRun,
   postTaskReviewEligible,
   postTaskReviewSourceRunId,
   queuePostTaskReview,
@@ -861,7 +861,7 @@ export async function completeRun(ctx: RunContext) {
       skipEmptyFallback: reply.publishedTerminalSubagent || reply.publishedMidTurnUserMessage,
     });
   }
-  const internalLearningReview = isPostTaskReview(run);
+  const internalLearningReview = isInternalLearningRun(run);
   const blocks = ctx.state.handedOff || internalLearningReview
     ? []
     : finalBlocksAfterMidTurnProgress(
@@ -919,7 +919,7 @@ export async function completeRun(ctx: RunContext) {
   });
   if (!completed) return;
   ctx.stopHeartbeatAfterCompletion();
-  if (isPostTaskReview(run)) {
+  if (isInternalLearningRun(run)) {
     // Preserve only an enumerated decision code, never the model's private reasoning.
     // The review is already complete; audit failures cannot change its outcome.
     await deps.events
@@ -1172,7 +1172,7 @@ export async function failRun(
   if (
     runSendsFinishNotification(run.trigger) &&
     !isStrategicInitiativeRun(run) &&
-    !isPostTaskReview(run) &&
+    !isInternalLearningRun(run) &&
     !failed.continuationRunId &&
     !retrying
   ) {
