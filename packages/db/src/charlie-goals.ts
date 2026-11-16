@@ -130,7 +130,7 @@ export function normalizeGoalDraft(input: GoalDraftInput): NormalizedGoalPlan {
   );
   if (!graph.ok) {
     throw new InvalidGoalPlanError(
-      "Invalid dependencies: " + graph.issues.map((issue) => issue.code).join(", "),
+      `Invalid dependencies: ${graph.issues.map((issue) => issue.code).join(", ")}`,
     );
   }
 
@@ -182,6 +182,13 @@ export async function createGoalDraft(
   };
 
   return runAsTenant(scope, async () => {
+    // Never expose even an idempotent replay to a revoked former member.
+    const currentMember = await prisma.spaceMember.findFirst({
+      where: { ...scope, space: { deletingAt: null } },
+      select: { id: true },
+    });
+    if (!currentMember) throw new IsolationError();
+
     const findExisting = () =>
       prisma.charlieGoal.findFirst({
         where: { ...scope, clientNonce: input.requestKey },
@@ -288,6 +295,11 @@ export function readGoalDraft(
 ) {
   if (!SIMPLE_KEY.test(goalId)) throw new IsolationError();
   return runAsTenant({ spaceId: actor.spaceId, userId: actor.userId }, async () => {
+    const member = await prisma.spaceMember.findFirst({
+      where: { spaceId: actor.spaceId, userId: actor.userId, space: { deletingAt: null } },
+      select: { id: true },
+    });
+    if (!member) throw new IsolationError();
     const goal = await prisma.charlieGoal.findFirst({
       where: { id: goalId, spaceId: actor.spaceId, userId: actor.userId },
       include: {
