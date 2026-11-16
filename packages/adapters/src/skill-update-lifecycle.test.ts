@@ -89,11 +89,10 @@ describe("skill update rechecks current provenance", () => {
       ownerDirected: true,
     });
     expect(result).toMatchObject({ ok: true });
-    const update = agentSkill.updateMany.mock.calls[0]![0] as {
-      data: { files: Record<string, string> };
-    };
-    expect(update.data.files["history/1.md"]).toBe(content);
-    expect(JSON.parse(update.data.files["history/1.learning.json"]!).status).toBe("verified");
-    expect(JSON.parse(update.data.files["metadata/learning.json"]!).status).toBe("needs_reverification");
+    const update = agentSkill.updateMany.mock.calls[0]![0];
+    const files = update.data.files as Record<string, string>;
+    expect(files["history/1.md"]).toBe(content);
+    expect(JSON.parse(files["history/1.learning.json"]!).status).toBe("verified");
+    expect(JSON.parse(files["metadata/learning.json"]!).status).toBe("needs_reverification");
   });
 });
