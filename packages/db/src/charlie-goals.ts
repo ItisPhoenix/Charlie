@@ -96,7 +96,11 @@ export function normalizeGoalDraft(input: GoalDraftInput): NormalizedGoalPlan {
     if (typeof node.prompt !== "string" || !node.prompt.trim() || node.prompt.length > 4000) {
       throw new InvalidGoalPlanError("Node prompt must contain 1–4000 characters.");
     }
-    if (!Array.isArray(node.dependsOn) || node.dependsOn.some((d) => typeof d !== "string")) {
+    if (
+      !Array.isArray(node.dependsOn) ||
+      node.dependsOn.length > GOAL_GRAPH_LIMITS.maxEdges ||
+      node.dependsOn.some((d) => typeof d !== "string")
+    ) {
       throw new InvalidGoalPlanError("Invalid dependency list.");
     }
     if (
@@ -123,7 +127,7 @@ export function normalizeGoalDraft(input: GoalDraftInput): NormalizedGoalPlan {
       verification: { mode: verification.mode, criteria: verification.criteria.trim() },
     };
   });
-  nodes.sort((a, b) => a.key.localeCompare(b.key, "en"));
+  nodes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   const graph = analyzeGoalGraph(
     nodes.map((node) => ({ id: node.key, dependsOn: node.dependsOn, status: "pending" as const })),
