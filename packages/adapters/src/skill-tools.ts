@@ -11,6 +11,7 @@ import {
 import type { PrismaClient } from "@rakazo/db";
 import { availableInSpace } from "@rakazo/db";
 import { BUILTIN_AGENT_SKILLS } from "./builtin-skills.js";
+import { isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
 
 export const SKILL_TOOL_NAMES = new Set([
   "skill_read",
@@ -311,6 +312,13 @@ export async function skillUpdateFromTool(
       select: { content: true, files: true, updatedAt: true },
     });
     if (!current) return { error: SHARED_SKILL_ERROR };
+    // A candidate can be promoted after the review's earlier ownership gate.
+    // Re-check provenance against the CURRENT row immediately before writing.
+    // The following updatedAt compare-and-swap also rejects a concurrent
+    // promotion that lands between this read and updateMany.
+    if (input.ownerDirected === false && !isAgentGeneratedLearningSkill(current.files)) {
+      return { error: "This skill is no longer an editable background-learning candidate." };
+    }
     if (current.content !== existing.content) {
       return {
         error: "Skill changed while this edit was prepared. Read it again before retrying.",
@@ -322,6 +330,7 @@ export async function skillUpdateFromTool(
         ...onlyInSpace(owner),
         source: "user",
         updatedAt: current.updatedAt,
+        content: current.content,
       },
       data: {
         name: nextName,
