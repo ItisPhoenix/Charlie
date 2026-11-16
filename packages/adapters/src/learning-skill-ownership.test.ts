@@ -97,6 +97,17 @@ describe("autonomous skill update ownership", () => {
     expect(skillUpdateFromTool).not.toHaveBeenCalled();
   });
 
+  it("refuses unattended updates after a candidate is promoted to verified", async () => {
+    const result = await taskTools.skill_update!(
+      context({
+        "metadata/learning.json": JSON.stringify({ sourceRunId: "source-run", status: "verified" }),
+      }),
+      call("background-job-diagnostics"),
+    );
+    expect(result).toMatchObject({ error: expect.stringContaining("provenance-tagged") });
+    expect(skillUpdateFromTool).not.toHaveBeenCalled();
+  });
+
   it("permits a previously agent-created skill only after skill_read in the same review", async () => {
     const result = await taskTools.skill_update!(
       context(provenance),
