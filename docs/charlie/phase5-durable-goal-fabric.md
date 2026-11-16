@@ -93,6 +93,6 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 
 - [x] Audited existing coordination, leases, effects, recovery and memory.
 - [x] Created isolated Phase 5 GitHub branch.
-- [ ] Pure graph validation/evaluation and tests (first code batch).
+- [x] Pure graph validation/evaluation and regression tests added in packages/core (source staged; Ubuntu TypeScript/Vitest run still pending).
 - [ ] Durable schema/API/worker vertical slice.
 - [ ] Live recovery acceptance and guarded deployment.
