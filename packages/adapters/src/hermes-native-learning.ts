@@ -11,6 +11,27 @@
 
 import { escapePromptData, truncatePlainText } from "@rakazo/core";
 
+/** Backend-set provenance required for an autonomous skill update. */
+export function isAgentGeneratedLearningSkill(files: unknown): boolean {
+  if (!files || typeof files !== "object" || Array.isArray(files)) return false;
+  const value = "metadata/learning.json" in files ? files["metadata/learning.json"] : undefined;
+  if (typeof value !== "string") return false;
+  try {
+    const item: unknown = JSON.parse(value);
+    return (
+      item !== null &&
+      typeof item === "object" &&
+      "sourceRunId" in item &&
+      typeof item.sourceRunId === "string" &&
+      item.sourceRunId.trim().length > 0 &&
+      "status" in item &&
+      item.status === "candidate"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface LearningCatalogSkill {
   name: string;
   description: string;
@@ -215,7 +236,8 @@ export const HERMES_NATIVE_REVIEW_POLICY = [
   "A lesson is an imperative rule plus one clause explaining the failure mechanism. Attach it to its relevant step. A resolved transient error is not a permanent limitation.",
   "Do not save negative claims that a tool is permanently broken, missing dependencies, setup failures that could be fixed, or unverified recovery sequences. If nothing worked, do not present it as a validated workflow.",
   "Explicit user corrections to format, approach, verification, or workflow are first-class learning signals. Do not infer permanent preferences from ordinary one-off requests.",
-  "SKILL EVOLUTION PRIORITY: first improve a skill actually consulted during the source run, if relevant; otherwise prefer a matching editable class-level skill from the catalog; only create a new skill when none covers the procedure.",
+  "SKILL EVOLUTION PRIORITY: update a matching existing skill only when the catalog explicitly labels it editable for background learning. A skill consulted during the source task is not automatically editable or relevant. Owner-authored, shared, builtin and plugin skills are protected, even after skill_read.",
+  "If a genuinely reusable verified procedure is not covered by a relevant editable agent-generated skill, consider creating a narrowly scoped class-level skill with a distinct name. Do not add unrelated troubleshooting instructions to broad software-development skills or create a duplicate of an existing specialized skill.",
   "Read-before-write: call skill_read for the current skill content during THIS review before skill_update. Preserve its useful steps. Rewrite incorrect guidance in place rather than appending contradictory updates. Never blindly overwrite a skill.",
   "Builtin and plugin skills are read-only. If one is relevant but cannot be edited, never recreate it under a misleading duplicate name.",
   "If overlapping skills exist, prefer one coherent umbrella with concise sections rather than many narrow duplicates; consolidation must not delete or silently replace user-owned material.",
