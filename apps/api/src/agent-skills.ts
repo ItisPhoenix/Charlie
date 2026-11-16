@@ -3,7 +3,7 @@ import { BUILTIN_AGENT_SKILLS } from "@rakazo/adapters";
 import type { Actor, AgentSkill, AgentSkillSource } from "@rakazo/contracts";
 import type { SkillSource } from "@rakazo/core";
 import {
-  archiveSkillContent,
+  archiveOwnerEditedSkill,
   buildSkillMd,
   findSkillByName,
   isSkillReadOnly,
@@ -19,6 +19,7 @@ import {
   spaceAvailability,
 } from "@rakazo/db";
 import { assertNameFreeWhereAvailable, userAddedAvailability } from "./availability.js";
+import { createAgentSkillQualityService } from "./agent-skill-quality.js";
 
 type AgentSkillRow = {
   id: string;
@@ -142,6 +143,7 @@ export function createAgentSkillsService(prisma: PrismaClient) {
   }
 
   return {
+    ...createAgentSkillQualityService(prisma),
     async list(actor: Actor): Promise<Omit<AgentSkill, "content">[]> {
       const rows = await prisma.agentSkill.findMany({
         where: availableInSpace(actor),
@@ -269,7 +271,7 @@ export function createAgentSkillsService(prisma: PrismaClient) {
               name: resolved.name,
               description: resolved.description,
               content: resolved.content,
-              files: archiveSkillContent(existing.files, existing.content),
+              files: archiveOwnerEditedSkill(existing.files, existing.content),
             },
           });
         });
