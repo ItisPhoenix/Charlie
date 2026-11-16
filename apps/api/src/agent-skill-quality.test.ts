@@ -8,7 +8,7 @@ const actor: Actor = {
   spaceId: "space-1",
   userId: "owner-1",
   email: "owner@example.test",
-  isDeploymentOwner: true,
+  isDeploymentOwner: false,
 };
 const initialContent = "---\nname: SystemdTimerAudit\ndescription: Read-only timer audit\n---\n\nCheck history and actual results.";
 const priorContent = "---\nname: SystemdTimerAudit\ndescription: Read-only timer audit\n---\n\nRead the journals.";
@@ -21,6 +21,7 @@ function setup(options: {
   updatedAt?: Date;
   files?: Record<string, string>;
   content?: string;
+  ownerRole?: string | null;
 } = {}) {
   const row = {
     id: "skill-1",
@@ -63,13 +64,21 @@ function setup(options: {
           ],
     ),
   };
+  const spaceMember = {
+    findUnique: vi.fn(async () =>
+      options.ownerRole === undefined
+        ? { role: "owner" }
+        : options.ownerRole === null ? null : { role: options.ownerRole },
+    ),
+  };
   const prisma = {
     agentSkill,
+    spaceMember,
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) =>
-      fn({ agentSkill, run, event }),
+      fn({ agentSkill, run, event, spaceMember }),
     ),
   } as unknown as PrismaClient;
-  return { row, agentSkill, run, event, service: createAgentSkillQualityService(prisma) };
+  return { row, agentSkill, run, event, spaceMember, service: createAgentSkillQualityService(prisma) };
 }
 
 function promotionInput() {
@@ -115,10 +124,32 @@ describe("owner-attested skill verification", () => {
     }
   });
 
-  it("refuses owner-less or model-only review approval", async () => {
+  it("rejects member and missing Space membership for every quality route", async () => {
+    for (const role of ["member", null]) {
+      const { service, agentSkill, spaceMember } = setup({ ownerRole: role });
+      await expect(service.revisions(actor, { skillId: "skill-1" }))
+        .rejects.toThrow("Space owner");
+      await expect(service.promote(actor, promotionInput()))
+        .rejects.toThrow("Space owner");
+      await expect(service.rollback(actor, {
+        skillId: "skill-1", revision: 1, expectedContentSha256: sha(initialContent),
+      })).rejects.toThrow("Space owner");
+      expect(spaceMember.findUnique).toHaveBeenCalledTimes(3);
+      expect(agentSkill.updateMany).not.toHaveBeenCalled();
+      expect(agentSkill.findFirst).not.toHaveBeenCalled();
+    }
+  });
+
+  it("allows an actual Space owner despite the retired deployment-owner flag being false", async () => {
+    const { service, spaceMember } = setup();
+    const result = await service.promote(actor, promotionInput());
+    expect(result.status).toBe("verified");
+    expect(actor.isDeploymentOwner).toBe(false);
+    expect(spaceMember.findUnique).toHaveBeenCalledOnce();
+  });
+
+  it("requires explicit owner review rather than a model-only assertion", async () => {
     const { service, agentSkill } = setup();
-    await expect(service.promote({ ...actor, isDeploymentOwner: false }, promotionInput()))
-      .rejects.toThrow("owner");
     await expect(service.promote(actor, {
       ...promotionInput(), checkedLimitations: false,
     })).rejects.toThrow("review");
