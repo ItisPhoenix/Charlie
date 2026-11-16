@@ -30,7 +30,7 @@ import {
   removeScratchpadItemFromTool,
   updateScratchpadItemFromTool,
 } from "./scratchpad-tools.js";
-import { isAgentGeneratedLearningSkill } from "./hermes-native-curator.js";
+import { isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
 import { announceSkillChange } from "./skill-change-announcement.js";
 import {
   listAgentSkillRecords,
