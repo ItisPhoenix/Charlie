@@ -123,6 +123,7 @@ describe("Phase 5 durable goal graph policy", () => {
     );
     expect(codes(chain)).toContain("too_deep");
   });
+
   it("reports the fully verified end state", () => {
     const result = analyzeGoalGraph([
       node("observe", [], "verified"),
