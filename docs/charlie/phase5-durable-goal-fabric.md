@@ -93,8 +93,10 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 
 ## Progress
 
-- [x] Audited existing coordination, leases, effects, recovery and memory.
-- [x] Created isolated Phase 5 GitHub branch.
-- [x] Pure graph validation/evaluation and regression tests added in packages/core (source staged; Ubuntu TypeScript/Vitest run still pending).
-- [ ] Durable schema/API/worker vertical slice.
-- [ ] Live recovery acceptance and guarded deployment.
+- [x] Audited coordination, leases, effects, recovery and Mem0; created isolated Phase 5 branch.
+- [x] Phase 5A pure graph validator: Ubuntu TypeScript, nine tests and Biome passed.
+- [x] Staged additive PostgreSQL goals/nodes/edges/events schema, owner-private RLS, and idempotent draft repository with tests.
+- [ ] Validate new Prisma schema/generator, TypeScript, tests and SQL migration; not yet run.
+- [ ] Connect authenticated goal APIs, fenced worker dispatch and multi-wave specialist delegation.
+- [ ] Run live multi-agent recovery, permission, effect and Mem0 acceptance in isolation.
+- [ ] Guarded production rollout with DB and image backups; production currently unchanged.
