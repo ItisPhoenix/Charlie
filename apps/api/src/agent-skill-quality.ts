@@ -3,7 +3,7 @@ import { ORPCError } from "@orpc/server";
 import type { Actor } from "@rakazo/contracts";
 import { archiveOwnerEditedSkill, parseSkillMd } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
-import { IsolationError } from "@rakazo/db";
+import { IsolationError, isOwnerRole } from "@rakazo/db";
 
 type SkillFiles = Record<string, string>;
 type LearningMarker = {
@@ -20,9 +20,20 @@ const SKILL_SCOPE = (actor: Actor, skillId: string) => ({
   availableIn: { none: {} },
 });
 
-function ownerOnly(actor: Actor): void {
-  if (!actor.isDeploymentOwner) {
-    throw new ORPCError("FORBIDDEN", { message: "Only the authenticated owner can verify or restore learned skills." });
+async function requireCurrentSpaceOwner(
+  db: Pick<PrismaClient, "spaceMember">,
+  actor: Actor,
+): Promise<void> {
+  // App actors always have isDeploymentOwner=false; authorize against the
+  // CURRENT Space membership instead of the retired deployment-owner flag.
+  const membership = await db.spaceMember.findUnique({
+    where: { spaceId_userId: { spaceId: actor.spaceId, userId: actor.userId } },
+    select: { role: true },
+  });
+  if (!membership || !isOwnerRole(membership.role)) {
+    throw new ORPCError("FORBIDDEN", {
+      message: "Only the authenticated Space owner can verify or restore learned skills.",
+    });
   }
 }
 
@@ -93,7 +104,7 @@ export function createAgentSkillQualityService(prisma: PrismaClient) {
       contentSha256: string;
       revisions: Array<{ revision: number; contentSha256: string }>;
     }> {
-      ownerOnly(actor);
+      await requireCurrentSpaceOwner(prisma, actor);
       const row = await prisma.agentSkill.findFirst({
         where: SKILL_SCOPE(actor, input.skillId),
         select: { content: true, files: true },
@@ -125,7 +136,6 @@ export function createAgentSkillQualityService(prisma: PrismaClient) {
         checkedSafety: boolean;
       },
     ): Promise<{ skillId: string; status: "verified"; contentSha256: string }> {
-      ownerOnly(actor);
       if (!/^[a-f0-9]{64}$/.test(input.expectedContentSha256)) fail("Provide the exact current SHA-256.");
       if (input.evidenceSummary.trim().length < 80 || input.evidenceSummary.length > 2000)
         fail("Provide a substantive evidence review (80–2000 characters).");
@@ -133,6 +143,7 @@ export function createAgentSkillQualityService(prisma: PrismaClient) {
         fail("Explicitly review the procedure, limitations and safety boundary.");
 
       return prisma.$transaction(async (tx) => {
+        await requireCurrentSpaceOwner(tx, actor);
         const row = await tx.agentSkill.findFirst({
           where: SKILL_SCOPE(actor, input.skillId),
           select: { id: true, content: true, files: true, updatedAt: true },
@@ -215,10 +226,10 @@ export function createAgentSkillQualityService(prisma: PrismaClient) {
       actor: Actor,
       input: { skillId: string; revision: number; expectedContentSha256: string },
     ): Promise<{ skillId: string; status: "needs_reverification"; restoredRevision: number }> {
-      ownerOnly(actor);
       if (!Number.isSafeInteger(input.revision) || input.revision < 1)
         fail("Invalid archived revision.");
       return prisma.$transaction(async (tx) => {
+        await requireCurrentSpaceOwner(tx, actor);
         const row = await tx.agentSkill.findFirst({
           where: SKILL_SCOPE(actor, input.skillId),
           select: { id: true, name: true, content: true, files: true, updatedAt: true },
