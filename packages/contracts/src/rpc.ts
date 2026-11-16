@@ -1058,6 +1058,11 @@ export const appContract = {
       .output(AgentSkillSchema),
     create: oc.input(CreateAgentSkillInput).output(AgentSkillSchema),
     update: oc.input(UpdateAgentSkillInput).output(AgentSkillSchema),
+    revisions: oc.input(z.object({ skillId: Id })).output(z.object({
+      status: z.enum(["candidate", "verified", "needs_reverification"]),
+      contentSha256: z.string(),
+      revisions: z.array(z.object({ revision: z.number().int().positive(), contentSha256: z.string() })),
+    })),
     promote: oc.input(z.object({
       skillId: Id,
       expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
