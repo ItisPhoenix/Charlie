@@ -189,7 +189,7 @@ export function analyzeGoalGraph(nodes: readonly GoalGraphNode[]): GoalGraphAnal
 
   for (const id of order) {
     const node = byId.get(id);
-    if (!node || node.status !== "pending") continue;
+    if (node?.status !== "pending") continue;
     const blockedBy = node.dependsOn
       .filter((dep) => {
         const dependency = byId.get(dep);
