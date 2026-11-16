@@ -13,32 +13,14 @@ import { escapePromptData, truncatePlainText } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
 import { isUniqueViolation } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
-import { HERMES_NATIVE_REVIEW_POLICY } from "./hermes-native-learning.js";
+import { HERMES_NATIVE_REVIEW_POLICY, isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
 import { HERMES_CURATOR_NONCE_PREFIX, postTaskLearningEnabled } from "./post-task-learning.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const IDLE_MS = 2 * 60 * 60 * 1000;
 const SCAN_INTERVAL_MS = 60 * 60 * 1000;
 
-export function isAgentGeneratedLearningSkill(files: unknown): boolean {
-  if (!files || typeof files !== "object" || Array.isArray(files)) return false;
-  const value = "metadata/learning.json" in files ? files["metadata/learning.json"] : undefined;
-  if (typeof value !== "string") return false;
-  try {
-    const item: unknown = JSON.parse(value);
-    return (
-      item !== null &&
-      typeof item === "object" &&
-      "sourceRunId" in item &&
-      typeof item.sourceRunId === "string" &&
-      item.sourceRunId.trim().length > 0 &&
-      "status" in item &&
-      item.status === "candidate"
-    );
-  } catch {
-    return false;
-  }
-}
+export { isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
 
 export function hermesCuratorPrompt(skills: readonly { name: string; description: string }[]) {
   const catalog = skills
