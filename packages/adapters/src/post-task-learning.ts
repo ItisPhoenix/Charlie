@@ -9,6 +9,7 @@ import type { LearningCatalogSkill } from "./hermes-native-learning.js";
 import {
   HERMES_NATIVE_REVIEW_POLICY,
   hermesLearningCatalogContext,
+  isAgentGeneratedLearningSkill,
 } from "./hermes-native-learning.js";
 import { messageBlocksText } from "./run-replies.js";
 import { listAgentSkillRecords } from "./skill-tools.js";
@@ -248,6 +249,37 @@ export async function queuePostTaskReview(
       },
     ),
   ]);
+  // Only previously agent-generated, single-Space candidates may be changed
+  // by an unattended reviewer. Fail closed if provenance lookup is unavailable.
+  const editableIds = catalog
+    .filter((skill) => !skill.readOnly && !skill.id.startsWith("builtin:"))
+    .map((skill) => skill.id);
+  const candidates = editableIds.length
+    ? await deps.prisma.agentSkill
+        .findMany({
+          where: {
+            id: { in: editableIds },
+            spaceId: run.spaceId,
+            userId: run.userId,
+            source: "user",
+            allSpaces: false,
+            availableIn: { none: {} },
+          },
+          select: { id: true, files: true },
+        })
+        .catch((error) => {
+          getLogger().error("post-task agent-skill provenance lookup", error);
+          return [];
+        })
+    : [];
+  const permitted = new Set(
+    candidates.filter((skill) => isAgentGeneratedLearningSkill(skill.files)).map((skill) => skill.id),
+  );
+  const protectedCatalog = catalog.map((skill) => ({
+    name: skill.name,
+    description: skill.description,
+    readOnly: skill.readOnly || !permitted.has(skill.id),
+  }));
   const nonce = `${REVIEW_NONCE_PREFIX}${run.id}`;
   let reviewRunId: string;
   try {
@@ -285,7 +317,7 @@ export async function queuePostTaskReview(
             sourceGoal: source.task?.prompt,
             resultText: input.resultText,
             skillHistory: history,
-            skillCatalog: catalog,
+            skillCatalog: protectedCatalog,
           }),
           status: "queued",
         },
