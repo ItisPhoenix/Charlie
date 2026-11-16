@@ -137,6 +137,48 @@ export function archiveSkillContent(
   return { ...stored, [`history/${next}.md`]: previousContent };
 }
 
+/**
+ * A foreground owner edit or rollback must not inherit the verification of the
+ * previous bytes. Preserve the old learning metadata beside the archived SKILL.md
+ * and lock the edited version out of unattended curator writes.
+ *
+ * Background learning uses archiveSkillContent directly while still a candidate.
+ */
+export function archiveOwnerEditedSkill(
+  files: unknown,
+  previousContent: string,
+): Record<string, string> {
+  const archived = archiveSkillContent(files, previousContent);
+  const previous = archived["metadata/learning.json"];
+  if (!previous) return archived;
+
+  const newRevision = Object.keys(archived)
+    .filter((key) => /^history\/[0-9]+\.md$/.test(key))
+    .map((key) => Number(key.slice("history/".length, -".md".length)))
+    .reduce((largest, current) => Math.max(largest, current), 0);
+
+  // Never carry over a verified label if provenance is malformed.
+  let sourceRunId = "";
+  try {
+    const parsed: unknown = JSON.parse(previous);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        "sourceRunId" in parsed && typeof parsed.sourceRunId === "string") {
+      sourceRunId = parsed.sourceRunId;
+    }
+  } catch {
+    // Retain the former bytes for audit, but do not trust them for verification.
+  }
+
+  return {
+    ...archived,
+    [`history/${newRevision}.learning.json`]: previous,
+    "metadata/learning.json": JSON.stringify({
+      sourceRunId,
+      status: "needs_reverification",
+    }),
+  };
+}
+
 export function skillCatalogLine(entry: Pick<SkillCatalogEntry, "name" | "description">): string {
   return `- ${entry.name}: ${entry.description}`;
 }
