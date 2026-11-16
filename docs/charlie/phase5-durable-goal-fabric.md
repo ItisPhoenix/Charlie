@@ -74,7 +74,9 @@ Invariants:
 
 ### 5E — Memory, improvement and visibility
 - Bounded Mem0 recall feeds planning and revisions; independent evidence goes to learning only after verified outcomes.
-- Per-goal and per-node token/time/tool limits, error summaries, progress and event-linked evidence; preserve privacy.
+- Proactive opportunity discovery: reuse existing routine, monitoring and event triggers, propose goals with source provenance, standing owner authority and clear opt-out; never treat untrusted outside content as a new owner command.
+- Capability gaps: discover existing tools/skills first, then acquire or build a bounded, tested capability with rollback rather than hallucinating a missing tool. Permanent specialist creation and temporary subagents are distinct, versioned actions.
+- Per-goal and per-node token/time/tool limits, error summaries, progress and event-linked evidence; preserve privacy. Prioritize working backend and device execution; build a polished UI only after live acceptance.
 - **Acceptance:** resumes across sessions, learns a correct procedural lesson and does not claim causal improvement without evidence.
 
 ### 5F — Live evaluation and release
