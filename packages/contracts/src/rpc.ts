@@ -1058,6 +1058,28 @@ export const appContract = {
       .output(AgentSkillSchema),
     create: oc.input(CreateAgentSkillInput).output(AgentSkillSchema),
     update: oc.input(UpdateAgentSkillInput).output(AgentSkillSchema),
+    promote: oc.input(z.object({
+      skillId: Id,
+      expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+      reuseRunId: Id,
+      evidenceSummary: z.string().trim().min(80).max(2000),
+      checkedProcedure: z.literal(true),
+      checkedLimitations: z.literal(true),
+      checkedSafety: z.literal(true),
+    })).output(z.object({
+      skillId: Id,
+      status: z.literal("verified"),
+      contentSha256: z.string(),
+    })),
+    rollback: oc.input(z.object({
+      skillId: Id,
+      revision: z.number().int().positive(),
+      expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    })).output(z.object({
+      skillId: Id,
+      status: z.literal("needs_reverification"),
+      restoredRevision: z.number().int().positive(),
+    })),
     remove: oc.input(z.object({ skillId: Id })).output(z.object({ ok: z.literal(true) })),
   },
   availability: {
