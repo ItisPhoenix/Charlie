@@ -88,6 +88,31 @@ function assertionFromEvents(events: readonly { type: string; payload: unknown }
  */
 export function createAgentSkillQualityService(prisma: PrismaClient) {
   return {
+    async revisions(actor: Actor, input: { skillId: string }): Promise<{
+      status: LearningMarker["status"];
+      contentSha256: string;
+      revisions: Array<{ revision: number; contentSha256: string }>;
+    }> {
+      ownerOnly(actor);
+      const row = await prisma.agentSkill.findFirst({
+        where: SKILL_SCOPE(actor, input.skillId),
+        select: { content: true, files: true },
+      });
+      if (!row) throw new IsolationError();
+      const files = filesOf(row.files);
+      const marker = markerOf(files);
+      if (!marker) fail("No agent-created learning provenance was found.");
+      const revisions = Object.entries(files)
+        .flatMap(([name, content]) => {
+          const match = /^history\\/([0-9]+)\\.md$/.exec(name);
+          return match ? [{ revision: Number(match[1]), contentSha256: digest(content) }] : [];
+        })
+        .filter((item) => Number.isSafeInteger(item.revision) && item.revision > 0)
+        .sort((a, b) => b.revision - a.revision)
+        .slice(0, 100);
+      return { status: marker.status, contentSha256: digest(row.content), revisions };
+    },
+
     async promote(
       actor: Actor,
       input: {
