@@ -5,6 +5,7 @@ import {
   hermesLearningCatalogContext,
   hermesLearningDecision,
   hermesSkillOverlapCandidates,
+  isAgentGeneratedLearningSkill,
   rankLearningSkillCatalog,
 } from "./hermes-native-learning.js";
 
@@ -109,6 +110,27 @@ describe("Hermes-derived native learning policy", () => {
       "NO_REUSABLE_LESSON",
     );
     expect(hermesLearningDecision("arbitrary reasoning")).toBe("UNREPORTED");
+  });
+
+  it("requires backend-issued candidate provenance for autonomous updates", () => {
+    expect(isAgentGeneratedLearningSkill(null)).toBe(false);
+    expect(isAgentGeneratedLearningSkill({})).toBe(false);
+    expect(
+      isAgentGeneratedLearningSkill({
+        "metadata/learning.json": JSON.stringify({ sourceRunId: "run", status: "candidate" }),
+      }),
+    ).toBe(true);
+    expect(
+      isAgentGeneratedLearningSkill({
+        "metadata/learning.json": JSON.stringify({ sourceRunId: "run", status: "archived" }),
+      }),
+    ).toBe(false);
+    expect(HERMES_NATIVE_REVIEW_POLICY).toContain(
+      "Owner-authored, shared, builtin and plugin skills are protected",
+    );
+    expect(HERMES_NATIVE_REVIEW_POLICY).toContain(
+      "Do not add unrelated troubleshooting instructions",
+    );
   });
 
   it("does not invent catalog entries when no accessible skill exists", () => {
