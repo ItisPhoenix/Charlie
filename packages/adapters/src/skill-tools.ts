@@ -1,6 +1,7 @@
 import type { SkillRecord, SkillSource } from "@rakazo/core";
 import {
   archiveSkillContent,
+  archiveOwnerEditedSkill,
   buildSkillMd,
   findSkillByName,
   isSkillReadOnly,
@@ -250,6 +251,7 @@ export async function skillUpdateFromTool(
     description?: string;
     body?: string;
     content?: string;
+    ownerDirected?: boolean;
   },
 ): Promise<Record<string, unknown>> {
   const existing = await findOwnedSkill(prisma, owner, {
@@ -325,7 +327,9 @@ export async function skillUpdateFromTool(
         name: nextName,
         description: nextDescription,
         content: nextContent,
-        files: archiveSkillContent(current.files, current.content),
+        files: input.ownerDirected === false
+          ? archiveSkillContent(current.files, current.content)
+          : archiveOwnerEditedSkill(current.files, current.content),
       },
     });
     if (updated.count !== 1) {
