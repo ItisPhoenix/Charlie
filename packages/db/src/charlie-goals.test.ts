@@ -67,6 +67,7 @@ function fakeDb(existing?: { planDigest: string; status: string }) {
     },
   };
   const prisma = {
+    spaceMember: { findFirst: vi.fn(async () => ({ id: "membership" })) },
     charlieGoal: {
       findFirst: vi.fn(async () =>
         existing
@@ -161,10 +162,11 @@ describe("Phase 5 draft transaction", () => {
 
   it("refuses revoked membership and unavailable assigned agents", async () => {
     const revoked = fakeDb();
-    revoked.tx.spaceMember.findFirst.mockResolvedValueOnce(null as never);
+    revoked.prisma.spaceMember.findFirst.mockResolvedValueOnce(null as never);
     await expect(createGoalDraft(revoked.prisma as never, actor, plan())).rejects.toThrow(
       "Resource not found",
     );
+    expect(revoked.prisma.$transaction).not.toHaveBeenCalled();
     expect(revoked.tx.charlieGoal.create).not.toHaveBeenCalled();
 
     const absent = fakeDb();
@@ -186,7 +188,10 @@ describe("Phase 5 draft transaction", () => {
 
   it("scopes reads to authenticated user and Space", async () => {
     const query = vi.fn(async () => null);
-    const db = { charlieGoal: { findFirst: query } };
+    const db = {
+      spaceMember: { findFirst: vi.fn(async () => ({ id: "membership" })) },
+      charlieGoal: { findFirst: query },
+    };
     await expect(readGoalDraft(db as never, actor, "goal-1")).rejects.toThrow(
       "Resource not found",
     );
