@@ -257,6 +257,21 @@ describe("post-task learning", () => {
             content:
               "---\\nname: nextcloud-diagnostics\\ndescription: Check Nextcloud health.\\n---\\nSteps",
             source: "user",
+            files: {
+              "metadata/learning.json": JSON.stringify({
+                sourceRunId: "earlier-completed-run",
+                status: "candidate",
+              }),
+            },
+          },
+          {
+            id: "user-superpowers",
+            name: "superpowers",
+            description: "General software development procedures.",
+            content:
+              "---\\nname: superpowers\\ndescription: General software development procedures.\\n---\\nSteps",
+            source: "user",
+            files: null,
           },
         ]),
       },
@@ -280,7 +295,8 @@ describe("post-task learning", () => {
     ]);
     expect(tasks[0]?.data.prompt).toContain("Original task: verify service recovery");
     expect(tasks[0]?.data.prompt).toContain("Verified.");
-    expect(tasks[0]?.data.prompt).toContain("nextcloud-diagnostics");
+    expect(tasks[0]?.data.prompt).toContain("nextcloud-diagnostics (editable)");
+    expect(tasks[0]?.data.prompt).toContain("superpowers (read-only)");
     expect(enqueue).toHaveBeenCalledTimes(1);
   });
 });
