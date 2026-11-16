@@ -30,7 +30,7 @@ function setup(input: { status: string; updateCount?: number }) {
       files: marker(input.status),
       updatedAt: new Date("2026-11-16T16:21:38.000Z"),
     })),
-    updateMany: vi.fn(async () => ({ count: input.updateCount ?? 1 })),
+    updateMany: vi.fn(async (_args: { where: Record<string, unknown>; data: Record<string, unknown> }) => ({ count: input.updateCount ?? 1 })),
   };
   return {
     agentSkill,
