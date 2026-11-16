@@ -254,6 +254,9 @@ export function memoryRoutes(ctx: RouterContext) {
       update: authed.agentSkills.update.handler(async ({ context, input }) =>
         agentSkills.update(context.actor, input),
       ),
+      revisions: authed.agentSkills.revisions.handler(async ({ context, input }) =>
+        agentSkills.revisions(context.actor, input),
+      ),
       promote: authed.agentSkills.promote.handler(async ({ context, input }) =>
         agentSkills.promote(context.actor, input),
       ),
