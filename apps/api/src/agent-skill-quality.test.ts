@@ -130,6 +130,20 @@ describe("owner-attested skill verification", () => {
     await expect(service.promote(actor, promotionInput())).rejects.toThrow("after");
   });
 
+  it("lists archive digests without exposing old skill contents", async () => {
+    const files = {
+      "history/1.md": priorContent,
+      "metadata/learning.json": '{"sourceRunId":"source-1","status":"candidate"}',
+    };
+    const { service } = setup({ files });
+    const revisions = await service.revisions(actor, { skillId: "skill-1" });
+    expect(revisions).toEqual({
+      status: "candidate",
+      contentSha256: sha(initialContent),
+      revisions: [{ revision: 1, contentSha256: sha(priorContent) }],
+    });
+  });
+
   it("restores archived bytes but revokes the current verified label", async () => {
     const files = {
       "history/1.md": priorContent,
