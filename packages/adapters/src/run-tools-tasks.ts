@@ -405,6 +405,7 @@ export const taskTools: ToolHandlers = {
           description: args.description !== undefined ? String(args.description) : undefined,
           body: args.body !== undefined ? String(args.body) : undefined,
           content: args.content ? String(args.content) : undefined,
+          ownerDirected: !isInternalLearningRun(run),
         },
       ),
     );
