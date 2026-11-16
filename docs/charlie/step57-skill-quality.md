@@ -33,6 +33,7 @@ Verdict: sound candidate for owner-attested procedural verification once the sta
 ## Operational safeguards
 
 - New owner-only RPCs: `agentSkills.revisions`, `agentSkills.promote`, `agentSkills.rollback`. They are **not** agent tool capabilities.
+- Authorization is based on a **fresh database lookup of the authenticated actor's Space membership role** (`owner`) for every call, with promotion/rollback checks inside the transaction. The retired `isDeploymentOwner` actor field is always false and is deliberately not used. A Space member or missing membership is denied.
 - Promotion is compare-and-swap guarded by both `updatedAt` and current content, with expected SHA-256 input.
 - Promotion records source and reuse IDs, verification digest, reviewer identity, time and the owner's evidence summary.
 - Rollback requires exact current content digest, existing saved revision and unchanged skill identity; old content is archived first and becomes unverified.
