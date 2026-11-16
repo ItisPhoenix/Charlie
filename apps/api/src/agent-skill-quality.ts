@@ -104,7 +104,7 @@ export function createAgentSkillQualityService(prisma: PrismaClient) {
       if (!marker) fail("No agent-created learning provenance was found.");
       const revisions = Object.entries(files)
         .flatMap(([name, content]) => {
-          const match = /^history\\/([0-9]+)\\.md$/.exec(name);
+          const match = /^history\/([0-9]+)\.md$/.exec(name);
           return match ? [{ revision: Number(match[1]), contentSha256: digest(content) }] : [];
         })
         .filter((item) => Number.isSafeInteger(item.revision) && item.revision > 0)
