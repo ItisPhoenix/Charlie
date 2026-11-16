@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  analyzeGoalGraph,
-  GOAL_GRAPH_LIMITS,
-  type GoalGraphNode,
-  type GoalGraphIssueCode,
-} from "./goal-graph.js";
+import type { GoalGraphIssueCode, GoalGraphNode } from "./goal-graph.js";
+import { analyzeGoalGraph, GOAL_GRAPH_LIMITS } from "./goal-graph.js";
 
 const node = (
   id: string,
@@ -78,44 +74,55 @@ describe("Phase 5 durable goal graph policy", () => {
     expect(codes([])).toContain("empty_graph");
     expect(codes([node(" "), node("valid")])).toContain("invalid_id");
     expect(codes([node("a"), node("a")])).toContain("duplicate_id");
-    expect(codes([node("a", [], "invented" as GoalGraphNode["status"])]))
-      .toContain("invalid_status");
+    expect(codes([node("a", [], "invented" as GoalGraphNode["status"])])).toContain(
+      "invalid_status",
+    );
   });
 
   it("rejects dangling, self and duplicate dependency keys", () => {
-    expect(codes([node("b", ["missing"])] )).toContain("missing_dependency");
-    expect(codes([node("b", ["b"])] )).toContain("self_dependency");
-    expect(codes([node("a"), node("b", ["a", "a"])]))
-      .toContain("duplicate_dependency");
+    expect(codes([node("b", ["missing"])])).toContain("missing_dependency");
+    expect(codes([node("b", ["b"])])).toContain("self_dependency");
+    expect(codes([node("a"), node("b", ["a", "a"])])).toContain("duplicate_dependency");
   });
 
   it("rejects cycles before any dispatch decision", () => {
-    expect(codes([node("a", ["b"]), node("b", ["a"])]))
-      .toContain("cycle");
+    expect(codes([node("a", ["b"]), node("b", ["a"])])).toContain("cycle");
   });
 
   it("rejects started nodes with unverified prerequisites", () => {
     for (const status of [
-      "running", "awaiting_verification", "verified", "failed", "uncertain",
+      "running",
+      "awaiting_verification",
+      "verified",
+      "failed",
+      "uncertain",
     ] as const) {
-      expect(codes([node("a"), node("b", ["a"], status)]))
-        .toContain("started_before_dependency_verified");
+      expect(codes([node("a"), node("b", ["a"], status)])).toContain(
+        "started_before_dependency_verified",
+      );
     }
   });
 
   it("enforces node, edge and depth budgets", () => {
-    expect(codes(Array.from({ length: GOAL_GRAPH_LIMITS.maxNodes + 1 },
-      (_, index) => node("task" + index)))).toContain("too_many_nodes");
+    expect(
+      codes(
+        Array.from({ length: GOAL_GRAPH_LIMITS.maxNodes + 1 }, (_, index) => node(`task${index}`)),
+      ),
+    ).toContain("too_many_nodes");
 
     const dense = Array.from({ length: 33 }, (_, index) =>
-      node("task" + index, Array.from({ length: index }, (_, prior) => "task" + prior)));
+      node(
+        `task${index}`,
+        Array.from({ length: index }, (_, prior) => `task${prior}`),
+      ),
+    );
     expect(codes(dense)).toContain("too_many_edges");
 
-    const chain = Array.from({ length: GOAL_GRAPH_LIMITS.maxDepth + 1 },
-      (_, index) => node("task" + index, index === 0 ? [] : ["task" + (index - 1)]));
+    const chain = Array.from({ length: GOAL_GRAPH_LIMITS.maxDepth + 1 }, (_, index) =>
+      node(`task${index}`, index === 0 ? [] : [`task${index - 1}`]),
+    );
     expect(codes(chain)).toContain("too_deep");
   });
-
   it("reports the fully verified end state", () => {
     const result = analyzeGoalGraph([
       node("observe", [], "verified"),
