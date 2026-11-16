@@ -273,7 +273,9 @@ export async function queuePostTaskReview(
         })
     : [];
   const permitted = new Set(
-    candidates.filter((skill) => isAgentGeneratedLearningSkill(skill.files)).map((skill) => skill.id),
+    candidates
+      .filter((skill) => isAgentGeneratedLearningSkill(skill.files))
+      .map((skill) => skill.id),
   );
   const protectedCatalog = catalog.map((skill) => ({
     name: skill.name,

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunContext } from "./run-context.js";
 import type { ToolCall } from "./run-tool-gate.js";
 import { taskTools } from "./run-tools-tasks.js";
@@ -6,8 +6,20 @@ import { skillUpdateFromTool } from "./skill-tools.js";
 
 vi.mock("./skill-tools.js", () => ({
   listAgentSkillRecords: vi.fn(async () => [
-    { id: "owner-skill", name: "superpowers", description: "Development workflow", readOnly: false, source: "user" },
-    { id: "learned-skill", name: "background-job-diagnostics", description: "Inspect scheduler outcomes", readOnly: false, source: "user" },
+    {
+      id: "owner-skill",
+      name: "superpowers",
+      description: "Development workflow",
+      readOnly: false,
+      source: "user",
+    },
+    {
+      id: "learned-skill",
+      name: "background-job-diagnostics",
+      description: "Inspect scheduler outcomes",
+      readOnly: false,
+      source: "user",
+    },
   ]),
   skillCreateFromTool: vi.fn(),
   skillDeleteFromTool: vi.fn(),
@@ -29,10 +41,7 @@ const provenance = {
   }),
 };
 
-function context(
-  targetFiles: unknown,
-  trigger = "routine",
-): RunContext {
+function context(targetFiles: unknown, trigger = "routine"): RunContext {
   const prisma = {
     agentSkill: { findFirst: vi.fn(async () => ({ files: targetFiles })) },
     event: {

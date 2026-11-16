@@ -5,10 +5,8 @@ import {
   desktopProtectionGuardMessage,
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
-import {
-  isInternalLearningRun,
-  postTaskReviewSourceRunId,
-} from "./post-task-learning.js";
+import { isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
+import { isInternalLearningRun, postTaskReviewSourceRunId } from "./post-task-learning.js";
 import type { RunContext } from "./run-context.js";
 import type { ToolHandlers } from "./run-tool-gate.js";
 import {
@@ -30,7 +28,6 @@ import {
   removeScratchpadItemFromTool,
   updateScratchpadItemFromTool,
 } from "./scratchpad-tools.js";
-import { isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
 import { announceSkillChange } from "./skill-change-announcement.js";
 import {
   listAgentSkillRecords,

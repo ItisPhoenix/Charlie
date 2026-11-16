@@ -13,7 +13,10 @@ import { escapePromptData, truncatePlainText } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
 import { isUniqueViolation } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
-import { HERMES_NATIVE_REVIEW_POLICY, isAgentGeneratedLearningSkill } from "./hermes-native-learning.js";
+import {
+  HERMES_NATIVE_REVIEW_POLICY,
+  isAgentGeneratedLearningSkill,
+} from "./hermes-native-learning.js";
 import { HERMES_CURATOR_NONCE_PREFIX, postTaskLearningEnabled } from "./post-task-learning.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
