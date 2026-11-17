@@ -1002,6 +1002,13 @@ export const appContract = {
     /** This is inert unless the separately gated Worker dispatch mode is enabled. */
     activate: oc.input(z.strictObject({ goalId: Id }))
       .output(z.strictObject({ id: Id, status: z.literal("active"), revision: z.number().int() })),
+    /** Always available to the authenticated owner, including after dispatch shutdown. */
+    cancel: oc.input(z.strictObject({ goalId: Id }))
+      .output(z.strictObject({
+        id: Id, status: z.literal("cancelled"),
+        cancelledRuns: z.number().int().nonnegative(),
+        uncertainNodes: z.number().int().nonnegative(),
+      })),
     /** Explicit owner review of a completed run, not automatic model self-verification. */
     ownerReview: oc.input(z.strictObject({
       goalId: Id,
