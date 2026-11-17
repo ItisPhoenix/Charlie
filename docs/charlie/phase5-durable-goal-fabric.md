@@ -96,7 +96,9 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 - [x] Audited coordination, leases, effects, recovery and Mem0; created isolated Phase 5 branch.
 - [x] Phase 5A pure graph validator: Ubuntu TypeScript, nine tests and Biome passed.
 - [x] Staged additive PostgreSQL goals/nodes/edges/events schema, owner-private RLS, and idempotent draft repository with tests.
-- [ ] Validate new Prisma schema/generator, TypeScript, tests and SQL migration; not yet run.
+- [x] Added authenticated owner-only draft API contracts/routes (create/get/list), disabled unless CHARLIE_GOALS_DRAFT_ENABLED=true. No execution activation, dispatch, approvals, or permissions granted.
+- [x] Added real PostgreSQL integration tests for idempotent concurrent create, cross-owner RLS, cross-goal edge constraints, event immutability, and revoked membership. Tests are staged, **not yet run**.
+- [ ] Validate new Prisma schema/generator, TypeScript, contract and API tests, fresh PostgreSQL migrations and real integration tests in isolation.
 - [ ] Connect authenticated goal APIs, fenced worker dispatch and multi-wave specialist delegation.
 - [ ] Run live multi-agent recovery, permission, effect and Mem0 acceptance in isolation.
 - [ ] Guarded production rollout with DB and image backups; production currently unchanged.
