@@ -263,14 +263,40 @@ async function reconcileOneGoal(
       select: { id: true, status: true },
     }) : [];
     const byRun = new Map(runs.map((run) => [run.id, run]));
+    // A terminal Run does not prove its external effects settled. In particular,
+    // an uncertain/approved/executing effect may already have changed the world.
+    // Only durable completed effects are eligible for owner review. Failure,
+    // denial and all unknown states require explicit resolution.
+    const allRunIds = goal.nodes.flatMap((node) => node.runId ? [node.runId] : []);
+    const unsettled = allRunIds.length ? await tx.externalEffect.findMany({
+      where: {
+        runId: { in: allRunIds },
+        spaceId: goal.spaceId,
+        status: { not: "completed" },
+      },
+      select: { id: true, runId: true, status: true },
+    }) : [];
+    const effectBlocks = new Map<string, Array<{ id: string; status: string }>>();
+    for (const effect of unsettled) {
+      const list = effectBlocks.get(effect.runId) ?? [];
+      list.push({ id: effect.id, status: effect.status });
+      effectBlocks.set(effect.runId, list);
+    }
+    if (goal.nodes.some((node) => node.status === "verified" &&
+          node.runId && effectBlocks.has(node.runId))) {
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+      await append("goal.paused", { reason: "verified_run_effect_became_unsettled" });
+      return [];
+    }
     let changed = false;
     for (const node of goal.nodes) {
       if (node.status !== "running") continue;
       const run = node.runId ? byRun.get(node.runId) : undefined;
+      const blockedEffects = node.runId ? effectBlocks.get(node.runId) ?? [] : [];
       const outcome = !run
         ? "uncertain"
         : run.status === "completed"
-          ? "awaiting_verification"
+          ? blockedEffects.length ? "uncertain" : "awaiting_verification"
           : run.status === "failed"
             ? "failed"
             : run.status === "cancelled"
@@ -285,6 +311,7 @@ async function reconcileOneGoal(
             verificationStatus: "unverified",
             runId: node.runId,
             runStatus: run?.status ?? "missing",
+            ...(blockedEffects.length ? { unsettledEffects: blockedEffects } : {}),
             observedAt: new Date().toISOString(),
           },
         },
@@ -296,6 +323,7 @@ async function reconcileOneGoal(
         runId: node.runId,
         outcome,
         observedRunStatus: run?.status ?? "missing",
+        ...(blockedEffects.length ? { unsettledEffectCount: blockedEffects.length } : {}),
       });
     }
 
@@ -669,6 +697,15 @@ export function attestGoalNode(
       });
       if (!run || review.runId !== run.id) {
         throw new GoalTransitionError("Owner review does not match a completed node run.");
+      }
+      const unsettledEffect = await tx.externalEffect.findFirst({
+        where: { runId: run.id, spaceId: scope.spaceId, status: { not: "completed" } },
+        select: { id: true },
+      });
+      if (unsettledEffect) {
+        throw new GoalTransitionError(
+          "A run effect is not durably completed. Resolve its outcome before verification.",
+        );
       }
       const evidence: NodeEvidence = {
         verificationStatus: "verified", method: "owner_review",
