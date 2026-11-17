@@ -95,11 +95,11 @@ async function provisionWith(owner: Client, runtimeUrl: string): Promise<{ warni
     REVOKE UPDATE ON TABLE "audit_events" FROM ${RUNTIME_ROLE};
     -- Phase 5 goal history is append-only even after role reprovisioning.
     -- Older releases lack this table; test its existence before revoking.
-    DO $ BEGIN
+    DO $charlie_goal_grants$ BEGIN
       IF to_regclass('public.charlie_goal_events') IS NOT NULL THEN
         REVOKE UPDATE, DELETE ON TABLE "charlie_goal_events" FROM ${RUNTIME_ROLE};
       END IF;
-    END $;
+    END $charlie_goal_grants$;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public
       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${RUNTIME_ROLE};
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${RUNTIME_ROLE};
