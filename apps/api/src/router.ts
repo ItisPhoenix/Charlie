@@ -38,6 +38,7 @@ import type { BillingService } from "./billing.js";
 import { accountRoutes } from "./routes/account.js";
 import { availabilityRoutes } from "./routes/availability.js";
 import { boardsRoutes } from "./routes/boards.js";
+import { charlieGoalRoutes } from "./routes/charlie-goals.js";
 import { botsRoutes } from "./routes/bots.js";
 import { capabilitiesRoutes } from "./routes/capabilities.js";
 import { computerRoutes } from "./routes/computer.js";
@@ -171,6 +172,7 @@ export function createRouter(deps: RouterDeps) {
     ...memoryRoutes(ctx),
     ...routinesRoutes(ctx),
     ...boardsRoutes(ctx),
+    ...charlieGoalRoutes(ctx),
     ...capabilitiesRoutes(ctx),
     ...mcpRoutes(ctx),
     ...onboardingRoutes(ctx),
