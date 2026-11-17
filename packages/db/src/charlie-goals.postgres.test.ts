@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -379,6 +379,63 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(
       await runAsSystem("Independent gate second wave", () => reconcileActiveGoalNodes(prisma)),
     ).toEqual([]);
+    await cancelCharlieGoal(prisma, actor, draft.id);
+  });
+
+  it("rejects a forged verified node without its append-only review event", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Provenance gate staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const input = plan("p5-forged-verification");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...input,
+      nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [runId] = await runAsSystem("Forged proof dispatch", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(runId).toBeDefined();
+    await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
+    await runAsSystem("Forged proof terminal observation", () => reconcileActiveGoalNodes(prisma));
+
+    // Use a valid digest so only the missing review event can block forgery.
+    const forgedSummary =
+      "Fabricated evidence deliberately lacks the matching append-only owner review event and must never authorize another node.";
+    await system.charlieGoalNode.updateMany({
+      where: { goalId: draft.id, key: "collect" },
+      data: {
+        status: "verified",
+        evidence: {
+          verificationStatus: "verified",
+          method: "owner_review",
+          runId,
+          reviewer: userId,
+          reviewedAt: new Date().toISOString(),
+          evidenceSummary: forgedSummary,
+          evidenceDigest: createHash("sha256").update(forgedSummary).digest("hex"),
+        },
+      },
+    });
+    expect(
+      await system.charlieGoalEvent.count({
+        where: { goalId: draft.id, type: "goal.node.owner_verified" },
+      }),
+    ).toBe(0);
+    expect(
+      await runAsSystem("Forged proof reconciliation", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "paused",
+    );
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).runId,
+    ).toBeNull();
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 

@@ -92,12 +92,15 @@ function storedPlanMatches(
   }
 }
 
-function validVerification(node: GoalNodeRow): boolean {
+function validVerification(
+  node: GoalNodeRow,
+  ownerId: string,
+  events: ReadonlyArray<{ payload: unknown }>,
+): boolean {
   if (node.status !== "verified") return true;
   const rule = node.verification;
   if (!rule || typeof rule !== "object" || Array.isArray(rule) || rule.mode !== "owner") {
-    // Independent verification has no trusted verifier implemented yet. No
-    // self-asserted event, owner note or manually edited JSON can replace it.
+    // Independent verification is not implemented; never accept owner evidence for it.
     return false;
   }
   const evidence = node.evidence;
@@ -107,21 +110,33 @@ function validVerification(node: GoalNodeRow): boolean {
     typeof proof.evidenceSummary !== "string" ||
     proof.evidenceSummary.length < 80 ||
     proof.evidenceSummary.length > 2000
-  ) {
+  )
     return false;
-  }
-  return (
+
+  const valid =
     proof.verificationStatus === "verified" &&
     proof.method === "owner_review" &&
     node.runId !== null &&
     proof.runId === node.runId &&
     typeof proof.reviewedAt === "string" &&
     Number.isFinite(Date.parse(proof.reviewedAt)) &&
-    typeof proof.reviewer === "string" &&
-    proof.reviewer.length > 0 &&
+    proof.reviewer === ownerId &&
     typeof proof.evidenceDigest === "string" &&
-    createHash("sha256").update(proof.evidenceSummary).digest("hex") === proof.evidenceDigest
-  );
+    createHash("sha256").update(proof.evidenceSummary).digest("hex") === proof.evidenceDigest;
+
+  if (!valid) return false;
+
+  // An evidence JSON field alone cannot establish that review occurred.
+  // Require a matching append-only event written by the review transaction.
+  return events.some(({ payload }) => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const event = payload as Record<string, unknown>;
+    return (
+      event.nodeKey === node.key &&
+      event.runId === node.runId &&
+      event.evidenceDigest === proof.evidenceDigest
+    );
+  });
 }
 
 /** Only a current Space owner may activate an inert, fully assigned draft. */
@@ -366,7 +381,35 @@ async function reconcileOneGoal(
     });
   }
 
-  if (goal.nodes.some((node) => !validVerification(node))) {
+  const verifiedRunIds = goal.nodes.flatMap((node) =>
+    node.status === "verified" && node.runId ? [node.runId] : [],
+  );
+  const verifiedRuns = verifiedRunIds.length
+    ? await tx.run.findMany({
+        where: {
+          id: { in: verifiedRunIds },
+          spaceId: goal.spaceId,
+          userId: goal.userId,
+          status: "completed",
+        },
+        select: { id: true },
+      })
+    : [];
+  const verificationEvents = verifiedRunIds.length
+    ? await tx.charlieGoalEvent.findMany({
+        where: { goalId, type: "goal.node.owner_verified" },
+        select: { payload: true },
+      })
+    : [];
+  const completedVerifiedRuns = new Set(verifiedRuns.map((run) => run.id));
+
+  if (
+    goal.nodes.some(
+      (node) =>
+        !validVerification(node, goal.userId, verificationEvents) ||
+        (node.status === "verified" && (!node.runId || !completedVerifiedRuns.has(node.runId))),
+    )
+  ) {
     await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
     await append("goal.paused", { reason: "invalid_verification_provenance" });
     return [];
