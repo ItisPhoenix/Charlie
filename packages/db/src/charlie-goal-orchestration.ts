@@ -195,11 +195,10 @@ function boundedNodePrompt(objective: string, node: GoalNodeRow): string {
 }
 
 async function reconcileOneGoal(
-  prisma: PrismaClient,
+  tx: Prisma.TransactionClient,
   goalId: string,
   remainingGlobalSlots: number,
 ): Promise<string[]> {
-  return prisma.$transaction(async (tx) => {
     const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT "id" FROM "charlie_goals"
       WHERE "id" = ${goalId} AND "status" = 'active'
@@ -395,7 +394,6 @@ async function reconcileOneGoal(
     }
     if (changed) await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
     return runIds;
-  });
 }
 
 /**
@@ -403,26 +401,36 @@ async function reconcileOneGoal(
  * context. Every claim rechecks owner authority and graph dependencies inside
  * the transaction locking the goal row, never just in a stale in-memory snapshot.
  */
+/**
+ * Serialize *all* capacity claims across Worker instances, not just per-goal
+ * claims. The transaction lock expires on crash or rollback. No node or Run
+ * can be claimed outside the durable transaction that counts available slots.
+ */
 export async function reconcileActiveGoalNodes(
   prisma: PrismaClient,
 ): Promise<string[]> {
-  const active = await prisma.charlieGoal.findMany({
-    where: { status: "active" },
-    select: { id: true },
-    orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-    take: MAX_GOALS_PER_PASS,
-  });
-  const live = await prisma.charlieGoalNode.count({
-    where: { status: "running", goal: { status: "active" } },
-  });
-  let remaining = Math.max(0, MAX_GLOBAL_RUNNING - live);
-  const created: string[] = [];
-  for (const goal of active) {
-    const newIds = await reconcileOneGoal(prisma, goal.id, remaining);
-    created.push(...newIds);
-    remaining -= newIds.length;
-  }
-  return created;
+  return prisma.$transaction(async (tx) => {
+    // Separate lock from the elected job reconciler's session advisory lock.
+    // PostgreSQL transaction locks are automatically released after a crash.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(1380019075, 2)`;
+    const active = await tx.charlieGoal.findMany({
+      where: { status: "active" },
+      select: { id: true },
+      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+      take: MAX_GOALS_PER_PASS,
+    });
+    const live = await tx.charlieGoalNode.count({
+      where: { status: "running", goal: { status: "active" } },
+    });
+    let remaining = Math.max(0, MAX_GLOBAL_RUNNING - live);
+    const created: string[] = [];
+    for (const goal of active) {
+      const newIds = await reconcileOneGoal(tx, goal.id, remaining);
+      created.push(...newIds);
+      remaining -= newIds.length;
+    }
+    return created;
+  }, { maxWait: 15_000, timeout: 30_000 });
 }
 
 /** Explicit owner attestation is a separate action, never inferred from run completion. */
