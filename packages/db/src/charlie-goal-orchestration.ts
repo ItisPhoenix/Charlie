@@ -413,7 +413,7 @@ export async function reconcileActiveGoalNodes(
   return prisma.$transaction(async (tx) => {
     // Separate lock from the elected job reconciler's session advisory lock.
     // PostgreSQL transaction locks are automatically released after a crash.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(1380019075, 2)`;
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(1380019075, 2) IS NULL AS acquired`;
     const active = await tx.charlieGoal.findMany({
       where: { status: "active" },
       select: { id: true },
