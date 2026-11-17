@@ -345,7 +345,11 @@ async function reconcileOneGoal(
         },
         select: { id: true, thread: { select: { id: true, userId: true } } },
       }) : null;
-      if (!bot?.thread || bot.thread.userId !== goal.userId) continue;
+      if (!bot?.thread || bot.thread.userId !== goal.userId) {
+        await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+        await append("goal.paused", { reason: "assignee_unavailable", nodeKey: node.key });
+        return runIds;
+      }
       const nonce = `charlie-goal:${goal.id}:${node.key}:g${node.generation}`;
       // A preexisting nonce means another workflow has claimed these exact semantics:
       // do not create a second task or guess which effect already happened.
@@ -359,7 +363,9 @@ async function reconcileOneGoal(
           data: { status: "uncertain", evidence: { reason: "duplicate_dispatch_nonce", runId: prior.id } },
         });
         await append("goal.node.uncertain", { key: node.key, reason: "duplicate_dispatch_nonce" });
-        continue;
+        await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+        await append("goal.paused", { reason: "ambiguous_dispatch", nodeKey: node.key });
+        return runIds;
       }
       const task = await tx.task.create({
         data: {
