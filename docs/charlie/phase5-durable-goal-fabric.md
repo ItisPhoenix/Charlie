@@ -102,7 +102,9 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 - [x] Added isolated PostgreSQL two-wave dispatch tests (lost notification, idempotence, dependency gating, owner attestation, failed runs, owner loss and tampered drafts), plus authenticated draft API test; not yet executed.
 - [x] Phase 5B initial code accepted on Ubuntu: Prisma, six TypeScript checks, 34 unit/regression tests, 11 real PostgreSQL tests, and 2 selected API tests passed; code quality passed; production unchanged.
 - [x] **Next hardening staged, not yet tested:** serialize cross-goal global concurrency using a PostgreSQL transaction advisory lock; add owner-only cancellation that remains callable after dispatch is switched off, uses existing Run cancellation and marks in-flight effect outcome uncertain; add separate-client persistence/recovery and multi-goal race tests.
-- [ ] Re-run TypeScript/Biome and fresh PostgreSQL integration tests for the concurrency/cancellation/recovery hardening branch.
+- [x] Concurrency/cancellation/actor-scope hardening validated on isolated PostgreSQL: 16/16 integration tests, 34/34 unit tests, and 2/2 selected authenticated API tests; production unchanged.
+- [x] **Staged, not yet validated:** separate Node process exit/restart smoke test of the real goal-reconciliation DB entrypoint, including durable first-wave replay suppression, terminal outcome observation and verified dependency release. This does **not** simulate a full Worker/container with tool effects or queue polling.
+- [ ] Run staging TypeScript/Biome and the new PostgreSQL process-boundary integration test; then add full Worker restart and effect reconciliation test in an isolated environment.
 - [ ] Implement independent evidence verification, robust goal pause/cancel/revision, specialist fan-in, live resource budget and end-to-end recovery tests before any production dispatch.
 - [ ] Phase 5C–5F real host/device and automation acceptance with backups, controlled rollout and demonstrated rollback.
 
