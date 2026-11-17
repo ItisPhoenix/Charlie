@@ -293,6 +293,39 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     })).runId).toBeNull();
   });
 
+  it("limits concurrent dispatch and fills a freed slot without replaying finished work", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Ivy staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const draft = await createGoalDraft(prisma, actor, {
+      objective: "Research three independent security topics within bounded server resources",
+      requestKey: "p5-global-budget",
+      maxConcurrent: 3,
+      nodes: ["topicA", "topicB", "topicC"].map((key) => ({
+        key, prompt: `Read and summarize ${key}`, dependsOn: [],
+        assigneeBotId: bot.id,
+        verification: { mode: "owner" as const, criteria: `Compare evidence for ${key}` },
+      })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const first = await runAsSystem("Phase 5 budget test", () => reconcileActiveGoalNodes(prisma));
+    expect(first).toHaveLength(2);
+    expect(await runAsSystem("Phase 5 budget repeat", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    await system.run.update({ where: { id: first[0]! }, data: { status: "completed" } });
+    await runAsSystem("Phase 5 budget release scan", () => reconcileActiveGoalNodes(prisma));
+    const second = await runAsSystem("Phase 5 budget released", () =>
+      reconcileActiveGoalNodes(prisma));
+    expect(second).toHaveLength(1);
+    const all = await system.charlieGoalNode.findMany({
+      where: { goalId: draft.id },
+    });
+    expect(all.filter((node) => node.status === "running")).toHaveLength(2);
+    expect(all.filter((node) => node.status === "awaiting_verification")).toHaveLength(1);
+    expect(new Set([...first, ...second]).size).toBe(3);
+  });
+
   it("rejects a staged plan whose task prompt was modified after drafting", async () => {
     const draft = await createGoalDraft(prisma, actor, plan("p5-tamper-plan"));
     const node = await system.charlieGoalNode.findFirstOrThrow({
