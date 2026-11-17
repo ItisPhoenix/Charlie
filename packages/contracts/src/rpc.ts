@@ -41,6 +41,7 @@ import {
   UpdateTicketInput,
 } from "./board.js";
 import { BotAvatarSetSchema } from "./bot-avatar.js";
+import { GoalDraftDetailSchema, GoalDraftInputSchema, GoalDraftListSchema, GoalDraftSummarySchema } from "./charlie-goals.js";
 import { BotEmailAddressesSchema, BotEmailAddressSchema, BotEmailNameSchema } from "./bot-email.js";
 import {
   BotSecretMetadata,
