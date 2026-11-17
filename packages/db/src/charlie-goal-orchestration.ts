@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
-import type { CharlieGoalNode, PrismaClient } from "./client.js";
+import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, PrismaClient } from "./client.js";
+import { normalizeGoalDraft } from "./charlie-goals.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
 
@@ -26,6 +27,56 @@ export class GoalTransitionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "GoalTransitionError";
+  }
+}
+
+/**
+ * Every launch and reconciliation rechecks the stored, immutable graph against
+ * the digest of the owner-created draft. An unrelated database edit cannot
+ * silently change a task prompt, assignee, dependency or authority envelope.
+ */
+function storedPlanMatches(goal: CharlieGoal & {
+  nodes: CharlieGoalNode[];
+  edges: CharlieGoalEdge[];
+}): boolean {
+  try {
+    if (!goal.clientNonce) return false;
+    const nodeKeys = new Map(goal.nodes.map((node) => [node.id, node.key]));
+    const dependencies = new Map(goal.nodes.map((node) => [node.id, [] as string[]]));
+    for (const edge of goal.edges) {
+      const source = nodeKeys.get(edge.sourceId);
+      const targets = dependencies.get(edge.targetId);
+      if (!source || !targets || edge.sourceId === edge.targetId) return false;
+      targets.push(source);
+    }
+    const nodes = goal.nodes.map((node) => {
+      const raw = node.verification;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("Missing verification rule");
+      }
+      const record = raw as Record<string, unknown>;
+      const mode = record.mode === "owner" ? "owner" :
+        record.mode === "independent" ? "independent" : null;
+      if (!mode || typeof record.criteria !== "string") {
+        throw new Error("Invalid verification rule");
+      }
+      return {
+        key: node.key,
+        prompt: node.prompt,
+        dependsOn: dependencies.get(node.id) ?? [],
+        ...(node.assigneeBotId ? { assigneeBotId: node.assigneeBotId } : {}),
+        verification: { mode, criteria: record.criteria },
+      };
+    });
+    return normalizeGoalDraft({
+      objective: goal.objective,
+      requestKey: goal.clientNonce,
+      maxConcurrent: goal.maxConcurrent,
+      ...(goal.originRunId ? { originRunId: goal.originRunId } : {}),
+      nodes,
+    }).planDigest === goal.planDigest;
+  } catch {
+    return false;
   }
 }
 
@@ -75,6 +126,9 @@ export function activateGoalDraft(
         include: { nodes: true, edges: true },
       });
       if (!goal) throw new IsolationError();
+      if (!storedPlanMatches(goal)) {
+        throw new GoalTransitionError("Goal plan differs from its original digest.");
+      }
       if (goal.status === "active") {
         return { id: goal.id, status: "active" as const, revision: goal.revision };
       }
@@ -169,6 +223,11 @@ async function reconcileOneGoal(
         data: { goalId, spaceId: goal.spaceId, userId: goal.userId, seq: sequence, type, payload },
       });
     };
+    if (!storedPlanMatches(goal)) {
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+      await append("goal.paused", { reason: "plan_digest_mismatch" });
+      return [];
+    }
     const member = await tx.spaceMember.findFirst({
       where: {
         spaceId: goal.spaceId,
