@@ -1,0 +1,87 @@
+import { ORPCError } from "@orpc/server";
+import {
+  createGoalDraft,
+  GoalRequestConflictError,
+  InvalidGoalPlanError,
+  listGoalDrafts,
+  readGoalDraft,
+} from "@rakazo/db";
+import type { RouterContext } from "./context.js";
+
+/**
+ * Phase 5 staging-only API: drafts are inert. No route activates a goal,
+ * schedules a run, changes its authority or marks a task as verified.
+ */
+export function charlieGoalRoutes(ctx: RouterContext) {
+  const { deps, authed } = ctx;
+  const ensureEnabled = () => {
+    if (process.env.CHARLIE_GOALS_DRAFT_ENABLED !== "true") {
+      throw new ORPCError("NOT_FOUND");
+    }
+  };
+  return {
+    charlieGoals: {
+      createDraft: authed.charlieGoals.createDraft.handler(async ({ context, input }) => {
+        ensureEnabled();
+        try {
+          return await createGoalDraft(deps.prisma, context.actor, input);
+        } catch (error) {
+          if (error instanceof GoalRequestConflictError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          if (error instanceof InvalidGoalPlanError) {
+            throw new ORPCError("BAD_REQUEST", { message: error.message });
+          }
+          throw error;
+        }
+      }),
+      get: authed.charlieGoals.get.handler(async ({ context, input }) => {
+        ensureEnabled();
+        const goal = await readGoalDraft(deps.prisma, context.actor, input.goalId);
+        const keys = new Map(goal.nodes.map((node) => [node.id, node.key]));
+        const incoming = new Map<string, string[]>();
+        for (const edge of goal.edges) {
+          const prerequisite = keys.get(edge.sourceId);
+          if (!prerequisite) throw new Error("Goal dependency references a missing node.");
+          incoming.set(edge.targetId, [...(incoming.get(edge.targetId) ?? []), prerequisite]);
+        }
+        return {
+          id: goal.id,
+          objective: goal.objective,
+          status: goal.status,
+          revision: goal.revision,
+          generation: goal.generation,
+          planDigest: goal.planDigest,
+          maxConcurrent: goal.maxConcurrent,
+          createdAt: goal.createdAt.toISOString(),
+          updatedAt: goal.updatedAt.toISOString(),
+          nodes: goal.nodes.map((node) => ({
+            id: node.id,
+            key: node.key,
+            prompt: node.prompt,
+            status: node.status,
+            generation: node.generation,
+            assigneeBotId: node.assigneeBotId,
+            dependsOn: (incoming.get(node.id) ?? []).sort(),
+            verification: node.verification,
+            evidence: node.evidence,
+            runId: node.runId,
+          })),
+        };
+      }),
+      list: authed.charlieGoals.list.handler(async ({ context }) => {
+        ensureEnabled();
+        const goals = await listGoalDrafts(deps.prisma, context.actor);
+        return {
+          goals: goals.map((goal) => ({
+            id: goal.id,
+            objective: goal.objective,
+            status: goal.status,
+            revision: goal.revision,
+            updatedAt: goal.updatedAt.toISOString(),
+          })),
+        };
+      }),
+    },
+  };
+}
