@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Actor } from "@rakazo/contracts";
 import { analyzeGoalGraph, GOAL_GRAPH_LIMITS } from "@rakazo/core";
+import { isOwnerRole } from "./billing.js";
 import type { PrismaClient } from "./client.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
@@ -189,9 +190,9 @@ export async function createGoalDraft(
     // Never expose even an idempotent replay to a revoked former member.
     const currentMember = await prisma.spaceMember.findFirst({
       where: { ...scope, space: { deletingAt: null } },
-      select: { id: true },
+      select: { id: true, role: true },
     });
-    if (!currentMember) throw new IsolationError();
+    if (!currentMember || !isOwnerRole(currentMember.role)) throw new IsolationError();
 
     const findExisting = () =>
       prisma.charlieGoal.findFirst({
@@ -206,9 +207,9 @@ export async function createGoalDraft(
         // Actor context is necessary, but an absent/revoked membership is never authority.
         const member = await tx.spaceMember.findFirst({
           where: { ...scope, space: { deletingAt: null } },
-          select: { id: true },
+          select: { id: true, role: true },
         });
-        if (!member) throw new IsolationError();
+        if (!member || !isOwnerRole(member.role)) throw new IsolationError();
 
         if (input.originRunId) {
           const source = await tx.run.findFirst({
@@ -301,9 +302,9 @@ export function readGoalDraft(
   return runAsTenant({ spaceId: actor.spaceId, userId: actor.userId }, async () => {
     const member = await prisma.spaceMember.findFirst({
       where: { spaceId: actor.spaceId, userId: actor.userId, space: { deletingAt: null } },
-      select: { id: true },
+      select: { id: true, role: true },
     });
-    if (!member) throw new IsolationError();
+    if (!member || !isOwnerRole(member.role)) throw new IsolationError();
     const goal = await prisma.charlieGoal.findFirst({
       where: { id: goalId, spaceId: actor.spaceId, userId: actor.userId },
       include: {
@@ -326,9 +327,9 @@ export async function listGoalDrafts(
   return runAsTenant(scope, async () => {
     const member = await prisma.spaceMember.findFirst({
       where: { ...scope, space: { deletingAt: null } },
-      select: { id: true },
+      select: { id: true, role: true },
     });
-    if (!member) throw new IsolationError();
+    if (!member || !isOwnerRole(member.role)) throw new IsolationError();
     return prisma.charlieGoal.findMany({
       where: scope,
       select: { id: true, objective: true, status: true, revision: true, updatedAt: true },
