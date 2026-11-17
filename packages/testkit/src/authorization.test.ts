@@ -10,6 +10,7 @@ import {
 import type { createApp } from "@rakazo/api/app";
 import type { appContract, Space, SpaceNavigation } from "@rakazo/contracts";
 import {
+  cancelCharlieGoal,
   claimSpaceDeletionForMember,
   deleteClaimedSpaceForMember,
   listClaimedSpaceComputers,
@@ -285,10 +286,34 @@ describeWithDatabase("API authorization and resource isolation", () => {
         app, other, "charlieGoals/cancel", { goalId: draft.id }, peer.spaceId,
       );
       expect(deniedCancel.status).toBeGreaterThanOrEqual(400);
-      const cancelled = await rpc<{ status: string; uncertainNodes: number }>(
+      // On an unexpected 5xx, distinguish an output/transport error after a
+      // committed cancel from a database failure inside the handler. A direct
+      // fallback through the same API Prisma client exposes the underlying
+      // cause without leaking backend details to HTTP clients.
+      const cancellation = await raw(
         app, owner, "charlieGoals/cancel", { goalId: draft.id }, scope.spaceId,
       );
-      expect(cancelled).toMatchObject({ status: "cancelled", uncertainNodes: 0 });
+      if (cancellation.status >= 500) {
+        const snapshot = await db.charlieGoal.findUnique({
+          where: { id: draft.id },
+          select: { status: true },
+        });
+        let direct = "not_attempted";
+        try {
+          const result = await cancelCharlieGoal(handles.prisma, scope, draft.id);
+          direct = `ok status=${result.status}`;
+        } catch (error) {
+          direct = error instanceof Error
+            ? `${error.name}: ${error.message}; cause=${String(error.cause)}`
+            : String(error);
+        }
+        throw new Error(
+          `API cancel returned ${cancellation.status}; persistedStatus=${snapshot?.status ?? "missing"}; directWithApiClient=${direct}`,
+        );
+      }
+      expect(cancellation.status).toBe(200);
+      const payload = await cancellation.json() as { json?: { status: string; uncertainNodes: number } };
+      expect(payload.json).toMatchObject({ status: "cancelled", uncertainNodes: 0 });
     } finally {
       if (prior === undefined) delete process.env.CHARLIE_GOALS_DRAFT_ENABLED;
       else process.env.CHARLIE_GOALS_DRAFT_ENABLED = prior;
