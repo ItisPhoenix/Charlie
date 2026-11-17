@@ -511,7 +511,8 @@ export function cancelCharlieGoal(
               run.status === "running" || run.status === "leased"));
         if (ambiguous) uncertainNodes += 1;
         const nextStatus =
-          node.status === "failed" ? "failed" :
+          node.status === "failed" || run?.status === "failed" ? "failed" :
+          run?.status === "completed" ? "awaiting_verification" :
           ambiguous ? "uncertain" : "cancelled";
         await tx.charlieGoalNode.update({
           where: { id: node.id },
