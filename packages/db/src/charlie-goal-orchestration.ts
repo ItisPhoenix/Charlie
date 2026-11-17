@@ -482,6 +482,15 @@ export function cancelCharlieGoal(
         };
       }
       const active = goal.nodes.filter((node) => node.runId && node.status === "running");
+      // Lock physical Runs before classifying queued vs already leased. Without
+      // this, the Worker could acquire a queued Run between the status read and
+      // cancellation and we would incorrectly claim that execution never began.
+      const runIds = active.flatMap((node) => node.runId ? [node.runId] : []).sort();
+      for (const runId of runIds) {
+        await tx.$queryRaw`SELECT id FROM runs
+          WHERE id = ${runId} AND "spaceId" = ${actor.spaceId}
+            AND "userId" = ${actor.userId} FOR UPDATE`;
+      }
       const runs = active.length
         ? await tx.run.findMany({
             where: {
