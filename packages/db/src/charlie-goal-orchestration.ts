@@ -103,7 +103,10 @@ export function activateGoalDraft(
   actor: { spaceId: string; userId: string },
   goalId: string,
 ): Promise<{ id: string; status: "active"; revision: number }> {
-  return runAsTenant(actor, () =>
+  // The authenticated Actor may carry view/config fields. Never spread it into
+  // Prisma where/data objects; take only the verified tenant identity.
+  const scope = { spaceId: actor.spaceId, userId: actor.userId };
+  return runAsTenant(scope, () =>
     prisma.$transaction(async (tx) => {
       const locked = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "charlie_goals"
@@ -123,7 +126,7 @@ export function activateGoalDraft(
       if (!member || !isOwnerRole(member.role)) throw new IsolationError();
 
       const goal = await tx.charlieGoal.findFirst({
-        where: { id: goalId, ...actor },
+        where: { id: goalId, ...scope },
         include: { nodes: true, edges: true },
       });
       if (!goal) throw new IsolationError();
@@ -171,7 +174,7 @@ export function activateGoalDraft(
       await tx.charlieGoalEvent.create({
         data: {
           goalId,
-          ...actor,
+          ...scope,
           seq: 2,
           type: "goal.activated",
           payload: { planDigest: goal.planDigest, revision: goal.revision },
@@ -452,7 +455,10 @@ export function cancelCharlieGoal(
   actor: { spaceId: string; userId: string },
   goalId: string,
 ): Promise<{ id: string; status: "cancelled"; cancelledRuns: number; uncertainNodes: number }> {
-  return runAsTenant(actor, () =>
+  // The authenticated Actor may carry view/config fields. Never spread it into
+  // Prisma where/data objects; take only the verified tenant identity.
+  const scope = { spaceId: actor.spaceId, userId: actor.userId };
+  return runAsTenant(scope, () =>
     prisma.$transaction(async (tx) => {
       const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "charlie_goals"
@@ -463,12 +469,12 @@ export function cancelCharlieGoal(
       `;
       if (!locked) throw new IsolationError();
       const member = await tx.spaceMember.findFirst({
-        where: { ...actor, space: { deletingAt: null } },
+        where: { ...scope, space: { deletingAt: null } },
         select: { role: true },
       });
       if (!member || !isOwnerRole(member.role)) throw new IsolationError();
       const goal = await tx.charlieGoal.findFirst({
-        where: { id: goalId, ...actor },
+        where: { id: goalId, ...scope },
         include: { nodes: true },
       });
       if (!goal) throw new IsolationError();
@@ -551,7 +557,7 @@ export function cancelCharlieGoal(
       await tx.charlieGoalEvent.create({
         data: {
           goalId: goal.id,
-          ...actor,
+          ...scope,
           seq: (latest?.seq ?? 0) + 1,
           type: "goal.cancelled",
           payload: {
@@ -579,7 +585,10 @@ export function attestGoalNode(
   nodeKey: string,
   review: { runId: string; evidenceSummary: string },
 ): Promise<{ status: "verified" }> {
-  return runAsTenant(actor, () =>
+  // The authenticated Actor may carry view/config fields. Never spread it into
+  // Prisma where/data objects; take only the verified tenant identity.
+  const scope = { spaceId: actor.spaceId, userId: actor.userId };
+  return runAsTenant(scope, () =>
     prisma.$transaction(async (tx) => {
       const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT "id" FROM "charlie_goals"
@@ -589,18 +598,18 @@ export function attestGoalNode(
       `;
       if (!locked) throw new IsolationError();
       const member = await tx.spaceMember.findFirst({
-        where: { ...actor, space: { deletingAt: null } },
+        where: { ...scope, space: { deletingAt: null } },
         select: { role: true },
       });
       if (!member || !isOwnerRole(member.role)) throw new IsolationError();
       const goal = await tx.charlieGoal.findFirst({
-        where: { id: goalId, ...actor },
+        where: { id: goalId, ...scope },
       });
       if (!goal || (goal.status !== "active" && goal.status !== "completed")) {
         throw new GoalTransitionError("Goal is not active or completed.");
       }
       const node = await tx.charlieGoalNode.findFirst({
-        where: { goalId, ...actor, key: nodeKey },
+        where: { goalId, ...scope, key: nodeKey },
       });
       const summary = review.evidenceSummary.trim();
       if (summary.length < 80 || summary.length > 2000) {
@@ -619,7 +628,7 @@ export function attestGoalNode(
         throw new GoalTransitionError("Node is not awaiting verification.");
       }
       const run = await tx.run.findFirst({
-        where: { id: node.runId, ...actor, status: "completed" },
+        where: { id: node.runId, ...scope, status: "completed" },
         select: { id: true },
       });
       if (!run || review.runId !== run.id) {
@@ -638,7 +647,7 @@ export function attestGoalNode(
       });
       await tx.charlieGoalEvent.create({
         data: {
-          goalId, ...actor, seq: (last?.seq ?? 0) + 1, type: "goal.node.owner_verified",
+          goalId, ...scope, seq: (last?.seq ?? 0) + 1, type: "goal.node.owner_verified",
           payload: { nodeKey, runId: run.id, evidenceDigest: evidence.evidenceDigest },
         },
       });
