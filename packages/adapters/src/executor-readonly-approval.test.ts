@@ -109,6 +109,7 @@ function fixture({
   batch,
   browser,
   spendingLimit = null,
+  clientNonce,
 }: {
   /** A page browser on a graphical computer, so browser_act and computer_act are offered. */
   browser?: BrowserProvider;
@@ -151,6 +152,7 @@ function fixture({
   checkerConnected?: boolean;
   skipApprovals?: boolean;
   trigger?: string;
+  clientNonce?: string;
   secrets?: string[];
   prompt?: string;
   bot?: { name: string; description: string };
@@ -202,6 +204,7 @@ function fixture({
     userId: "user-1",
     status: "queued",
     trigger,
+    ...(clientNonce ? { clientNonce } : {}),
     sourceMessageId: sourceRole ? "source-1" : null,
     leaseFence: 0,
   };
@@ -4244,4 +4247,71 @@ it("does not blame the webhook on cards every run shows", async () => {
   await connection.run();
   expect(connection.pauseRunForInput).toHaveBeenCalledOnce();
   expect(askDetail(connection)).toBe("Telegram: fake");
+});
+
+describe("Phase 5 verifier actual Run boundary", () => {
+  it("does not advertise privileged or connector tools and refuses injected calls", async () => {
+    const f = fixture({
+      trigger: "routine",
+      name: "demo_get_item",
+      clientNonce: "charlie-verify:goal:inspect:g1",
+    });
+
+    f.setCalls([
+      {
+        name: "demo_get_item",
+        args: { id: "secret" },
+        executionId: "verifier-connector",
+      },
+      {
+        name: "guardian_root_direct",
+        args: { command: "id" },
+        executionId: "verifier-root",
+      },
+      {
+        name: "write_file",
+        args: { path: "unsafe.txt", content: "changed" },
+        executionId: "verifier-write",
+      },
+      {
+        name: "web_fetch",
+        args: { url: "https://example.test/private" },
+        executionId: "verifier-network",
+      },
+    ]);
+
+    await f.run();
+
+    expect([...f.offeredTools()].sort()).toEqual(["list_files", "read_file"]);
+
+    expect(f.results).toHaveLength(4);
+    expect(
+      f.results.every(
+        (result) =>
+          typeof result === "object" &&
+          result !== null &&
+          "error" in result &&
+          typeof result.error === "string" &&
+          result.error.includes("Independent verifier Runs"),
+      ),
+    ).toBe(true);
+
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.fetchedUrls).toEqual([]);
+    expect(f.effects).toEqual([]);
+    expect(f.pauseRunForInput).not.toHaveBeenCalled();
+  });
+
+  it("keeps ordinary specialist Runs on their existing tool path", async () => {
+    const f = fixture({
+      trigger: "routine",
+      name: "demo_get_item",
+      clientNonce: "charlie-goal:goal:inspect:g1",
+    });
+
+    await f.run();
+
+    expect(f.offeredTools()).toContain("demo_get_item");
+    expect(f.execute).toHaveBeenCalledOnce();
+  });
 });
