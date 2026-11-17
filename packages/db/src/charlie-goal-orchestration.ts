@@ -1,7 +1,7 @@
 import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
-import type { PrismaClient } from "./client.js";
+import type { CharlieGoalNode, PrismaClient } from "./client.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
 
@@ -9,7 +9,7 @@ const MAX_GLOBAL_RUNNING = 2;
 const MAX_GOALS_PER_PASS = 20;
 const MAX_STARTED_PER_PASS = 2;
 
-type GoalNodeRow = Awaited<ReturnType<PrismaClient["charlieGoalNode"]["findMany"]>>[number];
+type GoalNodeRow = CharlieGoalNode;
 
 type NodeEvidence = {
   verificationStatus: "verified";
