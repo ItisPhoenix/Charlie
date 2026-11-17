@@ -420,8 +420,10 @@ export async function reconcileActiveGoalNodes(
       orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
       take: MAX_GOALS_PER_PASS,
     });
+    // Paused goals may still have leased physical Runs. Count them too;
+    // disabling a goal must never free capacity while an effect is in flight.
     const live = await tx.charlieGoalNode.count({
-      where: { status: "running", goal: { status: "active" } },
+      where: { status: "running" },
     });
     let remaining = Math.max(0, MAX_GLOBAL_RUNNING - live);
     const created: string[] = [];
