@@ -420,7 +420,7 @@ export function attestGoalNode(
         evidenceSummary: summary, evidenceDigest: digest,
       };
       await tx.charlieGoalNode.update({
-        where: { id: node.id }, data: { status: "verified", evidence },
+        where: { id: node.id }, data: { status: "verified", evidence: { ...evidence } },
       });
       const last = await tx.charlieGoalEvent.findFirst({
         where: { goalId }, select: { seq: true }, orderBy: { seq: "desc" },
