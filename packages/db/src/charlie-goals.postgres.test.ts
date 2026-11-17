@@ -188,7 +188,15 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       ...assigned,
       nodes: assigned.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
     });
-    await activateGoalDraft(prisma, actor, draft.id);
+    // A real session Actor includes view/config metadata that must never be
+    // spread into Prisma filters or event rows.
+    const fullActor = {
+      ...actor,
+      email: "owner@example.test",
+      isDeploymentOwner: false,
+      maxUploadSizeBytes: 10_485_760,
+    };
+    await activateGoalDraft(prisma, fullActor, draft.id);
 
     const concurrent = await Promise.all([
       runAsSystem("Phase 5 worker leader A", () => reconcileActiveGoalNodes(prisma)),
@@ -227,8 +235,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       runId: firstWave[0]!,
       evidenceSummary: "The owner reviewed the completed run, compared the collected service journal timestamps against the configured timer unit, and checked that the evidence supports the claim.",
     };
-    await attestGoalNode(prisma, actor, draft.id, "collect", review);
-    await attestGoalNode(prisma, actor, draft.id, "collect", review);
+    await attestGoalNode(prisma, fullActor, draft.id, "collect", review);
+    await attestGoalNode(prisma, fullActor, draft.id, "collect", review);
 
     const secondWave = await runAsSystem("Phase 5 second wave", () =>
       reconcileActiveGoalNodes(prisma),
@@ -241,7 +249,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
 
     await system.run.update({ where: { id: secondWave[0]! }, data: { status: "completed" } });
     await runAsSystem("Phase 5 terminal scan", () => reconcileActiveGoalNodes(prisma));
-    await attestGoalNode(prisma, actor, draft.id, "report", {
+    await attestGoalNode(prisma, fullActor, draft.id, "report", {
       runId: secondWave[0]!,
       evidenceSummary: "The owner reviewed the final report, checked each assertion against the persisted service journal evidence, and found the conclusions consistent with the observed system state.",
     });
@@ -375,11 +383,17 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
 
   it("cancels inert drafts idempotently and never creates a Run", async () => {
     const draft = await createGoalDraft(prisma, actor, plan("p5-cancel-draft"));
-    const first = await cancelCharlieGoal(prisma, actor, draft.id);
+    const fullActor = {
+      ...actor,
+      email: "owner@example.test",
+      isDeploymentOwner: false,
+      maxUploadSizeBytes: 10_485_760,
+    };
+    const first = await cancelCharlieGoal(prisma, fullActor, draft.id);
     expect(first).toMatchObject({
       status: "cancelled", cancelledRuns: 0, uncertainNodes: 0,
     });
-    const again = await cancelCharlieGoal(prisma, actor, draft.id);
+    const again = await cancelCharlieGoal(prisma, fullActor, draft.id);
     expect(again).toMatchObject({
       status: "cancelled", cancelledRuns: 0, uncertainNodes: 0,
     });
