@@ -375,6 +375,97 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
+  it("pauses an apparently completed Run when an external effect remains uncertain", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Effect uncertainty staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const input = plan("p5-uncertain-effect");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [runId] = await runAsSystem("Uncertain effect dispatch", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(runId).toBeDefined();
+    await system.externalEffect.create({
+      data: {
+        spaceId, runId: runId!,
+        kind: "phase5_test_non_idempotent_effect",
+        idempotencyKey: `p5-effect-${randomUUID()}`,
+        status: "uncertain",
+        request: { operation: "synthetic mutation; no real host effect executed" },
+      },
+    });
+    await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
+    expect(await runAsSystem("Uncertain effect reconciliation", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    const node = await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "collect" },
+    });
+    expect(node.status).toBe("uncertain");
+    expect(node.evidence).toMatchObject({
+      verificationStatus: "unverified",
+      unsettledEffects: [{ status: "uncertain" }],
+    });
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
+      .toBe("paused");
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    })).runId).toBeNull();
+    await cancelCharlieGoal(prisma, actor, draft.id);
+  });
+
+  it("never accepts owner verification after a completed Run's effect becomes unsettled", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Effect provenance staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const input = plan("p5-review-effect-gate");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [runId] = await runAsSystem("Effect gate dispatch", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(runId).toBeDefined();
+    const effect = await system.externalEffect.create({
+      data: {
+        spaceId, runId: runId!,
+        kind: "phase5_test_effect",
+        idempotencyKey: `p5-effect-${randomUUID()}`,
+        status: "completed",
+        request: { operation: "synthetic read-only verification" },
+        result: { observed: true },
+      },
+    });
+    await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
+    await runAsSystem("Effect gate completed outcome", () => reconcileActiveGoalNodes(prisma));
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "collect" },
+    })).status).toBe("awaiting_verification");
+
+    const review = {
+      runId: runId!,
+      evidenceSummary: "The owner independently checked the output against the recorded external operation and compared observed results with the expected task criteria.",
+    };
+    await system.externalEffect.update({
+      where: { id: effect.id }, data: { status: "uncertain" },
+    });
+    await expect(attestGoalNode(prisma, actor, draft.id, "collect", review))
+      .rejects.toThrow("not durably completed");
+
+    // The normal worker scan must also stop downstream dispatch if the effect
+    // became uncertain after the Run was marked completed.
+    expect(await runAsSystem("Effect gate stale outcome reconciliation", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
+      .toBe("active");
+    await cancelCharlieGoal(prisma, actor, draft.id);
+  });
+
   it("rejects fabricated verification without a terminal run or matching run identity", async () => {
     const bot = await system.bot.create({
       data: { spaceId, userId, name: "Gary staged", color: "blue" },
