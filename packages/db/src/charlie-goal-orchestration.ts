@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
+import { cancelRunsInTransaction } from "./cancel-runs.js";
 import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, Prisma, PrismaClient } from "./client.js";
 import { normalizeGoalDraft, type GoalPlanNodeInput } from "./charlie-goals.js";
 import { runAsTenant } from "./row-security.js";
@@ -431,6 +432,131 @@ export async function reconcileActiveGoalNodes(
     }
     return created;
   }, { maxWait: 15_000, timeout: 30_000 });
+}
+
+/**
+ * Cancel goal orchestration under a single owner-authorized goal row lock.
+ *
+ * Queued Runs are cancelled with the same shared Run cancellation helper as
+ * other workflows. A leased/running Run can have in-flight external effects,
+ * so we mark its goal node uncertain and do NOT claim to have undone its work.
+ * Cancellation does not grant any new host/tool authority.
+ *
+ * This method remains callable even if dispatch is disabled, so the owner may
+ * stop pending goal work after an emergency feature-flag shutdown.
+ */
+export function cancelCharlieGoal(
+  prisma: PrismaClient,
+  actor: { spaceId: string; userId: string },
+  goalId: string,
+): Promise<{ id: string; status: "cancelled"; cancelledRuns: number; uncertainNodes: number }> {
+  return runAsTenant(actor, () =>
+    prisma.$transaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "charlie_goals"
+        WHERE "id" = ${goalId}
+          AND "spaceId" = ${actor.spaceId}
+          AND "userId" = ${actor.userId}
+        FOR UPDATE
+      `;
+      if (!locked) throw new IsolationError();
+      const member = await tx.spaceMember.findFirst({
+        where: { ...actor, space: { deletingAt: null } },
+        select: { role: true },
+      });
+      if (!member || !isOwnerRole(member.role)) throw new IsolationError();
+      const goal = await tx.charlieGoal.findFirst({
+        where: { id: goalId, ...actor },
+        include: { nodes: true },
+      });
+      if (!goal) throw new IsolationError();
+      if (goal.status === "completed") {
+        throw new GoalTransitionError("A completed goal cannot be cancelled.");
+      }
+      if (goal.status === "cancelled") {
+        return {
+          id: goal.id,
+          status: "cancelled" as const,
+          cancelledRuns: 0,
+          uncertainNodes: goal.nodes.filter((node) => node.status === "uncertain").length,
+        };
+      }
+      const active = goal.nodes.filter((node) => node.runId && node.status === "running");
+      const runs = active.length
+        ? await tx.run.findMany({
+            where: {
+              id: { in: active.flatMap((node) => node.runId ? [node.runId] : []) },
+              spaceId: actor.spaceId,
+              userId: actor.userId,
+            },
+            select: { id: true, taskId: true, userId: true, spaceId: true, status: true },
+          })
+        : [];
+      const byRun = new Map(runs.map((run) => [run.id, run]));
+      const cancelled = await cancelRunsInTransaction(
+        tx,
+        runs.filter((run) => run.status !== "completed" &&
+          run.status !== "failed" && run.status !== "cancelled"),
+        new Date(),
+      );
+      const cancelledIds = new Set(cancelled.map((run) => run.id));
+      let uncertainNodes = 0;
+      for (const node of goal.nodes) {
+        if (node.status === "verified" || node.status === "awaiting_verification") continue;
+        const run = node.runId ? byRun.get(node.runId) : undefined;
+        const ambiguous =
+          node.status === "uncertain" ||
+          (node.status === "running" &&
+            (!run || (cancelledIds.has(run.id) && run.status !== "queued") ||
+              run.status === "running" || run.status === "leased"));
+        if (ambiguous) uncertainNodes += 1;
+        const nextStatus =
+          node.status === "failed" ? "failed" :
+          ambiguous ? "uncertain" : "cancelled";
+        await tx.charlieGoalNode.update({
+          where: { id: node.id },
+          data: {
+            status: nextStatus,
+            ...(ambiguous ? { evidence: {
+              verificationStatus: "uncertain",
+              reason: "Cancellation cannot prove in-flight effects did not occur",
+              runId: node.runId,
+              previousStatus: run?.status ?? "missing",
+            } } : {}),
+          },
+        });
+      }
+      const cancelledAt = new Date();
+      await tx.charlieGoal.update({
+        where: { id: goal.id },
+        data: { status: "cancelled", cancelledAt },
+      });
+      const latest = await tx.charlieGoalEvent.findFirst({
+        where: { goalId: goal.id },
+        orderBy: { seq: "desc" },
+        select: { seq: true },
+      });
+      await tx.charlieGoalEvent.create({
+        data: {
+          goalId: goal.id,
+          ...actor,
+          seq: (latest?.seq ?? 0) + 1,
+          type: "goal.cancelled",
+          payload: {
+            cancelledRuns: cancelled.length,
+            uncertainNodes,
+            note: "In-flight external effects require separate reconciliation",
+          },
+        },
+      });
+      return {
+        id: goal.id,
+        status: "cancelled" as const,
+        cancelledRuns: cancelled.length,
+        uncertainNodes,
+      };
+    }),
+  );
 }
 
 /** Explicit owner attestation is a separate action, never inferred from run completion. */
