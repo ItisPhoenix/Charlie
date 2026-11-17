@@ -91,14 +91,17 @@ Invariants:
 
 Use one isolated feature branch and reviewable commits. One consolidated SSH test block per coherent implementation batch, not dozens of tiny checkpoints. Do not deploy an incomplete architecture.
 
-## Progress
+## Progress (November 17, 2026)
 
-- [x] Audited coordination, leases, effects, recovery and Mem0; created isolated Phase 5 branch.
-- [x] Phase 5A pure graph validator: Ubuntu TypeScript, nine tests and Biome passed.
-- [x] Staged additive PostgreSQL goals/nodes/edges/events schema, owner-private RLS, and idempotent draft repository with tests.
-- [x] Added authenticated owner-only draft API contracts/routes (create/get/list), disabled unless CHARLIE_GOALS_DRAFT_ENABLED=true. No execution activation, dispatch, approvals, or permissions granted.
-- [x] Added real PostgreSQL integration tests for idempotent concurrent create, cross-owner RLS, cross-goal edge constraints, event immutability, and revoked membership. Tests are staged, **not yet run**.
-- [ ] Validate new Prisma schema/generator, TypeScript, contract and API tests, fresh PostgreSQL migrations and real integration tests in isolation.
-- [ ] Connect authenticated goal APIs, fenced worker dispatch and multi-wave specialist delegation.
-- [ ] Run live multi-agent recovery, permission, effect and Mem0 acceptance in isolation.
-- [ ] Guarded production rollout with DB and image backups; production currently unchanged.
+- [x] Existing run leases, effects, recovery, Mem0 and coordination audited; isolated Phase 5 branch created.
+- [x] Phase 5A goal DAG: TypeScript, nine tests and Biome passed on Ubuntu.
+- [x] PostgreSQL draft ledger migration, owner-scoped RLS, idempotent drafts; 6 real PostgreSQL integration tests passed, plus 24 graph/contract/repository tests and the complete unauthenticated RPC coverage test.
+- [x] Runtime role SQL quoting fixed and independently provisioned on a fresh isolated PostgreSQL container; production unchanged.
+- [x] Added authenticated draft APIs, gated with `CHARLIE_GOALS_DRAFT_ENABLED`.
+- [x] **Phase 5B staged, not yet validated:** activation/review APIs gated separately by `CHARLIE_GOALS_DISPATCH_ENABLED`, goal-plan digest revalidation, locked transactional run dispatch, 2 global active-run slots, existing queue wake/recovery, read-only outcome observation and explicit owner evidence gate. Uses existing leader-elected Worker reconciliation, no new runtime and no auto-verification from model output.
+- [x] Added isolated PostgreSQL two-wave dispatch tests (lost notification, idempotence, dependency gating, owner attestation, failed runs, owner loss and tampered drafts), plus authenticated draft API test; not yet executed.
+- [ ] Phase 5B: run Prisma, TypeScript, Biome, unit tests and real temporary PostgreSQL tests on Ubuntu; fix any issues.
+- [ ] Implement independent evidence verification, robust goal pause/cancel/revision, specialist fan-in, live resource budget and end-to-end recovery tests before any production dispatch.
+- [ ] Phase 5C–5F real host/device and automation acceptance with backups, controlled rollout and demonstrated rollback.
+
+**Safety:** A run reaching `completed` moves its node only to `awaiting_verification`. An explicit, authenticated Space-owner evidence review currently unlocks a dependency; later independent verification must replace manual review for autonomous multi-step goals. No environment flag has been enabled or production services changed by this branch.
