@@ -104,7 +104,8 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 - [x] **Next hardening staged, not yet tested:** serialize cross-goal global concurrency using a PostgreSQL transaction advisory lock; add owner-only cancellation that remains callable after dispatch is switched off, uses existing Run cancellation and marks in-flight effect outcome uncertain; add separate-client persistence/recovery and multi-goal race tests.
 - [x] Concurrency/cancellation/actor-scope hardening validated on isolated PostgreSQL: 16/16 integration tests, 34/34 unit tests, and 2/2 selected authenticated API tests; production unchanged.
 - [x] **Staged, not yet validated:** separate Node process exit/restart smoke test of the real goal-reconciliation DB entrypoint, including durable first-wave replay suppression, terminal outcome observation and verified dependency release. This does **not** simulate a full Worker/container with tool effects or queue polling.
-- [ ] Run staging TypeScript/Biome and the new PostgreSQL process-boundary integration test; then add full Worker restart and effect reconciliation test in an isolated environment.
+- [x] **New verification safeguards staged, not yet validated:** owner review cannot satisfy independent-verification node rules; owner evidence digests are rechecked; failed, cancelled or uncertain goal nodes pause the graph with a recorded blocker rather than leaving it deceptively active.
+- [ ] Run staging TypeScript/Biome and the new PostgreSQL process-boundary, independent-mode and blocked-goal integration tests; then add full Worker restart and effect reconciliation test in an isolated environment.
 - [ ] Implement independent evidence verification, robust goal pause/cancel/revision, specialist fan-in, live resource budget and end-to-end recovery tests before any production dispatch.
 - [ ] Phase 5C–5F real host/device and automation acceptance with backups, controlled rollout and demonstrated rollback.
 
