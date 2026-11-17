@@ -56,6 +56,7 @@ import {
 import { createBrowserProvider } from "./browser-provider-factory.js";
 import { partitionTools } from "./builtin-tool-bridge.js";
 import { agentConnectionTools, builtinAgentTools } from "./builtin-tools.js";
+import { isCharlieVerifierRun, verifierToolAllowed } from "./charlie-verifier-tool-policy.js";
 import { cloudAgentsEnabled } from "./cloud-agent-factory.js";
 import { mergeConnectedPlugins, needsLivePluginSync } from "./composio-connector.js";
 import { diskNoteInstruction, recordComputerDisk } from "./computer-disk.js";
@@ -1306,7 +1307,9 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
           trigger: run.trigger,
           clientNonce: run.clientNonce,
         });
-        const reviewBuiltins = filterPostTaskReviewTools(strategicBuiltins, run);
+        const reviewBuiltins = filterPostTaskReviewTools(strategicBuiltins, run).filter(
+          (tool) => !isCharlieVerifierRun(run) || verifierToolAllowed(tool.name),
+        );
         const exposedConnectorTools = discovered.filter(
           (tool) => !builtinAgentTools.some((builtin) => builtin.name === tool.name),
         );
@@ -1314,7 +1317,8 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
           trigger: run.trigger,
           clientNonce: run.clientNonce,
         });
-        const reviewConnectorTools = isInternalLearningRun(run) ? [] : strategicConnectorTools;
+        const reviewConnectorTools =
+          isCharlieVerifierRun(run) || isInternalLearningRun(run) ? [] : strategicConnectorTools;
         const connectorTools = new Map(
           reviewConnectorTools.map((tool) => [tool.name, tool] as const),
         );

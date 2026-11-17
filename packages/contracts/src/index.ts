@@ -15,6 +15,7 @@ export * from "./bot-secrets.js";
 export * from "./bot-settings-layout.js";
 export * from "./bot-template.js";
 export * from "./builtin-tools.js";
+export * from "./charlie-goals.js";
 export * from "./client-build.js";
 export * from "./computer.js";
 export * from "./connector-errors.js";

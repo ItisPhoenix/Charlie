@@ -1,0 +1,99 @@
+import * as z from "zod";
+import { Id } from "./ids.js";
+
+/**
+ * Phase 5 draft-only contract. Creating a draft does not dispatch an agent or
+ * authorize any tool. Runtime execution is a separate, verified transition.
+ */
+const GoalKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/);
+
+export const GoalPlanNodeInputSchema = z
+  .strictObject({
+    key: GoalKey,
+    prompt: z.string().trim().min(1).max(4000),
+    dependsOn: z.array(GoalKey).max(256),
+    assigneeBotId: GoalKey.optional(),
+    verification: z
+      .strictObject({
+        mode: z.enum(["independent", "owner"]),
+        criteria: z.string().trim().min(1).max(1000),
+        verifierBotId: GoalKey.optional(),
+      })
+      .refine(
+        (rule) =>
+          rule.mode === "independent"
+            ? Boolean(rule.verifierBotId)
+            : rule.verifierBotId === undefined,
+        { message: "Independent verification requires a verifier agent." },
+      ),
+  })
+  .refine(
+    (node) =>
+      node.verification.mode !== "independent" ||
+      !node.assigneeBotId ||
+      node.assigneeBotId !== node.verification.verifierBotId,
+    {
+      message: "A specialist cannot independently verify its own work.",
+      path: ["verification", "verifierBotId"],
+    },
+  );
+
+export const GoalDraftInputSchema = z.strictObject({
+  objective: z.string().trim().min(1).max(5000),
+  requestKey: GoalKey.max(100),
+  maxConcurrent: z.number().int().min(1).max(8).optional(),
+  originRunId: GoalKey.optional(),
+  nodes: z.array(GoalPlanNodeInputSchema).min(1).max(64),
+});
+export type GoalDraftContractInput = z.infer<typeof GoalDraftInputSchema>;
+
+export const GoalDraftSummarySchema = z.strictObject({
+  id: Id,
+  status: z.string(),
+  revision: z.number().int(),
+  planDigest: z.string().length(64),
+  created: z.boolean(),
+  nodeCount: z.number().int(),
+});
+
+export const GoalDraftNodeSchema = z.strictObject({
+  id: Id,
+  key: GoalKey,
+  prompt: z.string(),
+  status: z.string(),
+  generation: z.number().int(),
+  assigneeBotId: Id.nullable(),
+  dependsOn: z.array(GoalKey),
+  verification: z.unknown(),
+  evidence: z.unknown(),
+  runId: Id.nullable(),
+});
+
+export const GoalDraftDetailSchema = z.strictObject({
+  id: Id,
+  objective: z.string(),
+  status: z.string(),
+  revision: z.number().int(),
+  generation: z.number().int(),
+  planDigest: z.string().length(64),
+  maxConcurrent: z.number().int(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  nodes: z.array(GoalDraftNodeSchema),
+});
+
+export const GoalDraftListSchema = z.strictObject({
+  goals: z.array(
+    z.strictObject({
+      id: Id,
+      objective: z.string(),
+      status: z.string(),
+      revision: z.number().int(),
+      updatedAt: z.string(),
+    }),
+  ),
+});

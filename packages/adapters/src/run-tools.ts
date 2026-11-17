@@ -1,6 +1,11 @@
 import type { AgentToolExecutionObserver } from "@rakazo/adapter-kit";
 import { BACKGROUND_HELPER_TRIGGER, toolResultTaintsRun } from "@rakazo/core";
 import { isTerminatingReplyResult } from "./approval-effect.js";
+import {
+  isCharlieVerifierRun,
+  VERIFIER_TOOL_DENIED,
+  verifierToolAllowed,
+} from "./charlie-verifier-tool-policy.js";
 import { IMAGE_RETURNING_COMPUTER_TOOLS, MODEL_CANNOT_SEE_MESSAGE } from "./model-vision.js";
 import type { RunContext } from "./run-context.js";
 import { noteComputerTaskStep } from "./run-progress.js";
@@ -98,6 +103,12 @@ async function dispatchTool(
   observer: AgentToolExecutionObserver | undefined,
 ) {
   ctx.context.signal.throwIfAborted();
+
+  // Enforce restrictions at dispatch as well as model tool selection.
+  if (isCharlieVerifierRun(ctx.run) && !verifierToolAllowed(name)) {
+    return { error: VERIFIER_TOOL_DENIED };
+  }
+
   if (!strategicInitiativeToolAllowed(name, ctx.run)) {
     return { error: "Daily check-ins can only ask or message the user." };
   }

@@ -87,6 +87,7 @@ model User {
   callPushDevices             CallPushDevice[]
   workActivityTokens          WorkActivityToken[]
   workActivityStartTokens     WorkActivityStartToken[]
+  charlieGoals                CharlieGoal[]
   trustedLinkSites            TrustedLinkSite[]
   feedbackReports             FeedbackReport[]
   emailSends                  EmailSend[]
@@ -648,6 +649,7 @@ model Space {
   events                      Event[]
   tasks                       Task[]
   runs                        Run[]
+  charlieGoals                CharlieGoal[]
   routines                    Routine[]
   scratchpadItems             ScratchpadItem[]
   botEmailMessages            BotEmailMessage[]
@@ -1208,6 +1210,101 @@ model Event {
   @@index([spaceId, createdAt])
   @@index([runId, type, seq])
   @@map("events")
+}
+
+
+/**
+ * Phase 5: durable owner-scoped goal graph. A plan does not grant execution
+ * authority; nodes require separately fenced, authorized Run dispatch.
+ */
+model CharlieGoal {
+  id             String            @id @default(cuid())
+  spaceId        String
+  space          Space             @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  objective      String            @db.Text
+  status         String            @default("draft")
+  generation     Int               @default(1)
+  revision       Int               @default(1)
+  maxConcurrent  Int               @default(2)
+  originRunId    String?
+  clientNonce    String?
+  planDigest     String
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  cancelledAt    DateTime?
+  nodes          CharlieGoalNode[]
+  edges          CharlieGoalEdge[]
+  events         CharlieGoalEvent[]
+
+  @@unique([id, spaceId, userId])
+  @@unique([spaceId, userId, clientNonce])
+  @@index([spaceId, userId, status, updatedAt])
+  @@map("charlie_goals")
+}
+
+/** Logical task within a goal, distinct from a physical worker Run. */
+model CharlieGoalNode {
+  id             String           @id @default(cuid())
+  goalId         String
+  spaceId        String
+  userId         String
+  goal           CharlieGoal      @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
+  key            String
+  prompt         String           @db.Text
+  status         String           @default("pending")
+  generation     Int              @default(1)
+  assigneeBotId  String?
+  verification   Json?
+  evidence       Json?
+  runId          String?
+  leaseOwner     String?
+  leaseFence     Int              @default(0)
+  leaseExpiresAt DateTime?
+  attemptCount   Int              @default(0)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  outgoing       CharlieGoalEdge[] @relation("GoalEdgeSource")
+  incoming       CharlieGoalEdge[] @relation("GoalEdgeTarget")
+
+  @@unique([goalId, key])
+  @@unique([goalId, id])
+  @@index([goalId, status])
+  @@index([spaceId, userId, status])
+  @@index([status, leaseExpiresAt])
+  @@map("charlie_goal_nodes")
+}
+
+/** Both ends of every edge must belong to the same goal, enforced by FKs. */
+model CharlieGoalEdge {
+  goalId      String
+  goal        CharlieGoal     @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  sourceId    String
+  targetId    String
+  source      CharlieGoalNode @relation("GoalEdgeSource", fields: [goalId, sourceId], references: [goalId, id], onDelete: Cascade)
+  target      CharlieGoalNode @relation("GoalEdgeTarget", fields: [goalId, targetId], references: [goalId, id], onDelete: Cascade)
+
+  @@id([goalId, sourceId, targetId])
+  @@index([goalId, targetId])
+  @@map("charlie_goal_edges")
+}
+
+/** Append-only evidence and plan-transition log. */
+model CharlieGoalEvent {
+  id        String      @id @default(cuid())
+  goalId    String
+  spaceId   String
+  userId    String
+  goal      CharlieGoal @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
+  seq       Int
+  type      String
+  payload   Json
+  createdAt DateTime    @default(now())
+
+  @@unique([goalId, seq])
+  @@index([spaceId, userId, goalId, createdAt])
+  @@map("charlie_goal_events")
 }
 
 model Task {

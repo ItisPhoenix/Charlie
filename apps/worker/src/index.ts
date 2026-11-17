@@ -20,6 +20,7 @@ import {
   createApnsVoipProvider,
   createArtifactStore,
   createCloudAgentConnection,
+  reconcileCharlieGoals,
   createConnectorRuntime,
   createDeadJobPruner,
   createMediaGenerationProvider,
@@ -257,6 +258,14 @@ async function main() {
         : createRoutineRetryNoticeReconciler(pool, (runId) =>
             executor.notifyRoutineRetryAttemptsExhausted(runId),
           ),
+      // The Phase 5 coordinator is off by default in every deployment.
+      // It shares the already-elected reconciler rather than starting a second worker.
+      reconcileCharlieGoals:
+        process.env.CHARLIE_GOALS_DISPATCH_ENABLED === "true"
+          ? async () => {
+              await reconcileCharlieGoals({ prisma, jobs });
+            }
+          : undefined,
       reconcileHomeStorage: homeStorageSweeper(home),
       reconcileDeadJobs: inMemoryJobs ? undefined : createDeadJobPruner(pool),
     },

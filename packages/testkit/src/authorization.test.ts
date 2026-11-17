@@ -64,6 +64,8 @@ describeWithDatabase("API authorization and resource isolation", () => {
       sandboxProvider: "fake",
       agentRuntime: "scripted",
       wakeupDriver: "memory",
+      // Permit localhost model fixtures only in this isolated test application.
+      mcpAllowPrivateEndpoint: true,
       signupsEnabled: "true",
       // Board procedures answer 404 before the session check while the board is off.
       ticketBoardEnabled: true,
@@ -233,6 +235,94 @@ describeWithDatabase("API authorization and resource isolation", () => {
     expect(await rpc(app, owner, "routines/listForMentions", { botIds }, second.id)).toEqual([
       { botId: cross.id, routines: crossRows },
     ]);
+  });
+
+  it("creates a private inert Charlie goal draft through the authenticated API", async () => {
+    const prior = process.env.CHARLIE_GOALS_DRAFT_ENABLED;
+    const dispatchPrior = process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+    process.env.CHARLIE_GOALS_DRAFT_ENABLED = "true";
+    delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+    try {
+      const owner = await signup(app, `charlie-goal-owner-${stamp}@rakazo.test`, "Goal Owner");
+      const other = await signup(app, `charlie-goal-other-${stamp}@rakazo.test`, "Other");
+      const scope = await rpc<Actor>(app, owner, "me");
+      const peer = await rpc<Actor>(app, other, "me");
+      const draft = await rpc<{ id: string; status: string; created: boolean }>(
+        app,
+        owner,
+        "charlieGoals/createDraft",
+        {
+          objective: "Review read-only system health and produce an evidence-backed report",
+          requestKey: `owner-goal-${stamp}`.replace(/[^A-Za-z0-9:_-]/g, "-").slice(0, 100),
+          nodes: [
+            {
+              key: "inspect",
+              prompt: "Collect the service logs and timer status",
+              dependsOn: [],
+              verification: { mode: "owner", criteria: "Compare logs and timer state" },
+            },
+          ],
+        },
+        scope.spaceId,
+      );
+      expect(draft).toMatchObject({ status: "draft", created: true });
+      const listed = await rpc<{ goals: Array<{ id: string }> }>(
+        app,
+        owner,
+        "charlieGoals/list",
+        {},
+        scope.spaceId,
+      );
+      expect(listed.goals.map((goal) => goal.id)).toContain(draft.id);
+      const detail = await rpc<{ nodes: Array<{ key: string }>; status: string }>(
+        app,
+        owner,
+        "charlieGoals/get",
+        { goalId: draft.id },
+        scope.spaceId,
+      );
+      expect(detail.nodes.map((node) => node.key)).toEqual(["inspect"]);
+      expect(detail.status).toBe("draft");
+      const intruder = await raw(
+        app,
+        other,
+        "charlieGoals/get",
+        { goalId: draft.id },
+        peer.spaceId,
+      );
+      expect(intruder.status).toBeGreaterThanOrEqual(400);
+      const activation = await raw(
+        app,
+        owner,
+        "charlieGoals/activate",
+        { goalId: draft.id },
+        scope.spaceId,
+      );
+      expect(activation.status).toBe(404);
+      // Emergency cancellation stays accessible to an authenticated owner,
+      // even after automatic dispatch is switched off.
+      const deniedCancel = await raw(
+        app,
+        other,
+        "charlieGoals/cancel",
+        { goalId: draft.id },
+        peer.spaceId,
+      );
+      expect(deniedCancel.status).toBeGreaterThanOrEqual(400);
+      const cancelled = await rpc<{ status: string; uncertainNodes: number }>(
+        app,
+        owner,
+        "charlieGoals/cancel",
+        { goalId: draft.id },
+        scope.spaceId,
+      );
+      expect(cancelled).toMatchObject({ status: "cancelled", uncertainNodes: 0 });
+    } finally {
+      if (prior === undefined) delete process.env.CHARLIE_GOALS_DRAFT_ENABLED;
+      else process.env.CHARLIE_GOALS_DRAFT_ENABLED = prior;
+      if (dispatchPrior === undefined) delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+      else process.env.CHARLIE_GOALS_DISPATCH_ENABLED = dispatchPrior;
+    }
   });
 
   it("rejects unauthenticated calls to every protected RPC family", async () => {
@@ -417,6 +507,24 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["agentSkills/get", { skillId: "missing-skill" }],
       ["agentSkills/create", { name: "Unauthenticated", description: "Nope", body: "Steps" }],
       ["agentSkills/update", { skillId: "missing-skill", description: "Nope" }],
+      ["agentSkills/revisions", { skillId: "missing-skill" }],
+      [
+        "agentSkills/promote",
+        {
+          skillId: "missing-skill",
+          expectedContentSha256: "0".repeat(64),
+          reuseRunId: "missing-run",
+          evidenceSummary:
+            "The independent verification reviewed available evidence and limitations without approving any untrusted or unauthorized activity.",
+          checkedProcedure: true,
+          checkedLimitations: true,
+          checkedSafety: true,
+        },
+      ],
+      [
+        "agentSkills/rollback",
+        { skillId: "missing-skill", revision: 1, expectedContentSha256: "0".repeat(64) },
+      ],
       ["agentSkills/remove", { skillId: "missing-skill" }],
       ["capabilities/list"],
       ["capabilities/sourcePresets"],
@@ -500,6 +608,36 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["bootstrap"],
       ["security/events"],
       ["audit/events"],
+      // New Phase 5 draft-only endpoints must also reject unsigned calls.
+      [
+        "charlieGoals/createDraft",
+        {
+          objective: "Unauthorized goal",
+          requestKey: "unauthorized-p5",
+          nodes: [
+            {
+              key: "inspect",
+              prompt: "Inspect",
+              dependsOn: [],
+              verification: { mode: "owner", criteria: "Check report" },
+            },
+          ],
+        },
+      ],
+      ["charlieGoals/activate", { goalId: "missing-goal" }],
+      ["charlieGoals/cancel", { goalId: "missing-goal" }],
+      [
+        "charlieGoals/ownerReview",
+        {
+          goalId: "missing-goal",
+          nodeKey: "inspect",
+          runId: "missing-run",
+          evidenceSummary:
+            "Owner explicitly reviewed the run evidence, compared the current host state, and found the record consistent with observed execution and verification results.",
+        },
+      ],
+      ["charlieGoals/get", { goalId: "missing-goal" }],
+      ["charlieGoals/list"],
       ["boards/list"],
       ["boards/get"],
       ["boards/rename"],

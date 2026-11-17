@@ -41,6 +41,7 @@ import {
   UpdateTicketInput,
 } from "./board.js";
 import { BotAvatarSetSchema } from "./bot-avatar.js";
+import { GoalDraftDetailSchema, GoalDraftInputSchema, GoalDraftListSchema, GoalDraftSummarySchema } from "./charlie-goals.js";
 import { BotEmailAddressesSchema, BotEmailAddressSchema, BotEmailNameSchema } from "./bot-email.js";
 import {
   BotSecretMetadata,
@@ -994,6 +995,29 @@ export const appContract = {
       )
       .output(ScratchpadItemSchema),
     remove: oc.input(z.object({ itemId: Id })).output(z.object({ ok: z.literal(true) })),
+  },
+  /** Staging-only durable goal drafts: disabled unless explicitly enabled. No execution routes. */
+  charlieGoals: {
+    createDraft: oc.input(GoalDraftInputSchema).output(GoalDraftSummarySchema),
+    /** This is inert unless the separately gated Worker dispatch mode is enabled. */
+    activate: oc.input(z.strictObject({ goalId: Id }))
+      .output(z.strictObject({ id: Id, status: z.literal("active"), revision: z.number().int() })),
+    /** Always available to the authenticated owner, including after dispatch shutdown. */
+    cancel: oc.input(z.strictObject({ goalId: Id }))
+      .output(z.strictObject({
+        id: Id, status: z.literal("cancelled"),
+        cancelledRuns: z.number().int().nonnegative(),
+        uncertainNodes: z.number().int().nonnegative(),
+      })),
+    /** Explicit owner review of a completed run, not automatic model self-verification. */
+    ownerReview: oc.input(z.strictObject({
+      goalId: Id,
+      nodeKey: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/),
+      runId: Id,
+      evidenceSummary: z.string().trim().min(80).max(2000),
+    })).output(z.strictObject({ status: z.literal("verified") })),
+    get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
+    list: oc.output(GoalDraftListSchema),
   },
   boards: {
     list: oc.output(z.array(BoardSchema)),
