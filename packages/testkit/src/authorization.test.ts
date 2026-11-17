@@ -235,6 +235,58 @@ describeWithDatabase("API authorization and resource isolation", () => {
     ]);
   });
 
+  it("creates a private inert Charlie goal draft through the authenticated API", async () => {
+    const prior = process.env.CHARLIE_GOALS_DRAFT_ENABLED;
+    const dispatchPrior = process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+    process.env.CHARLIE_GOALS_DRAFT_ENABLED = "true";
+    delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+    try {
+      const owner = await signup(app, `charlie-goal-owner-${stamp}@rakazo.test`, "Goal Owner");
+      const other = await signup(app, `charlie-goal-other-${stamp}@rakazo.test`, "Other");
+      const scope = await rpc<Actor>(app, owner, "me");
+      const peer = await rpc<Actor>(app, other, "me");
+      const draft = await rpc<{ id: string; status: string; created: boolean }>(
+        app,
+        owner,
+        "charlieGoals/createDraft",
+        {
+          objective: "Review read-only system health and produce an evidence-backed report",
+          requestKey: `owner-goal-${stamp}`.replace(/[^A-Za-z0-9:_-]/g, "-").slice(0, 100),
+          nodes: [
+            {
+              key: "inspect",
+              prompt: "Collect the service logs and timer status",
+              dependsOn: [],
+              verification: { mode: "owner", criteria: "Compare logs and timer state" },
+            },
+          ],
+        },
+        scope.spaceId,
+      );
+      expect(draft).toMatchObject({ status: "draft", created: true });
+      const listed = await rpc<{ goals: Array<{ id: string }> }>(
+        app, owner, "charlieGoals/list", {}, scope.spaceId,
+      );
+      expect(listed.goals.map((goal) => goal.id)).toContain(draft.id);
+      const detail = await rpc<{ nodes: Array<{ key: string }>; status: string }>(
+        app, owner, "charlieGoals/get", { goalId: draft.id }, scope.spaceId,
+      );
+      expect(detail.nodes.map((node) => node.key)).toEqual(["inspect"]);
+      expect(detail.status).toBe("draft");
+      const intruder = await raw(app, other, "charlieGoals/get", { goalId: draft.id }, peer.spaceId);
+      expect(intruder.status).toBeGreaterThanOrEqual(400);
+      const activation = await raw(
+        app, owner, "charlieGoals/activate", { goalId: draft.id }, scope.spaceId,
+      );
+      expect(activation.status).toBe(404);
+    } finally {
+      if (prior === undefined) delete process.env.CHARLIE_GOALS_DRAFT_ENABLED;
+      else process.env.CHARLIE_GOALS_DRAFT_ENABLED = prior;
+      if (dispatchPrior === undefined) delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+      else process.env.CHARLIE_GOALS_DISPATCH_ENABLED = dispatchPrior;
+    }
+  });
+
   it("rejects unauthenticated calls to every protected RPC family", async () => {
     const calls = exhaustiveProtectedCalls([
       ["me"],
