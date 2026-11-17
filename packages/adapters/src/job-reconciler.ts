@@ -122,6 +122,7 @@ export function createJobReconciler(
     reconcileModelCredits?: () => Promise<void>;
     reconcileRoutineRetryNotices?: () => Promise<void>;
     reconcileStrategicInitiatives?: () => Promise<void>;
+    reconcileCharlieGoals?: () => Promise<void>;
     reconcilePostTaskReviews?: () => Promise<void>;
     reconcileHermesSkillCurator?: () => Promise<void>;
     reconcileSecurityEventRetention?: () => Promise<void>;
@@ -158,6 +159,7 @@ export function createJobReconciler(
     deps.reconcileComputerUpdates,
     deps.reconcileRoutineRetryNotices,
     deps.reconcileStrategicInitiatives,
+    deps.reconcileCharlieGoals,
     deps.reconcilePostTaskReviews,
     deps.reconcileHermesSkillCurator,
     deps.reconcileSecurityEventRetention,
