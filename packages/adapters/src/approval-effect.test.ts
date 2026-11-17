@@ -449,7 +449,7 @@ describe("replaceCompletedExternalEffectResult", () => {
     );
     expect(store.externalEffect.updateMany).toHaveBeenCalledWith({
       where: { id: "effect-1", status: "completed" },
-      data: { result },
+      data: { result: { ...result, outcome: "success" } },
     });
   });
 });
@@ -468,7 +468,7 @@ describe("completeExternalEffect", () => {
     );
     expect(store.externalEffect.updateMany).toHaveBeenCalledWith({
       where: { id: "effect-1", status: "executing" },
-      data: { status: "completed", result },
+      data: { status: "completed", result: { ...result, outcome: "success" } },
     });
   });
 });

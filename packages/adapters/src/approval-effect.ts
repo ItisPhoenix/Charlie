@@ -2,6 +2,7 @@ import type { AgentToolExecutionResult } from "@rakazo/adapter-kit";
 import { ModelOutputError } from "@rakazo/adapter-kit";
 import { FLEET_WRITE_TOOL_NAMES } from "@rakazo/contracts";
 import { APPROVED_ACTION_NOT_RUN_ERROR } from "@rakazo/core";
+import { replayEffectResult, storeEffectOutcome } from "./effect-outcome.js";
 import { argumentGiven } from "./update-bot-patch.js";
 
 export type ApprovalPausedToolResult = AgentToolExecutionResult & { terminate: true };
@@ -437,7 +438,10 @@ export function resolveDuplicateEffectGate(
   toolName: string,
 ): DuplicateEffectGate {
   if (effect.status === "completed") {
-    return { action: "return", result: effect.result ?? { duplicate: true } };
+    return {
+      action: "return",
+      result: replayEffectResult(effect.result ?? { duplicate: true }),
+    };
   }
   if (effect.status === "denied") {
     return {
@@ -449,7 +453,10 @@ export function resolveDuplicateEffectGate(
     return { action: "uncertain", toolName };
   }
   if (effect.status === "uncertain") {
-    return { action: "return", result: effect.result ?? uncertainEffectResult(toolName) };
+    return {
+      action: "return",
+      result: replayEffectResult(effect.result ?? uncertainEffectResult(toolName)),
+    };
   }
   if (effect.status === "approved") {
     return { action: "execute" };
@@ -552,7 +559,7 @@ export async function completeExternalEffect(
 ): Promise<boolean> {
   const completed = await store.externalEffect.updateMany({
     where: { id: effectId, status: expectedStatus },
-    data: { status: "completed", result: result as never },
+    data: { status: "completed", result: storeEffectOutcome(result) as never },
   });
   return completed.count === 1;
 }
@@ -571,7 +578,7 @@ export async function replaceCompletedExternalEffectResult(
 ): Promise<boolean> {
   const replaced = await store.externalEffect.updateMany({
     where: { id: effectId, status: "completed" },
-    data: { result: result as never },
+    data: { result: storeEffectOutcome(result) as never },
   });
   return replaced.count === 1;
 }
