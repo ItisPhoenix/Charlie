@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
@@ -13,10 +14,11 @@ type GoalNodeRow = CharlieGoalNode;
 
 type NodeEvidence = {
   verificationStatus: "verified";
-  method: "owner_review" | "independent";
+  method: "owner_review";
   runId: string;
   reviewedAt: string;
   reviewer: string;
+  evidenceSummary: string;
   evidenceDigest: string;
 };
 
@@ -364,7 +366,7 @@ export function attestGoalNode(
   actor: { spaceId: string; userId: string },
   goalId: string,
   nodeKey: string,
-  evidence: NodeEvidence,
+  review: { runId: string; evidenceSummary: string },
 ): Promise<{ status: "verified" }> {
   return runAsTenant(actor, () =>
     prisma.$transaction(async (tx) => {
@@ -381,25 +383,42 @@ export function attestGoalNode(
       });
       if (!member || !isOwnerRole(member.role)) throw new IsolationError();
       const goal = await tx.charlieGoal.findFirst({
-        where: { id: goalId, ...actor, status: "active" },
+        where: { id: goalId, ...actor },
       });
-      if (!goal) throw new GoalTransitionError("Goal is not active.");
+      if (!goal || (goal.status !== "active" && goal.status !== "completed")) {
+        throw new GoalTransitionError("Goal is not active or completed.");
+      }
       const node = await tx.charlieGoalNode.findFirst({
         where: { goalId, ...actor, key: nodeKey },
       });
-      if (!node || node.status !== "awaiting_verification" || !node.runId) {
+      const summary = review.evidenceSummary.trim();
+      if (summary.length < 80 || summary.length > 2000) {
+        throw new GoalTransitionError("Owner review must describe 80–2000 characters of checked evidence.");
+      }
+      const digest = createHash("sha256").update(summary).digest("hex");
+      if (node?.status === "verified") {
+        const prior = node.evidence;
+        if (prior && typeof prior === "object" && !Array.isArray(prior) &&
+            prior.evidenceDigest === digest && prior.runId === review.runId) {
+          return { status: "verified" as const };
+        }
+        throw new GoalTransitionError("Node is already verified against different evidence.");
+      }
+      if (goal.status !== "active" || !node || node.status !== "awaiting_verification" || !node.runId) {
         throw new GoalTransitionError("Node is not awaiting verification.");
       }
       const run = await tx.run.findFirst({
         where: { id: node.runId, ...actor, status: "completed" },
         select: { id: true },
       });
-      if (!run || evidence.runId !== run.id || evidence.reviewer !== actor.userId ||
-          evidence.verificationStatus !== "verified" || evidence.method !== "owner_review" ||
-          !/^[a-f0-9]{64}$/.test(evidence.evidenceDigest) ||
-          !Number.isFinite(Date.parse(evidence.reviewedAt))) {
-        throw new GoalTransitionError("No matching completed run with owner verification.");
+      if (!run || review.runId !== run.id) {
+        throw new GoalTransitionError("Owner review does not match a completed node run.");
       }
+      const evidence: NodeEvidence = {
+        verificationStatus: "verified", method: "owner_review",
+        runId: run.id, reviewer: actor.userId, reviewedAt: new Date().toISOString(),
+        evidenceSummary: summary, evidenceDigest: digest,
+      };
       await tx.charlieGoalNode.update({
         where: { id: node.id }, data: { status: "verified", evidence },
       });
