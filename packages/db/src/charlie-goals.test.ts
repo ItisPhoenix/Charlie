@@ -20,7 +20,11 @@ function plan(overrides: Partial<GoalDraftInput> = {}): GoalDraftInput {
         prompt: "Collect read-only evidence",
         dependsOn: [],
         assigneeBotId: "gordon",
-        verification: { mode: "independent", criteria: "Recheck service and log evidence" },
+        verification: {
+          mode: "independent",
+          criteria: "Recheck service and log evidence",
+          verifierBotId: "ivy",
+        },
       },
       {
         key: "report",
@@ -38,7 +42,7 @@ function fakeDb(existing?: { planDigest: string; status: string }) {
   const tx = {
     spaceMember: { findFirst: vi.fn(async () => ({ id: "membership", role: "owner" })) },
     run: { findFirst: vi.fn(async () => ({ id: "run" })) },
-    bot: { findMany: vi.fn(async () => [{ id: "gordon" }]) },
+    bot: { findMany: vi.fn(async () => [{ id: "gordon" }, { id: "ivy" }]) },
     charlieGoal: {
       create: vi.fn(async (args: { data: Record<string, unknown> }) => ({
         id: "goal-1",
@@ -75,7 +79,9 @@ function fakeDb(existing?: { planDigest: string; status: string }) {
           : null,
       ),
     },
-    $transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)),
+    $transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) =>
+      callback(tx),
+    ),
   };
   return { prisma, tx, calls };
 }
@@ -92,6 +98,62 @@ describe("Phase 5 goal draft normalization", () => {
     expect(initial.ready).toEqual(["inspect"]);
   });
 
+  it("rejects missing or self-assigned independent verifiers", () => {
+    const original = plan();
+    const first = original.nodes[0]!;
+    expect(() =>
+      normalizeGoalDraft(
+        plan({
+          nodes: [
+            {
+              ...first,
+              verification: {
+                mode: "independent",
+                criteria: "Check actual evidence",
+              },
+            },
+            original.nodes[1]!,
+          ],
+        }),
+      ),
+    ).toThrow(/verifier/);
+
+    expect(() =>
+      normalizeGoalDraft(
+        plan({
+          nodes: [
+            {
+              ...first,
+              verification: {
+                mode: "independent",
+                criteria: "Check actual evidence",
+                verifierBotId: "gordon",
+              },
+            },
+            original.nodes[1]!,
+          ],
+        }),
+      ),
+    ).toThrow(/verifier/);
+
+    const changed = normalizeGoalDraft(
+      plan({
+        nodes: [
+          {
+            ...first,
+            verification: {
+              mode: "independent",
+              criteria: "Check actual evidence",
+              verifierBotId: "another-reviewer",
+            },
+          },
+          original.nodes[1]!,
+        ],
+      }),
+    );
+    expect(changed.planDigest).not.toBe(normalizeGoalDraft(original).planDigest);
+  });
+
   it("rejects cycles, missing edges and duplicate logical keys", () => {
     const source = plan();
     const inspect = source.nodes[0]!;
@@ -102,15 +164,15 @@ describe("Phase 5 goal draft normalization", () => {
     expect(() =>
       normalizeGoalDraft(plan({ nodes: [{ ...report, dependsOn: ["missing"] }, inspect] })),
     ).toThrow("missing_dependency");
-    expect(() => normalizeGoalDraft(plan({ nodes: [inspect, inspect] }))).toThrow(
-      "duplicate_id",
-    );
+    expect(() => normalizeGoalDraft(plan({ nodes: [inspect, inspect] }))).toThrow("duplicate_id");
   });
 
   it("rejects missing verification, oversized text and invalid budgets", () => {
     const base = plan();
     expect(() =>
-      normalizeGoalDraft(plan({ nodes: [{ ...base.nodes[0]!, verification: undefined as never }] })),
+      normalizeGoalDraft(
+        plan({ nodes: [{ ...base.nodes[0]!, verification: undefined as never }] }),
+      ),
     ).toThrow(InvalidGoalPlanError);
     expect(() => normalizeGoalDraft(plan({ objective: "x".repeat(5001) }))).toThrow();
     expect(() => normalizeGoalDraft(plan({ maxConcurrent: 99 }))).toThrow();
@@ -131,7 +193,11 @@ describe("Phase 5 draft transaction", () => {
     const result = await createGoalDraft(db.prisma as never, actor, plan());
     expect(result).toMatchObject({ id: "goal-1", status: "draft", created: true, nodeCount: 2 });
     expect(db.tx.charlieGoal.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ spaceId: "space-a", userId: "user-a", clientNonce: "owner-goal-1" }),
+      data: expect.objectContaining({
+        spaceId: "space-a",
+        userId: "user-a",
+        clientNonce: "owner-goal-1",
+      }),
     });
     expect(db.calls.nodes).toHaveLength(2);
     expect(db.calls.edges).toHaveLength(1);
@@ -201,9 +267,7 @@ describe("Phase 5 draft transaction", () => {
       spaceMember: { findFirst: vi.fn(async () => ({ id: "membership", role: "owner" })) },
       charlieGoal: { findFirst: query },
     };
-    await expect(readGoalDraft(db as never, actor, "goal-1")).rejects.toThrow(
-      "Resource not found",
-    );
+    await expect(readGoalDraft(db as never, actor, "goal-1")).rejects.toThrow("Resource not found");
     expect(query).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: "goal-1", spaceId: "space-a", userId: "user-a" },

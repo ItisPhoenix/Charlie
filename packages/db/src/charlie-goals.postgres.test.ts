@@ -347,6 +347,12 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       data: { spaceId, userId, name: "Independent evidence staged", color: "blue" },
     });
     await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const verifier = await system.bot.create({
+      data: { spaceId, userId, name: "Independent reviewer staged", color: "blue" },
+    });
+    await system.thread.create({
+      data: { spaceId, userId, botId: verifier.id },
+    });
     const draftPlan = plan("p5-independent-gate");
     const draft = await createGoalDraft(prisma, actor, {
       ...draftPlan,
@@ -355,7 +361,11 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         assigneeBotId: bot.id,
         verification:
           node.key === "collect"
-            ? { mode: "independent" as const, criteria: "Independently observe service state" }
+            ? {
+                mode: "independent" as const,
+                criteria: "Independently observe service state",
+                verifierBotId: verifier.id,
+              }
             : node.verification,
       })),
     });

@@ -20,6 +20,7 @@ export interface GoalPlanNodeInput {
   verification: {
     mode: "independent" | "owner";
     criteria: string;
+    verifierBotId?: string;
   };
 }
 
@@ -120,12 +121,29 @@ export function normalizeGoalDraft(input: GoalDraftInput): NormalizedGoalPlan {
     ) {
       throw new InvalidGoalPlanError("Every node needs a bounded verification criterion.");
     }
+    if (verification.mode === "independent") {
+      if (
+        typeof verification.verifierBotId !== "string" ||
+        !SIMPLE_KEY.test(verification.verifierBotId) ||
+        verification.verifierBotId === node.assigneeBotId
+      ) {
+        throw new InvalidGoalPlanError(
+          "Independent verification requires a different, valid verifier agent.",
+        );
+      }
+    } else if (verification.verifierBotId !== undefined) {
+      throw new InvalidGoalPlanError("Owner verification cannot assign an independent verifier.");
+    }
     return {
       key: node.key,
       prompt: node.prompt.trim(),
       dependsOn: [...node.dependsOn].sort(),
       ...(node.assigneeBotId ? { assigneeBotId: node.assigneeBotId } : {}),
-      verification: { mode: verification.mode, criteria: verification.criteria.trim() },
+      verification: {
+        mode: verification.mode,
+        criteria: verification.criteria.trim(),
+        ...(verification.verifierBotId ? { verifierBotId: verification.verifierBotId } : {}),
+      },
     };
   });
   nodes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -169,12 +187,15 @@ export async function createGoalDraft(
 ): Promise<GoalDraftResult> {
   const input = normalizeGoalDraft(raw);
   const scope = { spaceId: actor.spaceId, userId: actor.userId };
-  const resolve = (goal: {
-    id: string;
-    status: string;
-    revision: number;
-    planDigest: string;
-  }, created: boolean): GoalDraftResult => {
+  const resolve = (
+    goal: {
+      id: string;
+      status: string;
+      revision: number;
+      planDigest: string;
+    },
+    created: boolean,
+  ): GoalDraftResult => {
     if (goal.planDigest !== input.planDigest) throw new GoalRequestConflictError();
     return {
       id: goal.id,
@@ -219,10 +240,22 @@ export async function createGoalDraft(
           if (!source) throw new IsolationError("Origin run is outside the owner's Space.");
         }
 
-        const assignees = [...new Set(input.nodes.flatMap((node) => node.assigneeBotId ? [node.assigneeBotId] : []))];
+        const assignees = [
+          ...new Set(
+            input.nodes.flatMap((node) => [
+              ...(node.assigneeBotId ? [node.assigneeBotId] : []),
+              ...(node.verification.verifierBotId ? [node.verification.verifierBotId] : []),
+            ]),
+          ),
+        ];
         if (assignees.length) {
           const available = await tx.bot.findMany({
-            where: { id: { in: assignees }, spaceId: actor.spaceId, archivedAt: null },
+            where: {
+              id: { in: assignees },
+              spaceId: actor.spaceId,
+              userId: actor.userId,
+              archivedAt: null,
+            },
             select: { id: true },
           });
           if (available.length !== assignees.length) {
@@ -283,7 +316,12 @@ export async function createGoalDraft(
     } catch (error) {
       // Concurrent replay can race the first unique insert. Return the winner
       // only when its committed plan matches exactly; never re-run side effects.
-      if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
         const winner = await findExisting();
         if (winner) return resolve(winner, false);
       }

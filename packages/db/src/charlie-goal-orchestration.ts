@@ -75,7 +75,13 @@ function storedPlanMatches(
         prompt: node.prompt,
         dependsOn: dependencies.get(node.id) ?? [],
         ...(node.assigneeBotId ? { assigneeBotId: node.assigneeBotId } : {}),
-        verification: { mode, criteria: record.criteria },
+        verification: {
+          mode,
+          criteria: record.criteria,
+          ...(typeof record.verifierBotId === "string"
+            ? { verifierBotId: record.verifierBotId }
+            : {}),
+        },
       };
     });
     return (
@@ -201,7 +207,23 @@ export function activateGoalDraft(
         throw new GoalTransitionError("Assign every goal node to a specialist before activation.");
       }
       const assignees = [
-        ...new Set(goal.nodes.flatMap((node) => (node.assigneeBotId ? [node.assigneeBotId] : []))),
+        ...new Set(
+          goal.nodes.flatMap((node) => {
+            const rule = node.verification;
+            const verifierBotId =
+              rule &&
+              typeof rule === "object" &&
+              !Array.isArray(rule) &&
+              rule.mode === "independent" &&
+              typeof rule.verifierBotId === "string"
+                ? rule.verifierBotId
+                : undefined;
+            return [
+              ...(node.assigneeBotId ? [node.assigneeBotId] : []),
+              ...(verifierBotId ? [verifierBotId] : []),
+            ];
+          }),
+        ),
       ];
       const available = await tx.bot.findMany({
         where: {

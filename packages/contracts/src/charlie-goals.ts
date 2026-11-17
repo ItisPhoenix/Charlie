@@ -5,18 +5,42 @@ import { Id } from "./ids.js";
  * Phase 5 draft-only contract. Creating a draft does not dispatch an agent or
  * authorize any tool. Runtime execution is a separate, verified transition.
  */
-const GoalKey = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/);
+const GoalKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/);
 
-export const GoalPlanNodeInputSchema = z.strictObject({
-  key: GoalKey,
-  prompt: z.string().trim().min(1).max(4000),
-  dependsOn: z.array(GoalKey).max(256),
-  assigneeBotId: GoalKey.optional(),
-  verification: z.strictObject({
-    mode: z.enum(["independent", "owner"]),
-    criteria: z.string().trim().min(1).max(1000),
-  }),
-});
+export const GoalPlanNodeInputSchema = z
+  .strictObject({
+    key: GoalKey,
+    prompt: z.string().trim().min(1).max(4000),
+    dependsOn: z.array(GoalKey).max(256),
+    assigneeBotId: GoalKey.optional(),
+    verification: z
+      .strictObject({
+        mode: z.enum(["independent", "owner"]),
+        criteria: z.string().trim().min(1).max(1000),
+        verifierBotId: GoalKey.optional(),
+      })
+      .refine(
+        (rule) =>
+          rule.mode === "independent"
+            ? Boolean(rule.verifierBotId)
+            : rule.verifierBotId === undefined,
+        { message: "Independent verification requires a verifier agent." },
+      ),
+  })
+  .refine(
+    (node) =>
+      node.verification.mode !== "independent" ||
+      !node.assigneeBotId ||
+      node.assigneeBotId !== node.verification.verifierBotId,
+    {
+      message: "A specialist cannot independently verify its own work.",
+      path: ["verification", "verifierBotId"],
+    },
+  );
 
 export const GoalDraftInputSchema = z.strictObject({
   objective: z.string().trim().min(1).max(5000),
