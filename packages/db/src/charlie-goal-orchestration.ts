@@ -282,10 +282,11 @@ async function reconcileOneGoal(
       list.push({ id: effect.id, status: effect.status });
       effectBlocks.set(effect.runId, list);
     }
-    if (goal.nodes.some((node) => node.status === "verified" &&
-          node.runId && effectBlocks.has(node.runId))) {
+    if (goal.nodes.some((node) =>
+      (node.status === "verified" || node.status === "awaiting_verification") &&
+      node.runId && effectBlocks.has(node.runId))) {
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "verified_run_effect_became_unsettled" });
+      await append("goal.paused", { reason: "settled_run_effect_became_unsettled" });
       return [];
     }
     let changed = false;
