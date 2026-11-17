@@ -83,17 +83,29 @@ function storedPlanMatches(goal: CharlieGoal & {
 
 function validVerification(node: GoalNodeRow): boolean {
   if (node.status !== "verified") return true;
+  const rule = node.verification;
+  if (!rule || typeof rule !== "object" || Array.isArray(rule) || rule.mode !== "owner") {
+    // Independent verification has no trusted verifier implemented yet. No
+    // self-asserted event, owner note or manually edited JSON can replace it.
+    return false;
+  }
   const evidence = node.evidence;
   if (!evidence || Array.isArray(evidence) || typeof evidence !== "object") return false;
   const proof = evidence as Record<string, unknown>;
+  if (typeof proof.evidenceSummary !== "string" ||
+      proof.evidenceSummary.length < 80 || proof.evidenceSummary.length > 2000) {
+    return false;
+  }
   return (
     proof.verificationStatus === "verified" &&
-    (proof.method === "owner_review" || proof.method === "independent") &&
+    proof.method === "owner_review" &&
     node.runId !== null &&
     proof.runId === node.runId &&
     typeof proof.reviewedAt === "string" &&
-    typeof proof.reviewer === "string" &&
-    typeof proof.evidenceDigest === "string"
+    Number.isFinite(Date.parse(proof.reviewedAt)) &&
+    typeof proof.reviewer === "string" && proof.reviewer.length > 0 &&
+    typeof proof.evidenceDigest === "string" &&
+    createHash("sha256").update(proof.evidenceSummary).digest("hex") === proof.evidenceDigest
   );
 }
 
@@ -318,6 +330,23 @@ async function reconcileOneGoal(
     if (analysis.allVerified) {
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "completed" } });
       await append("goal.completed", { revision: goal.revision });
+      return [];
+    }
+    const terminalBlockers = goal.nodes
+      .filter((node) =>
+        node.status === "failed" || node.status === "cancelled" || node.status === "uncertain",
+      )
+      .map((node) => ({ nodeKey: node.key, status: node.status }));
+    if (terminalBlockers.length > 0) {
+      // Do not leave an irrecoverable DAG pretending to be active, or dispatch
+      // unrelated steps after a failure. Already leased Runs stay observable;
+      // their effects cannot be claimed rolled back by a goal pause.
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+      await append("goal.paused", {
+        reason: "terminal_node_blocker",
+        blockers: terminalBlockers,
+        note: "Existing in-flight effects still require reconciliation",
+      });
       return [];
     }
 
@@ -626,6 +655,13 @@ export function attestGoalNode(
       }
       if (goal.status !== "active" || !node || node.status !== "awaiting_verification" || !node.runId) {
         throw new GoalTransitionError("Node is not awaiting verification.");
+      }
+      const rule = node.verification;
+      if (!rule || typeof rule !== "object" || Array.isArray(rule) ||
+          rule.mode !== "owner") {
+        throw new GoalTransitionError(
+          "This node requires independent verification. Owner review cannot satisfy its rule.",
+        );
       }
       const run = await tx.run.findFirst({
         where: { id: node.runId, ...scope, status: "completed" },
