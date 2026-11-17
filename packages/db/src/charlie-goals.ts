@@ -99,7 +99,7 @@ export function normalizeGoalDraft(input: GoalDraftInput): NormalizedGoalPlan {
     if (
       !Array.isArray(node.dependsOn) ||
       node.dependsOn.length > GOAL_GRAPH_LIMITS.maxEdges ||
-      node.dependsOn.some((d) => typeof d !== "string")
+      node.dependsOn.some((d: unknown) => typeof d !== "string")
     ) {
       throw new InvalidGoalPlanError("Invalid dependency list.");
     }
