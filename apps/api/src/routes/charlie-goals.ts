@@ -1,7 +1,10 @@
 import { ORPCError } from "@orpc/server";
 import {
+  activateGoalDraft,
+  attestGoalNode,
   createGoalDraft,
   GoalRequestConflictError,
+  GoalTransitionError,
   InvalidGoalPlanError,
   listGoalDrafts,
   readGoalDraft,
@@ -19,8 +22,38 @@ export function charlieGoalRoutes(ctx: RouterContext) {
       throw new ORPCError("NOT_FOUND");
     }
   };
+  const ensureDispatchEnabled = () => {
+    if (process.env.CHARLIE_GOALS_DISPATCH_ENABLED !== "true") {
+      throw new ORPCError("NOT_FOUND");
+    }
+  };
   return {
     charlieGoals: {
+      activate: authed.charlieGoals.activate.handler(async ({ context, input }) => {
+        ensureDispatchEnabled();
+        try {
+          return await activateGoalDraft(deps.prisma, context.actor, input.goalId);
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
+      ownerReview: authed.charlieGoals.ownerReview.handler(async ({ context, input }) => {
+        ensureDispatchEnabled();
+        try {
+          return await attestGoalNode(deps.prisma, context.actor, input.goalId, input.nodeKey, {
+            runId: input.runId,
+            evidenceSummary: input.evidenceSummary,
+          });
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
       createDraft: authed.charlieGoals.createDraft.handler(async ({ context, input }) => {
         ensureEnabled();
         try {
