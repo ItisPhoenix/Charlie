@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import {
   activateGoalDraft,
   attestGoalNode,
+  cancelCharlieGoal,
   createGoalDraft,
   GoalRequestConflictError,
   GoalTransitionError,
@@ -30,6 +31,18 @@ export function charlieGoalRoutes(ctx: RouterContext) {
   };
   return {
     charlieGoals: {
+      // Cancellation must remain available when execution is disabled by flag.
+      // Authenticated owner+tenant scope is verified by the database operation.
+      cancel: authed.charlieGoals.cancel.handler(async ({ context, input }) => {
+        try {
+          return await cancelCharlieGoal(deps.prisma, context.actor, input.goalId);
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
       activate: authed.charlieGoals.activate.handler(async ({ context, input }) => {
         ensureDispatchEnabled();
         try {
