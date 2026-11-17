@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { PrismaClient } from "./client.js";
 import { createDb } from "./client.js";
@@ -10,6 +13,35 @@ import {
   listGoalDrafts,
 } from "./charlie-goals.js";
 import { asSystem, runAsSystem, runAsTenant } from "./row-security.js";
+
+const execFileAsync = promisify(execFile);
+const processResultPrefix = "PHASE5_PROCESS_RESULT=";
+
+async function runReconcilerInFreshProcess() {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "--import", "tsx",
+      fileURLToPath(new URL("./charlie-goal-process-runner.ts", import.meta.url)),
+    ],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, CHARLIE_GOAL_RESTART_TEST: "true" },
+      timeout: 30_000,
+      maxBuffer: 256 * 1024,
+    },
+  );
+  const record = stdout.split("\n").find((line) => line.startsWith(processResultPrefix));
+  if (!record) throw new Error("Goal coordinator child process returned no result marker.");
+  const parsed: unknown = JSON.parse(record.slice(processResultPrefix.length));
+  if (!parsed || typeof parsed !== "object" || !("pid" in parsed) ||
+      typeof parsed.pid !== "number" || !("runIds" in parsed) ||
+      !Array.isArray(parsed.runIds) ||
+      parsed.runIds.some((id) => typeof id !== "string")) {
+    throw new Error("Goal coordinator child process returned malformed data.");
+  }
+  return parsed as { pid: number; runIds: string[] };
+}
 
 const enabled = process.env.VERIFY_DATABASE === "1" && Boolean(process.env.DATABASE_URL);
 const runPostgres = enabled ? describe : describe.skip;
@@ -513,6 +545,56 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       await restarted.pool.end();
     }
   });
+
+  it("survives separate Node process exits and resumes only after owner verification", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Process restart staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const draftPlan = plan("p5-actual-process-restart");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...draftPlan,
+      nodes: draftPlan.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+
+    try {
+      const first = await runReconcilerInFreshProcess();
+      expect(first.pid).not.toBe(process.pid);
+      expect(first.runIds).toHaveLength(1);
+      const repeat = await runReconcilerInFreshProcess();
+      expect(repeat.pid).not.toBe(first.pid);
+      expect(repeat.runIds).toEqual([]);
+      expect((await system.charlieGoalNode.findFirstOrThrow({
+        where: { goalId: draft.id, key: "collect" },
+      })).runId).toBe(first.runIds[0]);
+
+      await system.run.update({ where: { id: first.runIds[0]! },
+        data: { status: "completed" } });
+      const observed = await runReconcilerInFreshProcess();
+      expect(observed.runIds).toEqual([]);
+      expect((await system.charlieGoalNode.findFirstOrThrow({
+        where: { goalId: draft.id, key: "collect" },
+      })).status).toBe("awaiting_verification");
+      expect((await system.charlieGoalNode.findFirstOrThrow({
+        where: { goalId: draft.id, key: "report" },
+      })).runId).toBeNull();
+
+      await attestGoalNode(prisma, actor, draft.id, "collect", {
+        runId: first.runIds[0]!,
+        evidenceSummary: "The owner examined the staged run records and the persisted journal evidence, verified the output against the original checklist, and documented any unresolved limitations.",
+      });
+      const resumed = await runReconcilerInFreshProcess();
+      expect(resumed.runIds).toHaveLength(1);
+      expect(resumed.runIds[0]).not.toBe(first.runIds[0]);
+      expect((await runReconcilerInFreshProcess()).runIds).toEqual([]);
+      expect(await system.run.count({
+        where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
+      })).toBe(2);
+    } finally {
+      await cancelCharlieGoal(prisma, actor, draft.id);
+    }
+  }, 120_000);
 
   it("rejects a staged plan whose task prompt was modified after drafting", async () => {
     const draft = await createGoalDraft(prisma, actor, plan("p5-tamper-plan"));
