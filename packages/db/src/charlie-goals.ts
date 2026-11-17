@@ -316,3 +316,24 @@ export function readGoalDraft(
     return goal;
   });
 }
+
+/** Page-bounded owner-private goal index; drafts never auto-dispatch. */
+export async function listGoalDrafts(
+  prisma: PrismaClient,
+  actor: Pick<Actor, "spaceId" | "userId">,
+) {
+  const scope = { spaceId: actor.spaceId, userId: actor.userId };
+  return runAsTenant(scope, async () => {
+    const member = await prisma.spaceMember.findFirst({
+      where: { ...scope, space: { deletingAt: null } },
+      select: { id: true },
+    });
+    if (!member) throw new IsolationError();
+    return prisma.charlieGoal.findMany({
+      where: scope,
+      select: { id: true, objective: true, status: true, revision: true, updatedAt: true },
+      take: 50,
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    });
+  });
+}
