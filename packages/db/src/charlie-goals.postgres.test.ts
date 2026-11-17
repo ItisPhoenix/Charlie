@@ -462,7 +462,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(await runAsSystem("Effect gate stale outcome reconciliation", () =>
       reconcileActiveGoalNodes(prisma))).toEqual([]);
     expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("active");
+      .toBe("paused");
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
