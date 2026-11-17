@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
-import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, PrismaClient } from "./client.js";
+import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, Prisma, PrismaClient } from "./client.js";
 import { normalizeGoalDraft } from "./charlie-goals.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
@@ -217,7 +217,7 @@ async function reconcileOneGoal(
       select: { seq: true },
       orderBy: { seq: "desc" },
     }))?.seq ?? 0;
-    const append = async (type: string, payload: Record<string, unknown>) => {
+    const append = async (type: string, payload: Prisma.InputJsonValue) => {
       sequence += 1;
       await tx.charlieGoalEvent.create({
         data: { goalId, spaceId: goal.spaceId, userId: goal.userId, seq: sequence, type, payload },
@@ -309,7 +309,7 @@ async function reconcileOneGoal(
     })));
     if (!analysis.ok) {
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "invalid_graph_state", issues: analysis.issues });
+      await append("goal.paused", { reason: "invalid_graph_state", issues: analysis.issues.map((issue) => ({ ...issue })) });
       return [];
     }
     if (analysis.allVerified) {
