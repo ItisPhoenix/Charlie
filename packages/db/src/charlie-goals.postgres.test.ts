@@ -1,17 +1,22 @@
-import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { PrismaClient } from "./client.js";
-import { createDb } from "./client.js";
-import { activateGoalDraft, attestGoalNode, cancelCharlieGoal, reconcileActiveGoalNodes } from "./charlie-goal-orchestration.js";
+import {
+  activateGoalDraft,
+  attestGoalNode,
+  cancelCharlieGoal,
+  reconcileActiveGoalNodes,
+} from "./charlie-goal-orchestration.js";
 import {
   createGoalDraft,
   GoalRequestConflictError,
-  readGoalDraft,
   listGoalDrafts,
+  readGoalDraft,
 } from "./charlie-goals.js";
+import type { PrismaClient } from "./client.js";
+import { createDb } from "./client.js";
 import { asSystem, runAsSystem, runAsTenant } from "./row-security.js";
 
 const execFileAsync = promisify(execFile);
@@ -21,7 +26,8 @@ async function runReconcilerInFreshProcess() {
   const { stdout } = await execFileAsync(
     process.execPath,
     [
-      "--import", "tsx",
+      "--import",
+      "tsx",
       fileURLToPath(new URL("./charlie-goal-process-runner.ts", import.meta.url)),
     ],
     {
@@ -34,10 +40,15 @@ async function runReconcilerInFreshProcess() {
   const record = stdout.split("\n").find((line) => line.startsWith(processResultPrefix));
   if (!record) throw new Error("Goal coordinator child process returned no result marker.");
   const parsed: unknown = JSON.parse(record.slice(processResultPrefix.length));
-  if (!parsed || typeof parsed !== "object" || !("pid" in parsed) ||
-      typeof parsed.pid !== "number" || !("runIds" in parsed) ||
-      !Array.isArray(parsed.runIds) ||
-      parsed.runIds.some((id) => typeof id !== "string")) {
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    !("pid" in parsed) ||
+    typeof parsed.pid !== "number" ||
+    !("runIds" in parsed) ||
+    !Array.isArray(parsed.runIds) ||
+    parsed.runIds.some((id) => typeof id !== "string")
+  ) {
     throw new Error("Goal coordinator child process returned malformed data.");
   }
   return parsed as { pid: number; runIds: string[] };
@@ -158,9 +169,11 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         objective: "Different plan must not replace the existing one",
       }),
     ).rejects.toBeInstanceOf(GoalRequestConflictError);
-    expect(await system.charlieGoal.count({
-      where: { spaceId, userId, clientNonce: "p5-replay-2" },
-    })).toBe(1);
+    expect(
+      await system.charlieGoal.count({
+        where: { spaceId, userId, clientNonce: "p5-replay-2" },
+      }),
+    ).toBe(1);
   });
 
   it("enforces owner-private isolation even between members of one Space", async () => {
@@ -171,9 +184,11 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(own.map((goal) => goal.id)).toContain(created.id);
     expect(others.map((goal) => goal.id)).not.toContain(created.id);
 
-    const leaked = await runAsTenant(other, () => prisma.charlieGoal.findMany({
-      where: { id: created.id },
-    }));
+    const leaked = await runAsTenant(other, () =>
+      prisma.charlieGoal.findMany({
+        where: { id: created.id },
+      }),
+    );
     expect(leaked).toEqual([]);
   });
 
@@ -181,16 +196,20 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const first = await createGoalDraft(prisma, actor, plan("p5-edge-a"));
     const second = await createGoalDraft(prisma, actor, plan("p5-edge-b"));
     const [source] = await system.charlieGoalNode.findMany({
-      where: { goalId: second.id }, take: 1,
+      where: { goalId: second.id },
+      take: 1,
     });
     const [target] = await system.charlieGoalNode.findMany({
-      where: { goalId: first.id }, take: 1,
+      where: { goalId: first.id },
+      take: 1,
     });
     expect(source).toBeDefined();
     expect(target).toBeDefined();
-    await expect(system.charlieGoalEdge.create({
-      data: { goalId: first.id, sourceId: source!.id, targetId: target!.id },
-    })).rejects.toThrow();
+    await expect(
+      system.charlieGoalEdge.create({
+        data: { goalId: first.id, sourceId: source!.id, targetId: target!.id },
+      }),
+    ).rejects.toThrow();
   });
 
   it("does not allow tenant code to rewrite the append-only goal history", async () => {
@@ -237,8 +256,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const firstWave = concurrent.flat();
     expect(firstWave).toHaveLength(1);
     // Lost queue notifications or duplicate reconciler passes cannot dispatch twice.
-    expect(await runAsSystem("Phase 5 duplicate check", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Phase 5 duplicate check", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
 
     const first = await system.charlieGoalNode.findFirstOrThrow({
       where: { goalId: draft.id, key: "collect" },
@@ -253,19 +273,25 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       where: { id: firstWave[0]! },
       data: { status: "completed" },
     });
-    expect(await runAsSystem("Phase 5 outcome scan", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Phase 5 outcome scan", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
     const unverified = await system.charlieGoalNode.findFirstOrThrow({
       where: { goalId: draft.id, key: "collect" },
     });
     expect(unverified.status).toBe("awaiting_verification");
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "report" },
-    })).runId).toBeNull();
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).runId,
+    ).toBeNull();
 
     const review = {
       runId: firstWave[0]!,
-      evidenceSummary: "The owner reviewed the completed run, compared the collected service journal timestamps against the configured timer unit, and checked that the evidence supports the claim.",
+      evidenceSummary:
+        "The owner reviewed the completed run, compared the collected service journal timestamps against the configured timer unit, and checked that the evidence supports the claim.",
     };
     await attestGoalNode(prisma, fullActor, draft.id, "collect", review);
     await attestGoalNode(prisma, fullActor, draft.id, "collect", review);
@@ -275,24 +301,33 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     );
     expect(secondWave).toHaveLength(1);
     expect(secondWave[0]).not.toBe(firstWave[0]);
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "report" },
-    })).status).toBe("running");
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).status,
+    ).toBe("running");
 
     await system.run.update({ where: { id: secondWave[0]! }, data: { status: "completed" } });
     await runAsSystem("Phase 5 terminal scan", () => reconcileActiveGoalNodes(prisma));
     await attestGoalNode(prisma, fullActor, draft.id, "report", {
       runId: secondWave[0]!,
-      evidenceSummary: "The owner reviewed the final report, checked each assertion against the persisted service journal evidence, and found the conclusions consistent with the observed system state.",
+      evidenceSummary:
+        "The owner reviewed the final report, checked each assertion against the persisted service journal evidence, and found the conclusions consistent with the observed system state.",
     });
     await runAsSystem("Phase 5 completion scan", () => reconcileActiveGoalNodes(prisma));
-    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("completed");
-    expect(await system.run.count({
-      where: { spaceId, clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
-    })).toBe(2);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "completed",
+    );
+    expect(
+      await system.run.count({
+        where: { spaceId, clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
+      }),
+    ).toBe(2);
     const events = await system.charlieGoalEvent.findMany({
-      where: { goalId: draft.id }, orderBy: { seq: "asc" },
+      where: { goalId: draft.id },
+      orderBy: { seq: "asc" },
     });
     expect(events.map((event) => event.type)).toEqual([
       "goal.drafted",
@@ -318,9 +353,10 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       nodes: draftPlan.nodes.map((node) => ({
         ...node,
         assigneeBotId: bot.id,
-        verification: node.key === "collect"
-          ? { mode: "independent" as const, criteria: "Independently observe service state" }
-          : node.verification,
+        verification:
+          node.key === "collect"
+            ? { mode: "independent" as const, criteria: "Independently observe service state" }
+            : node.verification,
       })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
@@ -340,8 +376,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const nodes = await system.charlieGoalNode.findMany({ where: { goalId: draft.id } });
     expect(nodes.find((node) => node.key === "collect")?.status).toBe("awaiting_verification");
     expect(nodes.find((node) => node.key === "report")?.runId).toBeNull();
-    expect(await runAsSystem("Independent gate second wave", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Independent gate second wave", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
@@ -352,7 +389,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
     const input = plan("p5-terminal-failure");
     const draft = await createGoalDraft(prisma, actor, {
-      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      ...input,
+      nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
     const [runId] = await runAsSystem("Blocked graph first step", () =>
@@ -360,18 +398,29 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     );
     expect(runId).toBeDefined();
     await system.run.update({ where: { id: runId! }, data: { status: "failed" } });
-    expect(await runAsSystem("Blocked graph failure observation", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
-    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("paused");
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "report" },
-    })).runId).toBeNull();
-    expect(await system.charlieGoalEvent.count({
-      where: { goalId: draft.id, type: "goal.paused" },
-    })).toBe(1);
-    expect(await runAsSystem("Blocked graph after restart", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Blocked graph failure observation", () =>
+        reconcileActiveGoalNodes(prisma),
+      ),
+    ).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "paused",
+    );
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).runId,
+    ).toBeNull();
+    expect(
+      await system.charlieGoalEvent.count({
+        where: { goalId: draft.id, type: "goal.paused" },
+      }),
+    ).toBe(1);
+    expect(
+      await runAsSystem("Blocked graph after restart", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
@@ -382,7 +431,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
     const input = plan("p5-uncertain-effect");
     const draft = await createGoalDraft(prisma, actor, {
-      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      ...input,
+      nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
     const [runId] = await runAsSystem("Uncertain effect dispatch", () =>
@@ -391,7 +441,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(runId).toBeDefined();
     await system.externalEffect.create({
       data: {
-        spaceId, runId: runId!,
+        spaceId,
+        runId: runId!,
         kind: "phase5_test_non_idempotent_effect",
         idempotencyKey: `p5-effect-${randomUUID()}`,
         status: "uncertain",
@@ -399,8 +450,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       },
     });
     await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
-    expect(await runAsSystem("Uncertain effect reconciliation", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Uncertain effect reconciliation", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
     const node = await system.charlieGoalNode.findFirstOrThrow({
       where: { goalId: draft.id, key: "collect" },
     });
@@ -409,11 +461,16 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       verificationStatus: "unverified",
       unsettledEffects: [{ status: "uncertain" }],
     });
-    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("paused");
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "report" },
-    })).runId).toBeNull();
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "paused",
+    );
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).runId,
+    ).toBeNull();
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
@@ -424,7 +481,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
     const input = plan("p5-review-effect-gate");
     const draft = await createGoalDraft(prisma, actor, {
-      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      ...input,
+      nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
     const [runId] = await runAsSystem("Effect gate dispatch", () =>
@@ -433,7 +491,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(runId).toBeDefined();
     const effect = await system.externalEffect.create({
       data: {
-        spaceId, runId: runId!,
+        spaceId,
+        runId: runId!,
         kind: "phase5_test_effect",
         idempotencyKey: `p5-effect-${randomUUID()}`,
         status: "completed",
@@ -443,26 +502,37 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     });
     await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
     await runAsSystem("Effect gate completed outcome", () => reconcileActiveGoalNodes(prisma));
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "collect" },
-    })).status).toBe("awaiting_verification");
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "collect" },
+        })
+      ).status,
+    ).toBe("awaiting_verification");
 
     const review = {
       runId: runId!,
-      evidenceSummary: "The owner independently checked the output against the recorded external operation and compared observed results with the expected task criteria.",
+      evidenceSummary:
+        "The owner independently checked the output against the recorded external operation and compared observed results with the expected task criteria.",
     };
     await system.externalEffect.update({
-      where: { id: effect.id }, data: { status: "uncertain" },
+      where: { id: effect.id },
+      data: { status: "uncertain" },
     });
-    await expect(attestGoalNode(prisma, actor, draft.id, "collect", review))
-      .rejects.toThrow("not durably completed");
+    await expect(attestGoalNode(prisma, actor, draft.id, "collect", review)).rejects.toThrow(
+      "not durably completed",
+    );
 
     // The normal worker scan must also stop downstream dispatch if the effect
     // became uncertain after the Run was marked completed.
-    expect(await runAsSystem("Effect gate stale outcome reconciliation", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
-    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("paused");
+    expect(
+      await runAsSystem("Effect gate stale outcome reconciliation", () =>
+        reconcileActiveGoalNodes(prisma),
+      ),
+    ).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "paused",
+    );
     await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
@@ -473,23 +543,30 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
     const source = plan("p5-unverified-fail");
     const draft = await createGoalDraft(prisma, actor, {
-      ...source, nodes: source.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      ...source,
+      nodes: source.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
     const [runId] = await runAsSystem("Phase 5 verification guard", () =>
-      reconcileActiveGoalNodes(prisma));
+      reconcileActiveGoalNodes(prisma),
+    );
     expect(runId).toBeDefined();
     const review = {
       runId: runId!,
-      evidenceSummary: "The owner independently inspected relevant actual system state and compared it to the run result, then determined which evidence supports completion of this specific task.",
+      evidenceSummary:
+        "The owner independently inspected relevant actual system state and compared it to the run result, then determined which evidence supports completion of this specific task.",
     };
     await expect(attestGoalNode(prisma, actor, draft.id, "collect", review)).rejects.toThrow();
     await system.run.update({ where: { id: runId! }, data: { status: "failed" } });
     await runAsSystem("Phase 5 failed run observer", () => reconcileActiveGoalNodes(prisma));
     await expect(attestGoalNode(prisma, actor, draft.id, "collect", review)).rejects.toThrow();
-    expect((await system.charlieGoalNode.findFirstOrThrow({
-      where: { goalId: draft.id, key: "report" },
-    })).runId).toBeNull();
+    expect(
+      (
+        await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: draft.id, key: "report" },
+        })
+      ).runId,
+    ).toBeNull();
   });
 
   it("limits concurrent dispatch and fills a freed slot without replaying finished work", async () => {
@@ -502,7 +579,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       requestKey: "p5-global-budget",
       maxConcurrent: 3,
       nodes: ["topicA", "topicB", "topicC"].map((key) => ({
-        key, prompt: `Read and summarize ${key}`, dependsOn: [],
+        key,
+        prompt: `Read and summarize ${key}`,
+        dependsOn: [],
         assigneeBotId: bot.id,
         verification: { mode: "owner" as const, criteria: `Compare evidence for ${key}` },
       })),
@@ -510,12 +589,14 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await activateGoalDraft(prisma, actor, draft.id);
     const first = await runAsSystem("Phase 5 budget test", () => reconcileActiveGoalNodes(prisma));
     expect(first).toHaveLength(2);
-    expect(await runAsSystem("Phase 5 budget repeat", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      await runAsSystem("Phase 5 budget repeat", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
     await system.run.update({ where: { id: first[0]! }, data: { status: "completed" } });
     await runAsSystem("Phase 5 budget release scan", () => reconcileActiveGoalNodes(prisma));
     const second = await runAsSystem("Phase 5 budget released", () =>
-      reconcileActiveGoalNodes(prisma));
+      reconcileActiveGoalNodes(prisma),
+    );
     expect(second).toHaveLength(1);
     const all = await system.charlieGoalNode.findMany({
       where: { goalId: draft.id },
@@ -538,20 +619,25 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       const draft = await createGoalDraft(prisma, actor, {
         objective: `Verify independently scheduled task ${key}`,
         requestKey: `p5-cross-goal-${key}`,
-        nodes: [{
-          key: "inspect",
-          prompt: `Inspect only staged evidence for ${key}`,
-          dependsOn: [], assigneeBotId: bot.id,
-          verification: { mode: "owner", criteria: "Compare expected evidence" },
-        }],
+        nodes: [
+          {
+            key: "inspect",
+            prompt: `Inspect only staged evidence for ${key}`,
+            dependsOn: [],
+            assigneeBotId: bot.id,
+            verification: { mode: "owner", criteria: "Compare expected evidence" },
+          },
+        ],
       });
       await activateGoalDraft(prisma, actor, draft.id);
       goals.push(draft.id);
     }
 
-    const concurrent = await Promise.all(Array.from({ length: 3 }, (_, i) =>
-      runAsSystem(`Cross-goal capacity worker ${i}`, () => reconcileActiveGoalNodes(prisma)),
-    ));
+    const concurrent = await Promise.all(
+      Array.from({ length: 3 }, (_, i) =>
+        runAsSystem(`Cross-goal capacity worker ${i}`, () => reconcileActiveGoalNodes(prisma)),
+      ),
+    );
     const dispatched = concurrent.flat();
     expect(dispatched).toHaveLength(2);
     expect(new Set(dispatched).size).toBe(2);
@@ -560,13 +646,15 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     });
     expect(nodes.filter((node) => node.status === "running")).toHaveLength(2);
     expect(nodes.filter((node) => node.status === "pending")).toHaveLength(1);
-    expect(await system.run.count({
-      where: {
-        spaceId,
-        clientNonce: { startsWith: "charlie-goal:" },
-        id: { in: dispatched },
-      },
-    })).toBe(2);
+    expect(
+      await system.run.count({
+        where: {
+          spaceId,
+          clientNonce: { startsWith: "charlie-goal:" },
+          id: { in: dispatched },
+        },
+      }),
+    ).toBe(2);
     for (const goalId of goals) {
       await cancelCharlieGoal(prisma, actor, goalId);
     }
@@ -582,21 +670,29 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     };
     const first = await cancelCharlieGoal(prisma, fullActor, draft.id);
     expect(first).toMatchObject({
-      status: "cancelled", cancelledRuns: 0, uncertainNodes: 0,
+      status: "cancelled",
+      cancelledRuns: 0,
+      uncertainNodes: 0,
     });
     const again = await cancelCharlieGoal(prisma, fullActor, draft.id);
     expect(again).toMatchObject({
-      status: "cancelled", cancelledRuns: 0, uncertainNodes: 0,
+      status: "cancelled",
+      cancelledRuns: 0,
+      uncertainNodes: 0,
     });
-    expect((await system.charlieGoalNode.findMany({
-      where: { goalId: draft.id },
-    })).map((node) => node.status)).toEqual(["cancelled", "cancelled"]);
-    expect(await system.charlieGoalEvent.count({
-      where: { goalId: draft.id, type: "goal.cancelled" },
-    })).toBe(1);
-    await expect(cancelCharlieGoal(prisma, other, draft.id)).rejects.toThrow(
-      "Resource not found",
-    );
+    expect(
+      (
+        await system.charlieGoalNode.findMany({
+          where: { goalId: draft.id },
+        })
+      ).map((node) => node.status),
+    ).toEqual(["cancelled", "cancelled"]);
+    expect(
+      await system.charlieGoalEvent.count({
+        where: { goalId: draft.id, type: "goal.cancelled" },
+      }),
+    ).toBe(1);
+    await expect(cancelCharlieGoal(prisma, other, draft.id)).rejects.toThrow("Resource not found");
   });
 
   it("cancels an already queued Run without claiming it executed", async () => {
@@ -607,7 +703,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const draft = await createGoalDraft(prisma, actor, {
       ...plan("p5-cancel-queued"),
       nodes: plan("p5-cancel-queued").nodes.map((node) => ({
-        ...node, assigneeBotId: bot.id,
+        ...node,
+        assigneeBotId: bot.id,
       })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
@@ -618,14 +715,21 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect((await system.run.findUniqueOrThrow({ where: { id } })).status).toBe("queued");
     const result = await cancelCharlieGoal(prisma, actor, draft.id);
     expect(result).toMatchObject({
-      status: "cancelled", cancelledRuns: 1, uncertainNodes: 0,
+      status: "cancelled",
+      cancelledRuns: 1,
+      uncertainNodes: 0,
     });
     expect((await system.run.findUniqueOrThrow({ where: { id } })).status).toBe("cancelled");
-    expect((await system.charlieGoalNode.findMany({
-      where: { goalId: draft.id },
-    })).every((node) => node.status === "cancelled")).toBe(true);
-    expect(await runAsSystem("Phase 5 cancelled goal check", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect(
+      (
+        await system.charlieGoalNode.findMany({
+          where: { goalId: draft.id },
+        })
+      ).every((node) => node.status === "cancelled"),
+    ).toBe(true);
+    expect(
+      await runAsSystem("Phase 5 cancelled goal check", () => reconcileActiveGoalNodes(prisma)),
+    ).toEqual([]);
   });
 
   it("reports in-flight effects as uncertain when cancelling a running Run", async () => {
@@ -636,7 +740,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const draft = await createGoalDraft(prisma, actor, {
       ...plan("p5-cancel-running"),
       nodes: plan("p5-cancel-running").nodes.map((node) => ({
-        ...node, assigneeBotId: bot.id,
+        ...node,
+        assigneeBotId: bot.id,
       })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
@@ -647,17 +752,23 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await system.run.update({ where: { id }, data: { status: "running" } });
     const result = await cancelCharlieGoal(prisma, actor, draft.id);
     expect(result).toMatchObject({
-      status: "cancelled", cancelledRuns: 1, uncertainNodes: 1,
+      status: "cancelled",
+      cancelledRuns: 1,
+      uncertainNodes: 1,
     });
     expect((await system.run.findUniqueOrThrow({ where: { id } })).status).toBe("cancelled");
     const node = await system.charlieGoalNode.findFirstOrThrow({
       where: { goalId: draft.id, key: "collect" },
     });
     expect(node.status).toBe("uncertain");
-    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
-      .toBe("cancelled");
-    expect(await runAsSystem("Phase 5 cancelled goal idempotence", () =>
-      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+      "cancelled",
+    );
+    expect(
+      await runAsSystem("Phase 5 cancelled goal idempotence", () =>
+        reconcileActiveGoalNodes(prisma),
+      ),
+    ).toEqual([]);
   });
 
   it("recovers progress from persisted Runs after recreating the database client", async () => {
@@ -668,7 +779,8 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     const draft = await createGoalDraft(prisma, actor, {
       ...plan("p5-pool-restart"),
       nodes: plan("p5-pool-restart").nodes.map((node) => ({
-        ...node, assigneeBotId: bot.id,
+        ...node,
+        assigneeBotId: bot.id,
       })),
     });
     await activateGoalDraft(prisma, actor, draft.id);
@@ -678,26 +790,39 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(first).toBeDefined();
     const restarted = createDb(process.env.DATABASE_URL!);
     try {
-      expect(await runAsSystem("Phase 5 simulated process restart", () =>
-        reconcileActiveGoalNodes(restarted.prisma))).toEqual([]);
+      expect(
+        await runAsSystem("Phase 5 simulated process restart", () =>
+          reconcileActiveGoalNodes(restarted.prisma),
+        ),
+      ).toEqual([]);
       await system.run.update({ where: { id: first }, data: { status: "completed" } });
-      expect(await runAsSystem("Phase 5 restarted outcome observer", () =>
-        reconcileActiveGoalNodes(restarted.prisma))).toEqual([]);
-      expect((await system.charlieGoalNode.findFirstOrThrow({
-        where: { goalId: draft.id, key: "collect" },
-      })).status).toBe("awaiting_verification");
+      expect(
+        await runAsSystem("Phase 5 restarted outcome observer", () =>
+          reconcileActiveGoalNodes(restarted.prisma),
+        ),
+      ).toEqual([]);
+      expect(
+        (
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: draft.id, key: "collect" },
+          })
+        ).status,
+      ).toBe("awaiting_verification");
       await attestGoalNode(prisma, actor, draft.id, "collect", {
         runId: first!,
-        evidenceSummary: "The owner compared recorded run completion with the stored system journal evidence, verified the precise observations, and documented the relevant limitations.",
+        evidenceSummary:
+          "The owner compared recorded run completion with the stored system journal evidence, verified the precise observations, and documented the relevant limitations.",
       });
       const [second] = await runAsSystem("Phase 5 restarted dependency dispatch", () =>
         reconcileActiveGoalNodes(restarted.prisma),
       );
       expect(second).toBeDefined();
       expect(second).not.toBe(first);
-      expect(await system.run.count({
-        where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
-      })).toBe(2);
+      expect(
+        await system.run.count({
+          where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
+        }),
+      ).toBe(2);
     } finally {
       await cancelCharlieGoal(prisma, actor, draft.id);
       await restarted.prisma.$disconnect();
@@ -724,32 +849,46 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       const repeat = await runReconcilerInFreshProcess();
       expect(repeat.pid).not.toBe(first.pid);
       expect(repeat.runIds).toEqual([]);
-      expect((await system.charlieGoalNode.findFirstOrThrow({
-        where: { goalId: draft.id, key: "collect" },
-      })).runId).toBe(first.runIds[0]);
+      expect(
+        (
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: draft.id, key: "collect" },
+          })
+        ).runId,
+      ).toBe(first.runIds[0]);
 
-      await system.run.update({ where: { id: first.runIds[0]! },
-        data: { status: "completed" } });
+      await system.run.update({ where: { id: first.runIds[0]! }, data: { status: "completed" } });
       const observed = await runReconcilerInFreshProcess();
       expect(observed.runIds).toEqual([]);
-      expect((await system.charlieGoalNode.findFirstOrThrow({
-        where: { goalId: draft.id, key: "collect" },
-      })).status).toBe("awaiting_verification");
-      expect((await system.charlieGoalNode.findFirstOrThrow({
-        where: { goalId: draft.id, key: "report" },
-      })).runId).toBeNull();
+      expect(
+        (
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: draft.id, key: "collect" },
+          })
+        ).status,
+      ).toBe("awaiting_verification");
+      expect(
+        (
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: draft.id, key: "report" },
+          })
+        ).runId,
+      ).toBeNull();
 
       await attestGoalNode(prisma, actor, draft.id, "collect", {
         runId: first.runIds[0]!,
-        evidenceSummary: "The owner examined the staged run records and the persisted journal evidence, verified the output against the original checklist, and documented any unresolved limitations.",
+        evidenceSummary:
+          "The owner examined the staged run records and the persisted journal evidence, verified the output against the original checklist, and documented any unresolved limitations.",
       });
       const resumed = await runReconcilerInFreshProcess();
       expect(resumed.runIds).toHaveLength(1);
       expect(resumed.runIds[0]).not.toBe(first.runIds[0]);
       expect((await runReconcilerInFreshProcess()).runIds).toEqual([]);
-      expect(await system.run.count({
-        where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
-      })).toBe(2);
+      expect(
+        await system.run.count({
+          where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
+        }),
+      ).toBe(2);
     } finally {
       await cancelCharlieGoal(prisma, actor, draft.id);
     }
@@ -765,9 +904,13 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       data: { prompt: "Replace the approved request with unrelated work" },
     });
     await expect(activateGoalDraft(prisma, actor, draft.id)).rejects.toThrow("digest");
-    expect((await system.charlieGoal.findUniqueOrThrow({
-      where: { id: draft.id },
-    })).status).toBe("draft");
+    expect(
+      (
+        await system.charlieGoal.findUniqueOrThrow({
+          where: { id: draft.id },
+        })
+      ).status,
+    ).toBe("draft");
   });
 
   it("requires the fresh Space owner role to activate a draft", async () => {
@@ -777,8 +920,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       data: { role: "member" },
     });
     try {
-      await expect(activateGoalDraft(prisma, actor, draft.id))
-        .rejects.toThrow("Resource not found");
+      await expect(activateGoalDraft(prisma, actor, draft.id)).rejects.toThrow(
+        "Resource not found",
+      );
     } finally {
       await system.spaceMember.update({
         where: { spaceId_userId: { spaceId, userId } },

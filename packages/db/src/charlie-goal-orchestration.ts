@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
-import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
+import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import { cancelRunsInTransaction } from "./cancel-runs.js";
-import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, Prisma, PrismaClient } from "./client.js";
-import { normalizeGoalDraft, type GoalPlanNodeInput } from "./charlie-goals.js";
+import type { GoalPlanNodeInput } from "./charlie-goals.js";
+import { normalizeGoalDraft } from "./charlie-goals.js";
+import type {
+  CharlieGoal,
+  CharlieGoalEdge,
+  CharlieGoalNode,
+  Prisma,
+  PrismaClient,
+} from "./client.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
 
@@ -36,10 +43,12 @@ export class GoalTransitionError extends Error {
  * the digest of the owner-created draft. An unrelated database edit cannot
  * silently change a task prompt, assignee, dependency or authority envelope.
  */
-function storedPlanMatches(goal: CharlieGoal & {
-  nodes: CharlieGoalNode[];
-  edges: CharlieGoalEdge[];
-}): boolean {
+function storedPlanMatches(
+  goal: CharlieGoal & {
+    nodes: CharlieGoalNode[];
+    edges: CharlieGoalEdge[];
+  },
+): boolean {
   try {
     if (!goal.clientNonce) return false;
     const nodeKeys = new Map(goal.nodes.map((node) => [node.id, node.key]));
@@ -56,8 +65,8 @@ function storedPlanMatches(goal: CharlieGoal & {
         throw new Error("Missing verification rule");
       }
       const record = raw as Record<string, unknown>;
-      const mode = record.mode === "owner" ? "owner" :
-        record.mode === "independent" ? "independent" : null;
+      const mode =
+        record.mode === "owner" ? "owner" : record.mode === "independent" ? "independent" : null;
       if (!mode || typeof record.criteria !== "string") {
         throw new Error("Invalid verification rule");
       }
@@ -69,13 +78,15 @@ function storedPlanMatches(goal: CharlieGoal & {
         verification: { mode, criteria: record.criteria },
       };
     });
-    return normalizeGoalDraft({
-      objective: goal.objective,
-      requestKey: goal.clientNonce,
-      maxConcurrent: goal.maxConcurrent,
-      ...(goal.originRunId ? { originRunId: goal.originRunId } : {}),
-      nodes,
-    }).planDigest === goal.planDigest;
+    return (
+      normalizeGoalDraft({
+        objective: goal.objective,
+        requestKey: goal.clientNonce,
+        maxConcurrent: goal.maxConcurrent,
+        ...(goal.originRunId ? { originRunId: goal.originRunId } : {}),
+        nodes,
+      }).planDigest === goal.planDigest
+    );
   } catch {
     return false;
   }
@@ -92,8 +103,11 @@ function validVerification(node: GoalNodeRow): boolean {
   const evidence = node.evidence;
   if (!evidence || Array.isArray(evidence) || typeof evidence !== "object") return false;
   const proof = evidence as Record<string, unknown>;
-  if (typeof proof.evidenceSummary !== "string" ||
-      proof.evidenceSummary.length < 80 || proof.evidenceSummary.length > 2000) {
+  if (
+    typeof proof.evidenceSummary !== "string" ||
+    proof.evidenceSummary.length < 80 ||
+    proof.evidenceSummary.length > 2000
+  ) {
     return false;
   }
   return (
@@ -103,7 +117,8 @@ function validVerification(node: GoalNodeRow): boolean {
     proof.runId === node.runId &&
     typeof proof.reviewedAt === "string" &&
     Number.isFinite(Date.parse(proof.reviewedAt)) &&
-    typeof proof.reviewer === "string" && proof.reviewer.length > 0 &&
+    typeof proof.reviewer === "string" &&
+    proof.reviewer.length > 0 &&
     typeof proof.evidenceDigest === "string" &&
     createHash("sha256").update(proof.evidenceSummary).digest("hex") === proof.evidenceDigest
   );
@@ -157,18 +172,22 @@ export function activateGoalDraft(
         if (!source || !deps.has(edge.targetId)) throw new GoalTransitionError("Broken goal edge.");
         deps.get(edge.targetId)!.push(source);
       }
-      const graph = analyzeGoalGraph(goal.nodes.map((node) => ({
-        id: node.key,
-        dependsOn: deps.get(node.id) ?? [],
-        status: node.status as GoalNodeStatus,
-      })));
+      const graph = analyzeGoalGraph(
+        goal.nodes.map((node) => ({
+          id: node.key,
+          dependsOn: deps.get(node.id) ?? [],
+          status: node.status as GoalNodeStatus,
+        })),
+      );
       if (!graph.ok || goal.nodes.some((node) => node.status !== "pending" || node.runId)) {
         throw new GoalTransitionError("Goal graph changed after its draft was created.");
       }
       if (goal.nodes.some((node) => !node.assigneeBotId)) {
         throw new GoalTransitionError("Assign every goal node to a specialist before activation.");
       }
-      const assignees = [...new Set(goal.nodes.flatMap((node) => node.assigneeBotId ? [node.assigneeBotId] : []))];
+      const assignees = [
+        ...new Set(goal.nodes.flatMap((node) => (node.assigneeBotId ? [node.assigneeBotId] : []))),
+      ];
       const available = await tx.bot.findMany({
         where: {
           id: { in: assignees },
@@ -179,7 +198,10 @@ export function activateGoalDraft(
         },
         select: { id: true, thread: { select: { id: true, userId: true } } },
       });
-      if (available.length !== assignees.length || available.some((bot) => bot.thread?.userId !== actor.userId)) {
+      if (
+        available.length !== assignees.length ||
+        available.some((bot) => bot.thread?.userId !== actor.userId)
+      ) {
         throw new GoalTransitionError("A specialist has no owner-scoped active chat.");
       }
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "active" } });
@@ -215,247 +237,287 @@ async function reconcileOneGoal(
   goalId: string,
   remainingGlobalSlots: number,
 ): Promise<string[]> {
-    const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+  const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT "id" FROM "charlie_goals"
       WHERE "id" = ${goalId} AND "status" = 'active'
       FOR UPDATE
     `;
-    if (!locked) return [];
-    const goal = await tx.charlieGoal.findFirst({
-      where: { id: goalId, status: "active" },
-      include: { nodes: true, edges: true },
-    });
-    if (!goal) return [];
+  if (!locked) return [];
+  const goal = await tx.charlieGoal.findFirst({
+    where: { id: goalId, status: "active" },
+    include: { nodes: true, edges: true },
+  });
+  if (!goal) return [];
 
-    let sequence = (await tx.charlieGoalEvent.findFirst({
-      where: { goalId },
-      select: { seq: true },
-      orderBy: { seq: "desc" },
-    }))?.seq ?? 0;
-    const append = async (type: string, payload: Prisma.InputJsonValue) => {
-      sequence += 1;
-      await tx.charlieGoalEvent.create({
-        data: { goalId, spaceId: goal.spaceId, userId: goal.userId, seq: sequence, type, payload },
-      });
-    };
-    if (!storedPlanMatches(goal)) {
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "plan_digest_mismatch" });
-      return [];
-    }
-    const member = await tx.spaceMember.findFirst({
-      where: {
-        spaceId: goal.spaceId,
-        userId: goal.userId,
-        space: { deletingAt: null },
-      },
-      select: { role: true },
+  let sequence =
+    (
+      await tx.charlieGoalEvent.findFirst({
+        where: { goalId },
+        select: { seq: true },
+        orderBy: { seq: "desc" },
+      })
+    )?.seq ?? 0;
+  const append = async (type: string, payload: Prisma.InputJsonValue) => {
+    sequence += 1;
+    await tx.charlieGoalEvent.create({
+      data: { goalId, spaceId: goal.spaceId, userId: goal.userId, seq: sequence, type, payload },
     });
-    if (!member || !isOwnerRole(member.role)) {
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "owner_authority_missing" });
-      return [];
-    }
+  };
+  if (!storedPlanMatches(goal)) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", { reason: "plan_digest_mismatch" });
+    return [];
+  }
+  const member = await tx.spaceMember.findFirst({
+    where: {
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      space: { deletingAt: null },
+    },
+    select: { role: true },
+  });
+  if (!member || !isOwnerRole(member.role)) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", { reason: "owner_authority_missing" });
+    return [];
+  }
 
-    const ids = goal.nodes.flatMap((node) => node.status === "running" && node.runId ? [node.runId] : []);
-    const runs = ids.length ? await tx.run.findMany({
-      where: { id: { in: ids }, spaceId: goal.spaceId, userId: goal.userId },
-      select: { id: true, status: true },
-    }) : [];
-    const byRun = new Map(runs.map((run) => [run.id, run]));
-    // A terminal Run does not prove its external effects settled. In particular,
-    // an uncertain/approved/executing effect may already have changed the world.
-    // Only durable completed effects are eligible for owner review. Failure,
-    // denial and all unknown states require explicit resolution.
-    const allRunIds = goal.nodes.flatMap((node) => node.runId ? [node.runId] : []);
-    const unsettled = allRunIds.length ? await tx.externalEffect.findMany({
-      where: {
-        runId: { in: allRunIds },
-        spaceId: goal.spaceId,
-        status: { not: "completed" },
-      },
-      select: { id: true, runId: true, status: true },
-    }) : [];
-    const effectBlocks = new Map<string, Array<{ id: string; status: string }>>();
-    for (const effect of unsettled) {
-      const list = effectBlocks.get(effect.runId) ?? [];
-      list.push({ id: effect.id, status: effect.status });
-      effectBlocks.set(effect.runId, list);
-    }
-    if (goal.nodes.some((node) =>
-      (node.status === "verified" || node.status === "awaiting_verification") &&
-      node.runId && effectBlocks.has(node.runId))) {
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "settled_run_effect_became_unsettled" });
-      return [];
-    }
-    let changed = false;
-    for (const node of goal.nodes) {
-      if (node.status !== "running") continue;
-      const run = node.runId ? byRun.get(node.runId) : undefined;
-      const blockedEffects = node.runId ? effectBlocks.get(node.runId) ?? [] : [];
-      const outcome = !run
-        ? "uncertain"
-        : run.status === "completed"
-          ? blockedEffects.length ? "uncertain" : "awaiting_verification"
-          : run.status === "failed"
-            ? "failed"
-            : run.status === "cancelled"
-              ? "cancelled"
-              : undefined;
-      if (!outcome) continue;
-      await tx.charlieGoalNode.update({
-        where: { id: node.id },
-        data: {
-          status: outcome,
-          evidence: {
-            verificationStatus: "unverified",
-            runId: node.runId,
-            runStatus: run?.status ?? "missing",
-            ...(blockedEffects.length ? { unsettledEffects: blockedEffects } : {}),
-            observedAt: new Date().toISOString(),
-          },
+  const ids = goal.nodes.flatMap((node) =>
+    node.status === "running" && node.runId ? [node.runId] : [],
+  );
+  const runs = ids.length
+    ? await tx.run.findMany({
+        where: { id: { in: ids }, spaceId: goal.spaceId, userId: goal.userId },
+        select: { id: true, status: true },
+      })
+    : [];
+  const byRun = new Map(runs.map((run) => [run.id, run]));
+  // A terminal Run does not prove its external effects settled. In particular,
+  // an uncertain/approved/executing effect may already have changed the world.
+  // Only durable completed effects are eligible for owner review. Failure,
+  // denial and all unknown states require explicit resolution.
+  const allRunIds = goal.nodes.flatMap((node) => (node.runId ? [node.runId] : []));
+  const unsettled = allRunIds.length
+    ? await tx.externalEffect.findMany({
+        where: {
+          runId: { in: allRunIds },
+          spaceId: goal.spaceId,
+          status: { not: "completed" },
         },
-      });
-      node.status = outcome;
-      changed = true;
-      await append("goal.node.run_terminal", {
-        key: node.key,
-        runId: node.runId,
-        outcome,
-        observedRunStatus: run?.status ?? "missing",
-        ...(blockedEffects.length ? { unsettledEffectCount: blockedEffects.length } : {}),
-      });
-    }
+        select: { id: true, runId: true, status: true },
+      })
+    : [];
+  const effectBlocks = new Map<string, Array<{ id: string; status: string }>>();
+  for (const effect of unsettled) {
+    const list = effectBlocks.get(effect.runId) ?? [];
+    list.push({ id: effect.id, status: effect.status });
+    effectBlocks.set(effect.runId, list);
+  }
+  if (
+    goal.nodes.some(
+      (node) =>
+        (node.status === "verified" || node.status === "awaiting_verification") &&
+        node.runId &&
+        effectBlocks.has(node.runId),
+    )
+  ) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", { reason: "settled_run_effect_became_unsettled" });
+    return [];
+  }
+  let changed = false;
+  for (const node of goal.nodes) {
+    if (node.status !== "running") continue;
+    const run = node.runId ? byRun.get(node.runId) : undefined;
+    const blockedEffects = node.runId ? (effectBlocks.get(node.runId) ?? []) : [];
+    const outcome = !run
+      ? "uncertain"
+      : run.status === "completed"
+        ? blockedEffects.length
+          ? "uncertain"
+          : "awaiting_verification"
+        : run.status === "failed"
+          ? "failed"
+          : run.status === "cancelled"
+            ? "cancelled"
+            : undefined;
+    if (!outcome) continue;
+    await tx.charlieGoalNode.update({
+      where: { id: node.id },
+      data: {
+        status: outcome,
+        evidence: {
+          verificationStatus: "unverified",
+          runId: node.runId,
+          runStatus: run?.status ?? "missing",
+          ...(blockedEffects.length ? { unsettledEffects: blockedEffects } : {}),
+          observedAt: new Date().toISOString(),
+        },
+      },
+    });
+    node.status = outcome;
+    changed = true;
+    await append("goal.node.run_terminal", {
+      key: node.key,
+      runId: node.runId,
+      outcome,
+      observedRunStatus: run?.status ?? "missing",
+      ...(blockedEffects.length ? { unsettledEffectCount: blockedEffects.length } : {}),
+    });
+  }
 
-    if (goal.nodes.some((node) => !validVerification(node))) {
+  if (goal.nodes.some((node) => !validVerification(node))) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", { reason: "invalid_verification_provenance" });
+    return [];
+  }
+
+  const keys = new Map(goal.nodes.map((node) => [node.id, node.key]));
+  const dependsOn = new Map(goal.nodes.map((node) => [node.id, [] as string[]]));
+  for (const edge of goal.edges) {
+    const prerequisite = keys.get(edge.sourceId);
+    if (!prerequisite || !dependsOn.has(edge.targetId)) {
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "invalid_verification_provenance" });
+      await append("goal.paused", { reason: "invalid_graph_edges" });
       return [];
     }
+    dependsOn.get(edge.targetId)!.push(prerequisite);
+  }
 
-    const keys = new Map(goal.nodes.map((node) => [node.id, node.key]));
-    const dependsOn = new Map(goal.nodes.map((node) => [node.id, [] as string[]]));
-    for (const edge of goal.edges) {
-      const prerequisite = keys.get(edge.sourceId);
-      if (!prerequisite || !dependsOn.has(edge.targetId)) {
-        await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-        await append("goal.paused", { reason: "invalid_graph_edges" });
-        return [];
-      }
-      dependsOn.get(edge.targetId)!.push(prerequisite);
-    }
-
-    const analysis = analyzeGoalGraph(goal.nodes.map((node) => ({
+  const analysis = analyzeGoalGraph(
+    goal.nodes.map((node) => ({
       id: node.key,
       dependsOn: dependsOn.get(node.id) ?? [],
       status: node.status as GoalNodeStatus,
-    })));
-    if (!analysis.ok) {
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", { reason: "invalid_graph_state", issues: analysis.issues.map((issue) => ({ ...issue })) });
-      return [];
-    }
-    if (analysis.allVerified) {
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "completed" } });
-      await append("goal.completed", { revision: goal.revision });
-      return [];
-    }
-    const terminalBlockers = goal.nodes
-      .filter((node) =>
+    })),
+  );
+  if (!analysis.ok) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", {
+      reason: "invalid_graph_state",
+      issues: analysis.issues.map((issue) => ({ ...issue })),
+    });
+    return [];
+  }
+  if (analysis.allVerified) {
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "completed" } });
+    await append("goal.completed", { revision: goal.revision });
+    return [];
+  }
+  const terminalBlockers = goal.nodes
+    .filter(
+      (node) =>
         node.status === "failed" || node.status === "cancelled" || node.status === "uncertain",
-      )
-      .map((node) => ({ nodeKey: node.key, status: node.status }));
-    if (terminalBlockers.length > 0) {
-      // Do not leave an irrecoverable DAG pretending to be active, or dispatch
-      // unrelated steps after a failure. Already leased Runs stay observable;
-      // their effects cannot be claimed rolled back by a goal pause.
-      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-      await append("goal.paused", {
-        reason: "terminal_node_blocker",
-        blockers: terminalBlockers,
-        note: "Existing in-flight effects still require reconciliation",
-      });
-      return [];
-    }
+    )
+    .map((node) => ({ nodeKey: node.key, status: node.status }));
+  if (terminalBlockers.length > 0) {
+    // Do not leave an irrecoverable DAG pretending to be active, or dispatch
+    // unrelated steps after a failure. Already leased Runs stay observable;
+    // their effects cannot be claimed rolled back by a goal pause.
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+    await append("goal.paused", {
+      reason: "terminal_node_blocker",
+      blockers: terminalBlockers,
+      note: "Existing in-flight effects still require reconciliation",
+    });
+    return [];
+  }
 
-    const activeCount = goal.nodes.filter((node) => node.status === "running").length;
-    const slots = Math.min(
-      Math.max(0, goal.maxConcurrent - activeCount),
-      remainingGlobalSlots,
-      MAX_STARTED_PER_PASS,
-    );
-    if (slots <= 0 || analysis.ready.length === 0) {
-      if (changed) await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
-      return [];
+  const activeCount = goal.nodes.filter((node) => node.status === "running").length;
+  const slots = Math.min(
+    Math.max(0, goal.maxConcurrent - activeCount),
+    remainingGlobalSlots,
+    MAX_STARTED_PER_PASS,
+  );
+  if (slots <= 0 || analysis.ready.length === 0) {
+    if (changed)
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
+    return [];
+  }
+  const readyKeys = new Set(analysis.ready);
+  const next = goal.nodes
+    .filter((node) => readyKeys.has(node.key))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const runIds: string[] = [];
+  for (const node of next) {
+    if (runIds.length >= slots) break;
+    const bot = node.assigneeBotId
+      ? await tx.bot.findFirst({
+          where: {
+            id: node.assigneeBotId,
+            spaceId: goal.spaceId,
+            userId: goal.userId,
+            archivedAt: null,
+            thread: { isNot: null },
+          },
+          select: { id: true, thread: { select: { id: true, userId: true } } },
+        })
+      : null;
+    if (!bot?.thread || bot.thread.userId !== goal.userId) {
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+      await append("goal.paused", { reason: "assignee_unavailable", nodeKey: node.key });
+      return runIds;
     }
-    const readyKeys = new Set(analysis.ready);
-    const next = goal.nodes.filter((node) => readyKeys.has(node.key)).sort((a, b) =>
-      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-    );
-    const runIds: string[] = [];
-    for (const node of next) {
-      if (runIds.length >= slots) break;
-      const bot = node.assigneeBotId ? await tx.bot.findFirst({
-        where: {
-          id: node.assigneeBotId,
-          spaceId: goal.spaceId,
-          userId: goal.userId,
-          archivedAt: null,
-          thread: { isNot: null },
-        },
-        select: { id: true, thread: { select: { id: true, userId: true } } },
-      }) : null;
-      if (!bot?.thread || bot.thread.userId !== goal.userId) {
-        await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-        await append("goal.paused", { reason: "assignee_unavailable", nodeKey: node.key });
-        return runIds;
-      }
-      const nonce = `charlie-goal:${goal.id}:${node.key}:g${node.generation}`;
-      // A preexisting nonce means another workflow has claimed these exact semantics:
-      // do not create a second task or guess which effect already happened.
-      const prior = await tx.run.findUnique({
-        where: { spaceId_clientNonce: { spaceId: goal.spaceId, clientNonce: nonce } },
-        select: { id: true },
-      });
-      if (prior) {
-        await tx.charlieGoalNode.update({
-          where: { id: node.id },
-          data: { status: "uncertain", evidence: { reason: "duplicate_dispatch_nonce", runId: prior.id } },
-        });
-        await append("goal.node.uncertain", { key: node.key, reason: "duplicate_dispatch_nonce" });
-        await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
-        await append("goal.paused", { reason: "ambiguous_dispatch", nodeKey: node.key });
-        return runIds;
-      }
-      const task = await tx.task.create({
-        data: {
-          spaceId: goal.spaceId, userId: goal.userId, botId: bot.id,
-          threadId: bot.thread.id, prompt: boundedNodePrompt(goal.objective, node), status: "queued",
-        },
-        select: { id: true },
-      });
-      const run = await tx.run.create({
-        data: {
-          spaceId: goal.spaceId, userId: goal.userId, botId: bot.id,
-          threadId: bot.thread.id, taskId: task.id, status: "queued",
-          trigger: "routine", clientNonce: nonce,
-        },
-        select: { id: true },
-      });
+    const nonce = `charlie-goal:${goal.id}:${node.key}:g${node.generation}`;
+    // A preexisting nonce means another workflow has claimed these exact semantics:
+    // do not create a second task or guess which effect already happened.
+    const prior = await tx.run.findUnique({
+      where: { spaceId_clientNonce: { spaceId: goal.spaceId, clientNonce: nonce } },
+      select: { id: true },
+    });
+    if (prior) {
       await tx.charlieGoalNode.update({
         where: { id: node.id },
         data: {
-          status: "running", runId: run.id, attemptCount: { increment: 1 },
-          leaseFence: { increment: 1 },
+          status: "uncertain",
+          evidence: { reason: "duplicate_dispatch_nonce", runId: prior.id },
         },
       });
-      await append("goal.node.dispatched", { key: node.key, runId: run.id, assigneeBotId: bot.id });
-      runIds.push(run.id);
-      changed = true;
+      await append("goal.node.uncertain", { key: node.key, reason: "duplicate_dispatch_nonce" });
+      await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
+      await append("goal.paused", { reason: "ambiguous_dispatch", nodeKey: node.key });
+      return runIds;
     }
-    if (changed) await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
-    return runIds;
+    const task = await tx.task.create({
+      data: {
+        spaceId: goal.spaceId,
+        userId: goal.userId,
+        botId: bot.id,
+        threadId: bot.thread.id,
+        prompt: boundedNodePrompt(goal.objective, node),
+        status: "queued",
+      },
+      select: { id: true },
+    });
+    const run = await tx.run.create({
+      data: {
+        spaceId: goal.spaceId,
+        userId: goal.userId,
+        botId: bot.id,
+        threadId: bot.thread.id,
+        taskId: task.id,
+        status: "queued",
+        trigger: "routine",
+        clientNonce: nonce,
+      },
+      select: { id: true },
+    });
+    await tx.charlieGoalNode.update({
+      where: { id: node.id },
+      data: {
+        status: "running",
+        runId: run.id,
+        attemptCount: { increment: 1 },
+        leaseFence: { increment: 1 },
+      },
+    });
+    await append("goal.node.dispatched", { key: node.key, runId: run.id, assigneeBotId: bot.id });
+    runIds.push(run.id);
+    changed = true;
+  }
+  if (changed)
+    await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
+  return runIds;
 }
 
 /**
@@ -468,33 +530,34 @@ async function reconcileOneGoal(
  * claims. The transaction lock expires on crash or rollback. No node or Run
  * can be claimed outside the durable transaction that counts available slots.
  */
-export async function reconcileActiveGoalNodes(
-  prisma: PrismaClient,
-): Promise<string[]> {
-  return prisma.$transaction(async (tx) => {
-    // Separate lock from the elected job reconciler's session advisory lock.
-    // PostgreSQL transaction locks are automatically released after a crash.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(1380019075, 2) IS NULL AS acquired`;
-    const active = await tx.charlieGoal.findMany({
-      where: { status: "active" },
-      select: { id: true },
-      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-      take: MAX_GOALS_PER_PASS,
-    });
-    // Paused goals may still have leased physical Runs. Count them too;
-    // disabling a goal must never free capacity while an effect is in flight.
-    const live = await tx.charlieGoalNode.count({
-      where: { status: "running" },
-    });
-    let remaining = Math.max(0, MAX_GLOBAL_RUNNING - live);
-    const created: string[] = [];
-    for (const goal of active) {
-      const newIds = await reconcileOneGoal(tx, goal.id, remaining);
-      created.push(...newIds);
-      remaining -= newIds.length;
-    }
-    return created;
-  }, { maxWait: 15_000, timeout: 30_000 });
+export async function reconcileActiveGoalNodes(prisma: PrismaClient): Promise<string[]> {
+  return prisma.$transaction(
+    async (tx) => {
+      // Separate lock from the elected job reconciler's session advisory lock.
+      // PostgreSQL transaction locks are automatically released after a crash.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(1380019075, 2) IS NULL AS acquired`;
+      const active = await tx.charlieGoal.findMany({
+        where: { status: "active" },
+        select: { id: true },
+        orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+        take: MAX_GOALS_PER_PASS,
+      });
+      // Paused goals may still have leased physical Runs. Count them too;
+      // disabling a goal must never free capacity while an effect is in flight.
+      const live = await tx.charlieGoalNode.count({
+        where: { status: "running" },
+      });
+      let remaining = Math.max(0, MAX_GLOBAL_RUNNING - live);
+      const created: string[] = [];
+      for (const goal of active) {
+        const newIds = await reconcileOneGoal(tx, goal.id, remaining);
+        created.push(...newIds);
+        remaining -= newIds.length;
+      }
+      return created;
+    },
+    { maxWait: 15_000, timeout: 30_000 },
+  );
 }
 
 /**
@@ -551,7 +614,7 @@ export function cancelCharlieGoal(
       // Lock physical Runs before classifying queued vs already leased. Without
       // this, the Worker could acquire a queued Run between the status read and
       // cancellation and we would incorrectly claim that execution never began.
-      const runIds = active.flatMap((node) => node.runId ? [node.runId] : []).sort();
+      const runIds = active.flatMap((node) => (node.runId ? [node.runId] : [])).sort();
       for (const runId of runIds) {
         await tx.$queryRaw`SELECT id FROM runs
           WHERE id = ${runId} AND "spaceId" = ${actor.spaceId}
@@ -560,7 +623,7 @@ export function cancelCharlieGoal(
       const runs = active.length
         ? await tx.run.findMany({
             where: {
-              id: { in: active.flatMap((node) => node.runId ? [node.runId] : []) },
+              id: { in: active.flatMap((node) => (node.runId ? [node.runId] : [])) },
               spaceId: actor.spaceId,
               userId: actor.userId,
             },
@@ -570,8 +633,10 @@ export function cancelCharlieGoal(
       const byRun = new Map(runs.map((run) => [run.id, run]));
       const cancelled = await cancelRunsInTransaction(
         tx,
-        runs.filter((run) => run.status !== "completed" &&
-          run.status !== "failed" && run.status !== "cancelled"),
+        runs.filter(
+          (run) =>
+            run.status !== "completed" && run.status !== "failed" && run.status !== "cancelled",
+        ),
         new Date(),
       );
       const cancelledIds = new Set(cancelled.map((run) => run.id));
@@ -582,23 +647,33 @@ export function cancelCharlieGoal(
         const ambiguous =
           node.status === "uncertain" ||
           (node.status === "running" &&
-            (!run || (cancelledIds.has(run.id) && run.status !== "queued") ||
-              run.status === "running" || run.status === "leased"));
+            (!run ||
+              (cancelledIds.has(run.id) && run.status !== "queued") ||
+              run.status === "running" ||
+              run.status === "leased"));
         if (ambiguous) uncertainNodes += 1;
         const nextStatus =
-          node.status === "failed" || run?.status === "failed" ? "failed" :
-          run?.status === "completed" ? "awaiting_verification" :
-          ambiguous ? "uncertain" : "cancelled";
+          node.status === "failed" || run?.status === "failed"
+            ? "failed"
+            : run?.status === "completed"
+              ? "awaiting_verification"
+              : ambiguous
+                ? "uncertain"
+                : "cancelled";
         await tx.charlieGoalNode.update({
           where: { id: node.id },
           data: {
             status: nextStatus,
-            ...(ambiguous ? { evidence: {
-              verificationStatus: "uncertain",
-              reason: "Cancellation cannot prove in-flight effects did not occur",
-              runId: node.runId,
-              previousStatus: run?.status ?? "missing",
-            } } : {}),
+            ...(ambiguous
+              ? {
+                  evidence: {
+                    verificationStatus: "uncertain",
+                    reason: "Cancellation cannot prove in-flight effects did not occur",
+                    runId: node.runId,
+                    previousStatus: run?.status ?? "missing",
+                  },
+                }
+              : {}),
           },
         });
       }
@@ -671,23 +746,34 @@ export function attestGoalNode(
       });
       const summary = review.evidenceSummary.trim();
       if (summary.length < 80 || summary.length > 2000) {
-        throw new GoalTransitionError("Owner review must describe 80–2000 characters of checked evidence.");
+        throw new GoalTransitionError(
+          "Owner review must describe 80–2000 characters of checked evidence.",
+        );
       }
       const digest = createHash("sha256").update(summary).digest("hex");
       if (node?.status === "verified") {
         const prior = node.evidence;
-        if (prior && typeof prior === "object" && !Array.isArray(prior) &&
-            prior.evidenceDigest === digest && prior.runId === review.runId) {
+        if (
+          prior &&
+          typeof prior === "object" &&
+          !Array.isArray(prior) &&
+          prior.evidenceDigest === digest &&
+          prior.runId === review.runId
+        ) {
           return { status: "verified" as const };
         }
         throw new GoalTransitionError("Node is already verified against different evidence.");
       }
-      if (goal.status !== "active" || !node || node.status !== "awaiting_verification" || !node.runId) {
+      if (
+        goal.status !== "active" ||
+        !node ||
+        node.status !== "awaiting_verification" ||
+        !node.runId
+      ) {
         throw new GoalTransitionError("Node is not awaiting verification.");
       }
       const rule = node.verification;
-      if (!rule || typeof rule !== "object" || Array.isArray(rule) ||
-          rule.mode !== "owner") {
+      if (!rule || typeof rule !== "object" || Array.isArray(rule) || rule.mode !== "owner") {
         throw new GoalTransitionError(
           "This node requires independent verification. Owner review cannot satisfy its rule.",
         );
@@ -709,19 +795,29 @@ export function attestGoalNode(
         );
       }
       const evidence: NodeEvidence = {
-        verificationStatus: "verified", method: "owner_review",
-        runId: run.id, reviewer: actor.userId, reviewedAt: new Date().toISOString(),
-        evidenceSummary: summary, evidenceDigest: digest,
+        verificationStatus: "verified",
+        method: "owner_review",
+        runId: run.id,
+        reviewer: actor.userId,
+        reviewedAt: new Date().toISOString(),
+        evidenceSummary: summary,
+        evidenceDigest: digest,
       };
       await tx.charlieGoalNode.update({
-        where: { id: node.id }, data: { status: "verified", evidence: { ...evidence } },
+        where: { id: node.id },
+        data: { status: "verified", evidence: { ...evidence } },
       });
       const last = await tx.charlieGoalEvent.findFirst({
-        where: { goalId }, select: { seq: true }, orderBy: { seq: "desc" },
+        where: { goalId },
+        select: { seq: true },
+        orderBy: { seq: "desc" },
       });
       await tx.charlieGoalEvent.create({
         data: {
-          goalId, ...scope, seq: (last?.seq ?? 0) + 1, type: "goal.node.owner_verified",
+          goalId,
+          ...scope,
+          seq: (last?.seq ?? 0) + 1,
+          type: "goal.node.owner_verified",
           payload: { nodeKey, runId: run.id, evidenceDigest: evidence.evidenceDigest },
         },
       });
