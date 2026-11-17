@@ -190,9 +190,11 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     });
     await activateGoalDraft(prisma, actor, draft.id);
 
-    const firstWave = await runAsSystem("Phase 5 integration test", () =>
-      reconcileActiveGoalNodes(prisma),
-    );
+    const concurrent = await Promise.all([
+      runAsSystem("Phase 5 worker leader A", () => reconcileActiveGoalNodes(prisma)),
+      runAsSystem("Phase 5 worker leader B", () => reconcileActiveGoalNodes(prisma)),
+    ]);
+    const firstWave = concurrent.flat();
     expect(firstWave).toHaveLength(1);
     // Lost queue notifications or duplicate reconciler passes cannot dispatch twice.
     expect(await runAsSystem("Phase 5 duplicate check", () =>
