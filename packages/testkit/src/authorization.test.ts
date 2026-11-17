@@ -528,6 +528,11 @@ describeWithDatabase("API authorization and resource isolation", () => {
           verification: { mode: "owner", criteria: "Check report" },
         }],
       }],
+      ["charlieGoals/activate", { goalId: "missing-goal" }],
+      ["charlieGoals/ownerReview", {
+        goalId: "missing-goal", nodeKey: "inspect", runId: "missing-run",
+        evidenceSummary: "Owner explicitly reviewed the run evidence, compared the current host state, and found the record consistent with observed execution and verification results.",
+      }],
       ["charlieGoals/get", { goalId: "missing-goal" }],
       ["charlieGoals/list"],
       ["boards/list"],
