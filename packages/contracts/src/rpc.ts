@@ -999,6 +999,16 @@ export const appContract = {
   /** Staging-only durable goal drafts: disabled unless explicitly enabled. No execution routes. */
   charlieGoals: {
     createDraft: oc.input(GoalDraftInputSchema).output(GoalDraftSummarySchema),
+    /** This is inert unless the separately gated Worker dispatch mode is enabled. */
+    activate: oc.input(z.strictObject({ goalId: Id }))
+      .output(z.strictObject({ id: Id, status: z.literal("active"), revision: z.number().int() })),
+    /** Explicit owner review of a completed run, not automatic model self-verification. */
+    ownerReview: oc.input(z.strictObject({
+      goalId: Id,
+      nodeKey: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/),
+      runId: Id,
+      evidenceSummary: z.string().trim().min(80).max(2000),
+    })).output(z.strictObject({ status: z.literal("verified") })),
     get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
     list: oc.output(GoalDraftListSchema),
   },
