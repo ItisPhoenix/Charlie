@@ -75,7 +75,7 @@ function fakeDb(existing?: { planDigest: string; status: string }) {
           : null,
       ),
     },
-    $transaction: vi.fn(async (callback: (tx: typeof tx) => Promise<unknown>) => callback(tx)),
+    $transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)),
   };
   return { prisma, tx, calls };
 }
