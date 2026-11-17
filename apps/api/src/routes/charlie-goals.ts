@@ -12,8 +12,9 @@ import {
 import type { RouterContext } from "./context.js";
 
 /**
- * Phase 5 staging-only API: drafts are inert. No route activates a goal,
- * schedules a run, changes its authority or marks a task as verified.
+ * Phase 5 staging API. Draft access and execution transitions have independent,
+ * disabled-by-default deployment gates. Activation is owner-authorized, but
+ * never grants new tool permissions; review requires the owner to check evidence.
  */
 export function charlieGoalRoutes(ctx: RouterContext) {
   const { deps, authed } = ctx;
