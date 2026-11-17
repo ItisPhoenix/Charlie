@@ -324,8 +324,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(all.filter((node) => node.status === "running")).toHaveLength(2);
     expect(all.filter((node) => node.status === "awaiting_verification")).toHaveLength(1);
     expect(new Set([...first, ...second]).size).toBe(3);
-    // Release this test fixture's global budget before the cross-goal race.
-    await system.charlieGoal.update({ where: { id: draft.id }, data: { status: "paused" } });
+    // Exercise the production cancellation helper rather than leaking running
+    // fixture nodes into later global-capacity assertions.
+    await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
   it("does not exceed the global budget with parallel reconcilers and separate goals", async () => {
@@ -367,10 +368,9 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         id: { in: dispatched },
       },
     })).toBe(2);
-    await system.charlieGoal.updateMany({
-      where: { id: { in: goals } },
-      data: { status: "paused" },
-    });
+    for (const goalId of goals) {
+      await cancelCharlieGoal(prisma, actor, goalId);
+    }
   });
 
   it("cancels inert drafts idempotently and never creates a Run", async () => {
@@ -494,7 +494,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         where: { clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
       })).toBe(2);
     } finally {
-      await system.charlieGoal.update({ where: { id: draft.id }, data: { status: "paused" } });
+      await cancelCharlieGoal(prisma, actor, draft.id);
       await restarted.prisma.$disconnect();
       await restarted.pool.end();
     }
