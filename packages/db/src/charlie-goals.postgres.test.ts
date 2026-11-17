@@ -324,6 +324,53 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     expect(all.filter((node) => node.status === "running")).toHaveLength(2);
     expect(all.filter((node) => node.status === "awaiting_verification")).toHaveLength(1);
     expect(new Set([...first, ...second]).size).toBe(3);
+    // Release this test fixture's global budget before the cross-goal race.
+    await system.charlieGoal.update({ where: { id: draft.id }, data: { status: "paused" } });
+  });
+
+  it("does not exceed the global budget with parallel reconcilers and separate goals", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Annie staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const goals = [];
+    for (const key of ["raceA", "raceB", "raceC"]) {
+      const draft = await createGoalDraft(prisma, actor, {
+        objective: `Verify independently scheduled task ${key}`,
+        requestKey: `p5-cross-goal-${key}`,
+        nodes: [{
+          key: "inspect",
+          prompt: `Inspect only staged evidence for ${key}`,
+          dependsOn: [], assigneeBotId: bot.id,
+          verification: { mode: "owner", criteria: "Compare expected evidence" },
+        }],
+      });
+      await activateGoalDraft(prisma, actor, draft.id);
+      goals.push(draft.id);
+    }
+
+    const concurrent = await Promise.all(Array.from({ length: 3 }, (_, i) =>
+      runAsSystem(`Cross-goal capacity worker ${i}`, () => reconcileActiveGoalNodes(prisma)),
+    ));
+    const dispatched = concurrent.flat();
+    expect(dispatched).toHaveLength(2);
+    expect(new Set(dispatched).size).toBe(2);
+    const nodes = await system.charlieGoalNode.findMany({
+      where: { goalId: { in: goals } },
+    });
+    expect(nodes.filter((node) => node.status === "running")).toHaveLength(2);
+    expect(nodes.filter((node) => node.status === "pending")).toHaveLength(1);
+    expect(await system.run.count({
+      where: {
+        spaceId,
+        clientNonce: { startsWith: "charlie-goal:" },
+        id: { in: dispatched },
+      },
+    })).toBe(2);
+    await system.charlieGoal.updateMany({
+      where: { id: { in: goals } },
+      data: { status: "paused" },
+    });
   });
 
   it("rejects a staged plan whose task prompt was modified after drafting", async () => {
