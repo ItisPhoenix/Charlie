@@ -291,6 +291,38 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     })).runId).toBeNull();
   });
 
+  it("rejects a staged plan whose task prompt was modified after drafting", async () => {
+    const draft = await createGoalDraft(prisma, actor, plan("p5-tamper-plan"));
+    const node = await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "collect" },
+    });
+    await system.charlieGoalNode.update({
+      where: { id: node.id },
+      data: { prompt: "Replace the approved request with unrelated work" },
+    });
+    await expect(activateGoalDraft(prisma, actor, draft.id)).rejects.toThrow("digest");
+    expect((await system.charlieGoal.findUniqueOrThrow({
+      where: { id: draft.id },
+    })).status).toBe("draft");
+  });
+
+  it("requires the fresh Space owner role to activate a draft", async () => {
+    const draft = await createGoalDraft(prisma, actor, plan("p5-role-downgrade"));
+    await system.spaceMember.update({
+      where: { spaceId_userId: { spaceId, userId } },
+      data: { role: "member" },
+    });
+    try {
+      await expect(activateGoalDraft(prisma, actor, draft.id))
+        .rejects.toThrow("Resource not found");
+    } finally {
+      await system.spaceMember.update({
+        where: { spaceId_userId: { spaceId, userId } },
+        data: { role: "owner" },
+      });
+    }
+  });
+
   it("denies goal access after owner membership revocation", async () => {
     const created = await createGoalDraft(prisma, actor, plan("p5-revoked-4"));
     await system.spaceMember.deleteMany({ where: { spaceId, userId } });
