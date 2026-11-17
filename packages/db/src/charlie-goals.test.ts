@@ -36,7 +36,7 @@ function plan(overrides: Partial<GoalDraftInput> = {}): GoalDraftInput {
 function fakeDb(existing?: { planDigest: string; status: string }) {
   const calls: { nodes?: unknown[]; edges?: unknown[]; event?: Record<string, unknown> } = {};
   const tx = {
-    spaceMember: { findFirst: vi.fn(async () => ({ id: "membership" })) },
+    spaceMember: { findFirst: vi.fn(async () => ({ id: "membership", role: "owner" })) },
     run: { findFirst: vi.fn(async () => ({ id: "run" })) },
     bot: { findMany: vi.fn(async () => [{ id: "gordon" }]) },
     charlieGoal: {
@@ -67,7 +67,7 @@ function fakeDb(existing?: { planDigest: string; status: string }) {
     },
   };
   const prisma = {
-    spaceMember: { findFirst: vi.fn(async () => ({ id: "membership" })) },
+    spaceMember: { findFirst: vi.fn(async () => ({ id: "membership", role: "owner" })) },
     charlieGoal: {
       findFirst: vi.fn(async () =>
         existing
@@ -177,6 +177,15 @@ describe("Phase 5 draft transaction", () => {
     expect(absent.tx.charlieGoal.create).not.toHaveBeenCalled();
   });
 
+  it("denies a current Space member who is not its owner", async () => {
+    const db = fakeDb();
+    db.prisma.spaceMember.findFirst.mockResolvedValueOnce({ id: "membership", role: "member" });
+    await expect(createGoalDraft(db.prisma as never, actor, plan())).rejects.toThrow(
+      "Resource not found",
+    );
+    expect(db.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it("refuses origin runs outside the actor's scope", async () => {
     const db = fakeDb();
     db.tx.run.findFirst.mockResolvedValueOnce(null as never);
@@ -189,7 +198,7 @@ describe("Phase 5 draft transaction", () => {
   it("scopes reads to authenticated user and Space", async () => {
     const query = vi.fn(async () => null);
     const db = {
-      spaceMember: { findFirst: vi.fn(async () => ({ id: "membership" })) },
+      spaceMember: { findFirst: vi.fn(async () => ({ id: "membership", role: "owner" })) },
       charlieGoal: { findFirst: query },
     };
     await expect(readGoalDraft(db as never, actor, "goal-1")).rejects.toThrow(
