@@ -279,6 +279,16 @@ describeWithDatabase("API authorization and resource isolation", () => {
         app, owner, "charlieGoals/activate", { goalId: draft.id }, scope.spaceId,
       );
       expect(activation.status).toBe(404);
+      // Emergency cancellation stays accessible to an authenticated owner,
+      // even after automatic dispatch is switched off.
+      const deniedCancel = await raw(
+        app, other, "charlieGoals/cancel", { goalId: draft.id }, peer.spaceId,
+      );
+      expect(deniedCancel.status).toBeGreaterThanOrEqual(400);
+      const cancelled = await rpc<{ status: string; uncertainNodes: number }>(
+        app, owner, "charlieGoals/cancel", { goalId: draft.id }, scope.spaceId,
+      );
+      expect(cancelled).toMatchObject({ status: "cancelled", uncertainNodes: 0 });
     } finally {
       if (prior === undefined) delete process.env.CHARLIE_GOALS_DRAFT_ENABLED;
       else process.env.CHARLIE_GOALS_DRAFT_ENABLED = prior;
