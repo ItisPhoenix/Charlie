@@ -66,7 +66,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         key: "collect",
         prompt: "Gather service and historical journal evidence without modification",
         dependsOn: [],
-        verification: { mode: "independent" as const, criteria: "Log timestamp and scope checked" },
+        verification: { mode: "owner" as const, criteria: "Owner checked log timestamp and scope" },
       },
       {
         key: "report",
@@ -305,6 +305,74 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       "goal.node.owner_verified",
       "goal.completed",
     ]);
+  });
+
+  it("never treats owner review as independent verification", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Independent evidence staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const draftPlan = plan("p5-independent-gate");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...draftPlan,
+      nodes: draftPlan.nodes.map((node) => ({
+        ...node,
+        assigneeBotId: bot.id,
+        verification: node.key === "collect"
+          ? { mode: "independent" as const, criteria: "Independently observe service state" }
+          : node.verification,
+      })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [first] = await runAsSystem("Independent gate dispatch", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(first).toBeDefined();
+    await system.run.update({ where: { id: first! }, data: { status: "completed" } });
+    await runAsSystem("Independent gate outcome scan", () => reconcileActiveGoalNodes(prisma));
+    await expect(
+      attestGoalNode(prisma, actor, draft.id, "collect", {
+        runId: first!,
+        evidenceSummary:
+          "The owner inspected service logs and checked timestamps against the expected outcome; this note must not satisfy an independent evidence requirement.",
+      }),
+    ).rejects.toThrow("independent verification");
+    const nodes = await system.charlieGoalNode.findMany({ where: { goalId: draft.id } });
+    expect(nodes.find((node) => node.key === "collect")?.status).toBe("awaiting_verification");
+    expect(nodes.find((node) => node.key === "report")?.runId).toBeNull();
+    expect(await runAsSystem("Independent gate second wave", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    await cancelCharlieGoal(prisma, actor, draft.id);
+  });
+
+  it("pauses a blocked goal after a terminal run failure without dispatching dependents", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Blocked goal staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const input = plan("p5-terminal-failure");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...input, nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [runId] = await runAsSystem("Blocked graph first step", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(runId).toBeDefined();
+    await system.run.update({ where: { id: runId! }, data: { status: "failed" } });
+    expect(await runAsSystem("Blocked graph failure observation", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
+      .toBe("paused");
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    })).runId).toBeNull();
+    expect(await system.charlieGoalEvent.count({
+      where: { goalId: draft.id, type: "goal.paused" },
+    })).toBe(1);
+    expect(await runAsSystem("Blocked graph after restart", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    await cancelCharlieGoal(prisma, actor, draft.id);
   });
 
   it("rejects fabricated verification without a terminal run or matching run identity", async () => {
