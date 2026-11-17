@@ -3,7 +3,7 @@ import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import type { CharlieGoal, CharlieGoalEdge, CharlieGoalNode, Prisma, PrismaClient } from "./client.js";
-import { normalizeGoalDraft } from "./charlie-goals.js";
+import { normalizeGoalDraft, type GoalPlanNodeInput } from "./charlie-goals.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
 
@@ -49,7 +49,7 @@ function storedPlanMatches(goal: CharlieGoal & {
       if (!source || !targets || edge.sourceId === edge.targetId) return false;
       targets.push(source);
     }
-    const nodes = goal.nodes.map((node) => {
+    const nodes: GoalPlanNodeInput[] = goal.nodes.map((node) => {
       const raw = node.verification;
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new Error("Missing verification rule");
