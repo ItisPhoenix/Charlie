@@ -996,6 +996,12 @@ export const appContract = {
       .output(ScratchpadItemSchema),
     remove: oc.input(z.object({ itemId: Id })).output(z.object({ ok: z.literal(true) })),
   },
+  /** Staging-only durable goal drafts: disabled unless explicitly enabled. No execution routes. */
+  charlieGoals: {
+    createDraft: oc.input(GoalDraftInputSchema).output(GoalDraftSummarySchema),
+    get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
+    list: oc.output(GoalDraftListSchema),
+  },
   boards: {
     list: oc.output(z.array(BoardSchema)),
     get: oc.output(BoardSchema),
