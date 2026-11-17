@@ -417,6 +417,23 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["agentSkills/get", { skillId: "missing-skill" }],
       ["agentSkills/create", { name: "Unauthenticated", description: "Nope", body: "Steps" }],
       ["agentSkills/update", { skillId: "missing-skill", description: "Nope" }],
+      ["agentSkills/revisions", { skillId: "missing-skill" }],
+      [
+        "agentSkills/promote",
+        {
+          skillId: "missing-skill",
+          expectedContentSha256: "0".repeat(64),
+          reuseRunId: "missing-run",
+          evidenceSummary: "The independent verification reviewed available evidence and limitations without approving any untrusted or unauthorized activity.",
+          checkedProcedure: true,
+          checkedLimitations: true,
+          checkedSafety: true,
+        },
+      ],
+      [
+        "agentSkills/rollback",
+        { skillId: "missing-skill", revision: 1, expectedContentSha256: "0".repeat(64) },
+      ],
       ["agentSkills/remove", { skillId: "missing-skill" }],
       ["capabilities/list"],
       ["capabilities/sourcePresets"],
