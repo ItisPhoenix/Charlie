@@ -239,6 +239,16 @@ model UserDeviceConnection {
   @@map("user_device_connections")
 }
 
+/// The owner's chosen computer for ordinary user_computer requests. One per user.
+/// A missing row keeps the previous last-connect-wins behaviour.
+model UserDevicePreference {
+  userId    String   @id
+  deviceId  String
+  updatedAt DateTime @updatedAt
+
+  @@map("user_device_preferences")
+}
+
 model Account {
   id                    String    @id
   accountId             String

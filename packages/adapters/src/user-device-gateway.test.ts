@@ -46,6 +46,7 @@ interface ConnectionRow {
 function fakePrisma() {
   const devices = new Map<string, DeviceRow>();
   const connections = new Map<string, ConnectionRow>();
+  const preferences = new Map<string, { userId: string; deviceId: string }>();
   const ids = (where: { id?: { in: string[] } | string }) =>
     typeof where.id === "string" ? [where.id] : (where.id?.in ?? [...devices.keys()]);
   const prisma = {
@@ -84,7 +85,7 @@ function fakePrisma() {
       findFirst: async ({
         where,
       }: {
-        where: { heartbeatAt: { gt: Date }; device: { userId: string } };
+        where: { heartbeatAt: { gt: Date }; device: { userId: string }; deviceId?: string };
       }) => {
         const row = [...connections.values()]
           .filter((connection) => {
@@ -92,6 +93,7 @@ function fakePrisma() {
             return (
               device &&
               device.userId === where.device.userId &&
+              (!where.deviceId || connection.deviceId === where.deviceId) &&
               !device.revokedAt &&
               connection.heartbeatAt > where.heartbeatAt.gt
             );
@@ -102,6 +104,10 @@ function fakePrisma() {
         return { ...row, device: { name: device.name, platform: device.platform } };
       },
     },
+    userDevicePreference: {
+      findUnique: async ({ where }: { where: { userId: string } }) =>
+        preferences.get(where.userId) ?? null,
+    },
     // Every test user is signed in.
     session: {
       findMany: async ({ where }: { where: { userId: { in: string[] } } }) =>
@@ -109,7 +115,7 @@ function fakePrisma() {
     },
     $transaction: (run: (tx: unknown) => Promise<unknown>) => run(prisma),
   };
-  return { prisma: prisma as unknown as PrismaClient, deviceRows: devices, connections };
+  return { prisma: prisma as unknown as PrismaClient, deviceRows: devices, connections, preferences };
 }
 
 class FakeSocket extends EventEmitter implements UserDeviceSocket {
@@ -648,4 +654,111 @@ describe("device socket upgrade", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+describe("deterministic device targeting", () => {
+  function newerDevice(id = "device-2") {
+    return { id, userId: "user-1", name: "Test", platform: "win32" };
+  }
+  function addNewer(deviceRows: Map<string, DeviceRow>, id = "device-2") {
+    const extra = newerDevice(id);
+    deviceRows.set(id, {
+      ...extra,
+      tokenHash: hashUserDeviceToken("b".repeat(64)),
+      createdAt: new Date(Date.now() + 1),
+      revokedAt: null,
+      lastSeenAt: null,
+    });
+    return extra;
+  }
+
+  async function attachNewer(
+    hub: UserDeviceHub,
+    deviceRows: Map<string, DeviceRow>,
+    connections: Map<ConnectionRow["deviceId"], ConnectionRow>,
+    socket: FakeSocket,
+    id = "device-2",
+  ) {
+    await hub.attach(addNewer(deviceRows, id), socket);
+    const connection = connections.get(id)!;
+    connection.connectedAt = new Date(Date.now() + 10_000);
+  }
+
+  it("keeps an explicit deviceId on the named device after a newer one connects", async () => {
+    const { hub, devices, deviceRows, connections } = setup();
+    const first = new FakeSocket();
+    await hub.attach(device, first);
+    const newerSocket = new FakeSocket();
+    await attachNewer(hub, deviceRows, connections, newerSocket);
+
+    const result = collect(
+      devices.request("user-1", environment, new AbortController().signal, "device-1"),
+    );
+    const { id } = await first.nextRequest();
+    first.reply(id, { value: "first" });
+    first.reply(id, { done: true });
+    await expect(result).resolves.toEqual(["first"]);
+    expect(newerSocket.sent.filter((message) => message.type === "request")).toHaveLength(0);
+  });
+
+  it("uses the owner's preferred device after a newer device connects", async () => {
+    const { hub, devices, deviceRows, connections, preferences } = setup();
+    const preferred = new FakeSocket();
+    await hub.attach(device, preferred);
+    const newerSocket = new FakeSocket();
+    await attachNewer(hub, deviceRows, connections, newerSocket);
+    preferences.set("user-1", { userId: "user-1", deviceId: "device-1" });
+
+    await expect(devices.connected("user-1")).resolves.toMatchObject({ deviceId: "device-1" });
+    const result = collect(devices.request("user-1", environment, new AbortController().signal));
+    const { id } = await preferred.nextRequest();
+    preferred.reply(id, { value: "preferred" });
+    preferred.reply(id, { done: true });
+    await expect(result).resolves.toEqual(["preferred"]);
+    expect(newerSocket.sent.filter((message) => message.type === "request")).toHaveLength(0);
+  });
+
+  it("fails closed when the preferred device is not connected", async () => {
+    const { hub, devices, deviceRows, connections, preferences } = setup();
+    await attachNewer(hub, deviceRows, connections, new FakeSocket());
+    preferences.set("user-1", { userId: "user-1", deviceId: "device-1" });
+
+    await expect(devices.connected("user-1")).resolves.toBeNull();
+    await expect(
+      collect(devices.request("user-1", environment, new AbortController().signal)),
+    ).rejects.toThrow();
+  });
+
+  it("keeps last-connect-wins when no preference exists", async () => {
+    const { hub, devices, deviceRows, connections } = setup();
+    await hub.attach(device, new FakeSocket());
+    await attachNewer(hub, deviceRows, connections, new FakeSocket());
+    await expect(devices.connected("user-1")).resolves.toMatchObject({ deviceId: "device-2" });
+  });
+
+  it("lets an explicit deviceId override a stored preference", async () => {
+    const { hub, devices, deviceRows, connections, preferences } = setup();
+    const first = new FakeSocket();
+    await hub.attach(device, first);
+    const newerSocket = new FakeSocket();
+    await attachNewer(hub, deviceRows, connections, newerSocket);
+    preferences.set("user-1", { userId: "user-1", deviceId: "device-2" });
+
+    const result = collect(
+      devices.request("user-1", environment, new AbortController().signal, "device-1"),
+    );
+    const { id } = await first.nextRequest();
+    first.reply(id, { value: "explicit" });
+    first.reply(id, { done: true });
+    await expect(result).resolves.toEqual(["explicit"]);
+    expect(newerSocket.sent.filter((message) => message.type === "request")).toHaveLength(0);
+  });
+
+  it("ignores a revoked preferred device instead of falling back", async () => {
+    const { hub, devices, deviceRows, connections, preferences } = setup();
+    await attachNewer(hub, deviceRows, connections, new FakeSocket());
+    preferences.set("user-1", { userId: "user-1", deviceId: "device-1" });
+    deviceRows.get("device-1")!.revokedAt = new Date();
+
+    await expect(devices.connected("user-1")).resolves.toBeNull();
+  });
+});
 });

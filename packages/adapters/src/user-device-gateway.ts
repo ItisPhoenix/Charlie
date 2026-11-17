@@ -632,12 +632,21 @@ export class UserDevices implements UserDeviceGateway {
   }
 
   private async route(userId: string, deviceId?: string) {
+    // An explicit deviceId always wins. Otherwise a stored owner preference keeps
+    // normal runs on their chosen computer even after a newer device connects.
+    // A missing preference table (older schema during rollout) means no preference.
+    const preference = deviceId
+      ? null
+      : await this.deps.prisma.userDevicePreference
+          .findUnique({ where: { userId } })
+          .catch(() => null);
+    const targetId = deviceId ?? preference?.deviceId;
     const connection = await runAsSystem("find a user's connected device", () =>
       this.deps.prisma.userDeviceConnection.findFirst({
         where: {
           heartbeatAt: { gt: new Date(Date.now() - STALE_AFTER_MS) },
           device: { userId, revokedAt: null },
-          ...(deviceId ? { deviceId } : {}),
+          ...(targetId ? { deviceId: targetId } : {}),
         },
         orderBy: { connectedAt: "desc" },
         include: { device: { select: { name: true, platform: true } } },

@@ -222,6 +222,52 @@ export function mountUserDeviceRoutes(app: Hono, deps: UserDeviceRouteDeps) {
     return c.body(null, 204);
   });
 
+  // Explicit owner choice of the computer ordinary runs must use. A newer device
+  // connecting later cannot take over these requests while a preference exists.
+  app.put(`${USER_DEVICE_PATH}/preferred/:deviceId`, async (c) => {
+    const origin = c.req.header("origin");
+    if (origin && !deps.trustedOrigin(origin)) return c.json({ error: "Forbidden" }, 403);
+    const session = await deps.session(c.req.raw);
+    if (!session) return c.json({ error: "Unauthorized" }, 401);
+    const deviceId = c.req.param("deviceId");
+    const device = await runAsSystem("verify a preferred device", () =>
+      prisma.userDevice.findFirst({
+        where: { id: deviceId, userId: session.userId, revokedAt: null },
+        select: { id: true },
+      }),
+    );
+    if (!device) return c.json({ error: "Not found" }, 404);
+    await runAsSystem("set a preferred device", () =>
+      prisma.userDevicePreference.upsert({
+        where: { userId: session.userId },
+        create: { userId: session.userId, deviceId },
+        update: { deviceId },
+      }),
+    );
+    await recordSecurityEvent({
+      type: "device.preferred.set",
+      userId: session.userId,
+      metadata: { deviceId },
+    });
+    return c.body(null, 204);
+  });
+
+  app.delete(`${USER_DEVICE_PATH}/preferred`, async (c) => {
+    const origin = c.req.header("origin");
+    if (origin && !deps.trustedOrigin(origin)) return c.json({ error: "Forbidden" }, 403);
+    const session = await deps.session(c.req.raw);
+    if (!session) return c.json({ error: "Unauthorized" }, 401);
+    await runAsSystem("clear a preferred device", () =>
+      prisma.userDevicePreference.deleteMany({ where: { userId: session.userId } }),
+    );
+    await recordSecurityEvent({
+      type: "device.preferred.cleared",
+      userId: session.userId,
+      metadata: {},
+    });
+    return c.body(null, 204);
+  });
+
   app.delete(`${USER_DEVICE_PATH}/:deviceId`, async (c) => {
     const session = await deps.session(c.req.raw);
     if (!session) return c.json({ error: "Unauthorized" }, 401);

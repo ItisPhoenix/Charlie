@@ -29,6 +29,7 @@ interface Row {
 function fakePrisma() {
   const rows: Row[] = [];
   const connections = new Map<string, Date>();
+  const preferred = new Map<string, { userId: string; deviceId: string }>();
   const events: Array<{ type: string; userId: string | null; metadata: object }> = [];
   /** Live sessions by id, with their expiry. Every test user starts signed in. */
   const sessions = new Map<string, Date>();
@@ -81,6 +82,8 @@ function fakePrisma() {
           }),
       findUnique: async ({ where }: { where: { tokenHash: string } }) =>
         rows.find((row) => row.tokenHash === where.tokenHash) ?? null,
+      findFirst: async ({ where }: { where: { id?: string; userId?: string; revokedAt?: null } }) =>
+        rows.find((row) => matches(row, where)) ?? null,
       update: async () => ({}),
       updateMany: async ({ where, data }: { where: Partial<Row>; data: Partial<Row> }) => {
         const hit = rows.filter((row) => matches(row, where));
@@ -94,6 +97,27 @@ function fakePrisma() {
       deleteMany: async () => ({ count: 0 }),
       findFirst: async () => null,
       findUnique: async () => null,
+    },
+    userDevicePreference: {
+      findUnique: async ({ where }: { where: { userId: string } }) =>
+        preferred.get(where.userId) ?? null,
+      upsert: async ({
+        where,
+        create,
+        update,
+      }: {
+        where: { userId: string };
+        create: { userId: string; deviceId: string };
+        update: { deviceId: string };
+      }) => {
+        const row = { userId: where.userId, deviceId: update.deviceId ?? create.deviceId };
+        preferred.set(row.userId, row);
+        return row;
+      },
+      deleteMany: async ({ where }: { where: { userId: string } }) => {
+        const had = preferred.delete(where.userId);
+        return { count: had ? 1 : 0 };
+      },
     },
     session: {
       findFirst: async ({ where }: { where: { id?: string; userId?: string } }) => {
@@ -127,6 +151,7 @@ function fakePrisma() {
     rows,
     events,
     connections,
+    preferred,
     sessions,
     signedOutUsers,
   };
@@ -487,4 +512,46 @@ describe("internal forwarding endpoint", () => {
     // Authorized, but this process holds no such connection.
     expect((await forward(`Bearer ${secret}`)).status).toBe(409);
   });
+describe("preferred device", () => {
+  it("lets only the owner set and clear the preferred device, with audit events", async () => {
+    const { pair, app, preferred, events } = setup();
+    const { deviceId } = await (await pair("user-1")).json();
+    const put = (user: string | null) =>
+      app.request(`/api/devices/preferred/${deviceId}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...(user ? { "x-test-user": user } : {}) },
+      });
+    const del = (user: string | null) =>
+      app.request("/api/devices/preferred", {
+        method: "DELETE",
+        headers: { ...(user ? { "x-test-user": user } : {}) },
+      });
+
+    expect((await put(null)).status).toBe(401);
+    expect((await put("user-2")).status).toBe(404);
+    expect(preferred.size).toBe(0);
+    expect((await put("user-1")).status).toBe(204);
+    expect(preferred.get("user-1")).toMatchObject({ deviceId });
+    expect(events.at(-1)).toMatchObject({ type: "device.preferred.set", userId: "user-1" });
+    expect((await del("user-2")).status).toBe(204); // clears only the caller's own preference
+    expect(preferred.get("user-1")).toMatchObject({ deviceId });
+    expect((await del("user-1")).status).toBe(204);
+    expect(preferred.has("user-1")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "device.preferred.cleared", userId: "user-1" });
+  });
+
+  it("refuses a foreign device id and a revoked device", async () => {
+    const { pair, app, preferred, rows } = setup();
+    const { deviceId } = await (await pair("user-1")).json();
+    const put = (id: string) =>
+      app.request(`/api/devices/preferred/${id}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      });
+    expect((await put("someone-elses-device")).status).toBe(404);
+    rows[0]!.revokedAt = new Date();
+    expect((await put(deviceId)).status).toBe(404);
+    expect(preferred.size).toBe(0);
+  });
+});
 });
