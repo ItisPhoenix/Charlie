@@ -97,5 +97,11 @@ describe("provisionRuntimeRole", () => {
     const setPassword = sent.find((sql) => sql.includes("PASSWORD"));
     expect(setPassword).toMatch(/^CREATE ROLE "rakazo_app" LOGIN PASSWORD 'SCRAM-SHA-256\$4096:/);
     expect(sent.join("\n")).not.toContain("app-password");
+    // The runtime role is provisioned after migration. The guarded grant must
+    // use a valid PostgreSQL dollar-quoted DO block (not `DO $ BEGIN`).
+    const grant = sent.find((sql) => sql.includes("charlie_goal_events"));
+    expect(grant).toContain("DO $charlie_goal_grants$ BEGIN");
+    expect(grant).toContain("END $charlie_goal_grants$;");
+    expect(grant).not.toContain("DO $ BEGIN");
   });
 });
