@@ -160,6 +160,23 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     })).rejects.toThrow();
   });
 
+  it("does not allow tenant code to rewrite the append-only goal history", async () => {
+    const created = await createGoalDraft(prisma, actor, plan("p5-events-immutable"));
+    await expect(
+      runAsTenant(actor, () =>
+        prisma.charlieGoalEvent.updateMany({
+          where: { goalId: created.id },
+          data: { type: "goal.forged" },
+        }),
+      ),
+    ).rejects.toThrow();
+    const rows = await system.charlieGoalEvent.findMany({
+      where: { goalId: created.id },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.type).toBe("goal.drafted");
+  });
+
   it("denies goal access after owner membership revocation", async () => {
     const created = await createGoalDraft(prisma, actor, plan("p5-revoked-4"));
     await system.spaceMember.deleteMany({ where: { spaceId, userId } });
