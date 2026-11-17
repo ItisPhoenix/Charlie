@@ -500,6 +500,19 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["bootstrap"],
       ["security/events"],
       ["audit/events"],
+      // New Phase 5 draft-only endpoints must also reject unsigned calls.
+      ["charlieGoals/createDraft", {
+        objective: "Unauthorized goal",
+        requestKey: "unauthorized-p5",
+        nodes: [{
+          key: "inspect",
+          prompt: "Inspect",
+          dependsOn: [],
+          verification: { mode: "owner", criteria: "Check report" },
+        }],
+      }],
+      ["charlieGoals/get", { goalId: "missing-goal" }],
+      ["charlieGoals/list"],
       ["boards/list"],
       ["boards/get"],
       ["boards/rename"],
