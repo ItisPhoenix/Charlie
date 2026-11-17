@@ -100,7 +100,9 @@ Use one isolated feature branch and reviewable commits. One consolidated SSH tes
 - [x] Added authenticated draft APIs, gated with `CHARLIE_GOALS_DRAFT_ENABLED`.
 - [x] **Phase 5B staged, not yet validated:** activation/review APIs gated separately by `CHARLIE_GOALS_DISPATCH_ENABLED`, goal-plan digest revalidation, locked transactional run dispatch, 2 global active-run slots, existing queue wake/recovery, read-only outcome observation and explicit owner evidence gate. Uses existing leader-elected Worker reconciliation, no new runtime and no auto-verification from model output.
 - [x] Added isolated PostgreSQL two-wave dispatch tests (lost notification, idempotence, dependency gating, owner attestation, failed runs, owner loss and tampered drafts), plus authenticated draft API test; not yet executed.
-- [ ] Phase 5B: run Prisma, TypeScript, Biome, unit tests and real temporary PostgreSQL tests on Ubuntu; fix any issues.
+- [x] Phase 5B initial code accepted on Ubuntu: Prisma, six TypeScript checks, 34 unit/regression tests, 11 real PostgreSQL tests, and 2 selected API tests passed; code quality passed; production unchanged.
+- [x] **Next hardening staged, not yet tested:** serialize cross-goal global concurrency using a PostgreSQL transaction advisory lock; add owner-only cancellation that remains callable after dispatch is switched off, uses existing Run cancellation and marks in-flight effect outcome uncertain; add separate-client persistence/recovery and multi-goal race tests.
+- [ ] Re-run TypeScript/Biome and fresh PostgreSQL integration tests for the concurrency/cancellation/recovery hardening branch.
 - [ ] Implement independent evidence verification, robust goal pause/cancel/revision, specialist fan-in, live resource budget and end-to-end recovery tests before any production dispatch.
 - [ ] Phase 5C–5F real host/device and automation acceptance with backups, controlled rollout and demonstrated rollback.
 
