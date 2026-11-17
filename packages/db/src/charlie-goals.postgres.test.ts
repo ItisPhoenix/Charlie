@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { PrismaClient } from "./client.js";
 import { createDb } from "./client.js";
+import { activateGoalDraft, attestGoalNode, reconcileActiveGoalNodes } from "./charlie-goal-orchestration.js";
 import {
   createGoalDraft,
   GoalRequestConflictError,
   readGoalDraft,
   listGoalDrafts,
 } from "./charlie-goals.js";
-import { asSystem, runAsTenant } from "./row-security.js";
+import { asSystem, runAsSystem, runAsTenant } from "./row-security.js";
 
 const enabled = process.env.VERIFY_DATABASE === "1" && Boolean(process.env.DATABASE_URL);
 const runPostgres = enabled ? describe : describe.skip;
@@ -175,6 +176,119 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     });
     expect(rows).toHaveLength(1);
     expect(rows[0]?.type).toBe("goal.drafted");
+  });
+
+  it("dispatches once and gates each dependent wave on explicit owner evidence", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Gordon staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const assigned = plan("p5-dispatch-2wave");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...assigned,
+      nodes: assigned.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+
+    const firstWave = await runAsSystem("Phase 5 integration test", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(firstWave).toHaveLength(1);
+    // Lost queue notifications or duplicate reconciler passes cannot dispatch twice.
+    expect(await runAsSystem("Phase 5 duplicate check", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+
+    const first = await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "collect" },
+    });
+    const downstream = await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    });
+    expect(first).toMatchObject({ status: "running", runId: firstWave[0] });
+    expect(downstream.status).toBe("pending");
+
+    await system.run.update({
+      where: { id: firstWave[0]! },
+      data: { status: "completed" },
+    });
+    expect(await runAsSystem("Phase 5 outcome scan", () =>
+      reconcileActiveGoalNodes(prisma))).toEqual([]);
+    const unverified = await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "collect" },
+    });
+    expect(unverified.status).toBe("awaiting_verification");
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    })).runId).toBeNull();
+
+    const review = {
+      runId: firstWave[0]!,
+      evidenceSummary: "The owner reviewed the completed run, compared the collected service journal timestamps against the configured timer unit, and checked that the evidence supports the claim.",
+    };
+    await attestGoalNode(prisma, actor, draft.id, "collect", review);
+    await attestGoalNode(prisma, actor, draft.id, "collect", review);
+
+    const secondWave = await runAsSystem("Phase 5 second wave", () =>
+      reconcileActiveGoalNodes(prisma),
+    );
+    expect(secondWave).toHaveLength(1);
+    expect(secondWave[0]).not.toBe(firstWave[0]);
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    })).status).toBe("running");
+
+    await system.run.update({ where: { id: secondWave[0]! }, data: { status: "completed" } });
+    await runAsSystem("Phase 5 terminal scan", () => reconcileActiveGoalNodes(prisma));
+    await attestGoalNode(prisma, actor, draft.id, "report", {
+      runId: secondWave[0]!,
+      evidenceSummary: "The owner reviewed the final report, checked each assertion against the persisted service journal evidence, and found the conclusions consistent with the observed system state.",
+    });
+    await runAsSystem("Phase 5 completion scan", () => reconcileActiveGoalNodes(prisma));
+    expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status)
+      .toBe("completed");
+    expect(await system.run.count({
+      where: { spaceId, clientNonce: { startsWith: `charlie-goal:${draft.id}:` } },
+    })).toBe(2);
+    const events = await system.charlieGoalEvent.findMany({
+      where: { goalId: draft.id }, orderBy: { seq: "asc" },
+    });
+    expect(events.map((event) => event.type)).toEqual([
+      "goal.drafted",
+      "goal.activated",
+      "goal.node.dispatched",
+      "goal.node.run_terminal",
+      "goal.node.owner_verified",
+      "goal.node.dispatched",
+      "goal.node.run_terminal",
+      "goal.node.owner_verified",
+      "goal.completed",
+    ]);
+  });
+
+  it("rejects fabricated verification without a terminal run or matching run identity", async () => {
+    const bot = await system.bot.create({
+      data: { spaceId, userId, name: "Gary staged", color: "blue" },
+    });
+    await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+    const source = plan("p5-unverified-fail");
+    const draft = await createGoalDraft(prisma, actor, {
+      ...source, nodes: source.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+    });
+    await activateGoalDraft(prisma, actor, draft.id);
+    const [runId] = await runAsSystem("Phase 5 verification guard", () =>
+      reconcileActiveGoalNodes(prisma));
+    expect(runId).toBeDefined();
+    const review = {
+      runId: runId!,
+      evidenceSummary: "The owner independently inspected relevant actual system state and compared it to the run result, then determined which evidence supports completion of this specific task.",
+    };
+    await expect(attestGoalNode(prisma, actor, draft.id, "collect", review)).rejects.toThrow();
+    await system.run.update({ where: { id: runId! }, data: { status: "failed" } });
+    await runAsSystem("Phase 5 failed run observer", () => reconcileActiveGoalNodes(prisma));
+    await expect(attestGoalNode(prisma, actor, draft.id, "collect", review)).rejects.toThrow();
+    expect((await system.charlieGoalNode.findFirstOrThrow({
+      where: { goalId: draft.id, key: "report" },
+    })).runId).toBeNull();
   });
 
   it("denies goal access after owner membership revocation", async () => {
