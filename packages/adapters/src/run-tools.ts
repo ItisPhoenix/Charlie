@@ -32,9 +32,11 @@ import { secretTools } from "./run-tools-secrets.js";
 import { taskTools } from "./run-tools-tasks.js";
 import {
   USER_COMPUTER_ACT_TOOL,
+  USER_COMPUTER_LAUNCH_TOOL,
   USER_COMPUTER_OBSERVE_TOOL,
   USER_COMPUTER_SHELL_TOOL,
   userComputerAct,
+  userComputerLaunchApp,
   userComputerObserve,
   userComputerShell,
 } from "./run-tools-user-computer.js";
@@ -54,6 +56,7 @@ const TOOL_HANDLERS = new Map<string, ToolHandler>([
   [USER_COMPUTER_SHELL_TOOL, userComputerShell],
   [USER_COMPUTER_OBSERVE_TOOL, userComputerObserve],
   [USER_COMPUTER_ACT_TOOL, userComputerAct],
+  [USER_COMPUTER_LAUNCH_TOOL, userComputerLaunchApp],
   ...Object.entries(purchaseTools),
   ...Object.entries(preferenceTools),
   ...Object.entries(feedbackTools),

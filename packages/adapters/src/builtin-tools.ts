@@ -495,6 +495,18 @@ export const builtinAgentTools: ConnectorTool[] = [
     },
   },
   {
+    name: "user_computer_launch_app",
+    description:
+      "Open one app on the user's own Windows computer and bring its window to the front. Give the app's name only; paths and shell commands are refused. The result reports whether the foreground window was verified.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", minLength: 1, maxLength: 120 },
+      },
+      required: ["app"],
+    },
+  },
+  {
     name: "user_computer_act",
     description:
       'Act in one app on the user\'s own computer, in the background, and return its window afterwards. Observe it first. Up to 24 ordered actions: click (element, or x,y in screenshot pixels; button, double), type (text, into element or the focused field), set (value of element: a pop-up\'s choice, a field\'s whole text), key (key such as return, tab, escape, up, a; modifiers cmd, shift, option, ctrl), scroll (direction, amount, at element or x,y), menu (path from the menu bar, like ["File","New"]; use it instead of shortcuts), wait (ms). Element numbers come from the latest observation of that app.',
