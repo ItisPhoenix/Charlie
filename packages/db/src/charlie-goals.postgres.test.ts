@@ -1566,4 +1566,140 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       await cancelCharlieGoal(prisma, actor, draft.id);
     }
   });
+  it("pauses on terminal verifier failure without replaying work", async () => {
+    for (const terminalStatus of ["failed", "cancelled"] as const) {
+      const specialist = await system.bot.create({
+        data: {
+          spaceId,
+          userId,
+          name: `Verifier failure source ${terminalStatus}`,
+          color: "blue",
+        },
+      });
+      await system.thread.create({
+        data: { spaceId, userId, botId: specialist.id },
+      });
+
+      const verifier = await system.bot.create({
+        data: {
+          spaceId,
+          userId,
+          name: `Verifier failure reviewer ${terminalStatus}`,
+          color: "blue",
+        },
+      });
+      await system.thread.create({
+        data: { spaceId, userId, botId: verifier.id },
+      });
+
+      const input = plan(`p5-verifier-terminal-${terminalStatus}`);
+
+      const goal = await createGoalDraft(prisma, actor, {
+        ...input,
+        nodes: input.nodes.map((node) => ({
+          ...node,
+          assigneeBotId: specialist.id,
+          verification:
+            node.key === "collect"
+              ? {
+                  mode: "independent" as const,
+                  verifierBotId: verifier.id,
+                  criteria: "Independently inspect real evidence",
+                }
+              : node.verification,
+        })),
+      });
+
+      try {
+        await activateGoalDraft(prisma, actor, goal.id);
+
+        const [sourceId] = await runAsSystem("Verifier failure source dispatch", () =>
+          reconcileActiveGoalNodes(prisma),
+        );
+        expect(sourceId).toBeDefined();
+
+        await system.run.update({
+          where: { id: sourceId! },
+          data: { status: "completed" },
+        });
+
+        await runAsSystem("Verifier failure source terminal", () =>
+          reconcileActiveGoalNodes(prisma),
+        );
+
+        const [verifierId] = await runAsSystem("Verifier failure verifier dispatch", () =>
+          reconcileActiveGoalNodes(prisma, { stageVerifierDispatch: true }),
+        );
+        expect(verifierId).toBeDefined();
+
+        const verifierRun = await system.run.findUniqueOrThrow({
+          where: { id: verifierId! },
+        });
+        const verifierTask = await system.task.findUniqueOrThrow({
+          where: { id: verifierRun.taskId },
+        });
+
+        expect(verifierTask.prompt).toContain("\n\n");
+        expect(verifierTask.prompt).not.toContain(String.raw`\n\n`);
+
+        await system.run.update({
+          where: { id: verifierId! },
+          data: { status: terminalStatus },
+        });
+
+        expect(
+          await runAsSystem("Verifier failure observation", () => reconcileActiveGoalNodes(prisma)),
+        ).toEqual([]);
+
+        expect(
+          (
+            await system.charlieGoal.findUniqueOrThrow({
+              where: { id: goal.id },
+            })
+          ).status,
+        ).toBe("paused");
+
+        const nodes = await system.charlieGoalNode.findMany({
+          where: { goalId: goal.id },
+        });
+        expect(nodes.find((node) => node.key === "collect")?.status).toBe("awaiting_verification");
+        expect(nodes.find((node) => node.key === "report")?.runId).toBeNull();
+
+        const events = await system.charlieGoalEvent.findMany({
+          where: {
+            goalId: goal.id,
+            type: "goal.paused",
+          },
+        });
+        expect(
+          events.some(
+            (event) =>
+              event.payload &&
+              typeof event.payload === "object" &&
+              !Array.isArray(event.payload) &&
+              event.payload.reason === "verifier_run_failed_or_untrusted",
+          ),
+        ).toBe(true);
+
+        expect(
+          await runAsSystem("No verifier replay", () =>
+            reconcileActiveGoalNodes(prisma, { stageVerifierDispatch: true }),
+          ),
+        ).toEqual([]);
+
+        expect(
+          await system.run.count({
+            where: {
+              spaceId,
+              clientNonce: {
+                startsWith: `charlie-verify:${goal.id}:`,
+              },
+            },
+          }),
+        ).toBe(1);
+      } finally {
+        await cancelCharlieGoal(prisma, actor, goal.id);
+      }
+    }
+  });
 });

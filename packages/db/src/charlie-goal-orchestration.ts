@@ -289,7 +289,7 @@ function boundedVerifierPrompt(
     "Source Run identifier:",
     sourceRunId,
     "A successful verifier Run alone does not prove the task was completed.",
-  ].join("\\n\\n");
+  ].join("\n\n");
 }
 
 async function reconcileOneGoal(
@@ -508,6 +508,135 @@ async function reconcileOneGoal(
       reason: "terminal_node_blocker",
       blockers: terminalBlockers,
       note: "Existing in-flight effects still require reconciliation",
+    });
+    return [];
+  }
+
+  // A verifier Run is not evidence of task success. Nevertheless, its
+  // identity, outcome and durable effects must remain trustworthy.
+  // Observe existing verifier Runs regardless of whether dispatch is
+  // enabled; disabling new verification must not hide an in-flight Run.
+  const dispatchedVerifierEvents = await tx.charlieGoalEvent.findMany({
+    where: {
+      goalId,
+      type: "goal.node.verifier_dispatched",
+    },
+    select: { payload: true },
+  });
+
+  const persistedVerifierRuns = await tx.run.findMany({
+    where: {
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      clientNonce: {
+        startsWith: `charlie-verify:${goal.id}:`,
+      },
+    },
+    select: {
+      id: true,
+      botId: true,
+      userId: true,
+      clientNonce: true,
+      status: true,
+    },
+  });
+
+  const verifierByRun = new Map(persistedVerifierRuns.map((run) => [run.id, run]));
+  const acceptedVerifierRuns = new Set<string>();
+
+  let verifierBlock: { reason: string; nodeKey?: string; verifierRunId?: string } | undefined;
+
+  for (const record of dispatchedVerifierEvents) {
+    const payload = record.payload;
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      verifierBlock = { reason: "malformed_verifier_dispatch_event" };
+      break;
+    }
+
+    const node = goal.nodes.find((candidate) => candidate.key === payload.nodeKey);
+    const rule = node?.verification;
+
+    const verifierBotId =
+      rule &&
+      typeof rule === "object" &&
+      !Array.isArray(rule) &&
+      rule.mode === "independent" &&
+      typeof rule.verifierBotId === "string"
+        ? rule.verifierBotId
+        : null;
+
+    const verifierRunId = typeof payload.verifierRunId === "string" ? payload.verifierRunId : "";
+
+    const verifier = verifierByRun.get(verifierRunId);
+
+    const expectedNonce = node ? `charlie-verify:${goal.id}:${node.key}:g${node.generation}` : "";
+
+    if (
+      !node ||
+      node.status !== "awaiting_verification" ||
+      !node.runId ||
+      !verifierBotId ||
+      payload.sourceRunId !== node.runId ||
+      payload.verifierBotId !== verifierBotId ||
+      !verifier ||
+      verifier.botId !== verifierBotId ||
+      verifier.userId !== goal.userId ||
+      verifier.clientNonce !== expectedNonce ||
+      acceptedVerifierRuns.has(verifierRunId)
+    ) {
+      verifierBlock = {
+        reason: "invalid_verifier_provenance",
+        nodeKey: node?.key,
+        verifierRunId,
+      };
+      break;
+    }
+
+    acceptedVerifierRuns.add(verifierRunId);
+
+    const unsettledVerifierEffect = await tx.externalEffect.findFirst({
+      where: {
+        runId: verifierRunId,
+        spaceId: goal.spaceId,
+        status: { not: "completed" },
+      },
+      select: { id: true },
+    });
+
+    if (unsettledVerifierEffect) {
+      verifierBlock = {
+        reason: "unsettled_verifier_effect",
+        nodeKey: node.key,
+        verifierRunId,
+      };
+      break;
+    }
+
+    if (!["queued", "leased", "running", "completed"].includes(verifier.status)) {
+      verifierBlock = {
+        reason: "verifier_run_failed_or_untrusted",
+        nodeKey: node.key,
+        verifierRunId,
+      };
+      break;
+    }
+  }
+
+  // An orphan Run with a matching nonce cannot silently become
+  // authoritative evidence or bypass cancellation provenance checks.
+  if (!verifierBlock && persistedVerifierRuns.length !== acceptedVerifierRuns.size) {
+    verifierBlock = { reason: "orphan_verifier_run" };
+  }
+
+  if (verifierBlock) {
+    await tx.charlieGoal.update({
+      where: { id: goalId },
+      data: { status: "paused" },
+    });
+    await append("goal.paused", {
+      ...verifierBlock,
+      note: "Verifier effects and provenance require investigation; no automatic retry",
     });
     return [];
   }
