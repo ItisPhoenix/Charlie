@@ -1,6 +1,6 @@
 name: nightly verification
 
-# Pause automatic visual runs; manual release validation remains available.
+# Daily browser suites are paused to conserve GitHub Actions minutes.
 on:
   workflow_dispatch:
 

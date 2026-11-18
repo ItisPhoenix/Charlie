@@ -41,6 +41,8 @@ const KUBERNETES_SANDBOX =
 
 /** Read by code but never passed to the api or worker containers, with the reason. */
 const NOT_PASSED: Record<string, string> = {
+  CHARLIE_GOAL_RESTART_TEST: "Goal recovery test switch only",
+  VERIFY_DATABASE: "Integration-test switch, not a production setting",
   VITEST: "set by the test runner",
   OWNER_EMAIL: "bootstrap-owner CLI input, passed on its own command line",
   OWNER_PASSWORD: "bootstrap-owner CLI input, passed on its own command line",
@@ -84,6 +86,12 @@ const DENIED = {
 /** Reads a source scan cannot see: names held in constants or read by third-party SDKs. */
 const INDIRECT = {
   shared: [
+    "GITHUB_REPOSITORY",
+    "CHARLIE_SOURCE_REPOSITORY",
+    "CHARLIE_OWNER_WORKER_KEY_FILE",
+    "CHARLIE_OWNER_GORDON_BOT_ID",
+    "CHARLIE_OWNER_CHIEF_BOT_ID",
+    "CHARLIE_GORDON_HOST_SOCKET",
     // core/secrets-guard.ts resolves these by name.
     "SANDBOX_SUPERVISOR_TOKEN",
     // pi-local-provider.ts reads these through a small helper.

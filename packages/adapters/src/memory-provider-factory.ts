@@ -7,8 +7,8 @@ import {
   honchoRequiresPrivateEndpoint,
   prepareHonchoConnection,
 } from "./honcho-memory-provider.js";
-import { Mem0MemoryProvider } from "./mem0-memory-provider.js";
 import { revalidateLocalServiceSettings } from "./local-service-endpoint.js";
+import { Mem0MemoryProvider } from "./mem0-memory-provider.js";
 import {
   classifySerenityConnectionSettings,
   createSerenityProvider,

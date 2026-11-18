@@ -27,12 +27,14 @@ case "$3" in
   *) exit 1 ;;
 esac
 FAKE
-cat > "$scratch/bin/git" <<'FAKE'
+cat > "$scratch/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == 'ls-remote --exit-code origin refs/heads/main' ]] || exit 1
 [[ "${FAIL_MAIN:-0}" != 1 ]] || exit 1
-printf '%s\trefs/heads/main\n' "$MAIN_SHA"
+[[ "${GH_TOKEN:-}" == 'smoke-test-token' ]] || exit 1
+[[ "$*" == *'https://api.github.test/repos/itisphoenix/charlie/branches/main'* ]] || exit 1
+[[ "$*" == *'Authorization: Bearer smoke-test-token'* ]] || exit 1
+printf '{"commit":{"sha":"%s"}}\n' "$MAIN_SHA"
 FAKE
 chmod +x "$scratch/bin/"*
 export PATH="$scratch/bin:$PATH"
@@ -40,6 +42,9 @@ export IMAGE=registry.example.test/project/app
 export DIGESTS_DIRECTORY="$scratch/digests"
 export GITHUB_REF=refs/heads/main
 export GITHUB_SHA=1111111111111111111111111111111111111111
+export GH_TOKEN=smoke-test-token
+export GITHUB_API_URL=https://api.github.test
+export GITHUB_REPOSITORY=itisphoenix/charlie
 export MAIN_SHA="$GITHUB_SHA"
 export GITHUB_OUTPUT="$scratch/outputs"
 export MANIFEST="$scratch/manifest.json"
