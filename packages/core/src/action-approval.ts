@@ -48,6 +48,7 @@ const APPROVAL_REQUIRED_BUILTIN_TOOLS = new Set([
   "user_computer_shell",
   "user_computer_observe",
   "user_computer_act",
+  "user_computer_launch_app",
   "create_group",
   "update_group",
   "create_child_routine",

@@ -21,6 +21,7 @@ export const COMPUTER_MODE_TOOLS = new Set([
   "request_takeover",
   "user_computer_observe",
   "user_computer_act",
+  "user_computer_launch_app",
 ]);
 
 export function computerSelection(config: AgentRunModel): ComputerModeSelection {
