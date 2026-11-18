@@ -83,6 +83,21 @@ export const GoalDraftDetailSchema = z.strictObject({
   maxConcurrent: z.number().int(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  progress: z
+    .strictObject({
+      total: z.number().int().nonnegative(),
+      verified: z.number().int().nonnegative(),
+      awaitingVerification: z.number().int().nonnegative(),
+      running: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      uncertain: z.number().int().nonnegative(),
+      cancelled: z.number().int().nonnegative(),
+      ready: z.number().int().nonnegative(),
+      blocked: z.number().int().nonnegative(),
+      validGraph: z.boolean(),
+    })
+    .optional(),
   nodes: z.array(GoalDraftNodeSchema),
 });
 

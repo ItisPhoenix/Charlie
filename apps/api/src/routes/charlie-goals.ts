@@ -1,4 +1,6 @@
 import { ORPCError } from "@orpc/server";
+import type { GoalNodeStatus } from "@rakazo/core";
+import { analyzeGoalGraph } from "@rakazo/core";
 import {
   activateGoalDraft,
   attestGoalNode,
@@ -8,7 +10,9 @@ import {
   GoalTransitionError,
   InvalidGoalPlanError,
   listGoalDrafts,
+  pauseCharlieGoal,
   readGoalDraft,
+  resumeCharlieGoal,
 } from "@rakazo/db";
 import type { RouterContext } from "./context.js";
 
@@ -36,6 +40,27 @@ export function charlieGoalRoutes(ctx: RouterContext) {
       cancel: authed.charlieGoals.cancel.handler(async ({ context, input }) => {
         try {
           return await cancelCharlieGoal(deps.prisma, context.actor, input.goalId);
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
+      pause: authed.charlieGoals.pause.handler(async ({ context, input }) => {
+        try {
+          return await pauseCharlieGoal(deps.prisma, context.actor, input.goalId);
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
+      resume: authed.charlieGoals.resume.handler(async ({ context, input }) => {
+        ensureDispatchEnabled();
+        try {
+          return await resumeCharlieGoal(deps.prisma, context.actor, input.goalId);
         } catch (error) {
           if (error instanceof GoalTransitionError) {
             throw new ORPCError("CONFLICT", { message: error.message });
@@ -92,6 +117,16 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           if (!prerequisite) throw new Error("Goal dependency references a missing node.");
           incoming.set(edge.targetId, [...(incoming.get(edge.targetId) ?? []), prerequisite]);
         }
+        const graph = analyzeGoalGraph(
+          goal.nodes.map((node) => ({
+            id: node.key,
+            dependsOn: incoming.get(node.id) ?? [],
+            status: node.status as GoalNodeStatus,
+          })),
+        );
+        const count = (status: string) =>
+          goal.nodes.filter((node) => node.status === status).length;
+
         return {
           id: goal.id,
           objective: goal.objective,
@@ -102,6 +137,19 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           maxConcurrent: goal.maxConcurrent,
           createdAt: goal.createdAt.toISOString(),
           updatedAt: goal.updatedAt.toISOString(),
+          progress: {
+            total: goal.nodes.length,
+            verified: count("verified"),
+            awaitingVerification: count("awaiting_verification"),
+            running: count("running"),
+            pending: count("pending"),
+            failed: count("failed"),
+            uncertain: count("uncertain"),
+            cancelled: count("cancelled"),
+            ready: graph.ok ? graph.ready.length : 0,
+            blocked: graph.ok ? graph.blocked.length : goal.nodes.length,
+            validGraph: graph.ok,
+          },
           nodes: goal.nodes.map((node) => ({
             id: node.id,
             key: node.key,
