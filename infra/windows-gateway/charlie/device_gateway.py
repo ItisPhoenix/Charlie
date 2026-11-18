@@ -16,9 +16,7 @@ import json
 import logging
 import os
 import random
-import socket
 import sys
-import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -35,8 +33,6 @@ logger = logging.getLogger("charlie.device_gateway")
 CONNECT_PATH = "/api/devices/connect"
 LAN_ENDPOINT_ENV = "CHARLIE_LAN_ENDPOINT"
 PING_INTERVAL_S = 25.0
-
-_addr_lock = threading.Lock()
 
 
 def lan_endpoint() -> Optional[tuple[str, int]]:
@@ -168,8 +164,15 @@ class DeviceGateway:
 
         return urlsplit(self.state["url"]).hostname or ""
 
-    async def _open_connection(self, *, dial_ip: str = "", open_timeout: int = 15):
-        """Dial an optional LAN IP while keeping the paired URL for Host, SNI and TLS checks."""
+    async def _open_connection(self, *, lan: Optional[tuple[str, int]] = None,
+                               open_timeout: int = 15):
+        """Dial the configured LAN host/port via supported client options.
+
+        The paired URI still supplies the Host header, SNI and certificate identity.
+        """
+        kwargs: dict[str, Any] = {}
+        if lan:
+            kwargs.update({"host": lan[0], "port": lan[1], "proxy": False})
         connect = websockets.connect(
             self._url(),
             additional_headers=self._headers(),
@@ -177,37 +180,24 @@ class DeviceGateway:
             ping_timeout=PING_INTERVAL_S * 2,
             max_size=12 * 1024 * 1024 + 64 * 1024,
             open_timeout=open_timeout,
+            **kwargs,
         )
-        if not dial_ip:
-            return await connect.__aenter__(), connect.__aexit__
-        paired_host = self._paired_host()
-        real_getaddrinfo = socket.getaddrinfo
-
-        def mapped(host, port, *args, **kwargs):
-            return real_getaddrinfo(dial_ip if host == paired_host else host, port, *args, **kwargs)
-
-        with _addr_lock:
-            socket.getaddrinfo = mapped
-            try:
-                ws = await connect.__aenter__()
-            finally:
-                socket.getaddrinfo = real_getaddrinfo
-        return ws, connect.__aexit__
+        return await connect.__aenter__(), connect.__aexit__
 
     @asynccontextmanager
     async def _connect(self):
         """Prefer the configured LAN path; fall back to the paired Tailscale address."""
-        candidates: list[tuple[str, int]] = []
+        candidates: list[Optional[tuple[str, int]]] = []
         lan = lan_endpoint()
         paired = self._paired_host()
         if lan and paired and lan[0] != paired:
             candidates.append(lan)
-        candidates.append(("", 0))
+        candidates.append(None)
         last_error: Optional[BaseException] = None
-        for index, (host, port) in enumerate(candidates):
+        for index, candidate in enumerate(candidates):
             try:
                 ws, aexit = await self._open_connection(
-                    dial_ip=host, open_timeout=5 if index == 0 and host else 15)
+                    lan=candidate, open_timeout=5 if index == 0 and candidate else 15)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -217,7 +207,7 @@ class DeviceGateway:
                     raise
                 last_error = exc
                 logger.warning("device endpoint unavailable | method=%s error=%s",
-                               "lan" if host else "paired", type(exc).__name__)
+                               "lan" if candidate else "paired", type(exc).__name__)
                 continue
             try:
                 yield ws

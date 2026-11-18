@@ -1,7 +1,8 @@
-"""LAN-first connection selection tests (TEST/MOCK; no network or Gateway start)."""
+"""LAN-first connection tests (TEST/MOCK; no network or Gateway start)."""
 from __future__ import annotations
 
 import asyncio
+import socket
 import ssl
 
 import pytest
@@ -9,7 +10,8 @@ import pytest
 from charlie import device_gateway as dg
 
 PAIRED = "paired.example.test"
-LAN_IP = "192.0.2.10"
+LAN_HOST = "192.0.2.10"
+LAN_PORT = 9443
 URL = f"https://{PAIRED}:8443"
 
 
@@ -34,127 +36,116 @@ def gateway(monkeypatch):
     return dg.DeviceGateway()
 
 
-def collect(monkeypatch, attempts, *, lan=True):
-    gw = gateway(monkeypatch)
-    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_IP, 8443) if lan else None)
-
-    async def open_connection(*, dial_ip="", open_timeout=15):
-        if attempts:
-            outcome = attempts.pop(0)
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
-        return object(), FakeExit()
-
-    monkeypatch.setattr(gw, "_open_connection", open_connection)
-
-    async def run():
-        async with gw._connect() as ws:
-            return ws
-
-    return asyncio.run(run())
-
-
-def test_lan_endpoint_parses_env_and_rejects_credentials(monkeypatch):
-    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"{LAN_IP}:8443")
-    assert dg.lan_endpoint() == (LAN_IP, 8443)
-    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"user:pass@{LAN_IP}:8443")
-    assert dg.lan_endpoint() is None
-    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"{LAN_IP}/api:8443")
-    assert dg.lan_endpoint() is None
-
-
-def test_lan_is_selected_first_with_default_tls(monkeypatch):
-    gw = gateway(monkeypatch)
-    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_IP, 8443))
-    recorded = {}
-    resolved = []
-
+def capture_connect(monkeypatch, recorded, *, on_enter=None):
     class Connect:
         def __init__(self, *args, **kwargs):
-            recorded.update(kwargs)
             recorded["url"] = args[0]
+            recorded.update(kwargs)
 
         async def __aenter__(self):
-            dg.socket.getaddrinfo(PAIRED, 8443)
+            if on_enter:
+                on_enter()
             return object()
 
         async def __aexit__(self, *args):
             return False
 
     monkeypatch.setattr(dg.websockets, "connect", Connect)
-    monkeypatch.setattr(dg.socket, "getaddrinfo",
-                        lambda host, port, *a, **k: resolved.append(host) or
-                        [("REAL", 0, 0, "", ("0.0.0.0", 0))])
 
+
+def run_connect(gw):
     async def run():
         async with gw._connect():
             pass
 
     asyncio.run(run())
+
+
+def test_lan_endpoint_parses_env_and_rejects_credentials(monkeypatch):
+    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"{LAN_HOST}:{LAN_PORT}")
+    assert dg.lan_endpoint() == (LAN_HOST, LAN_PORT)
+    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"user:pass@{LAN_HOST}:{LAN_PORT}")
+    assert dg.lan_endpoint() is None
+    monkeypatch.setenv(dg.LAN_ENDPOINT_ENV, f"{LAN_HOST}/api:{LAN_PORT}")
+    assert dg.lan_endpoint() is None
+
+
+def test_no_global_dns_modification_and_custom_port(monkeypatch):
+    gw = gateway(monkeypatch)
+    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_HOST, LAN_PORT))
+    recorded = {}
+    before = socket.getaddrinfo
+    capture_connect(monkeypatch, recorded)
+
+    run_connect(gw)
+    assert socket.getaddrinfo is before  # resolver untouched
+    assert not hasattr(dg, "socket")  # no global DNS shim in gateway module
+    assert recorded["host"] == LAN_HOST
+    assert recorded["port"] == LAN_PORT  # configured port actually used
+    assert recorded["proxy"] is False  # no proxy for LAN
+
+
+def test_verified_tls_identity_preserved(monkeypatch):
+    gw = gateway(monkeypatch)
+    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_HOST, LAN_PORT))
+    recorded = {}
+    capture_connect(monkeypatch, recorded)
+
+    run_connect(gw)
     assert recorded["url"] == f"wss://{PAIRED}:8443/api/devices/connect"
-    assert resolved == [LAN_IP]  # dial LAN, but URL/Host/SNI/cert stay paired
-    assert recorded.get("open_timeout") == 5
-    assert "ssl" not in recorded  # default verification, never a bypass
+    assert "server_hostname" not in recorded  # URI host used for SNI/cert
+    assert "ssl" not in recorded or recorded["ssl"] is not False
+
+
+def test_concurrent_unrelated_dns_lookup_is_unaffected(monkeypatch):
+    gw = gateway(monkeypatch)
+    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_HOST, LAN_PORT))
+    seen = {}
+
+    def unrelated_lookup():
+        seen["address"] = socket.getaddrinfo("unrelated.example.test", 443)
+
+    recorded = {}
+    capture_connect(monkeypatch, recorded, on_enter=unrelated_lookup)
+    sentinel = [("REAL", 0, 0, "", ("203.0.113.10", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: sentinel)
+
+    run_connect(gw)
+    assert seen["address"] == sentinel
+
+
+def collect(gw, monkeypatch, outcomes):
+    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_HOST, LAN_PORT))
+    attempted = []
+
+    async def open_connection(*, lan=None, open_timeout=15):
+        attempted.append((lan, open_timeout))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome, FakeExit()
+
+    monkeypatch.setattr(gw, "_open_connection", open_connection)
+    return attempted
 
 
 def test_lan_failure_falls_back_to_paired(monkeypatch):
-    attempted = []
     gw = gateway(monkeypatch)
-    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_IP, 8443))
-
-    async def open_connection(*, dial_ip="", open_timeout=15):
-        attempted.append((dial_ip, open_timeout))
-        if dial_ip:
-            raise OSError("lan unavailable")
-        return object(), FakeExit()
-
-    monkeypatch.setattr(gw, "_open_connection", open_connection)
-
-    async def run():
-        async with gw._connect():
-            pass
-
-    asyncio.run(run())
-    assert attempted == [(LAN_IP, 5), ("", 15)]
+    attempted = collect(gw, monkeypatch, [OSError("lan unavailable"), object()])
+    run_connect(gw)
+    assert attempted == [((LAN_HOST, LAN_PORT), 5), (None, 15)]
 
 
-def test_auth_failure_stops_without_fallback(monkeypatch):
-    attempted = []
+def test_auth_rejection_stops_without_fallback(monkeypatch):
     gw = gateway(monkeypatch)
-    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_IP, 8443))
-
-    async def open_connection(*, dial_ip="", open_timeout=15):
-        attempted.append(dial_ip)
-        raise FakeStatus(401)
-
-    monkeypatch.setattr(gw, "_open_connection", open_connection)
-
-    async def run():
-        async with gw._connect():
-            pass
-
+    attempted = collect(gw, monkeypatch, [FakeStatus(401)])
     with pytest.raises(FakeStatus):
-        asyncio.run(run())
-    assert attempted == [LAN_IP]
+        run_connect(gw)
+    assert attempted == [((LAN_HOST, LAN_PORT), 5)]
 
 
-def test_endpoint_mismatch_falls_back_securely(monkeypatch):
-    attempted = []
+def test_certificate_mismatch_falls_back_securely(monkeypatch):
     gw = gateway(monkeypatch)
-    monkeypatch.setattr(dg, "lan_endpoint", lambda: (LAN_IP, 8443))
-
-    async def open_connection(*, dial_ip="", open_timeout=15):
-        attempted.append(dial_ip)
-        if dial_ip:
-            raise ssl.SSLCertVerificationError("wrong host")
-        return object(), FakeExit()
-
-    monkeypatch.setattr(gw, "_open_connection", open_connection)
-
-    async def run():
-        async with gw._connect():
-            pass
-
-    asyncio.run(run())
-    assert attempted == [LAN_IP, ""]
+    attempted = collect(gw, monkeypatch, [ssl.SSLCertVerificationError("wrong host"), object()])
+    run_connect(gw)
+    assert attempted == [((LAN_HOST, LAN_PORT), 5), (None, 15)]
