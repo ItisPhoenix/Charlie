@@ -289,7 +289,7 @@ function boundedVerifierPrompt(
     "Source Run identifier:",
     sourceRunId,
     "A successful verifier Run alone does not prove the task was completed.",
-  ].join("\\n\\n");
+  ].join("\n\n");
 }
 
 async function reconcileOneGoal(
@@ -508,6 +508,135 @@ async function reconcileOneGoal(
       reason: "terminal_node_blocker",
       blockers: terminalBlockers,
       note: "Existing in-flight effects still require reconciliation",
+    });
+    return [];
+  }
+
+  // A verifier Run is not evidence of task success. Nevertheless, its
+  // identity, outcome and durable effects must remain trustworthy.
+  // Observe existing verifier Runs regardless of whether dispatch is
+  // enabled; disabling new verification must not hide an in-flight Run.
+  const dispatchedVerifierEvents = await tx.charlieGoalEvent.findMany({
+    where: {
+      goalId,
+      type: "goal.node.verifier_dispatched",
+    },
+    select: { payload: true },
+  });
+
+  const persistedVerifierRuns = await tx.run.findMany({
+    where: {
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      clientNonce: {
+        startsWith: `charlie-verify:${goal.id}:`,
+      },
+    },
+    select: {
+      id: true,
+      botId: true,
+      userId: true,
+      clientNonce: true,
+      status: true,
+    },
+  });
+
+  const verifierByRun = new Map(persistedVerifierRuns.map((run) => [run.id, run]));
+  const acceptedVerifierRuns = new Set<string>();
+
+  let verifierBlock: { reason: string; nodeKey?: string; verifierRunId?: string } | undefined;
+
+  for (const record of dispatchedVerifierEvents) {
+    const payload = record.payload;
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      verifierBlock = { reason: "malformed_verifier_dispatch_event" };
+      break;
+    }
+
+    const node = goal.nodes.find((candidate) => candidate.key === payload.nodeKey);
+    const rule = node?.verification;
+
+    const verifierBotId =
+      rule &&
+      typeof rule === "object" &&
+      !Array.isArray(rule) &&
+      rule.mode === "independent" &&
+      typeof rule.verifierBotId === "string"
+        ? rule.verifierBotId
+        : null;
+
+    const verifierRunId = typeof payload.verifierRunId === "string" ? payload.verifierRunId : "";
+
+    const verifier = verifierByRun.get(verifierRunId);
+
+    const expectedNonce = node ? `charlie-verify:${goal.id}:${node.key}:g${node.generation}` : "";
+
+    if (
+      !node ||
+      node.status !== "awaiting_verification" ||
+      !node.runId ||
+      !verifierBotId ||
+      payload.sourceRunId !== node.runId ||
+      payload.verifierBotId !== verifierBotId ||
+      !verifier ||
+      verifier.botId !== verifierBotId ||
+      verifier.userId !== goal.userId ||
+      verifier.clientNonce !== expectedNonce ||
+      acceptedVerifierRuns.has(verifierRunId)
+    ) {
+      verifierBlock = {
+        reason: "invalid_verifier_provenance",
+        nodeKey: node?.key,
+        verifierRunId,
+      };
+      break;
+    }
+
+    acceptedVerifierRuns.add(verifierRunId);
+
+    const unsettledVerifierEffect = await tx.externalEffect.findFirst({
+      where: {
+        runId: verifierRunId,
+        spaceId: goal.spaceId,
+        status: { not: "completed" },
+      },
+      select: { id: true },
+    });
+
+    if (unsettledVerifierEffect) {
+      verifierBlock = {
+        reason: "unsettled_verifier_effect",
+        nodeKey: node.key,
+        verifierRunId,
+      };
+      break;
+    }
+
+    if (!["queued", "leased", "running", "completed"].includes(verifier.status)) {
+      verifierBlock = {
+        reason: "verifier_run_failed_or_untrusted",
+        nodeKey: node.key,
+        verifierRunId,
+      };
+      break;
+    }
+  }
+
+  // An orphan Run with a matching nonce cannot silently become
+  // authoritative evidence or bypass cancellation provenance checks.
+  if (!verifierBlock && persistedVerifierRuns.length !== acceptedVerifierRuns.size) {
+    verifierBlock = { reason: "orphan_verifier_run" };
+  }
+
+  if (verifierBlock) {
+    await tx.charlieGoal.update({
+      where: { id: goalId },
+      data: { status: "paused" },
+    });
+    await append("goal.paused", {
+      ...verifierBlock,
+      note: "Verifier effects and provenance require investigation; no automatic retry",
     });
     return [];
   }
@@ -1103,6 +1232,254 @@ export function cancelCharlieGoal(
         status: "cancelled" as const,
         cancelledRuns: cancelled.length,
         uncertainNodes,
+      };
+    }),
+  );
+}
+
+/**
+ * Steering changes future scheduling; it does not cancel already
+ * dispatched Runs or assert that external effects were reversed.
+ */
+async function lockOwnerGoalForSteering(
+  tx: Prisma.TransactionClient,
+  actor: { spaceId: string; userId: string },
+  goalId: string,
+) {
+  const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "charlie_goals"
+    WHERE "id" = ${goalId}
+      AND "spaceId" = ${actor.spaceId}
+      AND "userId" = ${actor.userId}
+    FOR UPDATE
+  `;
+  if (!locked) throw new IsolationError();
+
+  const owner = await tx.spaceMember.findFirst({
+    where: {
+      spaceId: actor.spaceId,
+      userId: actor.userId,
+      space: { deletingAt: null },
+    },
+    select: { role: true },
+  });
+  if (!owner || !isOwnerRole(owner.role)) {
+    throw new IsolationError();
+  }
+
+  const goal = await tx.charlieGoal.findFirst({
+    where: {
+      id: goalId,
+      spaceId: actor.spaceId,
+      userId: actor.userId,
+    },
+    include: { nodes: true, edges: true },
+  });
+  if (!goal) throw new IsolationError();
+  return goal;
+}
+
+async function appendOwnerSteeringEvent(
+  tx: Prisma.TransactionClient,
+  goal: { id: string; spaceId: string; userId: string },
+  type: string,
+  payload: Prisma.InputJsonValue,
+) {
+  const last = await tx.charlieGoalEvent.findFirst({
+    where: { goalId: goal.id },
+    select: { seq: true },
+    orderBy: { seq: "desc" },
+  });
+  await tx.charlieGoalEvent.create({
+    data: {
+      goalId: goal.id,
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      seq: (last?.seq ?? 0) + 1,
+      type,
+      payload,
+    },
+  });
+}
+
+/** Pause new dispatch; previously created Runs remain observable. */
+export function pauseCharlieGoal(
+  prisma: PrismaClient,
+  actor: { spaceId: string; userId: string },
+  goalId: string,
+): Promise<{ id: string; status: "paused"; inFlightRuns: number }> {
+  const scope = {
+    spaceId: actor.spaceId,
+    userId: actor.userId,
+  };
+
+  return runAsTenant(scope, () =>
+    prisma.$transaction(async (tx) => {
+      const goal = await lockOwnerGoalForSteering(tx, scope, goalId);
+      if (goal.status !== "active" && goal.status !== "paused") {
+        throw new GoalTransitionError("Only an active goal can be paused.");
+      }
+
+      const verifierCount = await tx.run.count({
+        where: {
+          spaceId: scope.spaceId,
+          userId: scope.userId,
+          clientNonce: {
+            startsWith: `charlie-verify:${goal.id}:`,
+          },
+          status: { in: ["queued", "leased", "running"] },
+        },
+      });
+
+      const inFlightRuns =
+        goal.nodes.filter((node) => node.status === "running").length + verifierCount;
+
+      if (goal.status === "active") {
+        await tx.charlieGoal.update({
+          where: { id: goalId },
+          data: { status: "paused" },
+        });
+
+        await appendOwnerSteeringEvent(tx, goal, "goal.paused", {
+          reason: "owner_requested",
+          inFlightRuns,
+          note: "New dispatch stopped; existing Runs may continue",
+        });
+      }
+
+      return {
+        id: goal.id,
+        status: "paused" as const,
+        inFlightRuns,
+      };
+    }),
+  );
+}
+
+/** Resume only an owner-paused graph with intact authority and evidence. */
+export function resumeCharlieGoal(
+  prisma: PrismaClient,
+  actor: { spaceId: string; userId: string },
+  goalId: string,
+): Promise<{ id: string; status: "active" }> {
+  const scope = {
+    spaceId: actor.spaceId,
+    userId: actor.userId,
+  };
+
+  return runAsTenant(scope, () =>
+    prisma.$transaction(async (tx) => {
+      const goal = await lockOwnerGoalForSteering(tx, scope, goalId);
+
+      if (goal.status === "active") {
+        return { id: goal.id, status: "active" as const };
+      }
+      if (goal.status !== "paused") {
+        throw new GoalTransitionError("Only a paused goal can be resumed.");
+      }
+
+      const lastPause = await tx.charlieGoalEvent.findFirst({
+        where: { goalId, type: "goal.paused" },
+        orderBy: { seq: "desc" },
+        select: { payload: true },
+      });
+      const reason = lastPause?.payload;
+
+      if (
+        !reason ||
+        typeof reason !== "object" ||
+        Array.isArray(reason) ||
+        reason.reason !== "owner_requested"
+      ) {
+        throw new GoalTransitionError(
+          "Safety-paused goals require an auditable repair or revision.",
+        );
+      }
+
+      if (!storedPlanMatches(goal)) {
+        throw new GoalTransitionError("Goal plan digest changed while paused.");
+      }
+
+      if (goal.nodes.some((node) => ["failed", "uncertain", "cancelled"].includes(node.status))) {
+        throw new GoalTransitionError("Unresolved node outcomes require reconciliation.");
+      }
+
+      const verifiedEvents = await tx.charlieGoalEvent.findMany({
+        where: {
+          goalId,
+          type: "goal.node.owner_verified",
+        },
+        select: { payload: true },
+      });
+      if (goal.nodes.some((node) => !validVerification(node, goal.userId, verifiedEvents))) {
+        throw new GoalTransitionError("Verified node evidence is not trustworthy.");
+      }
+
+      const verifiedIds = goal.nodes.flatMap((node) =>
+        node.status === "verified" && node.runId ? [node.runId] : [],
+      );
+
+      if (verifiedIds.length) {
+        const completed = await tx.run.count({
+          where: {
+            id: { in: verifiedIds },
+            spaceId: scope.spaceId,
+            userId: scope.userId,
+            status: "completed",
+          },
+        });
+
+        if (completed !== verifiedIds.length) {
+          throw new GoalTransitionError("A verified Run is no longer completed.");
+        }
+      }
+
+      const verifierRuns = await tx.run.findMany({
+        where: {
+          spaceId: scope.spaceId,
+          userId: scope.userId,
+          clientNonce: {
+            startsWith: `charlie-verify:${goal.id}:`,
+          },
+        },
+        select: { id: true },
+      });
+
+      const runIds = [
+        ...new Set([
+          ...goal.nodes.flatMap((node) => (node.runId ? [node.runId] : [])),
+          ...verifierRuns.map((run) => run.id),
+        ]),
+      ];
+
+      if (runIds.length) {
+        const unsettled = await tx.externalEffect.findFirst({
+          where: {
+            runId: { in: runIds },
+            spaceId: scope.spaceId,
+            status: { not: "completed" },
+          },
+          select: { id: true },
+        });
+
+        if (unsettled) {
+          throw new GoalTransitionError("Unsettled external effects block resumption.");
+        }
+      }
+
+      await tx.charlieGoal.update({
+        where: { id: goalId },
+        data: { status: "active" },
+      });
+
+      await appendOwnerSteeringEvent(tx, goal, "goal.resumed", {
+        reason: "owner_requested",
+        revision: goal.revision,
+      });
+
+      return {
+        id: goal.id,
+        status: "active" as const,
       };
     }),
   );

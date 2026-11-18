@@ -41,7 +41,6 @@ import {
   UpdateTicketInput,
 } from "./board.js";
 import { BotAvatarSetSchema } from "./bot-avatar.js";
-import { GoalDraftDetailSchema, GoalDraftInputSchema, GoalDraftListSchema, GoalDraftSummarySchema } from "./charlie-goals.js";
 import { BotEmailAddressesSchema, BotEmailAddressSchema, BotEmailNameSchema } from "./bot-email.js";
 import {
   BotSecretMetadata,
@@ -58,6 +57,12 @@ import {
   CreateBotFromTemplateInput,
   CreateBotFromTemplateOutput,
 } from "./bot-template.js";
+import {
+  GoalDraftDetailSchema,
+  GoalDraftInputSchema,
+  GoalDraftListSchema,
+  GoalDraftSummarySchema,
+} from "./charlie-goals.js";
 import {
   ComputerModeSchema,
   ComputerProviderSettingsSchema,
@@ -1000,22 +1005,46 @@ export const appContract = {
   charlieGoals: {
     createDraft: oc.input(GoalDraftInputSchema).output(GoalDraftSummarySchema),
     /** This is inert unless the separately gated Worker dispatch mode is enabled. */
-    activate: oc.input(z.strictObject({ goalId: Id }))
+    activate: oc
+      .input(z.strictObject({ goalId: Id }))
       .output(z.strictObject({ id: Id, status: z.literal("active"), revision: z.number().int() })),
     /** Always available to the authenticated owner, including after dispatch shutdown. */
-    cancel: oc.input(z.strictObject({ goalId: Id }))
-      .output(z.strictObject({
-        id: Id, status: z.literal("cancelled"),
+    cancel: oc.input(z.strictObject({ goalId: Id })).output(
+      z.strictObject({
+        id: Id,
+        status: z.literal("cancelled"),
         cancelledRuns: z.number().int().nonnegative(),
         uncertainNodes: z.number().int().nonnegative(),
-      })),
+      }),
+    ),
+    pause: oc.input(z.strictObject({ goalId: Id })).output(
+      z.strictObject({
+        id: Id,
+        status: z.literal("paused"),
+        inFlightRuns: z.number().int().nonnegative(),
+      }),
+    ),
+    resume: oc.input(z.strictObject({ goalId: Id })).output(
+      z.strictObject({
+        id: Id,
+        status: z.literal("active"),
+      }),
+    ),
     /** Explicit owner review of a completed run, not automatic model self-verification. */
-    ownerReview: oc.input(z.strictObject({
-      goalId: Id,
-      nodeKey: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/),
-      runId: Id,
-      evidenceSummary: z.string().trim().min(80).max(2000),
-    })).output(z.strictObject({ status: z.literal("verified") })),
+    ownerReview: oc
+      .input(
+        z.strictObject({
+          goalId: Id,
+          nodeKey: z
+            .string()
+            .min(1)
+            .max(128)
+            .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/),
+          runId: Id,
+          evidenceSummary: z.string().trim().min(80).max(2000),
+        }),
+      )
+      .output(z.strictObject({ status: z.literal("verified") })),
     get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
     list: oc.output(GoalDraftListSchema),
   },
@@ -1082,33 +1111,49 @@ export const appContract = {
       .output(AgentSkillSchema),
     create: oc.input(CreateAgentSkillInput).output(AgentSkillSchema),
     update: oc.input(UpdateAgentSkillInput).output(AgentSkillSchema),
-    revisions: oc.input(z.object({ skillId: Id })).output(z.object({
-      status: z.enum(["candidate", "verified", "needs_reverification"]),
-      contentSha256: z.string(),
-      revisions: z.array(z.object({ revision: z.number().int().positive(), contentSha256: z.string() })),
-    })),
-    promote: oc.input(z.object({
-      skillId: Id,
-      expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
-      reuseRunId: Id,
-      evidenceSummary: z.string().trim().min(80).max(2000),
-      checkedProcedure: z.literal(true),
-      checkedLimitations: z.literal(true),
-      checkedSafety: z.literal(true),
-    })).output(z.object({
-      skillId: Id,
-      status: z.literal("verified"),
-      contentSha256: z.string(),
-    })),
-    rollback: oc.input(z.object({
-      skillId: Id,
-      revision: z.number().int().positive(),
-      expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
-    })).output(z.object({
-      skillId: Id,
-      status: z.literal("needs_reverification"),
-      restoredRevision: z.number().int().positive(),
-    })),
+    revisions: oc.input(z.object({ skillId: Id })).output(
+      z.object({
+        status: z.enum(["candidate", "verified", "needs_reverification"]),
+        contentSha256: z.string(),
+        revisions: z.array(
+          z.object({ revision: z.number().int().positive(), contentSha256: z.string() }),
+        ),
+      }),
+    ),
+    promote: oc
+      .input(
+        z.object({
+          skillId: Id,
+          expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+          reuseRunId: Id,
+          evidenceSummary: z.string().trim().min(80).max(2000),
+          checkedProcedure: z.literal(true),
+          checkedLimitations: z.literal(true),
+          checkedSafety: z.literal(true),
+        }),
+      )
+      .output(
+        z.object({
+          skillId: Id,
+          status: z.literal("verified"),
+          contentSha256: z.string(),
+        }),
+      ),
+    rollback: oc
+      .input(
+        z.object({
+          skillId: Id,
+          revision: z.number().int().positive(),
+          expectedContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+        }),
+      )
+      .output(
+        z.object({
+          skillId: Id,
+          status: z.literal("needs_reverification"),
+          restoredRevision: z.number().int().positive(),
+        }),
+      ),
     remove: oc.input(z.object({ skillId: Id })).output(z.object({ ok: z.literal(true) })),
   },
   availability: {
