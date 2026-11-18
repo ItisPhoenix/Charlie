@@ -29,6 +29,12 @@ const directories = z.discriminatedUnion("action", [
   }),
 ]);
 const base = { botId: z.string().min(1).max(256), runId: z.string().min(1).max(256).optional() };
+// A bare app label, never a path or command text. Mirrors the Windows helper's validator.
+const appLabel = z
+  .string()
+  .min(1)
+  .max(120)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9 .&'+-]{0,119}$/, "app label contains disallowed characters");
 export const hostComputerRequest = z.discriminatedUnion("method", [
   z.object({
     ...base,
@@ -58,6 +64,11 @@ export const hostComputerRequest = z.discriminatedUnion("method", [
     maxBytes: z.number().int().positive().max(HOST_COMPUTER_MAX_FILE_BYTES).optional(),
   }),
   z.object({ ...base, method: z.literal("writeFile"), file }),
+  z.object({
+    ...base,
+    method: z.enum(["appDiscover", "appLaunch", "appFocus", "appVerify"]),
+    app: appLabel,
+  }),
   z.object({ ...base, method: z.literal("screenObserve"), ...hostScreenMethods.screenObserve }),
   z.object({ ...base, method: z.literal("screenAct"), ...hostScreenMethods.screenAct }),
 ]);
@@ -77,5 +88,7 @@ export type HostComputerFrame<T> =
 export function hostComputerDeadlineMs(request: HostComputerRequest) {
   if (request.method === "execute")
     return boundedSandboxCommandTimeoutMs(request.command.timeoutMs) + 30_000;
-  return request.method.startsWith("screen") ? 2 * 60_000 : 10 * 60_000;
+  if (request.method.startsWith("screen") || request.method.startsWith("app"))
+    return 2 * 60_000;
+  return 10 * 60_000;
 }

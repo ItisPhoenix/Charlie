@@ -19,19 +19,25 @@ import {
 } from "./shell-command-stream.js";
 import {
   USER_COMPUTER_ACT_TOOL,
+  USER_COMPUTER_APP_TOOLS,
+  USER_COMPUTER_LAUNCH_TOOL,
   USER_COMPUTER_OBSERVE_TOOL,
   USER_COMPUTER_SCREEN_TOOLS,
   USER_COMPUTER_SHELL_TOOL,
   USER_COMPUTER_TOOLS,
+  userComputerAppLabel,
   userComputerAppName,
 } from "./user-computer-tools.js";
 
 export {
   USER_COMPUTER_ACT_TOOL,
+  USER_COMPUTER_APP_TOOLS,
+  USER_COMPUTER_LAUNCH_TOOL,
   USER_COMPUTER_OBSERVE_TOOL,
   USER_COMPUTER_SCREEN_TOOLS,
   USER_COMPUTER_SHELL_TOOL,
   USER_COMPUTER_TOOLS,
+  userComputerAppLabel,
   userComputerAppName,
 };
 
@@ -80,7 +86,8 @@ export async function userComputerGate(
     createdAt: { gte: pairedSince },
     run: { userId: run.userId },
   };
-  if (!USER_COMPUTER_SCREEN_TOOLS.has(name)) {
+  const perApp = USER_COMPUTER_SCREEN_TOOLS.has(name) || USER_COMPUTER_APP_TOOLS.has(name);
+  if (!perApp) {
     const allowed = await deps.prisma.externalEffect.findFirst({
       where: { ...where, kind: USER_COMPUTER_SHELL_TOOL },
       select: { id: true },
@@ -93,7 +100,10 @@ export async function userComputerGate(
   let cursor: string | undefined;
   for (;;) {
     const page = await deps.prisma.externalEffect.findMany({
-      where: { ...where, kind: { in: [...USER_COMPUTER_SCREEN_TOOLS] } },
+      where: {
+        ...where,
+        kind: { in: [...USER_COMPUTER_SCREEN_TOOLS, ...USER_COMPUTER_APP_TOOLS] },
+      },
       select: { id: true, request: true },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: SCREEN_APPROVAL_PAGE,
@@ -220,6 +230,55 @@ export function userComputerAct(ctx: RunContext, call: ToolCall) {
     app: userComputerAppName(call.args.app),
     actions: actions.data,
   });
+}
+
+type AppControlResult = {
+  ok: boolean;
+  name: string;
+  state: string;
+  source?: string;
+  window_title?: string;
+  focus_verified?: boolean;
+  candidates?: string[];
+  error?: string;
+};
+
+/** Open one named app on the owner's own Windows computer and confirm the foreground. */
+export async function userComputerLaunchApp(ctx: RunContext, call: ToolCall) {
+  const app = userComputerAppLabel(call.args.app);
+  if (!app)
+    return call.finish({ error: "app must be a plain app name, not a path or command text." });
+  const connected = await connectedUserComputer(ctx);
+  if (!connected) return call.finish({ error: USER_COMPUTER_UNAVAILABLE });
+  const { owner, devices, deviceId } = connected;
+  const { signal } = ctx.context;
+  try {
+    const value = await lastValue(
+      devices.request<AppControlResult>(
+        owner,
+        { method: "appLaunch", app, botId: ctx.bot.id, runId: ctx.runId },
+        signal,
+        deviceId,
+      ),
+    );
+    if (!value || typeof value !== "object")
+      return call.finish({ error: "Your computer returned an invalid app-launch result." });
+    return call.finish({
+      ok: Boolean(value.ok),
+      app: value.name || app,
+      state: value.state || "unknown",
+      ...(value.focus_verified === undefined ? {} : { focus_verified: value.focus_verified }),
+      ...(value.candidates?.length ? { candidates: value.candidates } : {}),
+      ...(value.error ? { error: redactSecrets(value.error, ctx.secrets) } : {}),
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const reason = redactSecrets(
+      error instanceof Error ? error.message : "app launch failed",
+      ctx.secrets,
+    );
+    return call.finish({ error: `The user's computer did not launch the app: ${reason}` });
+  }
 }
 
 type ScreenRequest =
