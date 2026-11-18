@@ -16,8 +16,11 @@ import json
 import logging
 import os
 import random
+import socket
 import sys
+import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -30,7 +33,30 @@ from charlie.tools import ToolExecutionResult, ToolRegistry
 logger = logging.getLogger("charlie.device_gateway")
 
 CONNECT_PATH = "/api/devices/connect"
+LAN_ENDPOINT_ENV = "CHARLIE_LAN_ENDPOINT"
 PING_INTERVAL_S = 25.0
+
+_addr_lock = threading.Lock()
+
+
+def lan_endpoint() -> Optional[tuple[str, int]]:
+    """Optional LAN dial target; the paired URL still supplies Host, SNI and certificate identity."""
+    raw = os.environ.get(LAN_ENDPOINT_ENV, "").strip()
+    if not raw:
+        path = Path(os.environ.get("LOCALAPPDATA", "")) / "Charlie" / "lan-endpoint.json"
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                raw = f"{data.get('host', '')}:{data.get('port', '')}"
+            except (OSError, ValueError):
+                return None
+    if not raw or "@" in raw or "/" in raw:
+        return None
+    host, _, port = raw.rpartition(":")
+    if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return None
+    return host, int(port)
+
 RECONNECT_MIN_S = 1.0
 RECONNECT_MAX_S = 60.0
 
@@ -136,6 +162,70 @@ class DeviceGateway:
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": "Bearer " + self.state["token"]}
+
+    def _paired_host(self) -> str:
+        from urllib.parse import urlsplit
+
+        return urlsplit(self.state["url"]).hostname or ""
+
+    async def _open_connection(self, *, dial_ip: str = "", open_timeout: int = 15):
+        """Dial an optional LAN IP while keeping the paired URL for Host, SNI and TLS checks."""
+        connect = websockets.connect(
+            self._url(),
+            additional_headers=self._headers(),
+            ping_interval=PING_INTERVAL_S,
+            ping_timeout=PING_INTERVAL_S * 2,
+            max_size=12 * 1024 * 1024 + 64 * 1024,
+            open_timeout=open_timeout,
+        )
+        if not dial_ip:
+            return await connect.__aenter__(), connect.__aexit__
+        paired_host = self._paired_host()
+        real_getaddrinfo = socket.getaddrinfo
+
+        def mapped(host, port, *args, **kwargs):
+            return real_getaddrinfo(dial_ip if host == paired_host else host, port, *args, **kwargs)
+
+        with _addr_lock:
+            socket.getaddrinfo = mapped
+            try:
+                ws = await connect.__aenter__()
+            finally:
+                socket.getaddrinfo = real_getaddrinfo
+        return ws, connect.__aexit__
+
+    @asynccontextmanager
+    async def _connect(self):
+        """Prefer the configured LAN path; fall back to the paired Tailscale address."""
+        candidates: list[tuple[str, int]] = []
+        lan = lan_endpoint()
+        paired = self._paired_host()
+        if lan and paired and lan[0] != paired:
+            candidates.append(lan)
+        candidates.append(("", 0))
+        last_error: Optional[BaseException] = None
+        for index, (host, port) in enumerate(candidates):
+            try:
+                ws, aexit = await self._open_connection(
+                    dial_ip=host, open_timeout=5 if index == 0 and host else 15)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                if getattr(response, "status_code", 0) in (401, 403):
+                    logger.error("device token rejected; stopping gateway")
+                    raise
+                last_error = exc
+                logger.warning("device endpoint unavailable | method=%s error=%s",
+                               "lan" if host else "paired", type(exc).__name__)
+                continue
+            try:
+                yield ws
+                return
+            finally:
+                await aexit(None, None, None)
+        if last_error is not None:
+            raise last_error
 
     async def _send(self, ws, message: dict) -> None:
         await ws.send(json.dumps(message, separators=(",", ":")))
@@ -467,14 +557,7 @@ class DeviceGateway:
         attempt = 0
         while not self._stop.is_set():
             try:
-                async with websockets.connect(
-                    self._url(),
-                    additional_headers=self._headers(),
-                    ping_interval=PING_INTERVAL_S,
-                    ping_timeout=PING_INTERVAL_S * 2,
-                    max_size=12 * 1024 * 1024 + 64 * 1024,
-                    open_timeout=15,
-                ) as ws:
+                async with self._connect() as ws:
                     self._ws = ws
                     attempt = 0
                     logger.info("device gateway connected | device=%s", self.state.get("deviceId"))
