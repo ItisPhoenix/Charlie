@@ -172,7 +172,7 @@ class DeviceGateway:
         """
         kwargs: dict[str, Any] = {}
         if lan:
-            kwargs.update({"host": lan[0], "port": lan[1], "proxy": False})
+            kwargs.update({"host": lan[0], "port": lan[1], "proxy": None})
         connect = websockets.connect(
             self._url(),
             additional_headers=self._headers(),

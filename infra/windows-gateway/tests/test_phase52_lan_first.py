@@ -82,7 +82,7 @@ def test_no_global_dns_modification_and_custom_port(monkeypatch):
     assert not hasattr(dg, "socket")  # no global DNS shim in gateway module
     assert recorded["host"] == LAN_HOST
     assert recorded["port"] == LAN_PORT  # configured port actually used
-    assert recorded["proxy"] is False  # no proxy for LAN
+    assert recorded["proxy"] is None  # no proxy for LAN
 
 
 def test_verified_tls_identity_preserved(monkeypatch):
