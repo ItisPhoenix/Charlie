@@ -172,3 +172,26 @@ Next audit gate: isolate `charlie/phase5-verification-20261118`
 (`42d530e62f67966799fc8ec5a59eabcbcbabd87c`)
 in a new detached worktree, run its receipt provenance unit tests,
 but **do not deploy the evidence-challenges migration**.
+
+## Signed receipt + mocked consumption baseline — 2026-11-21 IST
+
+On the isolated receipt worktree at `2ca9780071d7741dafa80f55dd15c185b14ce7ee`,
+the operator ran:
+- `charlie-evidence-receipt.test.ts`: **8/8** passes;
+- `charlie-evidence-consumption.test.ts`: **9/9** passes;
+- `pnpm --filter @rakazo/db check`: pass;
+- `pnpm exec biome check packages/db/src/charlie-evidence-consumption.test.ts`: pass;
+- clean Git worktree and **no production migrations**.
+
+**Limit:** receipt tests exercise actual Ed25519 signatures; the
+consumption test injects a **mocked** transaction and does not
+establish PostgreSQL locking, RLS, atomicity, concurrent replay or
+database migration compatibility.
+
+The installed project's generic integration harness defaults to a
+throwaway `postgres:18-alpine` Testcontainers image. Production is
+PostgreSQL **16.15**, so the next integration test must explicitly
+use a **disposable PostgreSQL 16** database and cannot use the
+production `DATABASE_URL`. Validate runtime and migration
+credentials separately; never deploy the evidence-challenges
+migration to production merely because isolated tests pass.
