@@ -154,3 +154,21 @@ authored in `packages/adapters/src/bot-messages.postgres.test.ts`
 on the separate `charlie/phase23-delegation-regressions-20261121`
 branch. These tests must be typechecked, linted and executed in
 a disposable PG16 database before any result is claimed.
+
+## Phase 3 disposable PostgreSQL 16 specialist delegation — 2026-11-21 IST
+
+The operator confirmed `packages/adapters/src/bot-messages.postgres.test.ts`
+on isolated source `28fc7e787393128302a389a4f7f06559a4c74463`
+with fresh migrations and separate runtime-role provisioning in a
+disposable PostgreSQL 16 database: **3/3 tests passed**, 2.72s.
+Cases: persisted delegation and retry deduplication; cross-Space and
+contradictory specialist identity denial; two-specialist fan-out,
+durable result return and idempotent replay. No production change.
+
+**Total Phase 2/3 baseline: 167/167** across separate executions:
+123 unit + 29 real-DB goal orchestration + 12 real-DB wakeup + 3 real-DB
+specialist delegation. This does **not** prove real model-produced
+natural-language admission, live API/Worker execution or independent
+goal-outcome verification. The next gate is non-mutating production
+inventory and safely isolated staging of the API/Worker, followed by
+controlled owner-facing acceptance. No rollout yet.
