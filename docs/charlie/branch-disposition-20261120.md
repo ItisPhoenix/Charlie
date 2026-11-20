@@ -118,3 +118,39 @@ production Guardian service or a proof that the old Gordon owner
 authorization branch is semantically unnecessary. Keep Gordon disposition
 open until owner-thread grant provenance, anti-replay, recovery and
 real-host routing have been compared against current runtime.
+
+## Phase 4 Hermes learning baseline — 2026-11-20 IST
+
+In the isolated `phase234-upstream-compat-20261120` worktree, the
+operator confirmed `run-turn.ts` invokes `hermesLearningDecision`
+and emits `learning.review.decision` from internal learning runs;
+`events.ts` registers that event. After local Prisma generation,
+`pnpm exec vitest run packages/adapters/src/post-task-learning.test.ts
+packages/adapters/src/hermes-native-learning.test.ts` passed:
+**17/17 tests across 2 files**, 0 failures. No production change.
+
+**Limits:** This verifies unit-level learning policies only. It does
+not establish durable memory persistence, cross-run skill reuse,
+genuine user feedback uptake, or deployment acceptance; Phase 4
+remains open for end-to-end testing.
+
+## Phase 5 verification branch risk boundary
+
+`charlie/phase5-verifier-integrity-20261118` contains mocked
+Worker evidence-job and read-only observer tests, and a Step 118
+signed host archive acceptance harness. The branch explicitly states
+that successful signature validation proves *provenance*, not goal
+completion; verifier dispatch remains development-only and disabled.
+
+Separately, `charlie/phase5-verification-20261118` adds
+`packages/db/src/charlie-evidence-receipt.ts`,
+`packages/db/src/charlie-evidence-consumption.ts` and migration
+`20261212130000_charlie_evidence_challenges`. Its receipt tests
+cover signature forgery, context binding, replay, key identity,
+freshness, malformed and unsupported algorithms.
+
+**Do not run either migration against production.** Run isolated
+test fixtures first, then reconcile schema + RLS + proof rules in a
+new candidate after preserving both source branches. Releasing
+dependent goal nodes requires independently verified outcome criteria,
+not just valid signed host observations.
