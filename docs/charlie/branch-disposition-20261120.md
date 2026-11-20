@@ -154,3 +154,21 @@ test fixtures first, then reconcile schema + RLS + proof rules in a
 new candidate after preserving both source branches. Releasing
 dependent goal nodes requires independently verified outcome criteria,
 not just valid signed host observations.
+
+## Phase 5 isolated observer regression baseline — 2026-11-21 IST
+
+Operator executed `pnpm exec vitest run` in clean detached staging worktree
+`phase5-ubuntu-automation-20261118` at
+`a536cf5d284aa60407758c4eee50a1660fee09b4`, against:
+- `packages/adapters/src/charlie-host-observer-protocol.test.ts`: **7 passed**
+- `apps/worker/src/charlie-host-observer-evidence.test.ts`: **4 passed**
+- `apps/worker/src/charlie-host-evidence-job.test.ts`: **11 passed**
+
+**22/22 tests across 3 files**, zero failures. No production change.
+This proves neither real signed host outcome criteria nor production
+deployment; Step 118 and dependent-task autonomous release remain separate gates.
+
+Next audit gate: isolate `charlie/phase5-verification-20261118`
+(`42d530e62f67966799fc8ec5a59eabcbcbabd87c`)
+in a new detached worktree, run its receipt provenance unit tests,
+but **do not deploy the evidence-challenges migration**.
