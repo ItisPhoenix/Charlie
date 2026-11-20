@@ -81,3 +81,37 @@ concurrent single-use consumption, rollback on event-write failure,
 and forged-signature rejection. `PHASE5_POSTGRES16_INTEGRATION_PASSED`
 and `PRODUCTION_UNCHANGED`. Phase 5 remains **unreleased** and
 independent factual goal verification is still incomplete.
+
+## Phase 2–3 isolated unit baseline — 2026-11-21 IST
+
+Operator validated isolated worktree
+`/home/phoenix/charlie-worktrees/phase234-upstream-compat-20261120`
+at commit `45eaa1eaa49882e64ac9d05c7aaf67bfe535f334`.
+Initial run gave 117/122 passes, 5 failures solely in
+`run-tools-messaging.test.ts`: fixture `state: {}` omitted
+real runtime's required `state.reply`, causing
+`Cannot set properties of undefined (setting 'delegatedRequestSent')`.
+Branch `charlie/phase23-delegation-regressions-20261121`
+adds a minimally correct reply fixture and a new test ensuring request
+delegations set the flag while status/result/FYI do not.
+
+Rerun: **123/123 passed, eight test files**:
+- `packages/db/src/charlie-goals.test.ts`: 12;
+- `packages/core/src/goal-graph.test.ts`: 9;
+- `packages/adapters/src/run-recovery.test.ts`: 1;
+- `packages/adapters/src/run-tools-messaging.test.ts`: 19;
+- `packages/adapters/src/run-wakeup.test.ts`: 23;
+- `packages/adapters/src/bot-messages.test.ts`: 41;
+- `packages/adapters/src/run-notifications.test.ts`: 15;
+- `packages/adapters/src/run-lifecycle.test.ts`: 3.
+
+Biome passed for changed file; worktree clean; **production unchanged**.
+**Not proof of real DB/process/host/agent acceptance.**
+
+Next gate: existing `packages/db/src/charlie-goals.postgres.test.ts`
+and `packages/adapters/src/run-wakeup.postgres.test.ts` using the
+repo's `pnpm test:integration --spec=...` harness against a
+**disposable PostgreSQL 16.15 container**. The integration harness
+creates separate migrated database clones for each suite; it must
+receive a literal loopback `CI_POSTGRES_URL`, not production secrets
+or production `DATABASE_URL`. Never enable live goal dispatch.
