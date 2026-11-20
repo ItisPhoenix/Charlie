@@ -136,3 +136,21 @@ ordinary-language request is admitted, executed, coordinated and
 reported correctly by the deployed API/Worker/Gordon runtime.
 Phase 2 remains **OPEN pending live acceptance**. Next isolated gate
 is `packages/adapters/src/run-wakeup.postgres.test.ts` for Phase 3.
+
+## Phase 3 disposable PostgreSQL 16 recovery baseline — 2026-11-21 IST
+
+Operator ran `packages/adapters/src/run-wakeup.postgres.test.ts`
+through the integration harness with a disposable PostgreSQL 16
+instance. Fresh migrations succeeded, runtime login was provisioned,
+and **12/12 real database tests passed** (3.59s).
+`PHASE3_POSTGRES16_RECOVERY_PASSED`; `PRODUCTION_UNCHANGED`.
+
+The Phase 2/3 unit and database suites are **164/164 passing**:
+123 unit + 29 PostgreSQL goal orchestration + 12 PostgreSQL run wakeup.
+They are regression baselines, not completed production acceptance.
+
+Additional dedicated direct-specialist PostgreSQL tests were
+authored in `packages/adapters/src/bot-messages.postgres.test.ts`
+on the separate `charlie/phase23-delegation-regressions-20261121`
+branch. These tests must be typechecked, linted and executed in
+a disposable PG16 database before any result is claimed.
