@@ -101,3 +101,20 @@ Production backup evidence supplied by operator: encrypted artifact
 packet validation passed. **Full decrypt + isolated restore
 not yet performed**. Preserve this exact snapshot and the
 GPG private decryption key off-server; never echo keys in logs.
+
+## Gordon local security baseline — 2026-11-20 IST
+
+Source: operator's isolated Ubuntu worktree, current HEAD
+`09644f19664213145546783ccc71000a1687be24`.
+`pnpm --filter @rakazo/db generate` successfully generated Prisma
+7.10.1 client. After fixing the test environment (first attempt had
+0 tests due to missing generated client), two Vitest suites passed:
+`packages/adapters/src/executor-readonly-approval.test.ts`
+(270 tests) and `packages/adapters/src/charlie-verifier-tool-policy.test.ts`
+(3 tests), **273 passing, 0 failing**.
+
+These are local regression passes, **not** live verification of the
+production Guardian service or a proof that the old Gordon owner
+authorization branch is semantically unnecessary. Keep Gordon disposition
+open until owner-thread grant provenance, anti-replay, recovery and
+real-host routing have been compared against current runtime.
