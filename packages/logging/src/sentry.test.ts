@@ -43,9 +43,7 @@ describe("sentry sink", () => {
       "http://publickey@localhost:3000/7",
     ]) {
       expect(sentryConfigFromEnv({ SENTRY_DSN: insecure }).config).toBeUndefined();
-      expect(sentryConfigFromEnv({ SENTRY_DSN: insecure }).warning).toContain(
-        "not a valid DSN",
-      );
+      expect(sentryConfigFromEnv({ SENTRY_DSN: insecure }).warning).toContain("not a valid DSN");
     }
     expect(
       sentryConfigFromEnv({
