@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync,
-  rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./backup.sh", import.meta.url));
 
@@ -24,29 +32,35 @@ function fixture(t, { withData = true } = {}) {
   const bin = path.join(root, "test-bin");
   mkdirSync(bin);
   const docker = path.join(bin, "docker");
-  writeFileSync(docker, `#!/bin/sh
-if [ "\$BACKUP_TEST_FAIL_DB" = "1" ]; then
+  writeFileSync(
+    docker,
+    `#!/bin/sh
+if [ "$BACKUP_TEST_FAIL_DB" = "1" ]; then
   echo "simulated database failure" >&2
   exit 21
 fi
-if [ "\$BACKUP_TEST_EMPTY_DB" = "1" ]; then exit 0; fi
-printf '%s\\n' "DUMP-\$BACKUP_TEST_DB_VERSION"
-`);
+if [ "$BACKUP_TEST_EMPTY_DB" = "1" ]; then exit 0; fi
+printf '%s\\n' "DUMP-$BACKUP_TEST_DB_VERSION"
+`,
+  );
   chmodSync(docker, 0o700);
   const tar = path.join(bin, "tar");
-  writeFileSync(tar, `#!/bin/sh
-if [ "\$BACKUP_TEST_FAIL_TAR" = "1" ]; then
+  writeFileSync(
+    tar,
+    `#!/bin/sh
+if [ "$BACKUP_TEST_FAIL_TAR" = "1" ]; then
   echo "simulated archive failure" >&2
   exit 27
 fi
-exec /usr/bin/tar "\$@"
-`);
+exec /usr/bin/tar "$@"
+`,
+  );
   chmodSync(tar, 0o700);
 
-  const run = (stamp, extraEnv = {}) => spawnSync(
-    "bash", [path.join(root, "scripts/backup.sh"), stamp],
-    {
-      cwd: root, encoding: "utf8",
+  const run = (stamp, extraEnv = {}) =>
+    spawnSync("bash", [path.join(root, "scripts/backup.sh"), stamp], {
+      cwd: root,
+      encoding: "utf8",
       env: {
         ...process.env,
         BACKUP_TEST_DB_VERSION: "v1",
@@ -54,11 +68,10 @@ exec /usr/bin/tar "\$@"
         BACKUP_TEST_FAIL_TAR: "0",
         BACKUP_TEST_EMPTY_DB: "0",
         RAKAZO_BACKUP_SKIP_HOMES: "0",
-        PATH: bin + ":" + process.env.PATH,
+        PATH: `${bin}:${process.env.PATH}`,
         ...extraEnv,
       },
-    },
-  );
+    });
   return { root, run, bin };
 }
 
