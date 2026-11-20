@@ -44,7 +44,7 @@ export function isValidDsn(dsn: string): boolean {
   try {
     const url = new URL(dsn);
     return (
-      (url.protocol === "https:" || url.protocol === "http:") &&
+      url.protocol === "https:" &&
       Boolean(url.username) &&
       /\/[\w-]+$/.test(url.pathname)
     );
