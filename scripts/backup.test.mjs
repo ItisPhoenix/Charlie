@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync,
-  readdirSync, rmSync, symlinkSync, writeFileSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -62,22 +62,20 @@ exec /usr/bin/tar "\$@"
   return { root, run, bin };
 }
 
-import { statSync as requireStat } from "node:fs";
-
 test("backup publishes complete database and homes snapshot atomically", (t) => {
   const { root, run } = fixture(t);
   const result = run("first");
   assert.equal(result.status, 0, result.stderr);
   const out = path.join(root, "backups/first");
-  assert.equal(readFileSync(path.join(out, "rakazo.sql"), "utf8"), "DUMP-v1\\n");
+  assert.equal(readFileSync(path.join(out, "rakazo.sql"), "utf8"), "DUMP-v1\n");
   const listing = spawnSync("/usr/bin/tar", ["-tzf", path.join(out, "homes.tgz")], {
     encoding: "utf8",
   });
   assert.equal(listing.status, 0, listing.stderr);
   assert.match(listing.stdout, /data\/important\.txt/);
-  assert.equal(requireStat(path.join(out, "rakazo.sql")).mode & 0o777, 0o600);
-  assert.equal(requireStat(path.join(out, "homes.tgz")).mode & 0o777, 0o600);
-  assert.equal(requireStat(out).mode & 0o777, 0o700);
+  assert.equal(statSync(path.join(out, "rakazo.sql")).mode & 0o777, 0o600);
+  assert.equal(statSync(path.join(out, "homes.tgz")).mode & 0o777, 0o600);
+  assert.equal(statSync(out).mode & 0o777, 0o700);
 });
 
 test("failed pg_dump leaves earlier snapshots untouched and removes staging", (t) => {
