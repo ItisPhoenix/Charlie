@@ -19,13 +19,13 @@
 | fix-private-ghcr-publish-20261114 | +3 / -226 | GHCR publish scripts and smoke | Security review against current action |
 | fix/honcho-fast-local-recall-20261110 | +3 / -288 | Honcho provider logic | Compare with active Mem0 first; do not restore obsolete provider |
 | independence/reviewed-upstream-updates | +1 / -256 | Repository independence policy | Docs-only: align with current no-bulk-merge policy |
-| integrate-mem0-main-20261114 | +17 / -227 | Mem0 gateway and adapter | Verify functional equivalence to active Mem0, preserve private-fact isolation |
+| integrate-mem0-main-20261114 | +17 / -227 | Mem0 gateway and adapter | **Core provider factory and gateway files identical to main**; remaining paths and live privacy/recall tests still required |
 | mem0-main-model | +35 / -431 | Mem0 gateway, temporary builder scripts | Legacy prototype: inspect for unique safe fixes, avoid importing deployment utilities blindly |
 | phase1/gordon-owner-authorization-v1 | +5 / -259 | Owner origin, run-tool gate, computer tooling | High-security: compare exact lineage/gate invariants |
 | phase234-closure-upstream-20261120 | +11 / -0 at inventory | Current adaptation, docs + logging + backup | Staging source; 20 focused tests + Biome passed |
 | phase4-integration-20261114 | +1 / -226 | CI/nightly/publish workflow | Compare workflow coverage with current main |
-| phase4-reliability-20261114 | +2 / -223 | CI/nightly/publish, run-turn | Review recovery regression and event semantics |
-| phase4-skill-chat-cards-20261115 | +6 / -183 | Learning, run-turn, events | Phase 4 skill visibility acceptance; compare schemas |
+| phase4-reliability-20261114 | +2 / -223 | CI/nightly/publish, run-turn | **Both unique commits patch-equivalent to main** (git cherry: 0 unmatched, 2 equivalent); retain branch for traceability |
+| phase4-skill-chat-cards-20261115 | +6 / -183 | Learning, run-turn, events | **Core decision codes and internal audit event already implemented in newer Hermes-native main**; do not cherry-pick obsolete patch; live review and reuse acceptance remain |
 | phase5-verification-20261118 | +1 / -15 | Evidence challenge schema and receipt | Distinct work; **future-dated migration name 20261212** needs ordering review |
 | phase5-verifier-integrity-20261118 | +115 / -3 | Host observer, source/goal DB, Worker | Preserve isolated staging; Steps 116–118 accepted, not deployed |
 | phase52-lan-first | +2 / -2 | Windows Gateway LAN code and tests | Compare with latest main Windows fix |
@@ -63,3 +63,41 @@ a Git merge, even a successful one, is not an operational deployment.
 
 **Next:** read-only privileged backup and live Compose introspection; followed
 by targeted comparison of Phase 4 learning, owner authorization and Mem0.
+
+## Second-pass comparison evidence
+
+The operator ran `git cherry` for six priority branches. Phase 4 reliability
+was 0 unmatched / 2 patch-equivalent. Mem0 provider factory
+(`packages/adapters/src/memory-provider-factory.ts`) and gateway
+(`infra/mem0-gateway/gateway.py`) have **identical Git blob IDs**
+between `main` and the Mem0 integration branch. This is source equivalence
+for those files, **not full Mem0 completion**.
+
+Subsequent source inspection of `main` confirms
+`packages/adapters/src/hermes-native-learning.ts` contains
+`hermesLearningDecision` and the bounded decision code list;
+`packages/adapters/src/run-turn.ts` emits
+`learning.review.decision`; `packages/contracts/src/events.ts`
+registers that event type. The older Phase 4 skill-chat-cards implementation
+is therefore **functionally superseded for the specific audit code path**,
+not generally verified to be complete in production.
+
+The old Gordon branch's `apps/api/src/owner-command.ts` and
+`apps/api/src/owner-origin.ts` are absent from `main`, which
+uses other host-control mechanisms. This is **NOT** evidence that
+authorization is missing. Exact owner-thread lineage, restricted
+root execution and replay tests must be compared against the active
+deployment before changing any guardian authority gate.
+
+The separate `charlie/phase5-verification-20261118` branch adds
+a different evidence receipt implementation and future-named migration
+`20261212130000_charlie_evidence_challenges`. Do **not** cherry-pick
+it into the older Phase 5 staging branch without schema ordering,
+proof origin, immutable lineage and RLS analysis.
+
+Production backup evidence supplied by operator: encrypted artifact
+`/mnt/Storage1/rakazo-backups/20261119T220617Z/rakazo-20261119T220617Z.tar.gz.gpg`,
+1,620,848,142 bytes, SHA-256 matched stored manifest, and GPG
+packet validation passed. **Full decrypt + isolated restore
+not yet performed**. Preserve this exact snapshot and the
+GPG private decryption key off-server; never echo keys in logs.
