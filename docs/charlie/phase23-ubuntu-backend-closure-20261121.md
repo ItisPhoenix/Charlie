@@ -115,3 +115,24 @@ repo's `pnpm test:integration --spec=...` harness against a
 creates separate migrated database clones for each suite; it must
 receive a literal loopback `CI_POSTGRES_URL`, not production secrets
 or production `DATABASE_URL`. Never enable live goal dispatch.
+
+## Phase 2 disposable PostgreSQL 16 integration baseline — 2026-11-21 IST
+
+The operator ran the existing `packages/db/src/charlie-goals.postgres.test.ts`
+through the repository integration harness with a disposable PostgreSQL
+**16.15** instance and separate provisioned `rakazo_app` runtime
+login. All migrations were applied **only to that disposable database**.
+**29/29 tests passed** in `13.56s` (29 test cases; 1 file).
+
+Reported cases include owner-evidence gated dependent waves,
+global specialist/verifier capacity, cancellation under in-flight
+verifier work without erasing uncertainty, separate Node process
+restart/resumption, and terminal verifier-failure pause without replay.
+`PHASE2_POSTGRES16_INTEGRATION_PASSED`; `PRODUCTION_UNCHANGED`.
+
+**Interpretation:** this is a real PostgreSQL integration baseline for
+the reusable goal fabric. It does not alone establish that a real
+ordinary-language request is admitted, executed, coordinated and
+reported correctly by the deployed API/Worker/Gordon runtime.
+Phase 2 remains **OPEN pending live acceptance**. Next isolated gate
+is `packages/adapters/src/run-wakeup.postgres.test.ts` for Phase 3.
