@@ -172,3 +172,30 @@ natural-language admission, live API/Worker execution or independent
 goal-outcome verification. The next gate is non-mutating production
 inventory and safely isolated staging of the API/Worker, followed by
 controlled owner-facing acceptance. No rollout yet.
+
+## Phase 2/3 isolated API authorization + Worker lifecycle — 2026-11-21 IST
+
+Operator executed two independent integration harness passes with a
+temporary PostgreSQL **16.15** database and separate `rakazo_app`
+runtime login, against source `28fc7e787393128302a389a4f7f06559a4c74463`.
+- `packages/testkit/src/authorization.test.ts`: **34/34 passed**,
+  testing authenticated inert Charlie drafts, owner/Space isolation,
+  auth/session, security/admin boundaries and API permissions.
+- `packages/testkit/src/executor-lifecycle.test.ts`: **24/24 passed**,
+  testing exclusive worker claims, lease fencing, uncertain-effect
+  handling without blind replay, atomic terminal commits, durable
+  recovery, interrupted sandbox boot, steering and cancellation.
+- Better Auth's expected `Invalid JSON` and `Invalid password`
+  test rejection messages were logged, but neither suite failed.
+- All migrations and runtime-role provisioning occurred only on
+  the isolated database; `PRODUCTION_UNCHANGED` reported.
+
+**Cumulative isolated Phase 2/3 suites: 225/225 passed**
+(123 unit, 29 goal PostgreSQL, 12 wakeup PostgreSQL,
+3 bot-to-bot PostgreSQL, 34 API authorization, 24 Worker lifecycle).
+
+**Not yet accepted:** run an actual API/Worker loop with ordinary-language
+delegated tasks; restart/failed-provider tests under the staged executable;
+live Ubuntu Guardian/owner identity lineage; independent outcome proof;
+controlled release and rollback drills. Distinguish scripted agent
+end-to-end runs from a live LLM and real host work.
