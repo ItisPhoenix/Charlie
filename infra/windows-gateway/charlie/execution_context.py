@@ -148,6 +148,7 @@ class ExecutionContext:
         user_request: str = "",
         request_source: str = "user",
         session_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> None:
         self._cancel_event = threading.Event()
         self._lock = threading.Lock()
@@ -158,6 +159,7 @@ class ExecutionContext:
         self.user_request = user_request
         self.request_source = request_source
         self.session_id = session_id
+        self.turn_id = turn_id
 
     @property
     def cancellation_requested(self) -> bool:

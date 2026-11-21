@@ -1,0 +1,10 @@
+[
+  { "artifact": "main.py", "sha256": "531c5354bf5b712efa230c457504aac038d67dc477ba973fd695ccc8bf5bd229" },
+  { "artifact": "charlie/turn_contracts.py", "sha256": "aa75308b915517031b5f620ebd8ec0c620f5f0e37b355408581a52b910432c03" },
+  { "artifact": "charlie/request_context.py", "sha256": "1a5d8578bece795b66a6a1f3d27b2c7841ff2790ddfc7cac18666c0ab875c102" },
+  { "artifact": "charlie/owner_authority.py", "sha256": "9aeee33306bf136a4123e16e31ebdcfdee4805c14b282c95a0350c5e3b07127a" },
+  { "artifact": "charlie/voice_pipeline.py", "sha256": "c80a64c7f0c3838847d62643e82ee49013b7c1e63fd618f217ca677a0e31b574" },
+  { "artifact": "charlie/voice_response.py", "sha256": "45ea3ccad5b4fe995243f42456a257c1bac996d9bf0289ae892770d9e8bd8a6a" },
+  { "artifact": "charlie/consent_policy.py", "sha256": "b60d47c6fca5db55f440f6361184635c3ca0f45ec9d8a740132dd88f92a0a58a" },
+  { "artifact": "charlie/device_gateway.py", "sha256": "6932b095c05d69a6cd5437c4fffe2f1f46be575afb87fd9a875dd98e4afb79d8" }
+]

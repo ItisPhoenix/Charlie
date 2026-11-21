@@ -14,6 +14,7 @@ from typing import Any, Mapping, Optional
 from uuid import uuid4
 
 from charlie.utils import utc_now_iso
+from charlie.request_context import RequestOriginContext, seal_context, unseal_context
 
 
 class TurnContractError(ValueError):
@@ -94,6 +95,8 @@ class TurnRequest:
     # Opaque to the contract layer; the runtime may attach an asyncio/event
     # handle without making the shared contract depend on a cancellation type.
     cancellation_context: Any = None
+    input_quality: Mapping[str, Any] = field(default_factory=dict)
+    origin_context_sealed: Optional[dict[str, Any]] = None
 
     @classmethod
     def allocate(
@@ -103,6 +106,9 @@ class TurnRequest:
         channel: str,
         *,
         cancellation_context: Any = None,
+        input_quality: Optional[Mapping[str, Any]] = None,
+        origin_context: Optional[RequestOriginContext] = None,
+        delegation_key: Optional[bytes] = None,
     ) -> "TurnRequest":
         """Allocate one request identity at a normalized channel boundary."""
 
@@ -112,13 +118,24 @@ class TurnRequest:
             input=user_input,
             channel=channel,
             cancellation_context=cancellation_context,
+            input_quality=dict(input_quality or {}),
+            origin_context_sealed=seal_context(origin_context, delegation_key) if (origin_context and delegation_key) else None,
         )
 
+    def origin_context(self, delegation_key: bytes) -> Optional[RequestOriginContext]:
+        """Return the authenticated origin context for this request."""
+        if self.origin_context_sealed is None:
+            return None
+        if not delegation_key:
+            return None
+        return unseal_context(self.origin_context_sealed, delegation_key)
     def __post_init__(self) -> None:
         _require_text(self.turn_id, "turn_id")
         _require_text(self.session_id, "session_id")
         _require_text(self.input, "input")
         _require_text(self.channel, "channel")
+        if not isinstance(self.input_quality, Mapping):
+            raise TurnContractError("input_quality must be a mapping")
         if self.task_id is not None:
             _require_text(self.task_id, "task_id")
         _require_text(self.created_at, "created_at")

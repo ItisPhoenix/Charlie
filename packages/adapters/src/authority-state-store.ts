@@ -1,0 +1,212 @@
+/**
+ * Persistent, transactional backing for Phase 5.4 single-use authorization and
+ * authority-state queries. The SQL implementation uses Prisma's raw pipe so no
+ * generated-client change is needed; the memory implementation is test evidence
+ * only and simulates a shared database across process restarts.
+ */
+const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export interface OwnerAuthorityState {
+  authorityId: string;
+  userId: string;
+  spaceId: string;
+  activationTxn: string | null;
+  scopes: string[];
+  issuedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface AuthorityScope {
+  userId: string;
+  spaceId: string;
+}
+
+/** Atomic, durable operations. Every method is safe to call from concurrent processes. */
+export interface AuthorityPersistence {
+  /** True only when this call inserted the nonce; false on replay/duplicate. */
+  consumeNonce(nonce: string, kind: string, expiresAt: Date, nowMs?: number): Promise<boolean>;
+  saveState(state: OwnerAuthorityState): Promise<void>;
+  markRevoked(
+    scope: AuthorityScope,
+    scopes: readonly string[] | undefined,
+    at: Date,
+    authorityId?: string | null,
+  ): Promise<number>;
+  getState(scope: AuthorityScope): Promise<OwnerAuthorityState | null>;
+  revokedIds(ids?: readonly string[]): Promise<string[]>;
+}
+
+/** Prisma-backed implementation (PostgreSQL 16). Tables are created by the Phase 5.4 migration. */
+export class SqlAuthorityPersistence implements AuthorityPersistence {
+  constructor(
+    private readonly db: {
+      $executeRawUnsafe(query: string, ...values: unknown[]): Promise<number>;
+      $queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>;
+    },
+  ) {}
+
+  async consumeNonce(nonce: string, kind: string, expiresAt: Date, _nowMs?: number): Promise<boolean> {
+    if (!NONCE.test(nonce)) return false;
+    // Expired nonces are removed first so a spent nonce can be reissued only
+    // after its true TTL, and the insert is a single atomic unique-constraint
+    // check shared by every API/Worker instance.
+    await this.db.$executeRawUnsafe(`DELETE FROM "authority_replay_nonces" WHERE "expiresAt" <= NOW()`);
+    const inserted = await this.db.$executeRawUnsafe(
+      `INSERT INTO "authority_replay_nonces" ("nonce", "kind", "expiresAt")
+       VALUES ($1, $2, $3) ON CONFLICT ("nonce") DO NOTHING`,
+      nonce,
+      kind.slice(0, 32),
+      expiresAt,
+    );
+    return inserted === 1;
+  }
+
+  async saveState(state: OwnerAuthorityState): Promise<void> {
+    if (!ID.test(state.authorityId)) throw new Error("invalid authority id");
+    await this.db.$executeRawUnsafe(
+      `INSERT INTO "owner_authority_states"
+         ("authorityId", "userId", "spaceId", "activationTxn", "scopes", "issuedAt", "expiresAt", "revokedAt")
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+       ON CONFLICT ("authorityId") DO UPDATE SET
+         "activationTxn" = EXCLUDED."activationTxn",
+         "scopes" = EXCLUDED."scopes",
+         "issuedAt" = EXCLUDED."issuedAt",
+         "expiresAt" = EXCLUDED."expiresAt",
+         "revokedAt" = NULL,
+         "updatedAt" = NOW()`,
+      state.authorityId,
+      state.userId,
+      state.spaceId,
+      state.activationTxn,
+      JSON.stringify([...new Set(state.scopes)].sort()),
+      state.issuedAt ? new Date(state.issuedAt) : null,
+      state.expiresAt ? new Date(state.expiresAt) : null,
+      null,
+    );
+  }
+
+  async markRevoked(
+    scope: AuthorityScope,
+    scopes: readonly string[] | undefined,
+    at: Date,
+    authorityId?: string | null,
+  ): Promise<number> {
+    const values = scopes?.map((value) => value.trim().toLowerCase());
+    return this.db.$executeRawUnsafe(
+      `UPDATE "owner_authority_states" SET "revokedAt" = $1, "updatedAt" = NOW()
+       WHERE "userId" = $2 AND "spaceId" = $3 AND "revokedAt" IS NULL
+         AND ($4::boolean OR "scopes" ?| $5::text[])
+         AND ($6::text IS NULL OR "authorityId" = $6)`,
+      at,
+      scope.userId,
+      scope.spaceId,
+      values ? false : true,
+      values ?? [],
+      authorityId ?? null,
+    );
+  }
+
+  async getState(scope: AuthorityScope): Promise<OwnerAuthorityState | null> {
+    const rows = await this.db.$queryRawUnsafe<OwnerAuthorityState[]>(
+      `SELECT "authorityId", "userId", "spaceId", "activationTxn", "scopes", "issuedAt", "expiresAt", "revokedAt"
+       FROM "owner_authority_states" WHERE "userId" = $1 AND "spaceId" = $2
+       ORDER BY "updatedAt" DESC LIMIT 1`,
+      scope.userId,
+      scope.spaceId,
+    );
+    return rows[0] ?? null;
+  }
+
+  async revokedIds(ids?: readonly string[]): Promise<string[]> {
+    if (ids && !ids.length) return [];
+    const rows = await this.db.$queryRawUnsafe<Array<{ authorityId: string; activationTxn: string | null }>>(
+      `SELECT "authorityId", "activationTxn" FROM "owner_authority_states"
+       WHERE "revokedAt" IS NOT NULL
+         AND ($1::boolean OR "authorityId" = ANY($2::text[]) OR "activationTxn" = ANY($2::text[]))`,
+      ids ? false : true,
+      ids ? [...ids] : [],
+    );
+    return rows.flatMap((row) => [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)));
+  }
+}
+
+/** Test/mock backing store. A shared `backing` object simulates one database across restarts. */
+export class MemoryAuthorityPersistence implements AuthorityPersistence {
+  readonly nonces: Map<string, { kind: string; expiresAt: number }>;
+  readonly states: OwnerAuthorityState[];
+
+  constructor(backing?: {
+    states: OwnerAuthorityState[];
+    nonces?: Map<string, { kind: string; expiresAt: number }>;
+  }) {
+    this.states = backing?.states ?? [];
+    this.nonces = backing?.nonces ?? new Map();
+  }
+
+  async consumeNonce(nonce: string, kind: string, expiresAt: Date, nowMs?: number): Promise<boolean> {
+    if (!NONCE.test(nonce)) return false;
+    const now = nowMs ?? Date.now();
+    for (const [key, value] of this.nonces) if (value.expiresAt <= now) this.nonces.delete(key);
+    // No await before check-and-set: concurrent callers are serialized by the
+    // event loop, matching the database unique constraint.
+    if (this.nonces.has(nonce)) return false;
+    this.nonces.set(nonce, { kind, expiresAt: expiresAt.getTime() });
+    return true;
+  }
+
+  async saveState(state: OwnerAuthorityState): Promise<void> {
+    if (!ID.test(state.authorityId)) throw new Error("invalid authority id");
+    const index = this.states.findIndex((row) => row.authorityId === state.authorityId);
+    const next: OwnerAuthorityState = {
+      ...state,
+      scopes: [...new Set(state.scopes)].sort(),
+      revokedAt: state.revokedAt ?? null,
+    };
+    if (index >= 0) this.states[index] = next;
+    else this.states.push(next);
+  }
+
+  async markRevoked(
+    scope: AuthorityScope,
+    scopes: readonly string[] | undefined,
+    at: Date,
+    authorityId?: string | null,
+  ): Promise<number> {
+    const values = scopes?.map((value) => value.trim().toLowerCase());
+    let count = 0;
+    for (const state of this.states) {
+      if (state.userId !== scope.userId || state.spaceId !== scope.spaceId || state.revokedAt) continue;
+      if (authorityId && state.authorityId !== authorityId) continue;
+      if (values && !state.scopes.some((scopeValue) => values.includes(scopeValue))) continue;
+      state.revokedAt = at.toISOString();
+      count += 1;
+    }
+    return count;
+  }
+
+  async getState(scope: AuthorityScope): Promise<OwnerAuthorityState | null> {
+    return this.states.find((row) => row.userId === scope.userId && row.spaceId === scope.spaceId) ?? null;
+  }
+
+  async revokedIds(ids?: readonly string[]): Promise<string[]> {
+    return this.states
+      .filter((row) => row.revokedAt)
+      .flatMap((row) => [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)))
+      .filter((value) => !ids || ids.includes(value));
+  }
+}
+
+/** Single-use replay guard shared by attestation and owner-proof verifiers. */
+export class DatabaseNonceGuard {
+  constructor(
+    private readonly persistence: AuthorityPersistence,
+    private readonly kind = "authority",
+    private readonly ttlMs = 600_000,
+  ) {}
+
+  async consume(nonce: string, nowMs: number = Date.now()): Promise<boolean> {
+    return this.persistence.consumeNonce(nonce, this.kind, new Date(nowMs + this.ttlMs), nowMs);
+  }
+}

@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -23,6 +24,31 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 
 if os.getenv("CHARLIE_TEST_MODE", "").lower() != "true":
     load_dotenv(dotenv_path=_REPOSITORY_ROOT / ".env", override=True)
+
+# DPAPI-backed secrets take precedence over plaintext .env values so secrets
+# can live outside the repository. A stored value is never overwritten or
+# printed. Migration is opt-in and only copies values already in the environment.
+if sys.platform == "win32" and os.getenv("CHARLIE_TEST_MODE", "").lower() != "true":
+    if os.getenv("CHARLIE_MIGRATE_SECRETS", "") == "1":
+        try:
+            from charlie.secret_store import migrate_from_env
+
+            migrate_from_env()
+        except Exception as _migrate_exc:
+            raise RuntimeError("DPAPI secret migration failed") from _migrate_exc
+    try:
+        from charlie.secret_store import MANAGED_KEYS, secret_path, load_secrets
+
+        if secret_path().exists():
+            for _key, _value in load_secrets().items():
+                if _key in MANAGED_KEYS and _value:
+                    os.environ[_key] = _value
+    except Exception as _secret_exc:
+        # Fail closed: a present store we cannot decrypt must not silently fall
+        # back to a plaintext value.
+        raise RuntimeError(
+            "DPAPI secret store is present but could not be read; refusing to start"
+        ) from _secret_exc
 
 # Restart tiers for editable-field metadata (see FieldMeta below):
 #   None      -- read fresh on every use; applying an update is instant, no reload.
@@ -76,6 +102,10 @@ class Config:
         metadata=_meta("LLM_API_KEY", "LLM", secret=True, restart="process"),
     )
     llm_model: str = field(default=os.getenv("LLM_MODEL", ""), metadata=_meta("LLM_MODEL", "LLM"))
+    voice_backend: str = field(
+        default=os.getenv("CHARLIE_VOICE_BACKEND", "auto"),
+        metadata=_meta("CHARLIE_VOICE_BACKEND", "Voice & Speech", restart="process"),
+    )
     llm_reasoning_enabled: bool = field(
         default=os.getenv("LLM_REASONING_ENABLED", "false").lower() == "true",
         metadata=_meta("LLM_REASONING_ENABLED", "LLM", restart="process"),
@@ -241,6 +271,10 @@ class Config:
     world_model_db_path: str = field(
         default=os.getenv("WORLD_MODEL_DB_PATH", "world_model.db"),
         metadata=_meta("WORLD_MODEL_DB_PATH", "Server", restart="process"),
+    )
+    web_enabled: bool = field(
+        default=os.getenv("CHARLIE_WEB_ENABLED", "true").lower() == "true",
+        metadata=_meta("CHARLIE_WEB_ENABLED", "Server", restart="process"),
     )
     # Search provider (SearXNG self-hosted)
     searxng_url: str = field(default=os.getenv("SEARXNG_URL", ""), metadata=_meta("SEARXNG_URL", "Search Providers"))
@@ -411,7 +445,7 @@ class Config:
         metadata=_meta("WAKE_WORD_ENABLED", "Wake Word", restart="voice"),
     )
     wake_word_model_path: str = field(
-        default=os.getenv("WAKE_WORD_MODEL_PATH", "charlie/charlie.onnx"),
+        default=os.getenv("WAKE_WORD_MODEL_PATH", "charlie/charlie_v3.onnx"),
         metadata=_meta("WAKE_WORD_MODEL_PATH", "Wake Word", restart="voice"),
     )
     wake_word_threshold: float = field(
@@ -425,6 +459,24 @@ class Config:
     wake_word_audio_chime_path: str = field(
         default=os.getenv("WAKE_WORD_CHIME_PATH", "assets/wake_word_chime.wav"),
         metadata=_meta("WAKE_WORD_CHIME_PATH", "Wake Word", restart="voice"),
+    )
+    # Phase 5.3 voice input mode. PTT stays independent of wake-word detection.
+    voice_input_mode: str = field(
+        default=os.getenv("CHARLIE_VOICE_INPUT_MODE", "ptt"),
+        metadata=_meta("CHARLIE_VOICE_INPUT_MODE", "Push to Talk", restart="process"),
+    )
+    # Dedicated Charlie push-to-talk. Fluid Voice keeps middle mouse / Right Alt.
+    ptt_enabled: bool = field(
+        default=os.getenv("CHARLIE_PTT_ENABLED", "true").lower() == "true",
+        metadata=_meta("CHARLIE_PTT_ENABLED", "Push to Talk", restart="process"),
+    )
+    ptt_hotkey: str = field(
+        default=os.getenv("CHARLIE_PTT_HOTKEY", "ctrl+shift+space"),
+        metadata=_meta("CHARLIE_PTT_HOTKEY", "Push to Talk", restart="process"),
+    )
+    ptt_cancel_hotkey: str = field(
+        default=os.getenv("CHARLIE_PTT_CANCEL_HOTKEY", "ctrl+shift+x"),
+        metadata=_meta("CHARLIE_PTT_CANCEL_HOTKEY", "Push to Talk", restart="process"),
     )
     # --- Vector Memory Configuration ---
     memory_db_path: str = field(
@@ -616,6 +668,11 @@ class Config:
     def __post_init__(self) -> None:
         if self.kokoro_lang == "en":
             self.kokoro_lang = "en-us"
+        self.voice_input_mode = str(self.voice_input_mode or "ptt").strip().lower()
+        if self.voice_input_mode not in ("ptt", "wake", "continuous"):
+            self.voice_input_mode = "ptt"
+        if self.voice_input_mode == "continuous":
+            self.wake_word_enabled = False
         self._warn_if_trust_env_risky()
 
     def llm_trust_env_report(self) -> Dict[str, Any]:

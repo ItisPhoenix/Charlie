@@ -276,7 +276,10 @@ export async function gateToolCall(
             ctx.trust.searchResultUrls.has(fetchUrl) ||
             (name === "web_fetch" && RAKAZO_DOCS_URLS.includes(fetchUrl)) ||
             (await ctx.trust.loadTrustedSites()).has(fetchSite),
-          rules: await ctx.trust.loadApprovalRules(),
+          rules: [
+            ...(await ctx.trust.loadApprovalRules()),
+            ...(await ctx.trust.loadOwnerAuthorityRules()),
+          ],
         })
       : "allow";
   const watch = name === "schedule_create" ? watchFromTool(args.watch) : undefined;
@@ -356,7 +359,10 @@ export async function gateToolCall(
     })),
     wrapper: batch ? { name, connectorKind } : undefined,
     site: fetchSite,
-    rules: await ctx.trust.loadApprovalRules(),
+    rules: [
+      ...(await ctx.trust.loadApprovalRules()),
+      ...(await ctx.trust.loadOwnerAuthorityRules()),
+    ],
   });
   const approvalResolved =
     unidentifiedAction && resolvedRules.decision === "allow"

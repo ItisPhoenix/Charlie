@@ -189,6 +189,14 @@ import { historyMyChatsAllowed } from "./run-tools-memory.js";
 import type { UserComputerState } from "./run-tools-user-computer.js";
 import { USER_COMPUTER_SHELL_TOOL, userComputerOwner } from "./run-tools-user-computer.js";
 import { createRunTrustLoaders } from "./run-trust.js";
+import {
+  acquireWindowsAuthority,
+  type VerifiedWindowsAuthority,
+} from "./windows-attestation-ingress.js";
+import {
+  createWindowsAuthorityProvider,
+  organizationForSpace,
+} from "./windows-authority-provider.js";
 import { completeRun, consumeRunEvents, failRun, handoffEndedTurn } from "./run-turn.js";
 import {
   claimRunSteering,
@@ -1246,17 +1254,52 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
         });
         let userComputer: UserComputerState;
         let userComputerScreen = false;
+        let connectedDevice: { deviceId: string; platform: string } | null = null;
         if (
           userComputerOwnerId &&
           deps.userDevices &&
           !disabledBuiltinTools.has(USER_COMPUTER_SHELL_TOOL)
         ) {
           const device = await deps.userDevices.connected(userComputerOwnerId).catch(() => null);
+          connectedDevice = device ?? null;
           if (device) {
             userComputer = "connected";
             // The macOS and Windows desktops fetch a screen driver; Linux has none yet.
             userComputerScreen = device.platform === "darwin" || device.platform === "win32";
           } else userComputer = "offline";
+        }
+        // Phase 5.4: acquire the signed attestation over the authenticated device
+        // channel only for an owner-started run with a connected Windows device.
+        // Absent provider, non-owner run or any verification failure fails closed.
+        let verifiedWindowsAuthority: VerifiedWindowsAuthority | undefined;
+        if (
+          connectedDevice?.platform === "win32" &&
+          deps.userDevices &&
+          ownerStartedRun &&
+          !nonOwnerChatRun &&
+          sourceMessage?.role === "user"
+        ) {
+          // Production composition may inject a provider (tests/custom hosts);
+          // otherwise build one from enrolled keys and the transactional DB.
+          let provider = deps.windowsAuthority;
+          if (!provider) {
+            const organizationId = await organizationForSpace(deps.prisma, run.spaceId);
+            if (organizationId) provider = createWindowsAuthorityProvider(deps.prisma, organizationId);
+          }
+          if (provider) {
+            verifiedWindowsAuthority = (await acquireWindowsAuthority(
+              deps.userDevices,
+              provider,
+              {
+                userId: run.userId,
+                spaceId: run.spaceId,
+                deviceId: connectedDevice.deviceId,
+                botId: bot.id,
+                runId,
+                signal: context.signal,
+              },
+            ).catch(() => null)) ?? undefined;
+          }
         }
         const builtins = [
           ...selectBuiltinToolsForRun({
@@ -1331,6 +1374,7 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
           messagingChannelRun: nonOwnerChatRun,
           sourceMessage,
           connectedPlugins,
+          windowsAuthority: verifiedWindowsAuthority,
         });
         // Outbound destinations this run may reach without asking. See outboundSiteGate and
         // connectorReadRequiresApproval; approvals from earlier attempts are read back from effects.

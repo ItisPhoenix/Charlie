@@ -507,6 +507,41 @@ export const builtinAgentTools: ConnectorTool[] = [
     },
   },
   {
+    name: "user_computer_close_app",
+    description:
+      "Gracefully close one named app on the user's own Windows computer, including an app whose window is in the background. Give the app's name only. If more than one window matches, or the close is blocked by unsaved work, it reports that and closes nothing. Windows are verified after closing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", minLength: 1, maxLength: 120 },
+      },
+      required: ["app"],
+    },
+  },
+  {
+    name: "user_computer_list_windows",
+    description:
+      "List the currently open windows on the user's own Windows computer, including background windows, with their titles and process identity. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "user_computer_manage_window",
+    description:
+      "Minimize, maximize or restore one named app's window on the user's own Windows computer. This never closes an app. Use it to manage a background window without stealing focus.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", minLength: 1, maxLength: 120 },
+        action: { type: "string", enum: ["minimize", "maximize", "restore"] },
+      },
+      required: ["app", "action"],
+    },
+  },
+  {
     name: "user_computer_act",
     description:
       'Act in one app on the user\'s own computer, in the background, and return its window afterwards. Observe it first. Up to 24 ordered actions: click (element, or x,y in screenshot pixels; button, double), type (text, into element or the focused field), set (value of element: a pop-up\'s choice, a field\'s whole text), key (key such as return, tab, escape, up, a; modifiers cmd, shift, option, ctrl), scroll (direction, amount, at element or x,y), menu (path from the menu bar, like ["File","New"]; use it instead of shortcuts), wait (ms). Element numbers come from the latest observation of that app.',

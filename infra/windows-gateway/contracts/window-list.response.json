@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "name": "",
+  "state": "listed",
+  "windows": [
+    {
+      "hwnd": 101,
+      "window_id": 101,
+      "title": "Calculator",
+      "pid": 2001,
+      "process_name": "CalculatorApp.exe",
+      "executable": "C:\\Apps\\CalculatorApp.exe",
+      "create_time": 1000.0
+    }
+  ],
+  "count": 1
+}

@@ -25,6 +25,7 @@ import type { CodexLiveCatalog } from "./pi-codex-catalog.js";
 import type { RemoteTransportDependencies } from "./remote-mcp.js";
 import type { TicketChangeNotifier } from "./ticket-changes.js";
 import type { UserDeviceGateway } from "./user-device-protocol.js";
+import type { WindowsAuthorityProvider } from "./windows-attestation-ingress.js";
 
 export interface ExecutorDeps {
   /** The present moment the agent is told; evals move it to a follow-up's due time. */
@@ -88,6 +89,13 @@ export interface ExecutorDeps {
   codexCatalog?: CodexLiveCatalog;
   /** The run starter's connected desktop; absent never offers user_computer_shell. */
   userDevices?: UserDeviceGateway;
+  /**
+   * Phase 5.4 Windows attestation trust provider. Absent means no cryptographic
+   * computerControl authority is available and tools fail closed to the normal
+   * approval path. Production must supply enrolled keys, durable replay, audit
+   * and revocation lookups after owner-authorized enrollment.
+   */
+  windowsAuthority?: WindowsAuthorityProvider;
   /** Aborted when createApp stop() begins so in-flight continueRun boot waits exit promptly. */
   shutdownSignal?: AbortSignal;
   /** Set by withRunLease for one attempt; that run's history writes carry its lease. */

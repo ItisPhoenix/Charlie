@@ -1,0 +1,14 @@
+[
+    {
+        "artifact":  "ubuntu-appclose.patch",
+        "sha256":  "0de2cb5f7037a1055ff34396f69c6df27f7badf1283a73084ed72fbc61fc3f93"
+    },
+    {
+        "artifact":  "run-tools-user-computer-close.test.ts",
+        "sha256":  "16226491285e525213680278eeefc876e4d98b04528d87c2f9c189e750a2f7ea"
+    },
+    {
+        "artifact":  "owner-authority.ts",
+        "sha256":  "170e6d5bd50174147c8c889b20114ddfcb219c919acde812385535eb1da7e731"
+    }
+]
