@@ -626,6 +626,8 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ],
       ["charlieGoals/activate", { goalId: "missing-goal" }],
       ["charlieGoals/cancel", { goalId: "missing-goal" }],
+      ["charlieGoals/pause", { goalId: "missing-goal" }],
+      ["charlieGoals/resume", { goalId: "missing-goal" }],
       [
         "charlieGoals/ownerReview",
         {
