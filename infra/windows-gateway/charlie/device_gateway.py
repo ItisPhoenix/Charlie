@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -58,8 +59,9 @@ RECONNECT_MAX_S = 60.0
 
 # Typed personal-device app control. Readback is non-destructive; launching and
 # taking foreground are modifying and need a fresh, action-specific decision.
-APP_METHODS = frozenset({"appDiscover", "appLaunch", "appFocus", "appVerify"})
-APP_WRITE_METHODS = frozenset({"appLaunch", "appFocus"})
+APP_METHODS = frozenset({"appDiscover", "appLaunch", "appFocus", "appVerify",
+                         "appClose", "windowList", "windowManage"})
+APP_WRITE_METHODS = frozenset({"appLaunch", "appFocus", "appClose", "windowManage"})
 APP_READ_METHODS = APP_METHODS - APP_WRITE_METHODS
 
 # Non-destructive bootstrap/read methods run without a fresh prompt but still
@@ -68,6 +70,9 @@ APP_READ_METHODS = APP_METHODS - APP_WRITE_METHODS
 READONLY_METHODS = frozenset({
     "environment", "isRunning", "snapshot", "listFiles", "readFile",
     "provision", "prepare", "screenObserve",
+    # Local standing-authority status. Derived only from protected local state;
+    # it carries no permission by itself and is re-checked at every execution.
+    "computerControlAuthority",
 }) | APP_READ_METHODS
 # Everything else requires a fresh, action-specific consent decision.
 SENSITIVE_METHODS = frozenset({
@@ -231,7 +236,12 @@ class DeviceGateway:
             if method not in READONLY_METHODS and method not in SENSITIVE_METHODS:
                 raise ValueError(f"unsupported method: {method}")
 
-            decision = await self.consent.decide(request)
+            # The server cannot assert which Windows device is executing. Bind
+            # consent to the locally authenticated paired device, never to a
+            # device id supplied in the request.
+            consent_request = dict(request)
+            consent_request["_device_id"] = str(self.state.get("deviceId") or "")
+            decision = await self.consent.decide(consent_request)
             if not decision.allowed:
                 raise PermissionError(f"consent denied: {decision.reason}")
 
@@ -291,6 +301,16 @@ class DeviceGateway:
                     "providerRef": f"host:{key}", "fresh": True}
         if method == "prepare":
             return None
+        if method == "computerControlAuthority":
+            from charlie.consent_policy import computer_control_attestation
+
+            # Never echo request-supplied identity. The attestation is built from
+            # the local paired device and DPAPI policy only.
+            # Challenge is a verifier-issued freshness nonce, never an identity claim.
+            challenge = request.get("challenge", "")
+            if challenge and (not isinstance(challenge, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", challenge)):
+                raise ValueError("invalid attestation challenge")
+            return computer_control_attestation(challenge=challenge) or {"active": False}
         if method == "listFiles":
             r = ex.dispatch("list_files", {"path": request.get("path", "")})
             if not r.ok:
@@ -310,13 +330,31 @@ class DeviceGateway:
                 raise RuntimeError(r.error or "writeFile failed")
             return r.value
         if method in APP_METHODS:
+            if method == "windowList":
+                r = ex.dispatch("app_window_list", {})
+                if r.value is None:
+                    raise RuntimeError(r.error or "windowList failed")
+                return r.value
             label = request.get("app", "")
             if (not isinstance(label, str) or not label or len(label) > 120
                     or any(c in label for c in _APP_BAD_CHARS)):
                 raise ValueError("invalid app label")
             # Structured result is returned even when ok=false so ambiguity and
             # not-found reasons stay truthful and visible to the caller.
-            r = ex.dispatch(f"app_{method[3:].lower()}", {"app": label})
+            if method == "appClose":
+                forced = [key for key in ("force", "force_kill", "kill", "terminate",
+                                          "dismiss", "dismiss_dialog", "dismissUnsaved")
+                          if request.get(key)]
+                if forced:
+                    raise ValueError(f"appClose force fields refused: {','.join(forced)}")
+                r = ex.dispatch("app_close", {"app": label})
+            elif method == "windowManage":
+                action = request.get("action", "restore")
+                if action not in {"minimize", "maximize", "restore"}:
+                    raise ValueError("invalid window action")
+                r = ex.dispatch("app_window_manage", {"app": label, "action": action})
+            else:
+                r = ex.dispatch(f"app_{method[3:].lower()}", {"app": label})
             if r.value is None:
                 raise RuntimeError(r.error or f"app control failed: {method}")
             return r.value

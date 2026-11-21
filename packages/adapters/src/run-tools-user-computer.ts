@@ -2,7 +2,7 @@ import path from "node:path";
 import type { AgentToolExecutionResult, ProcessEvent } from "@rakazo/adapter-kit";
 import { redactSecrets, sandboxCommandTimeoutMs } from "@rakazo/core";
 import { z } from "zod";
-import type { HostComputerEnvironment } from "./host-computer-protocol.js";
+import type { HostComputerEnvironment, HostComputerRequest } from "./host-computer-protocol.js";
 import type {
   HostScreenAction,
   HostScreenActResult,
@@ -20,11 +20,16 @@ import {
 import {
   USER_COMPUTER_ACT_TOOL,
   USER_COMPUTER_APP_TOOLS,
+  USER_COMPUTER_CLOSE_TOOL,
+  USER_COMPUTER_CLOSE_TOOLS,
   USER_COMPUTER_LAUNCH_TOOL,
   USER_COMPUTER_OBSERVE_TOOL,
+  USER_COMPUTER_READ_TOOLS,
   USER_COMPUTER_SCREEN_TOOLS,
   USER_COMPUTER_SHELL_TOOL,
   USER_COMPUTER_TOOLS,
+  USER_COMPUTER_WINDOW_LIST_TOOL,
+  USER_COMPUTER_WINDOW_MANAGE_TOOL,
   userComputerAppLabel,
   userComputerAppName,
 } from "./user-computer-tools.js";
@@ -32,13 +37,30 @@ import {
 export {
   USER_COMPUTER_ACT_TOOL,
   USER_COMPUTER_APP_TOOLS,
+  USER_COMPUTER_CLOSE_TOOL,
+  USER_COMPUTER_CLOSE_TOOLS,
   USER_COMPUTER_LAUNCH_TOOL,
   USER_COMPUTER_OBSERVE_TOOL,
+  USER_COMPUTER_READ_TOOLS,
   USER_COMPUTER_SCREEN_TOOLS,
   USER_COMPUTER_SHELL_TOOL,
   USER_COMPUTER_TOOLS,
+  USER_COMPUTER_WINDOW_LIST_TOOL,
+  USER_COMPUTER_WINDOW_MANAGE_TOOL,
   userComputerAppLabel,
   userComputerAppName,
+};
+
+/**
+ * Routine app/window operations covered by persistent owner standing authority.
+ * Screen and shell tools deliberately stay outside this set: their separate
+ * approval boundaries are unchanged.
+ */
+const STANDING_AUTHORITY_TOOLS: Readonly<Record<string, string>> = {
+  [USER_COMPUTER_CLOSE_TOOL]: "appClose",
+  [USER_COMPUTER_LAUNCH_TOOL]: "appLaunch",
+  [USER_COMPUTER_WINDOW_MANAGE_TOOL]: "windowManage",
+  [USER_COMPUTER_WINDOW_LIST_TOOL]: "windowList",
 };
 
 /** Whether the run's owner has their desktop connected, or could connect one. */
@@ -86,6 +108,36 @@ export async function userComputerGate(
     createdAt: { gte: pairedSince },
     run: { userId: run.userId },
   };
+  // Routine app/window operations use owner standing authority when the device
+  // attests it. Deny rules were already applied above. Screen, shell and other
+  // scopes keep their separate approvals; no effect or voice input grants here.
+  const authorityOperation = STANDING_AUTHORITY_TOOLS[name];
+  if (authorityOperation) {
+    // The attestation was acquired over the authenticated device channel and
+    // verified with enrolled keys, a verifier challenge, live revocation and a
+    // durable replay guard. Recheck the device is still connected and is the
+    // same one the authority was bound to.
+    const connected = await connectedUserComputer(ctx);
+    const verified = connected ? await ctx.trust?.loadVerifiedWindowsAuthority?.() ?? null : null;
+    if (
+      connected &&
+      verified &&
+      verified.deviceId === connected.deviceId &&
+      verified.operations.includes(authorityOperation)
+    )
+      return "allow";
+    // Close has no other authorization path. Other routine tools keep their
+    // existing prior-effect path when standing authority is absent.
+    if (USER_COMPUTER_CLOSE_TOOLS.has(name)) return "ask";
+  }
+  // Listing windows is a read. Require a prior observation approval, never shell consent.
+  if (name === USER_COMPUTER_WINDOW_LIST_TOOL) {
+    const allowed = await deps.prisma.externalEffect.findFirst({
+      where: { ...where, kind: { in: [...USER_COMPUTER_READ_TOOLS] } },
+      select: { id: true },
+    });
+    return allowed ? "allow" : "ask";
+  }
   const perApp = USER_COMPUTER_SCREEN_TOOLS.has(name) || USER_COMPUTER_APP_TOOLS.has(name);
   if (!perApp) {
     const allowed = await deps.prisma.externalEffect.findFirst({
@@ -148,7 +200,7 @@ async function lastValue<T>(values: AsyncIterable<T>): Promise<T> {
 
 /** Checked again at execution: the desktop can disconnect or be revoked after the offer. */
 async function connectedUserComputer(ctx: RunContext) {
-  const owner = ctx.source.userComputerOwner;
+  const owner = ctx.source?.userComputerOwner;
   const devices = ctx.deps.userDevices;
   const device = owner && devices ? await devices.connected(owner).catch(() => null) : null;
   return owner && devices && device ? { owner, devices, deviceId: device.deviceId } : undefined;
@@ -279,6 +331,127 @@ export async function userComputerLaunchApp(ctx: RunContext, call: ToolCall) {
     );
     return call.finish({ error: `The user's computer did not launch the app: ${reason}` });
   }
+}
+
+type WindowIdentity = {
+  hwnd: number;
+  window_id: number;
+  title: string;
+  pid: number;
+  process_name: string;
+  executable: string;
+  create_time: number;
+};
+
+type WindowListResult = {
+  ok: boolean;
+  name: string;
+  state: string;
+  windows: WindowIdentity[];
+  count: number;
+};
+
+type WindowRequestFields =
+  | { method: "appClose"; app: string }
+  | { method: "windowList" }
+  | { method: "windowManage"; app: string; action: "minimize" | "maximize" | "restore" };
+
+/** Send one typed window request through the same preferred-device path as app control. */
+async function userComputerWindowRequest<T>(
+  ctx: RunContext,
+  call: ToolCall,
+  request: WindowRequestFields,
+): Promise<{ value: T | undefined; aborted: boolean }> {
+  const connected = await connectedUserComputer(ctx);
+  if (!connected) return { value: undefined, aborted: false };
+  const { owner, devices, deviceId } = connected;
+  const { signal } = ctx.context;
+  try {
+    const value = await lastValue(
+      devices.request<T>(
+        owner,
+        { ...request, botId: ctx.bot.id, runId: ctx.runId },
+        signal,
+        deviceId,
+      ),
+    );
+    return { value, aborted: false };
+  } catch (error) {
+    if (signal.aborted) return { value: undefined, aborted: true };
+    throw error;
+  }
+}
+
+/** Close one named app on the owner's Windows computer, verifying the exact window. */
+export async function userComputerCloseApp(ctx: RunContext, call: ToolCall) {
+  const app = userComputerAppLabel(call.args.app);
+  if (!app)
+    return call.finish({ error: "app must be a plain app name, not a path or command text." });
+  const connected = await connectedUserComputer(ctx);
+  if (!connected) return call.finish({ error: USER_COMPUTER_UNAVAILABLE });
+  const { value, aborted } = await userComputerWindowRequest<AppControlResult>(ctx, call, {
+    method: "appClose",
+    app,
+  });
+  if (aborted) throw new Error("close cancelled");
+  if (!value || typeof value !== "object")
+    return call.finish({ error: "Your computer returned an invalid app-close result." });
+  // A blocked close must never be reported as success.
+  const blocked = value.state === "blocked";
+  return call.finish({
+    ok: Boolean(value.ok) && !blocked,
+    app: value.name || app,
+    state: value.state || "unknown",
+    ...(blocked ? { error: "Close blocked by an unsaved-work dialog; nothing was dismissed." } : {}),
+    ...(value.state === "ambiguous" && value.candidates?.length
+      ? { candidates: value.candidates, error: "More than one window matched; nothing was closed." }
+      : {}),
+    ...(value.state === "stale" ? { error: "The window identity changed; nothing was closed." } : {}),
+    ...(value.window_title ? { window_title: value.window_title } : {}),
+    ...(value.error && !blocked ? { error: redactSecrets(value.error, ctx.secrets) } : {}),
+  });
+}
+
+/** List visible windows with verified identity; read-only. */
+export async function userComputerListWindows(ctx: RunContext, call: ToolCall) {
+  const { value } = await userComputerWindowRequest<WindowListResult>(ctx, call, {
+    method: "windowList",
+  });
+  if (!value || typeof value !== "object" || !Array.isArray(value.windows))
+    return call.finish({ error: "Your computer returned an invalid window list." });
+  return call.finish({
+    ok: Boolean(value.ok),
+    state: value.state || "listed",
+    windows: value.windows.slice(0, 32),
+    count: value.count ?? value.windows.length,
+  });
+}
+
+/** Minimize, maximize or restore one verified window. Never closes an app. */
+export async function userComputerManageWindow(ctx: RunContext, call: ToolCall) {
+  const app = userComputerAppLabel(call.args.app);
+  if (!app)
+    return call.finish({ error: "app must be a plain app name, not a path or command text." });
+  const action = call.args.action;
+  if (action !== "minimize" && action !== "maximize" && action !== "restore")
+    return call.finish({ error: "action must be minimize, maximize or restore." });
+  const connected = await connectedUserComputer(ctx);
+  if (!connected) return call.finish({ error: USER_COMPUTER_UNAVAILABLE });
+  const { value, aborted } = await userComputerWindowRequest<AppControlResult>(ctx, call, {
+    method: "windowManage",
+    app,
+    action,
+  });
+  if (aborted) throw new Error("window action cancelled");
+  if (!value || typeof value !== "object")
+    return call.finish({ error: "Your computer returned an invalid window result." });
+  return call.finish({
+    ok: Boolean(value.ok),
+    app: value.name || app,
+    state: value.state || "unknown",
+    ...(value.candidates?.length ? { candidates: value.candidates } : {}),
+    ...(value.error ? { error: redactSecrets(value.error, ctx.secrets) } : {}),
+  });
 }
 
 type ScreenRequest =

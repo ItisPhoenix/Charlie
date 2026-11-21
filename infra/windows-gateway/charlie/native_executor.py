@@ -136,7 +136,8 @@ class NativeExecutor:
             from charlie import app_control
 
             actions = {"discover": app_control.discover, "launch": app_control.launch,
-                       "focus": app_control.focus, "verify": app_control.verify}
+                       "focus": app_control.focus, "verify": app_control.verify,
+                       "close": app_control.close}
             fn = actions.get(operation)
             if fn is None:
                 return ExecOutcome(False, tier="native", error=f"unknown app operation {operation}")
@@ -357,7 +358,29 @@ class NativeExecutor:
         if method in {"app_discover", "app_launch", "app_focus", "app_verify"}:
             return self.app_control(method[4:], params.get("app", ""))
         if method == "app_close":
-            return self.app_close(params.get("name", ""))
+            return self.app_control("close", params.get("app", params.get("name", "")))
+        if method in {"app_window_list", "window_list"}:
+            t = time.perf_counter()
+            try:
+                from charlie import app_control
+
+                value = app_control.window_list(params.get("app", ""))
+                return ExecOutcome(bool(value.get("ok")), value, {}, "native",
+                                   duration_ms=(time.perf_counter() - t) * 1000)
+            except Exception as exc:
+                return ExecOutcome(False, tier="native", error=f"{type(exc).__name__}: {exc}",
+                                   duration_ms=(time.perf_counter() - t) * 1000)
+        if method in {"app_window_manage", "window_manage"}:
+            t = time.perf_counter()
+            try:
+                from charlie import app_control
+                value = app_control.window_manage(params.get("app", ""), params.get("action", "restore"))
+                self._cache.invalidate("windows")
+                return ExecOutcome(bool(value.get("ok")), value, {}, "native",
+                                   duration_ms=(time.perf_counter() - t) * 1000)
+            except Exception as exc:
+                return ExecOutcome(False, tier="native", error=f"{type(exc).__name__}: {exc}",
+                                   duration_ms=(time.perf_counter() - t) * 1000)
         if method == "shell":
             return self.shell(params.get("argv", []), params.get("cwd"),
                               params.get("timeout_ms", 60_000), params.get("env"))

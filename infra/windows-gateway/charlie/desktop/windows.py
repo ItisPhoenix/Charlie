@@ -135,6 +135,112 @@ def window_target_is_current(target: Dict) -> bool:
     )
 
 
+def list_window_identities() -> List[Dict]:
+    """Every visible titled window with re-resolved owner identity (background included)."""
+    identities: List[Dict] = []
+    for hwnd, title, visible in _enum_raw():
+        if not visible or not title:
+            continue
+        identity = window_identity(hwnd, title)
+        if identity is not None:
+            identities.append(identity)
+    return identities
+
+
+def match_window_target(name: str) -> Dict:
+    """Match one app label to windows by verified identity, refusing ambiguity.
+
+    Result: {state: matched|not_found|ambiguous|invalid, windows:[identity,...]}.
+    Whole-token title matching avoids 'Calc' matching 'Calculator Plus'.
+    """
+    clean = (name or "").strip()
+    if not clean or len(clean) > 120 or any(c in clean for c in ('\\', '/', ';', '|', '`', '$', '\n', '\r', '\x00')):
+        return {"state": "invalid", "windows": []}
+    tokens = _title_tokens(clean)
+    if not tokens:
+        return {"state": "invalid", "windows": []}
+    exact: List[Dict] = []
+    partial: List[Dict] = []
+    for identity in list_window_identities():
+        title_tokens = _title_tokens(identity.get("title") or "")
+        if not title_tokens:
+            continue
+        if tuple(title_tokens) == tokens:
+            exact.append(identity)
+        elif any(title_tokens[i:i + len(tokens)] == tokens for i in range(len(title_tokens) - len(tokens) + 1)):
+            partial.append(identity)
+    windows = exact or partial
+    if not windows:
+        return {"state": "not_found", "windows": []}
+    if len(windows) > 1:
+        return {"state": "ambiguous", "windows": windows[:8]}
+    return {"state": "matched", "windows": windows}
+
+
+def window_handle_destroyed(hwnd: int, target: Optional[Dict] = None) -> tuple[bool, str]:
+    """Authoritative Win32 evidence that the exact HWND was destroyed.
+
+    Disappearing from visible-window enumeration is not proof: a window can be
+    hidden, reparented or still alive behind a dialog. IsWindow is the API that
+    answers whether the handle itself still exists.
+    """
+    if _user32 is None:
+        return False, "win32 unavailable"
+    if not _user32.IsWindow(hwnd):
+        return True, ""
+    if target is not None:
+        identity = window_identity(hwnd, str(target.get("title") or ""))
+        if (identity is None
+                or int(identity.get("pid") or 0) != int(target.get("pid") or 0)
+                or abs(float(identity.get("create_time") or 0) - float(target.get("create_time") or 0)) >= 0.01):
+            return False, "window handle was reused by a different window"
+    return False, "target window handle still alive after WM_CLOSE (hidden or an unsaved-work dialog may block)"
+
+
+def close_window_by_identity(target: Dict, timeout_s: float = 1.5) -> Dict:
+    """Gracefully close one revalidated window; verify the exact HWND was destroyed.
+
+    Never kills a process. A surviving handle is reported as 'blocked' so an
+    unsaved-work dialog is never dismissed automatically.
+    """
+    result = {"closed": False, "blocked": False, "stale": False, "focus_restored": False,
+              "error": "", "target": {}}
+    if _user32 is None:
+        result["error"] = "win32 unavailable"
+        return result
+    if not window_target_is_current(target):
+        result["stale"] = True
+        result["error"] = "stale window target"
+        return result
+    hwnd = int(target.get("window_id") or target.get("hwnd") or 0)
+    result["target"] = {"hwnd": hwnd, "pid": int(target.get("pid") or 0),
+                        "title": str(target.get("title") or ""),
+                        "process_name": str(target.get("process_name") or "")}
+    foreground_before = _user32.GetForegroundWindow()
+    was_foreground = foreground_before == hwnd
+    if not _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0):
+        result["error"] = "WM_CLOSE could not be posted"
+        return result
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        destroyed, why = window_handle_destroyed(hwnd, target)
+        if destroyed:
+            result["closed"] = True
+            if was_foreground and foreground_before:
+                logger.info("Closed foreground window '%s'; previous focus retained", target.get("title"))
+            logger.info("Closed window by identity hwnd=%s pid=%s (IsWindow=0)", hwnd, target.get("pid"))
+            return result
+        if "reused" in why:
+            result["stale"] = True
+            result["error"] = why
+            return result
+        time.sleep(0.05)
+    result["blocked"] = True
+    result["error"] = "target window handle still alive after WM_CLOSE; an unsaved-work dialog may block (nothing confirmed closed)"
+    logger.warning("Close by identity not confirmed for hwnd=%s pid=%s", hwnd, target.get("pid"))
+    return result
+
+
 def window_rect(hwnd: int) -> Optional[Dict[str, int]]:
     if _user32 is None or not _user32.IsWindow(hwnd):
         return None

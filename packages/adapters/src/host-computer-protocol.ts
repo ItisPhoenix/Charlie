@@ -34,7 +34,7 @@ const appLabel = z
   .string()
   .min(1)
   .max(120)
-  .regex(/^[A-Za-z0-9][A-Za-z0-9 .&'+-]{0,119}$/, "app label contains disallowed characters");
+  .regex(/^[A-Za-z0-9][A-Za-z0-9 .&'_+-]{0,119}$/, "app label contains disallowed characters");
 export const hostComputerRequest = z.discriminatedUnion("method", [
   z.object({
     ...base,
@@ -48,6 +48,13 @@ export const hostComputerRequest = z.discriminatedUnion("method", [
       "destroy",
       "environment",
     ]),
+  }),
+  // Read-only: returns the device's signed standing-authority attestation,
+  // bound to a fresh verifier-issued challenge. The device never chooses it.
+  z.object({
+    ...base,
+    method: z.literal("computerControlAuthority"),
+    challenge: z.string().min(16).max(128).regex(/^[A-Za-z0-9_-]+$/),
   }),
   z.object({ ...base, method: z.literal("execute"), command }),
   z.object({ ...base, method: z.literal("workspaceDirectories"), directories }),
@@ -66,13 +73,42 @@ export const hostComputerRequest = z.discriminatedUnion("method", [
   z.object({ ...base, method: z.literal("writeFile"), file }),
   z.object({
     ...base,
-    method: z.enum(["appDiscover", "appLaunch", "appFocus", "appVerify"]),
+    method: z.enum(["appDiscover", "appLaunch", "appFocus", "appVerify", "appClose"]),
     app: appLabel,
+  }),
+  z.object({ ...base, method: z.literal("windowList") }),
+  z.object({
+    ...base,
+    method: z.literal("windowManage"),
+    app: appLabel,
+    action: z.enum(["minimize", "maximize", "restore"]),
   }),
   z.object({ ...base, method: z.literal("screenObserve"), ...hostScreenMethods.screenObserve }),
   z.object({ ...base, method: z.literal("screenAct"), ...hostScreenMethods.screenAct }),
 ]);
 export type HostComputerRequest = z.infer<typeof hostComputerRequest>;
+
+/**
+ * Standing computerControl authority as attested by the authenticated device.
+ * ubuntu never supplies identity to this method: the owner and device values
+ * are asserted by Windows from its own protected pairing/policy state and are
+ * checked here against the run owner and the connected device.
+ */
+export const computerControlAuthorityResult = z.discriminatedUnion("active", [
+  z.object({
+    active: z.literal(true),
+    authorityId: z.string().min(1).max(128),
+    version: z.literal(1),
+    owner: z.string().min(1).max(256),
+    deviceId: z.string().min(1).max(128),
+    grantedBy: z.string().min(1).max(256),
+    grantedAt: z.number().int().nonnegative(),
+    operations: z.array(z.string().min(1).max(64)).max(32),
+  }),
+  z.object({ active: z.literal(false) }),
+]);
+export type ComputerControlAuthority = z.infer<typeof computerControlAuthorityResult>;
+
 export interface HostComputerEnvironment {
   platform: string;
   home: string;
@@ -88,7 +124,8 @@ export type HostComputerFrame<T> =
 export function hostComputerDeadlineMs(request: HostComputerRequest) {
   if (request.method === "execute")
     return boundedSandboxCommandTimeoutMs(request.command.timeoutMs) + 30_000;
-  if (request.method.startsWith("screen") || request.method.startsWith("app"))
+  if (request.method.startsWith("screen") || request.method.startsWith("app") ||
+      request.method.startsWith("window"))
     return 2 * 60_000;
   return 10 * 60_000;
 }

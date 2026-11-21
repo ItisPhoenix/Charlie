@@ -1,0 +1,7 @@
+[
+  { "artifact": "charlie/desktop/windows.py", "sha256": "120cfed89d2db4c94b0c4428f08ad95c0b8b73dcb5b14bf6382a961ec0d43454" },
+  { "artifact": "charlie/app_control.py", "sha256": "5451a6b563f5c4029d6f9a930c76f5ff8a9abd3e91f4de0fa9d98ebb0da7f604" },
+  { "artifact": "charlie/native_executor.py", "sha256": "48fde134e4f0ed3c9e63da0a065845046b4560f53500121fe0995387158a5053" },
+  { "artifact": "charlie/device_gateway.py", "sha256": "6932b095c05d69a6cd5437c4fffe2f1f46be575afb87fd9a875dd98e4afb79d8" },
+  { "artifact": "charlie/consent_policy.py", "sha256": "b60d47c6fca5db55f440f6361184635c3ca0f45ec9d8a740132dd88f92a0a58a" }
+]

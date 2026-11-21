@@ -41,6 +41,20 @@ __all__ = [
 CUA_UNAVAILABLE_MSG = "Desktop control runtime unavailable."
 
 
+def _log_open_app_stage(stage: str, started_at: float, *, outcome: str) -> None:
+    from charlie.execution_context import get_current_execution_context
+
+    context = get_current_execution_context()
+    logger.info(
+        "desktop_open_app_stage | stage=%s | turn_id=%s | channel=%s | elapsed_ms=%.1f | outcome=%s",
+        stage,
+        context.turn_id if context else None,
+        context.channel if context else None,
+        (time.perf_counter() - started_at) * 1000,
+        outcome,
+    )
+
+
 class _Snapshot:
     """One Cua window capture plus the mark ids taken from it."""
 
@@ -642,7 +656,13 @@ class DesktopBackend:
             if hint and not _process_hint_matches_app(name, hint, entry):
                 results.append(f"Refused: the process hint did not match {name}.")
                 continue
+            resolution_started = time.perf_counter()
             targets = _native_app_windows(name, [hint] if hint else None)
+            _log_open_app_stage(
+                "application_resolution",
+                resolution_started,
+                outcome=f"window_matches={len(targets)}",
+            )
             if not targets:
                 # Closed app: launch it by resolved identity, not a model shell command.
                 launched.append(name)
@@ -746,10 +766,22 @@ class DesktopBackend:
             return "Refused: the exact native window target is stale."
         if _is_browser_window(target):
             return "Refused: browser windows are outside the native Cua scope."
+        cua_started = time.perf_counter()
         adapter = self._ensure(target)
+        _log_open_app_stage(
+            "cua_initialization",
+            cua_started,
+            outcome="ready" if adapter is not None else "unavailable",
+        )
         if adapter is None:
             return CUA_UNAVAILABLE_MSG
+        execution_started = time.perf_counter()
         result = adapter.focus_window(int(target["pid"]), int(target["window_id"]))
+        _log_open_app_stage(
+            "execution",
+            execution_started,
+            outcome=result.outcome.value,
+        )
         reason = f"{result.summary} {result.detail}".casefold()
         if result.outcome is CuaOutcome.REFUSED and (
             "bounded_resource_outside_manifest" in reason

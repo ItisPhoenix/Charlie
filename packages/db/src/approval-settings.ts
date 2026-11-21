@@ -100,6 +100,117 @@ export async function saveApprovalRule(
   });
 }
 
+/**
+ * Persistent, owner-scoped authority is stored in the same confirmation tables as
+ * approval rules, but under a dedicated match kind that ordinary rule matching
+ * ignores. It is inert to existing resolution until an adapter turns an active
+ * scope into a synthetic allow rule for an authenticated owner request.
+ */
+export const OWNER_AUTHORITY_MATCH_KIND = "owner_authority";
+export const OWNER_AUTHORITY_EFFECT = "owner_grant";
+
+/** Read the active authority scopes for this account/space and owner only. */
+export async function listOwnerAuthorityScopes(
+  prisma: ConfirmationsClient,
+  scope: Scope,
+  requested?: SettingsScope,
+): Promise<string[]> {
+  const account = (await confirmationsTarget(prisma, scope, requested)) === "account";
+  const rows = account
+    ? await prisma.userActionApprovalRule.findMany({
+        where: {
+          userId: scope.userId,
+          matchKind: OWNER_AUTHORITY_MATCH_KIND,
+          effect: OWNER_AUTHORITY_EFFECT,
+        },
+        select: { matchValue: true },
+      })
+    : await prisma.actionApprovalRule.findMany({
+        where: {
+          spaceId: scope.spaceId,
+          createdByUserId: scope.userId,
+          matchKind: OWNER_AUTHORITY_MATCH_KIND,
+          effect: OWNER_AUTHORITY_EFFECT,
+        },
+        select: { matchValue: true },
+      });
+  return rows.map((row) => row.matchValue);
+}
+
+/** Activate authority scopes. Owner-written only; each scope is one idempotent row. */
+export async function grantOwnerAuthorityScopes(
+  prisma: ConfirmationsTx,
+  scope: Scope,
+  scopes: readonly string[],
+  requested?: SettingsScope,
+): Promise<string[]> {
+  await lockSpaceSettings(prisma, scope);
+  const account = (await confirmationsTarget(prisma, scope, requested)) === "account";
+  const values = [...new Set(scopes.map((value) => value.trim().toLowerCase()).filter(Boolean))];
+  for (const matchValue of values) {
+    if (account) {
+      const row = {
+        userId: scope.userId,
+        effect: OWNER_AUTHORITY_EFFECT,
+        matchKind: OWNER_AUTHORITY_MATCH_KIND,
+        matchValue,
+      };
+      await prisma.userActionApprovalRule.upsert({
+        where: { userId_effect_matchKind_matchValue: row },
+        create: row,
+        update: {},
+      });
+    } else {
+      const row = {
+        spaceId: scope.spaceId,
+        createdByUserId: scope.userId,
+        effect: OWNER_AUTHORITY_EFFECT,
+        matchKind: OWNER_AUTHORITY_MATCH_KIND,
+        matchValue,
+      };
+      await prisma.actionApprovalRule.upsert({
+        where: { spaceId_createdByUserId_effect_matchKind_matchValue: row },
+        create: row,
+        update: {},
+      });
+    }
+  }
+  return values;
+}
+
+/** Revoke all authority, or only the named scopes. Never touches ordinary rules. */
+export async function revokeOwnerAuthorityScopes(
+  prisma: ConfirmationsTx,
+  scope: Scope,
+  scopes?: readonly string[],
+  requested?: SettingsScope,
+): Promise<number> {
+  await lockSpaceSettings(prisma, scope);
+  const account = (await confirmationsTarget(prisma, scope, requested)) === "account";
+  const values = scopes?.map((value) => value.trim().toLowerCase());
+  if (account) {
+    const result = await prisma.userActionApprovalRule.deleteMany({
+      where: {
+        userId: scope.userId,
+        matchKind: OWNER_AUTHORITY_MATCH_KIND,
+        effect: OWNER_AUTHORITY_EFFECT,
+        ...(values ? { matchValue: { in: values } } : {}),
+      },
+    });
+    return result.count;
+  }
+  const result = await prisma.actionApprovalRule.deleteMany({
+    where: {
+      spaceId: scope.spaceId,
+      createdByUserId: scope.userId,
+      matchKind: OWNER_AUTHORITY_MATCH_KIND,
+      effect: OWNER_AUTHORITY_EFFECT,
+      ...(values ? { matchValue: { in: values } } : {}),
+    },
+  });
+  return result.count;
+}
+
 export async function removeApprovalRule(
   prisma: ConfirmationsTx,
   scope: Scope,

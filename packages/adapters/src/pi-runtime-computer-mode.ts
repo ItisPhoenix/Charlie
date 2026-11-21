@@ -22,6 +22,9 @@ export const COMPUTER_MODE_TOOLS = new Set([
   "user_computer_observe",
   "user_computer_act",
   "user_computer_launch_app",
+  "user_computer_close_app",
+  "user_computer_list_windows",
+  "user_computer_manage_window",
 ]);
 
 export function computerSelection(config: AgentRunModel): ComputerModeSelection {
