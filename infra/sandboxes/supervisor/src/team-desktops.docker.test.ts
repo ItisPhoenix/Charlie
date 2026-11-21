@@ -38,7 +38,7 @@ it.skipIf(process.env.VERIFY_DOCKER_TEAM_SCREENS !== "1").each([false, true])(
             displayStart: 20,
             portStart: 6100,
           }
-        : DEFAULT_DESKTOP_ENV;
+        : { ...DEFAULT_DESKTOP_ENV, bindHost: "0.0.0.0" };
       const commands: Record<string, string> = {
         reset: resetManagedScreensCommand(),
         seed: managed

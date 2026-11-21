@@ -281,6 +281,9 @@ export function inferScript(
   if (report) {
     return [{ assistant: `Here's what ${report.from} found: ${report.gist}`, complete: true }];
   }
+  if (delegatedStatus(prompt)) {
+    return [{ assistant: "NO_RESPONSE", complete: true }];
+  }
   // Before every content-based intent so payload text cannot steal the branch.
   const shellCommand = /run the shell command\s+([\s\S]+)$/i.exec(prompt)?.[1]?.trim();
   if (shellCommand) {
@@ -1069,17 +1072,36 @@ function peerMessage(prompt: string): { from: string; text: string } | undefined
   return { from: match[1] || "Peer", text };
 }
 
-/** A delegated result or status to relay: who sent it and its last paragraph. */
+/**
+ * The peer message's trailing, trusted wake instruction identifies result vs status.
+ * Never search the untrusted peer body for a phrase claiming to be a result.
+ */
 function delegatedReport(prompt: string): { from: string; gist: string } | undefined {
-  if (!/^This is a (?:result|status) for work you delegated\./m.test(prompt)) return undefined;
   const message = peerMessage(prompt);
-  if (!message?.text) return undefined;
+  if (
+    !message?.text ||
+    !/<\/bot_message>\n\n(?:This is a completed result from delegated work\.|This is a result for work you delegated\.)/.test(
+      prompt,
+    )
+  ) {
+    return undefined;
+  }
   const gist =
     message.text
       .split(/\n\s*\n/)
       .at(-1)
       ?.trim() || message.text;
   return { from: message.from, gist };
+}
+
+/** An intermediate update stays internal; it is not a completed delegated result. */
+function delegatedStatus(prompt: string): boolean {
+  return (
+    peerMessage(prompt) !== undefined &&
+    /<\/bot_message>\n\n(?:This is an intermediate delegated-work status, NOT a completed result\.|This is a status for work you delegated\.)/.test(
+      prompt,
+    )
+  );
 }
 
 function summarize(prompt: string): string {

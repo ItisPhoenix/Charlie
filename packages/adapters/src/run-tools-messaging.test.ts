@@ -59,7 +59,7 @@ function context(servoComputerId: string) {
     computer: { mode: "team", get: vi.fn(async () => ({ id: "computer-team" })) },
     context: {},
     secrets: [],
-    state: {},
+    state: { reply: {} },
   } as unknown as RunContext;
   return { ctx, listFiles, findMany };
 }
@@ -92,6 +92,7 @@ describe("sending files to another bot", () => {
   it("passes paths on a shared computer instead of copying them", async () => {
     const { ctx } = context("computer-team");
     await messagingTools.message_bot!(ctx, callWith("message_bot", { files: ["site"] }));
+    expect(ctx.state.reply.delegatedRequestSent).toBe(true);
     expect(mocks.readWorkspaceFile).not.toHaveBeenCalled();
     expect(mocks.saveWorkspaceFile).not.toHaveBeenCalled();
     expect(mocks.messageBot).toHaveBeenCalledWith(

@@ -34,6 +34,17 @@ describe("sentry sink", () => {
       "not a valid DSN",
     );
     expect(sentryConfigFromEnv({ SENTRY_DSN: "not a dsn" }).warning).toBeDefined();
+    // Upstream 0.12 hardened this boundary: reporting errors over plaintext
+    // HTTP could disclose message/error context and authentication material.
+    // Reject plaintext collectors including loopback; do not auto-upgrade URL.
+    for (const insecure of [
+      "http://publickey@errors.example.com/7",
+      "http://publickey@127.0.0.1:3000/7",
+      "http://publickey@localhost:3000/7",
+    ]) {
+      expect(sentryConfigFromEnv({ SENTRY_DSN: insecure }).config).toBeUndefined();
+      expect(sentryConfigFromEnv({ SENTRY_DSN: insecure }).warning).toContain("not a valid DSN");
+    }
     expect(
       sentryConfigFromEnv({
         SENTRY_DSN: DSN,

@@ -22,20 +22,207 @@ def run(commands, key):
         raise RuntimeError(f"{key} failed: {result.stderr} {result.stdout}")
 
 
-def websocket(port, token):
-    connection = socket.create_connection(("127.0.0.1", port), 3)
-    connection.settimeout(4)
-    key = base64.b64encode(os.urandom(16)).decode()
-    request = (
-        f"GET /websockify?token={token} HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{port}\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n"
-    )
-    connection.sendall(request.encode())
-    return connection, connection.recv(8192)
+
+import select
+import struct
+from websockify.websocket import (
+    WebSocket,
+    WebSocketWantReadError,
+    WebSocketWantWriteError,
+)
+
+
+class RFBWebSocketClient(WebSocket):
+    """A real RFB viewer with WebSocket heartbeat support."""
+
+    def __init__(self, token):
+        super().__init__()
+        self.token = token
+        self.rfb_buffer = bytearray()
+        self.pongs = []
+
+    def _queue_str(self, value):
+        if value == "GET /websockify HTTP/1.1\r\n":
+            value = f"GET /websockify?token={self.token} HTTP/1.1\r\n"
+        super()._queue_str(value)
+
+    def _sendmsg(self, opcode, msg):
+        # Installed websockify incorrectly concatenates int to bytes
+        # when generating the client masking key.
+        # Fix only this disposable test client's outbound frames.
+        mask = os.urandom(4)
+        return self._send(self._encode_hybi(opcode, msg, mask))
+
+    def handle_pong(self, data):
+        self.pongs.append(data)
+
+    def write(self, method, payload):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                method(payload)
+                return
+            except WebSocketWantWriteError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("WebSocket write timed out")
+                _, ready, _ = select.select(
+                    [], [self.socket], [], remaining
+                )
+                if not ready:
+                    raise TimeoutError("WebSocket write timed out")
+
+    def next_message(self, timeout=5):
+        deadline = time.monotonic() + timeout
+
+        while True:
+            if self.socket is None:
+                raise ConnectionError("WebSocket disconnected")
+
+            # The HTTP upgrade may already have received RFB frames.
+            while self._recv_buffer:
+                frame = self._decode_hybi(self._recv_buffer)
+                if frame is None:
+                    break
+                self._recv_buffer = self._recv_buffer[
+                    frame["length"]:
+                ]
+                self._recv_queue.append(frame)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("WebSocket receive timed out")
+
+            if not self.pending():
+                ready, _, _ = select.select(
+                    [self.socket], [], [], remaining
+                )
+                if not ready:
+                    raise TimeoutError("WebSocket receive timed out")
+
+            try:
+                message = self.recvmsg()
+            except WebSocketWantReadError:
+                # Server PINGs are handled and answered by this library.
+                return b""
+
+            if message is None:
+                raise ConnectionError("WebSocket disconnected")
+
+            return message
+
+    def exact(self, count):
+        while len(self.rfb_buffer) < count:
+            message = self.next_message()
+            if message:
+                self.rfb_buffer.extend(message)
+
+        result = bytes(self.rfb_buffer[:count])
+        del self.rfb_buffer[:count]
+        return result
+
+    def negotiate_rfb(self):
+        version = self.exact(12)
+
+        assert version.startswith(b"RFB "), version
+        major = int(version[4:7])
+        minor = int(version[8:11])
+        assert major == 3 and minor >= 3, version
+
+        self.write(self.sendmsg, version)
+
+        if minor == 3:
+            security = int.from_bytes(self.exact(4), "big")
+            assert security == 1, security
+        else:
+            count = self.exact(1)[0]
+            if count == 0:
+                length = int.from_bytes(self.exact(4), "big")
+                reason = self.exact(length)
+                raise AssertionError(f"RFB rejected: {reason!r}")
+
+            options = self.exact(count)
+            assert 1 in options, options
+            self.write(self.sendmsg, b"\x01")
+
+            if minor >= 8:
+                result = int.from_bytes(self.exact(4), "big")
+                assert result == 0, f"RFB security failed: {result}"
+
+        self.write(self.sendmsg, b"\x01")
+
+        server_init = self.exact(24)
+        width, height = struct.unpack(">HH", server_init[:4])
+        name_length = struct.unpack(">I", server_init[20:24])[0]
+
+        assert width > 0 and height > 0
+        assert name_length <= 1_048_576
+
+        self.exact(name_length)
+        print(f"RFB_CONNECTED:{self.token}:{width}x{height}", flush=True)
+
+    def ping_and_wait(self):
+        payload = b"peer"
+        self.write(self.ping, payload)
+        deadline = time.monotonic() + 8
+
+        while payload not in self.pongs:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "peer viewer did not answer PING"
+            self.next_message(remaining)
+
+    def wait_for_close(self):
+        deadline = time.monotonic() + 5
+
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "released viewer stayed connected"
+
+            try:
+                self.next_message(remaining)
+            except (ConnectionError, ConnectionResetError, BrokenPipeError):
+                return
+
+    def close_socket(self):
+        if self.socket is not None:
+            self.socket.close()
+            self.socket = None
+
+
+def websocket(port, token, allow_rejected=False):
+    client = RFBWebSocketClient(token)
+    uri = f"ws://127.0.0.1:{port}/websockify"
+    deadline = time.monotonic() + 8
+
+    try:
+        while True:
+            assert time.monotonic() < deadline, "WebSocket upgrade timed out"
+
+            try:
+                client.connect(uri)
+                break
+            except WebSocketWantReadError:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "WebSocket upgrade timed out"
+                select.select([client.socket], [], [], remaining)
+            except WebSocketWantWriteError:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "WebSocket upgrade timed out"
+                select.select([], [client.socket], [], remaining)
+
+        client.negotiate_rfb()
+        return client
+
+    except Exception as error:
+        client.close_socket()
+
+        if allow_rejected and (
+            "WebSocket request denied:" in str(error)
+            or "Socket closed unexpectedly" in str(error)
+        ):
+            return None
+
+        raise
 
 
 class Page(BaseHTTPRequestHandler):
@@ -115,10 +302,8 @@ def main():
         assert_browser_cookies(commands, bot)
     run(commands, "controla")
     view_port, control_port = int(commands["viewPort"]), int(commands["controlPort"])
-    viewer, response = websocket(view_port, "view-a")
-    assert b"101 Switching Protocols" in response, response
-    peer, response = websocket(view_port, "view-b")
-    assert b"101 Switching Protocols" in response, response
+    viewer = websocket(view_port, "view-a")
+    peer = websocket(view_port, "view-b")
     old_targets = [
         line.split(": ", 1)[1].strip().split(":", 1)[1]
         for file in Path("/tmp/rakazo/desktop-targets").glob("*")
@@ -126,8 +311,7 @@ def main():
         if line.startswith(("view-a: ", "control-a: "))
     ]
     assert len(old_targets) == 2
-    controller, response = websocket(control_port, "control-a")
-    assert b"101 Switching Protocols" in response, response
+    controller = websocket(control_port, "control-a")
 
     profile = Path(commands["profilea"])
     login = profile / "fake-login"
@@ -151,13 +335,8 @@ def main():
 
     # Old clients must disconnect before the primary slot is reused.
     for connection in [viewer, controller]:
-        try:
-            while connection.recv(8192):
-                pass
-        except (ConnectionResetError, BrokenPipeError):
-            pass
-        finally:
-            connection.close()
+        connection.wait_for_close()
+        connection.close_socket()
     run(commands, "ensurec")
     run(commands, "controlc")
     run(commands, "openc")
@@ -168,21 +347,13 @@ def main():
     for target in old_targets:
         assert not Path(target).exists(), target
     # A peer viewer must stay connected while A is released and C starts.
-    mask = os.urandom(4)
-    peer.sendall(bytes([0x89, 0x84]) + mask + bytes(value ^ mask[index % 4] for index, value in enumerate(b"peer")))
-    data = b""
-    while b"\x8a\x04peer" not in data:
-        chunk = peer.recv(8192)
-        assert chunk, "peer viewer disconnected"
-        data += chunk
-    peer.close()
+    peer.ping_and_wait()
+    peer.close_socket()
     for port, old, current in [(view_port, "view-a", "view-c"), (control_port, "control-a", "control-c")]:
-        connection, response = websocket(port, old)
-        connection.close()
-        assert b"101 Switching Protocols" not in response, response
-        connection, response = websocket(port, current)
-        connection.close()
-        assert b"101 Switching Protocols" in response, response
+        rejected = websocket(port, old, allow_rejected=True)
+        assert rejected is None, f"revoked token accepted: {old}"
+        connection = websocket(port, current)
+        connection.close_socket()
     assert Path(commands["profileb"]).is_dir()
     run(commands, "closeall")
     run(commands, "ensureb")
