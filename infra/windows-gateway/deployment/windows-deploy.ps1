@@ -16,6 +16,7 @@ $expected = @{
   "charlie\native_executor.py" = "7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5"
   "charlie\device_gateway.py" = "fd9aaf37abcc218e14f41af7232e6ee9d6d1ff5d41487c2fc43ef47e5019078e"
   "charlie\consent_policy.py" = "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc"
+  "charlie\revocation_tombstone.py" = "9dfbfa31743267e3c9a32bb783196e5b2147c26ca4e436d6d5ae5d77a04fc5e8"
 }
 if (-not $DryRun -and -not $OwnerAuthorized) { throw "Explicit owner authorization is required" }
 if ($DryRun) {
@@ -25,7 +26,7 @@ if ($DryRun) {
     if (-not (Test-Path $src)) { throw "Missing staged file: $src" }
     if ((Get-FileHashLower $src) -ne $expected[$rel]) { throw "Staged hash mismatch: $rel" }
   }
-  Write-Host "DRY RUN OK: five staged files match verified hashes; no process, file, Gateway or consent mutation"
+  Write-Host "DRY RUN OK: six staged files match verified hashes; no process, file, Gateway or consent mutation"
   exit 0
 }
 
@@ -38,7 +39,7 @@ if ($before.state -ne "connected") { throw "Gateway is not connected before inst
 New-Item -ItemType Directory -Force $backup | Out-Null
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-# Back up five runtime files and consent metadata (ciphertext/audit only; no plaintext secrets).
+# Back up six runtime files and consent metadata (ciphertext/audit only; no plaintext secrets).
 $backupManifest = @()
 foreach ($rel in $expected.Keys) {
   $live = Join-Path $runtime $rel
@@ -55,7 +56,8 @@ Backup-ConsentMetadata -LiveLocalAppData $env:LOCALAPPDATA -BackupDir $backup | 
 Copy-VerifiedFiles -Expected $expected -FromRoot $source -ToRoot $stage
 Invoke-StagedCompile -Python $py -ModuleRoot $stage -Files @(
   "charlie\desktop\windows.py", "charlie\app_control.py", "charlie\native_executor.py",
-  "charlie\device_gateway.py", "charlie\consent_policy.py")
+  "charlie\device_gateway.py", "charlie\consent_policy.py",
+  "charlie\revocation_tombstone.py")
 
 $testLocal = Join-Path $stage "isolated-localappdata"
 New-Item -ItemType Directory -Force (Join-Path $testLocal "Charlie") | Out-Null
@@ -66,9 +68,9 @@ if (Test-Path $liveConsent) { Copy-Item $liveConsent (Join-Path $testLocal "Char
 # plus the installed runtime's supporting modules (charlie.rakozo etc.) with an
 # isolated LOCALAPPDATA. Smoke asserts staged origins and exercises grant/decide/
 # revoke plus standing-scope behavior.
-# The smoke script lives in the deployment dir; the five staged modules are validated
+# The smoke script lives in the deployment dir; the six staged modules are validated
 # by origin in both Assert-ModuleOrigin and the smoke itself. The install scope is the
-# five charlie files only.
+# six charlie files only.
 $smokeScript = Join-Path $PSScriptRoot "staged-consent-smoke.py"
 $oldLocal = $env:LOCALAPPDATA
 try {
