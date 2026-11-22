@@ -52,13 +52,14 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
     // Expired nonces are removed first so a spent nonce can be reissued only
     // after its true TTL, and the insert is a single atomic unique-constraint
     // check shared by every API/Worker instance.
-    await this.db.$executeRawUnsafe(`DELETE FROM "authority_replay_nonces" WHERE "expiresAt" <= NOW()`);
+    // TIMESTAMP columns are timezone-naive: persist and compare UTC wall-clock values.
+    await this.db.$executeRawUnsafe(`DELETE FROM "authority_replay_nonces" WHERE "expiresAt" <= (NOW() AT TIME ZONE 'UTC')`);
     const inserted = await this.db.$executeRawUnsafe(
       `INSERT INTO "authority_replay_nonces" ("nonce", "kind", "expiresAt")
        VALUES ($1, $2, $3) ON CONFLICT ("nonce") DO NOTHING`,
       nonce,
       kind.slice(0, 32),
-      expiresAt,
+      expiresAt.toISOString(),
     );
     return inserted === 1;
   }
@@ -81,8 +82,8 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
       state.spaceId,
       state.activationTxn,
       JSON.stringify([...new Set(state.scopes)].sort()),
-      state.issuedAt ? new Date(state.issuedAt) : null,
-      state.expiresAt ? new Date(state.expiresAt) : null,
+      state.issuedAt ? new Date(state.issuedAt).toISOString() : null,
+      state.expiresAt ? new Date(state.expiresAt).toISOString() : null,
       null,
     );
   }
@@ -99,7 +100,7 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
        WHERE "userId" = $2 AND "spaceId" = $3 AND "revokedAt" IS NULL
          AND ($4::boolean OR "scopes" ?| $5::text[])
          AND ($6::text IS NULL OR "authorityId" = $6)`,
-      at,
+      at.toISOString(),
       scope.userId,
       scope.spaceId,
       values ? false : true,
