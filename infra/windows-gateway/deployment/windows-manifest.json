@@ -18,5 +18,9 @@
     {
         "artifact":  "windows-install/charlie/consent_policy.py",
         "sha256":  "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc"
+    },
+    {
+        "artifact":  "windows-install/charlie/revocation_tombstone.py",
+        "sha256":  "9dfbfa31743267e3c9a32bb783196e5b2147c26ca4e436d6d5ae5d77a04fc5e8"
     }
 ]
