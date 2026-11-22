@@ -1,0 +1,77 @@
+import { generateKeyPairSync } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  backoffDelay, createPrismaOutboxStore, deriveRevocationStatus, enqueueRevocation,
+  signDirective, verifyDirective, type OutboxStore, type RevocationEventInput,
+} from "./global-revocation-protocol.js";
+
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+const pub = publicKey.export({ type: "spki", format: "der" }).toString("base64url");
+const now = Math.floor(Date.now() / 1000);
+const input: RevocationEventInput = {
+  id: "rev-1", authorityId: "auth-1", activationTxn: "txn-1", userId: "owner-1",
+  spaceId: "space-1", deviceId: "device-1", pairingId: "pair-1",
+  scopes: ["computer:control"], origin: "ubuntu", nonce: "nonce-0123456789abcdef",
+  issuedAt: now, expiresAt: now + 300,
+};
+
+function memoryOutbox(): OutboxStore & { rows: Map<string, RevocationEventInput> } {
+  const rows = new Map<string, RevocationEventInput>();
+  return {
+    rows,
+    async create(value) { if (rows.has(value.id)) return false; rows.set(value.id, value); return true; },
+    async pending() { return [...rows.values()]; },
+    async markAttempt() {},
+    async acknowledge() { return true; },
+  };
+}
+
+describe("global revocation protocol", () => {
+  it("signs and verifies with exact binding", () => {
+    const env = signDirective(input, pem);
+    expect(verifyDirective(env, pub, now + 1)).toMatchObject({ id: "rev-1", authorityId: "auth-1" });
+    expect(verifyDirective(env, pub, now + 301)).toBeNull();
+    expect(verifyDirective(env, pub, now + 1, { userId: "other" })).toBeNull();
+    expect(verifyDirective(env, pub, now + 1, { scopes: ["other"] })).toBeNull();
+  });
+
+  it("rejects forged and tampered directives", () => {
+    const env = signDirective(input, pem);
+    const other = generateKeyPairSync("ed25519");
+    expect(verifyDirective(env, other.publicKey.export({ type: "spki", format: "der" }).toString("base64url"), now)).toBeNull();
+    const value = JSON.parse(Buffer.from(env, "base64url").toString("utf8"));
+    value.deviceId = "device-2";
+    expect(verifyDirective(Buffer.from(JSON.stringify(value)).toString("base64url"), pub, now)).toBeNull();
+  });
+
+  it("derives honest status states", () => {
+    expect(deriveRevocationStatus({ localRevoked: false, serverRevoked: false, localAcked: false, serverAcked: false })).toBe("ACTIVE");
+    expect(deriveRevocationStatus({ localRevoked: true, serverRevoked: false, localAcked: false, serverAcked: false })).toBe("LOCAL_REVOKED");
+    expect(deriveRevocationStatus({ localRevoked: false, serverRevoked: true, localAcked: false, serverAcked: false })).toBe("SERVER_REVOKED");
+    expect(deriveRevocationStatus({ localRevoked: true, serverRevoked: true, localAcked: false, serverAcked: false })).toBe("REVOCATION_PENDING");
+    expect(deriveRevocationStatus({ localRevoked: true, serverRevoked: true, localAcked: true, serverAcked: true })).toBe("GLOBAL_REVOKED");
+    expect(deriveRevocationStatus({ localRevoked: true, serverRevoked: true, localAcked: true, serverAcked: true, failed: true })).toBe("REVOCATION_FAILED");
+  });
+
+  it("enqueues idempotently and backs off exponentially", async () => {
+    const outbox = memoryOutbox();
+    expect(await enqueueRevocation(outbox, input)).toBe(true);
+    expect(await enqueueRevocation(outbox, input)).toBe(false);
+    expect(outbox.rows.size).toBe(1);
+    expect(backoffDelay(0)).toBe(1000);
+    expect(backoffDelay(3)).toBe(8000);
+  });
+
+  it("exposes a Prisma outbox factory", () => {
+    const fake = {
+      ownerRevocationEvent: {
+        create: async () => ({}), findUnique: async () => null,
+        findMany: async () => [], updateMany: async () => ({ count: 1 }),
+      },
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(fake),
+    };
+    expect(typeof (createPrismaOutboxStore(fake) as unknown as Record<string, unknown>).enqueue).toBe("undefined");
+    expect(typeof createPrismaOutboxStore(fake).create).toBe("function");
+  });
+});

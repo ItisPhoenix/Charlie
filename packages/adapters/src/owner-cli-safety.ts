@@ -17,7 +17,7 @@ export function assertProductionBypassDisabled(
   }
   // Default is production: a bypass is only legal with an explicit development
   // environment declaration. NODE_ENV unset must never fail open.
-  const explicitlyDevelopment = env.NODE_ENV === "development" || env.CHARLIE_DEV_UNVERIFIED_ALLOWED === "1";
+  const explicitlyDevelopment = env.NODE_ENV === "development" && env.CHARLIE_ENV !== "production";
   if (!explicitlyDevelopment) {
     throw new Error("insecure owner-verification bypass is forbidden outside explicit development");
   }

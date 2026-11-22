@@ -14,7 +14,7 @@ $ErrorActionPreference = "Stop"
 $runtime = "D:\C.H.A.R.L.I.E. (Completely Helpful And Rather Local Intelligent Engine)"
 $py = "$runtime\.venv\Scripts\python.exe"
 if (-not $ConfirmOwnerGrant) { throw "Explicit owner confirmation is required" }
-$expectedConsent = "b60d47c6fca5db55f440f6361184635c3ca0f45ec9d8a740132dd88f92a0a58a"
+$expectedConsent = "0ddf5d0311bf6400fea2453fe7ae122e35ba751effdce62dd20889c9ea0f4a55"
 if ((Get-FileHashLower (Join-Path $runtime "charlie\consent_policy.py")) -ne $expectedConsent) {
   throw "Installed consent implementation does not match the verified staged hash"
 }
@@ -51,9 +51,12 @@ $pendingFile = Join-Path $pendingDir "owner-mode-$txn.json"
 $grantCode = @'
 import os
 import sys
+import time
 from charlie.consent_policy import main
 args = ["grant-computer-control", "--owner", sys.argv[1], "--granted-by", "owner",
         "--activation-txn", sys.argv[2], "--confirm-explicit-owner-grant"]
+# Owner Mode must always carry a finite, future expiry.
+args.extend(["--expires-at", str(int(time.time()) + 90 * 24 * 60 * 60)])
 for flag, value in (("--space", sys.argv[3]), ("--challenge", sys.argv[4]),
                     ("--owner-proof", sys.argv[5]), ("--owner-public-key", sys.argv[6])):
     if value:

@@ -34,6 +34,9 @@ logger = logging.getLogger("charlie.device_gateway")
 CONNECT_PATH = "/api/devices/connect"
 LAN_ENDPOINT_ENV = "CHARLIE_LAN_ENDPOINT"
 PING_INTERVAL_S = 25.0
+# Pending local revocations are retried on this cadence until Ubuntu acks them.
+DRAIN_INTERVAL_S = 15.0
+_REPORT_ACK_TYPES = frozenset({"authority_revocation_report_ack", "authorityRevocationAck"})
 
 
 def lan_endpoint() -> Optional[tuple[str, int]]:
@@ -73,6 +76,9 @@ READONLY_METHODS = frozenset({
     # Local standing-authority status. Derived only from protected local state;
     # it carries no permission by itself and is re-checked at every execution.
     "computerControlAuthority",
+    # An authenticated WSS revocation directive from Ubuntu. It grants no
+    # permission; it only writes a local tombstone after exact binding checks.
+    "authorityRevocation",
 }) | APP_READ_METHODS
 # Everything else requires a fresh, action-specific consent decision.
 SENSITIVE_METHODS = frozenset({
@@ -153,6 +159,7 @@ class DeviceGateway:
         self._task_ws: dict[str, Any] = {}
         self._seen: set[str] = set()
         self._stop = asyncio.Event()
+        self._last_drain = 0.0
 
     def _url(self) -> str:
         from urllib.parse import urlsplit
@@ -224,6 +231,31 @@ class DeviceGateway:
 
     async def _send(self, ws, message: dict) -> None:
         await ws.send(json.dumps(message, separators=(",", ":")))
+
+    async def _drain_pending(self, ws) -> int:
+        """Report unacknowledged local revocations on this authenticated socket.
+
+        Records stay on disk until acked, so a reconnect or restart cannot lose
+        a pending event; reports are idempotent by event id on the server.
+        """
+        from charlie import owner_authority as oa
+        from charlie import revocation_tombstone as rt
+
+        pending = rt.list_pending()
+        if not pending:
+            return 0
+        key = oa.load_device_signing_key(create=True)
+        if not key:
+            logger.warning("revocation drain skipped | reason=no-device-signing-key")
+            return 0
+        for event in pending:
+            payload = dict(rt.public_event(event))
+            payload.update({"alg": rt._ALG, "kind": rt._KIND, "issuer": rt._ISSUER,
+                            "signature": rt.sign_report(event, key["privatePem"]), "kid": key["kid"]})
+            envelope = oa.b64u(oa.canonical_json(payload).encode("utf-8"))
+            await self._send(ws, {"type": "authority_revocation_report", "envelope": envelope})
+        logger.info("revocation drain sent | count=%d", len(pending))
+        return len(pending)
 
     async def _execute_request(self, ws, request_id: str, request: dict) -> None:
         """Runs one host-computer request and emits frames on its owning socket only."""
@@ -311,6 +343,66 @@ class DeviceGateway:
             if challenge and (not isinstance(challenge, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", challenge)):
                 raise ValueError("invalid attestation challenge")
             return computer_control_attestation(challenge=challenge) or {"active": False}
+        if method == "authorityRevocation":
+            from charlie import consent_policy as cp
+            from charlie import owner_authority as oa
+            from charlie import revocation_tombstone as rt
+
+            # WSS-only contract: origin is proven by the authenticated paired
+            # socket. No directive-level signature is sent or verified here;
+            # Ed25519 remains mandatory for owner/device attestation and for
+            # device-originated revocation reports.
+            now = int(time.time())
+            device_id = str(self.state.get("deviceId") or "")
+            authority = cp._computer_control(cp.load_policy())
+            _, pairing_fingerprint = cp._device_auth()
+            if not device_id or not pairing_fingerprint or not authority:
+                raise ValueError("no bound computerControl authority for directive")
+            expected = {
+                "deviceId": device_id,
+                "pairingId": pairing_fingerprint,
+                "userId": str(authority.get("owner", "")),
+                "spaceId": str(authority.get("space_id", "")),
+                "authorityId": str(authority.get("authority_id", "")),
+                "activationTxn": str(authority.get("activation_txn", "")),
+            }
+            if not all(expected.values()):
+                raise ValueError("incomplete local authority binding")
+            directive = {field: request.get(field) for field in rt._DIRECTIVE_FIELDS}
+            directive.update({"alg": rt._ALG, "kind": rt._KIND, "issuer": rt._ISSUER})
+            # Ubuntu wires the event id as eventId; accept that exact spelling.
+            directive["id"] = request.get("eventId") or directive.get("id")
+            if not rt._valid_directive(directive):
+                raise ValueError("invalid or unbound revocation directive")
+            try:
+                issued, expires = int(directive["issuedAt"]), int(directive["expiresAt"])
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("invalid or unbound revocation directive")
+            if expires <= now or issued > now + 60:
+                raise ValueError("expired or future revocation directive")
+            if str(directive.get("origin") or "") != "ubuntu":
+                raise ValueError("revocation directive origin mismatch")
+            # Exact binding to the locally protected authority on the WSS socket.
+            for key, want in expected.items():
+                if str(directive.get(key) or "") != str(want):
+                    raise ValueError("revocation directive identity mismatch")
+            event_id = str(directive.get("id", ""))
+            authority_id = str(directive.get("authorityId", ""))
+            ack = {"eventId": event_id, "authorityId": authority_id, "deviceId": device_id}
+            prior = rt.get_event(event_id)
+            if prior and (str(prior.get("authorityId")) == authority_id
+                          and str(prior.get("deviceId")) == device_id):
+                return ack  # Redelivery of an already-applied directive is a no-op.
+            nonce = str(directive.get("nonce", ""))
+            if not oa._OWNER_REPLAY_GUARD.consume(nonce, now=now):
+                raise ValueError("revocation directive replay")
+            event = dict(directive)
+            event["eventId"] = event_id
+            # The directive came from the authoritative service and is acked on
+            # this same channel, so only locally originated events stay pending.
+            event["acknowledged"] = True
+            rt.write_local_revocation(event)
+            return ack
         if method == "listFiles":
             r = ex.dispatch("list_files", {"path": request.get("path", "")})
             if not r.ok:
@@ -541,6 +633,21 @@ class DeviceGateway:
                            "reason": str(message.get("reason") or "")[:200]})
             self._stop.set()
             return
+        if kind in _REPORT_ACK_TYPES:
+            from charlie import revocation_tombstone as rt
+
+            event_id = str(message.get("eventId") or "")
+            authority_id = str(message.get("authorityId") or "")
+            device_id = str(message.get("deviceId") or "")
+            pending = {str(e.get("eventId")): e for e in rt.list_pending()}
+            event = pending.get(event_id)
+            if (event and authority_id and device_id
+                    and device_id == str(self.state.get("deviceId") or "")
+                    and str(event.get("authorityId")) == authority_id
+                    and str(event.get("deviceId")) == device_id
+                    and rt.mark_acknowledged(event_id)):
+                logger.info("revocation report acknowledged | id=%s", event_id)
+            return
         if kind == "cancel":
             request_id = message.get("id", "")
             task = self._active.get(request_id)
@@ -591,6 +698,12 @@ class DeviceGateway:
                     logger.info("device gateway connected | device=%s", self.state.get("deviceId"))
                     _write_status({"state": "connected", "pid": os.getpid(),
                                    "device_id": self.state.get("deviceId")})
+                    # Deliver anything that stayed pending across a crash/restart.
+                    last_drain = time.monotonic()
+                    try:
+                        await self._drain_pending(ws)
+                    except Exception as exc:
+                        logger.warning("revocation connect drain failed | error=%s", type(exc).__name__)
                     # Bounded recv: an emergency stop must end the loop promptly so the
                     # lifecycle can write an accurate stopped status.
                     last_heartbeat_write = 0.0
@@ -599,10 +712,18 @@ class DeviceGateway:
                             try:
                                 raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                             except asyncio.TimeoutError:
-                                if time.monotonic() - last_heartbeat_write >= 15.0:
+                                mono = time.monotonic()
+                                if mono - last_heartbeat_write >= 15.0:
                                     _write_status({"state": "connected", "pid": os.getpid(),
                                                    "device_id": self.state.get("deviceId")})
-                                    last_heartbeat_write = time.monotonic()
+                                    last_heartbeat_write = mono
+                                if mono - last_drain >= DRAIN_INTERVAL_S:
+                                    last_drain = mono
+                                    try:
+                                        await self._drain_pending(ws)
+                                    except Exception as exc:
+                                        logger.warning("revocation drain failed | error=%s",
+                                                       type(exc).__name__)
                                 continue
                             await self._handle_message(ws, raw)
                     finally:

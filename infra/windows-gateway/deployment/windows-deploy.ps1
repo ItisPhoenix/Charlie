@@ -11,11 +11,12 @@ $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $backup = Join-Path $env:LOCALAPPDATA "Charlie\backups\phase53-appclose-$stamp"
 $stage = Join-Path $env:LOCALAPPDATA "Charlie\staging\phase53-appclose-$stamp"
 $expected = @{
-  "charlie\desktop\windows.py" = "120cfed89d2db4c94b0c4428f08ad95c0b8b73dcb5b14bf6382a961ec0d43454"
+  "charlie\desktop\windows.py" = "f7472baf99fd95cb2faff14dda3d8be8c3f43bc5712b7b418834058530d2070d"
   "charlie\app_control.py" = "5451a6b563f5c4029d6f9a930c76f5ff8a9abd3e91f4de0fa9d98ebb0da7f604"
-  "charlie\native_executor.py" = "48fde134e4f0ed3c9e63da0a065845046b4560f53500121fe0995387158a5053"
-  "charlie\device_gateway.py" = "6932b095c05d69a6cd5437c4fffe2f1f46be575afb87fd9a875dd98e4afb79d8"
-  "charlie\consent_policy.py" = "b60d47c6fca5db55f440f6361184635c3ca0f45ec9d8a740132dd88f92a0a58a"
+  "charlie\native_executor.py" = "7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5"
+  "charlie\device_gateway.py" = "fd9aaf37abcc218e14f41af7232e6ee9d6d1ff5d41487c2fc43ef47e5019078e"
+  "charlie\consent_policy.py" = "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc"
+  "charlie\revocation_tombstone.py" = "9dfbfa31743267e3c9a32bb783196e5b2147c26ca4e436d6d5ae5d77a04fc5e8"
 }
 if (-not $DryRun -and -not $OwnerAuthorized) { throw "Explicit owner authorization is required" }
 if ($DryRun) {
@@ -25,7 +26,7 @@ if ($DryRun) {
     if (-not (Test-Path $src)) { throw "Missing staged file: $src" }
     if ((Get-FileHashLower $src) -ne $expected[$rel]) { throw "Staged hash mismatch: $rel" }
   }
-  Write-Host "DRY RUN OK: five staged files match verified hashes; no process, file, Gateway or consent mutation"
+  Write-Host "DRY RUN OK: six staged files match verified hashes; no process, file, Gateway or consent mutation"
   exit 0
 }
 
@@ -38,7 +39,7 @@ if ($before.state -ne "connected") { throw "Gateway is not connected before inst
 New-Item -ItemType Directory -Force $backup | Out-Null
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-# Back up five runtime files and consent metadata (ciphertext/audit only; no plaintext secrets).
+# Back up six runtime files and consent metadata (ciphertext/audit only; no plaintext secrets).
 $backupManifest = @()
 foreach ($rel in $expected.Keys) {
   $live = Join-Path $runtime $rel
@@ -55,7 +56,8 @@ Backup-ConsentMetadata -LiveLocalAppData $env:LOCALAPPDATA -BackupDir $backup | 
 Copy-VerifiedFiles -Expected $expected -FromRoot $source -ToRoot $stage
 Invoke-StagedCompile -Python $py -ModuleRoot $stage -Files @(
   "charlie\desktop\windows.py", "charlie\app_control.py", "charlie\native_executor.py",
-  "charlie\device_gateway.py", "charlie\consent_policy.py")
+  "charlie\device_gateway.py", "charlie\consent_policy.py",
+  "charlie\revocation_tombstone.py")
 
 $testLocal = Join-Path $stage "isolated-localappdata"
 New-Item -ItemType Directory -Force (Join-Path $testLocal "Charlie") | Out-Null
@@ -66,9 +68,9 @@ if (Test-Path $liveConsent) { Copy-Item $liveConsent (Join-Path $testLocal "Char
 # plus the installed runtime's supporting modules (charlie.rakozo etc.) with an
 # isolated LOCALAPPDATA. Smoke asserts staged origins and exercises grant/decide/
 # revoke plus standing-scope behavior.
-# The smoke script lives in the deployment dir; the five staged modules are validated
+# The smoke script lives in the deployment dir; the six staged modules are validated
 # by origin in both Assert-ModuleOrigin and the smoke itself. The install scope is the
-# five charlie files only.
+# six charlie files only.
 $smokeScript = Join-Path $PSScriptRoot "staged-consent-smoke.py"
 $oldLocal = $env:LOCALAPPDATA
 try {

@@ -11,11 +11,17 @@
  * Owner identity is proven by a signed, single-use owner-run session statement
  * transported in environment variables. The CLI flag is never identity proof.
  */
+import { randomBytes } from "node:crypto";
 import {
   createDb,
   grantOwnerAuthorityScopes,
   revokeOwnerAuthorityScopes,
 } from "../packages/db/src/index.ts";
+import { createUbuntuRevocation } from "../packages/adapters/src/owner-revocation-delivery.ts";
+import {
+  listEnrolledWindowsDeviceKeyIds,
+  loadEnrolledWindowsDeviceKeys,
+} from "../packages/adapters/src/windows-device-key-store.ts";
 import {
   verifyOwnerActivationAuthorization,
   type OwnerAuthorizationKeyStore,
@@ -34,6 +40,7 @@ import {
   allowCallerSuppliedKeys,
   loadEnrolledOwnerKeys,
 } from "../packages/adapters/src/owner-key-store.ts";
+import { assertOwnerOnlyRevoke } from "../packages/adapters/src/owner-run-session.ts";
 
 const EXACT = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
 
@@ -191,11 +198,12 @@ async function main() {
       return;
     }
     if (action === "revoke") {
+      const authorityId = arg("--authority-id") ?? null;
+      assertOwnerOnlyRevoke({ origin: authz.origin, userId, spaceId: spaceId ?? "", authorityId });
       const grants = [
         ...values("--grants"),
         ...collectGrants(),
       ];
-      const authorityId = arg("--authority-id") ?? null;
       let revokeScopes = grants;
       if (authorityId) {
         // Target exactly the named authority: revoking all scope grants while
@@ -204,6 +212,13 @@ async function main() {
         if (!target || target.authorityId !== authorityId) {
           throw new Error("authority not found in scope");
         }
+        assertOwnerOnlyRevoke({
+          origin: authz.origin,
+          userId,
+          spaceId: spaceId ?? "",
+          authorityId,
+          target: { userId: target.userId, spaceId: target.spaceId, authorityId: target.authorityId },
+        });
         revokeScopes = target.scopes;
       }
       let revoked = 0;
@@ -225,6 +240,40 @@ async function main() {
           outcome: "allowed",
           reason: `revoked ${revoked} owner grants`,
         });
+        const current = await txPersistence.getState(scope);
+        const enrolled = arg("--device")
+          ? null
+          : await tx.userDevice.findFirst({
+              where: { userId, revokedAt: null },
+              orderBy: { createdAt: "desc" },
+              select: { id: true },
+            });
+        const targetDeviceId = arg("--device") ?? enrolled?.id ?? "unbound-device";
+        if (!spaceId) throw new Error("revoke requires --space for a bound revocation event");
+        let pairingId = arg("--pairing-id");
+        if (!pairingId) {
+          const trust = loadEnrolledWindowsDeviceKeys(process.env);
+          for (const kid of listEnrolledWindowsDeviceKeyIds(process.env)) {
+            const record = await trust.get(kid);
+            if (record?.deviceId === targetDeviceId) { pairingId = record.pairingFingerprint; break; }
+          }
+        }
+        if (!pairingId) throw new Error("no enrolled pairing fingerprint for target device; pass --pairing-id");
+        const issuedAt = Math.floor(Date.now() / 1000);
+        await createUbuntuRevocation(tx, {
+          id: `rev-${authorityId ?? userId}-${issuedAt}-${randomBytes(4).toString("hex")}`,
+          authorityId: authorityId ?? current?.authorityId ?? "unbound-authority",
+          activationTxn: current?.activationTxn ?? authorityId ?? userId,
+          userId,
+          spaceId,
+          deviceId: targetDeviceId,
+          pairingId,
+          scopes: revokeScopes.length ? revokeScopes : ["owner:authority"],
+          origin: "ubuntu",
+          nonce: randomBytes(24).toString("base64url"),
+          issuedAt,
+          expiresAt: issuedAt + 300,
+        }, { organizationId: organizationId(userId) });
       });
       console.log(JSON.stringify({ revoked }));
       return;

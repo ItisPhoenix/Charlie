@@ -248,3 +248,37 @@ export async function verifyWindowsComputerControlAuthority(
   });
   return { ok: true, reason: "verified", authorityId, activationTxn, rules };
 }
+
+/**
+ * Re-read current device enrollment and re-check every binding before a protected
+ * action. The signature stays memoized (single-use), but enrollment can be revoked
+ * mid-run, so a cached verification alone is never sufficient.
+ */
+export async function verifyWindowsEnrollmentStillCurrent(
+  attestation: unknown,
+  context: VerifiedAuthorityContext,
+  deps: WindowsAuthorityVerifierDeps,
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!attestation || typeof attestation !== "object" || Array.isArray(attestation)) return false;
+  const signed = attestation as Record<string, unknown>;
+  const authorityId = asString(signed.authorityId);
+  const activationTxn = asString(signed.activationTxn);
+  if (asString(signed.alg) !== ALG || asString(signed.kind) !== KIND) return false;
+  if (signed.active !== true || asNumber(signed.version) !== 1) return false;
+  if (!authorityId || !activationTxn) return false;
+  if (context.expectedAuthorityId && authorityId !== context.expectedAuthorityId) return false;
+  if (context.expectedActivationTxn && activationTxn !== context.expectedActivationTxn) return false;
+  // Fresh lookup: the store re-reads enrollment, so a mid-run revoke is visible here.
+  const record = await deps.trustStore.get(asString(signed.kid));
+  if (!record || record.revoked) return false;
+  if (record.expiresAt && record.expiresAt <= now) return false;
+  if (record.deviceId !== context.authenticatedDeviceId) return false;
+  if (asString(signed.deviceId) !== context.authenticatedDeviceId) return false;
+  if (asString(signed.pairingFingerprint) !== record.pairingFingerprint) return false;
+  if (!context.authenticatedOwnerPrincipal || asString(signed.owner) !== context.authenticatedOwnerPrincipal) return false;
+  if (!context.authenticatedSpaceId || asString(signed.spaceId) !== context.authenticatedSpaceId) return false;
+  const expiresAt = asNumber(signed.expiresAt);
+  if (!expiresAt || expiresAt <= now) return false;
+  return true;
+}

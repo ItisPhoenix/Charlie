@@ -47,10 +47,16 @@ describe("verified authority status", () => {
     expect(status.authorityId).toBe("cc-status-1");
     expect(status.activationTxn).toBe("txn-status-1");
     expect(status.expiresAt).toBe("2026-11-21T12:05:00.000Z");
+    expect(status.authorizationBasis).toBe("persisted-state");
+    expect(status.reason).toContain("not cryptographically verified");
   });
 
   it("reports expired from the persisted expiry", async () => {
-    const status = await withState(state(), ["tool:gmail_send"], Date.parse("2026-11-21T12:10:00.000Z"));
+    const status = await withState(
+      state(),
+      ["tool:gmail_send"],
+      Date.parse("2026-11-21T12:10:00.000Z"),
+    );
     expect(status.state).toBe("expired");
     expect(status.expired).toBe(true);
   });
@@ -64,7 +70,10 @@ describe("verified authority status", () => {
   it("reports invalid for desynced state and orphan grants", async () => {
     expect((await withState(state(), ["tool:other"])).state).toBe("invalid");
     expect((await withState(null, ["tool:gmail_send"])).state).toBe("invalid");
-    expect((await withState(state({ revokedAt: "2026-11-21T12:01:00.000Z" }), ["tool:gmail_send"])).state).toBe("invalid");
+    expect(
+      (await withState(state({ revokedAt: "2026-11-21T12:01:00.000Z" }), ["tool:gmail_send"]))
+        .state,
+    ).toBe("invalid");
   });
 
   it("fails closed when the persisted grants cannot be read", async () => {
@@ -72,9 +81,15 @@ describe("verified authority status", () => {
     await persistence.saveState(state());
     const broken = {
       spaceSettingOverride: { findUnique: async () => null },
-      userActionApprovalRule: { findMany: async () => { throw new Error("db down"); } },
+      userActionApprovalRule: {
+        findMany: async () => {
+          throw new Error("db down");
+        },
+      },
     } as never;
-    await expect(queryOwnerAuthorityStatus(persistence, broken, SCOPE, NOW)).rejects.toThrow("db down");
+    await expect(queryOwnerAuthorityStatus(persistence, broken, SCOPE, NOW)).rejects.toThrow(
+      "db down",
+    );
   });
 
   it("exposes live revoked ids for the attestation verifier", async () => {

@@ -18,7 +18,7 @@ from charlie.device_gateway import ConsentProvider, DeviceGateway
 from charlie.native_executor import NativeExecutor
 
 CONTRACT_PATH = (
-    Path(__file__).resolve().parent.parent
+    Path(__file__).resolve().parent.parent.parent
     / "contracts" / "window-list.response.json"
 )
 

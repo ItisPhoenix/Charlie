@@ -97,11 +97,11 @@ Windows (`D:\Charlie-Phase53\windows-worktree`):
 - `deployment/staged-consent-smoke.py` SHA-256 `6b06f1fa074ec62014ad7f77e74109dacfc577c3b23b3939042572c1bed0e5b9`
 
 Five staged Windows files (exact-copy + hash):
-- `charlie/desktop/windows.py` `120cfed89d2db4c94b0c4428f08ad95c0b8b73dcb5b14bf6382a961ec0d43454`
+- `charlie/desktop/windows.py` `f7472baf99fd95cb2faff14dda3d8be8c3f43bc5712b7b418834058530d2070d`
 - `charlie/app_control.py` `5451a6b563f5c4029d6f9a930c76f5ff8a9abd3e91f4de0fa9d98ebb0da7f604`
-- `charlie/native_executor.py` `48fde134e4f0ed3c9e63da0a065845046b4560f53500121fe0995387158a5053`
+- `charlie/native_executor.py` `7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5`
 - `charlie/device_gateway.py` `6932b095c05d69a6cd5437c4fffe2f1f46be575afb87fd9a875dd98e4afb79d8`
-- `charlie/consent_policy.py` `508426bf18bb8d20b0cbb8d5a3342722090af59e606cc132d773daba14975136`
+- `charlie/consent_policy.py` `0ddf5d0311bf6400fea2453fe7ae122e35ba751effdce62dd20889c9ea0f4a55`
 
 All scripts syntax-checked. No Git fetch/push/merge/rebase is needed on Ubuntu: the deployed commit is present locally.
 
@@ -245,3 +245,34 @@ Revoke only this authority with `python -m charlie.consent_policy revoke-compute
 - `Clear-OrphanedOwnerModeActivation` in `deployment-common.ps1` now revokes by txn first, then by authority id for older records, and removes only its own pending file. `windows-rollback.ps1` passes `-OwnerModeActivationRecord.txn` into the same exact revocation before runtime restore.
 - Unrelated consent is never touched: revocation is scoped to the single `computer_control` slot and an exact txn/id match. Standing scopes, temporary app-close grants, preferences, pairing and other devices are unaffected.
 - Verification: Windows pytest 86 passed (5 new txn/crash/CLI tests); PowerShell lifecycle and txn recovery tests passed; staged-consent smoke passed; install/rollback dry runs PASS. Ubuntu V12 patch, tests and deploy scripts are unchanged.
+
+## V24 - WSS-only trust for global revocation directives
+
+Owner decision: authenticated paired WSS is the accepted trust boundary for
+Ubuntu-to-Windows revocation directives. This is an explicit architecture choice,
+not a fallback. No directive-level Ed25519 signature is sent or verified on this
+path; the Ubuntu drainer passes no private key and the wire schema has no
+signature or envelope field.
+
+- Why accepted: the directive is DENY-only. It writes a local revocation tombstone
+  and revokes computer control; it never grants a capability. Forging or replaying
+  it cannot elevate privilege, and the Windows consent check remains an independent
+  mandatory local DENY.
+- Mandatory authentication checks: TLS certificate and hostname validation on the
+  paired endpoint, the paired-device bearer token (hash lookup, constant-time
+  comparison, revocation and session checks), and deviceId + connectionId + userId
+  route binding on every request. A 401/403 or a TLS mismatch stops the connection
+  with no fallback directive processing.
+- Mandatory binding: exact device, pairing fingerprint, owner, space, authority ID
+  and activation transaction are compared to the locally protected authority before
+  a tombstone is written. Origin must be `ubuntu`. Nonce replay and expiry are
+  rejected, and request/ack correlation requires eventId, authorityId and deviceId
+  to match.
+- Ed25519 is still required elsewhere: owner activation proofs and attestations,
+  device attestations, and the device-originated revocation report that Windows
+  signs with its enrolled device key and Ubuntu verifies with the enrolled public
+  key. Nothing here weakens those checks.
+- Fail-closed and honest status: a disconnected or unauthenticated socket prevents
+  a bound acknowledgement, so the event stays pending and GLOBAL_REVOKED is never
+  claimed from one side. Both enforcement states and both acknowledgements are
+  required before GLOBAL_REVOKED.

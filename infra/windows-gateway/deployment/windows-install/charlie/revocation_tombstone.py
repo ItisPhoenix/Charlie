@@ -1,0 +1,292 @@
+"""Durable, append-only local authority-revocation tombstones (Windows side).
+
+The JSONL is the local source of truth for "this authority was revoked here".
+A record stays on disk until it is acknowledged by the paired Ubuntu service,
+so a crash or restart can never lose a pending propagation. All records are
+allowlisted: no key, token or other secret material is persisted.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+# Owners, spaces and devices use the same opaque identity shape as the Ubuntu
+# revocation protocol; scoped identifiers never contain path or shell syntax.
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_NONCE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_ISSUER = "charlie-global-revocation-v1"
+_ALG = "Ed25519"
+_KIND = "authorityRevocation"
+
+# Only these fields are durable. Anything else in an incoming event (private
+# keys, bearer tokens, proofs, raw headers) is dropped before writing.
+_EVENT_FIELDS = (
+    "eventId", "id", "authorityId", "activationTxn", "userId", "spaceId",
+    "deviceId", "pairingId", "scopes", "origin", "nonce", "issuedAt", "expiresAt",
+)
+_DIRECTIVE_FIELDS = (
+    "alg", "kind", "issuer", "id", "eventId", "authorityId", "activationTxn", "userId",
+    "spaceId", "deviceId", "pairingId", "scopes", "origin", "nonce",
+    "issuedAt", "expiresAt",
+)
+_LOCAL_FIELDS = ("acknowledged", "ackedAt", "writtenAt")
+
+_WRITE_LOCK = threading.Lock()
+
+
+def revocation_path() -> Path:
+    return Path(os.environ["LOCALAPPDATA"]) / "Charlie" / "authority-revocations.jsonl"
+
+
+def _lock_path() -> Path:
+    return Path(os.environ["LOCALAPPDATA"]) / "Charlie" / "authority-revocations.lock"
+
+
+def _normalize(event: dict) -> dict:
+    """Build the allowlisted record for one revocation event; drop all other fields."""
+    record: dict[str, Any] = {}
+    event_id = str(event.get("eventId") or event.get("id") or "")
+    record["eventId"] = event_id
+    record["id"] = event_id
+    for field in _EVENT_FIELDS:
+        if field in ("eventId", "id"):
+            continue
+        value = event.get(field)
+        if field == "scopes":
+            record[field] = sorted({str(s) for s in (value or []) if str(s)})
+        elif field in ("issuedAt", "expiresAt"):
+            try:
+                record[field] = int(value or 0)
+            except (TypeError, ValueError, OverflowError):
+                record[field] = 0
+        elif isinstance(value, (str, int)):
+            record[field] = str(value)
+        else:
+            record[field] = ""
+    # Caller-supplied local metadata survives; anything else is dropped.
+    for field in _LOCAL_FIELDS:
+        if field in event:
+            record[field] = event[field]
+    return record
+
+
+def _read_records(path: Path) -> tuple[list[dict], list[str]]:
+    """Return parsed records plus any unparseable raw lines preserved verbatim."""
+    records: list[dict] = []
+    raw_lines: list[str] = []
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return records, raw_lines
+    for line in content.splitlines():
+        if not line.strip():
+            continue
+        try:
+            parsed = json.loads(line)
+        except (ValueError, TypeError):
+            raw_lines.append(line)
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+        else:
+            raw_lines.append(line)
+    return records, raw_lines
+
+
+def _atomic_write(path: Path, lines: list[str]) -> None:
+    """Write the whole JSONL via a unique temp file then os.replace (atomic)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _rewrite(records: list[dict], raw_lines: list[str]) -> None:
+    from charlie import owner_authority as oa
+
+    path = revocation_path()
+    lines = list(raw_lines)
+    lines.extend(oa.canonical_json(record) for record in records)
+    _atomic_write(path, lines)
+
+
+def write_local_revocation(event: dict) -> bool:
+    """Durably append one tombstone + pending event. Idempotent by event id."""
+    from charlie import owner_authority as oa
+
+    record = _normalize(event)
+    event_id = record["eventId"]
+    if not event_id or not event_id.startswith("rv-"):
+        raise ValueError("revocation event id must be an rv- identifier")
+    lock_path = _lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _WRITE_LOCK, oa._exclusive_file_lock(lock_path):
+        records, raw_lines = _read_records(revocation_path())
+        if any(str(r.get("eventId") or r.get("id")) == event_id for r in records):
+            return False
+        record.setdefault("writtenAt", int(time.time()))
+        record.setdefault("acknowledged", False)
+        record.setdefault("ackedAt", 0)
+        records.append(record)
+        _rewrite(records, raw_lines)
+    return True
+
+
+def get_event(event_id: str) -> Optional[dict]:
+    """Return one durable event by id, or None. Used for idempotent redelivery."""
+    target = str(event_id or "")
+    if not target:
+        return None
+    records, _ = _read_records(revocation_path())
+    for record in records:
+        if str(record.get("eventId") or record.get("id")) == target:
+            return dict(record)
+    return None
+
+
+def list_pending() -> list[dict]:
+    """Return every durable event that has not been acknowledged yet."""
+    records, _ = _read_records(revocation_path())
+    return [dict(r) for r in records if not bool(r.get("acknowledged", False))]
+
+
+def mark_acknowledged(event_id: str) -> bool:
+    """Atomically mark one durable event acknowledged. Returns False if unknown."""
+    from charlie import owner_authority as oa
+
+    target = str(event_id or "")
+    if not target:
+        return False
+    lock_path = _lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _WRITE_LOCK, oa._exclusive_file_lock(lock_path):
+        records, raw_lines = _read_records(revocation_path())
+        changed = False
+        for record in records:
+            if str(record.get("eventId") or record.get("id")) == target:
+                if not record.get("acknowledged"):
+                    record["acknowledged"] = True
+                    record["ackedAt"] = int(time.time())
+                    changed = True
+        if changed:
+            _rewrite(records, raw_lines)
+        return changed
+
+
+def is_locally_revoked(authority_id: str, activation_txn: str = "") -> bool:
+    """Fail closed: True when this authority (or txn) has a durable tombstone."""
+    wanted_authority = str(authority_id or "")
+    wanted_txn = str(activation_txn or "")
+    if not wanted_authority and not wanted_txn:
+        return False
+    records, _ = _read_records(revocation_path())
+    for record in records:
+        authority = str(record.get("authorityId", ""))
+        txn = str(record.get("activationTxn", ""))
+        if wanted_authority and authority != wanted_authority:
+            continue
+        if wanted_txn and txn and txn != wanted_txn:
+            continue
+        return True
+    return False
+
+
+def public_event(event: dict) -> dict:
+    """Return only the signed, non-secret fields used for a report payload."""
+    return {field: event.get(field) for field in _EVENT_FIELDS}
+
+
+def sign_report(event: dict, private_pem: str) -> str:
+    """Sign a pending event with the device Ed25519 key (canonical JSON)."""
+    from charlie import owner_authority as oa
+
+    payload = dict(public_event(event))
+    payload.update({"alg": _ALG, "kind": _KIND, "issuer": _ISSUER})
+    return oa.sign_payload(payload, private_pem)
+
+
+def verify_report_signature(event: dict, signature: str, public_key_b64: str) -> bool:
+    """Verify a device report signature with the enrolled device public key."""
+    from charlie import owner_authority as oa
+
+    payload = dict(public_event(event))
+    payload.update({"alg": _ALG, "kind": _KIND, "issuer": _ISSUER})
+    return oa.verify_signature(payload, str(signature or ""), public_key_b64)
+
+
+def _valid_directive(directive: dict) -> bool:
+    """Match the Ubuntu verifier's identity and freshness shape, fail closed."""
+    for field in ("id", "authorityId", "activationTxn", "userId", "spaceId",
+                  "deviceId", "pairingId"):
+        if not _ID.fullmatch(str(directive.get(field) or "")):
+            return False
+    if not _NONCE.fullmatch(str(directive.get("nonce") or "")):
+        return False
+    scopes = directive.get("scopes")
+    if not isinstance(scopes, list) or not scopes:
+        return False
+    if any(not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,256}", str(s)) for s in scopes):
+        return False
+    try:
+        issued, expires = int(directive.get("issuedAt", 0)), int(directive.get("expiresAt", 0))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return expires > issued
+
+
+def verify_directive(envelope: Any, public_key_b64: str, now: int,
+                     expected: Optional[dict] = None) -> Optional[dict]:
+    """Verify an Ed25519 revocation directive and its exact identity binding.
+
+    Returns the verified directive dict, or None on any mismatch. ``expected``
+    compares only the supplied fields; array values are compared order-free.
+    """
+    from charlie import owner_authority as oa
+
+    try:
+        if isinstance(envelope, dict):
+            directive = envelope
+        else:
+            directive = json.loads(oa.unb64u(str(envelope)).decode("utf-8"))
+        if not isinstance(directive, dict):
+            return None
+        if (directive.get("alg") != _ALG or directive.get("kind") != _KIND
+                or directive.get("issuer") != _ISSUER):
+            return None
+        if not _valid_directive(directive):
+            return None
+        current = int(now)
+        issued, expires = int(directive["issuedAt"]), int(directive["expiresAt"])
+        if expires <= current or issued > current + 60:
+            return None
+        for key, want in (expected or {}).items():
+            if want is None:
+                continue
+            got = directive.get(key)
+            if isinstance(want, (list, tuple, set)):
+                if not isinstance(got, (list, tuple, set)):
+                    return None
+                if sorted(str(s) for s in want) != sorted(str(s) for s in got):
+                    return None
+            elif str(got or "") != str(want):
+                return None
+        payload = {field: directive[field] for field in _DIRECTIVE_FIELDS if directive.get(field) is not None}
+        if not oa.verify_signature(payload, str(directive.get("signature", "")), str(public_key_b64)):
+            return None
+        return directive
+    except Exception:
+        return None

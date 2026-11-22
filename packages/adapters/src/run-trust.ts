@@ -2,6 +2,7 @@ import type { MessageBlock } from "@rakazo/contracts";
 import type { ActionApprovalRule } from "@rakazo/core";
 import {
   verifyWindowsComputerControlAuthority,
+  verifyWindowsEnrollmentStillCurrent,
   type VerifiedAuthorityContext,
   type WindowsAuthorityVerification,
   type WindowsAuthorityVerifierDeps,
@@ -85,6 +86,8 @@ export function createRunTrustLoaders(
       /** Signed operations carried by the attestation. */
       operations?: readonly string[];
     };
+    /** Clock for re-checking attestation expiry on every protected action. */
+    now?: () => number;
   },
 ) {
   const {
@@ -97,6 +100,7 @@ export function createRunTrustLoaders(
     sourceMessage,
     connectedPlugins,
     windowsAuthority,
+    now = () => Math.floor(Date.now() / 1000),
   } = input;
   let approvalRulesPromise: Promise<ActionApprovalRule[]> | undefined;
   const loadApprovalRules = () => {
@@ -110,8 +114,8 @@ export function createRunTrustLoaders(
   // their own owner-started run, for their own user/space. A model, tool result,
   // channel, webhook, routine or delegated agent cannot activate or assert it.
   // The signature verification is memoized per attestation (it is single-use,
-  // so verifying on every tool call would spend its nonce), while revocation is
-  // checked freshly on every call. Identity checks also run on every call.
+  // so verifying on every tool call would spend its nonce), while device enrollment,
+  // revocation and expiry are re-read freshly on every call. Bindings are re-checked too.
   let verifiedWindows: { key: string; result: Promise<WindowsAuthorityVerification> } | undefined;
   const loadWindowsVerification = () => {
     if (!windowsAuthority) return Promise.resolve(null);
@@ -148,6 +152,10 @@ export function createRunTrustLoaders(
     if (!windowsAuthority) return null;
     const verification = await loadWindowsVerification();
     if (!verification?.ok || (await windowsRevoked(verification))) return null;
+    // Enrollment can be revoked mid-run: re-read it and every binding each action.
+    if (!(await verifyWindowsEnrollmentStillCurrent(
+      windowsAuthority.attestation, windowsAuthority.context, windowsAuthority.verifier, now(),
+    ))) return null;
     return {
       authorityId: verification.authorityId,
       activationTxn: verification.activationTxn,

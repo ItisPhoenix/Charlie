@@ -1,6 +1,6 @@
 /**
  * Production composition for the Phase 5.4 Windows attestation provider.
- * Enrollment files are read at provider creation; missing keys fail closed.
+ * The trust store re-reads enrollment on each verification; missing keys fail closed.
  */
 import type { PrismaClient } from "@rakazo/db";
 import { DatabaseAuthorityAudit } from "./owner-authority-audit-db.js";

@@ -29,6 +29,23 @@ const directories = z.discriminatedUnion("action", [
   }),
 ]);
 const base = { botId: z.string().min(1).max(256), runId: z.string().min(1).max(256).optional() };
+// WSS-only, single-use revocation directive over the authenticated paired device transport.
+const authorityRevocation = z.object({
+  ...base,
+  method: z.literal("authorityRevocation"),
+  eventId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  authorityId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  activationTxn: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  userId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  spaceId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  deviceId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  pairingId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  scopes: z.array(z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:@-]{1,256}$/)).min(1).max(64),
+  origin: z.enum(["ubuntu", "windows"]),
+  nonce: z.string().min(16).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  issuedAt: z.number().int().nonnegative(),
+  expiresAt: z.number().int().positive(),
+});
 // A bare app label, never a path or command text. Mirrors the Windows helper's validator.
 const appLabel = z
   .string()
@@ -85,6 +102,7 @@ export const hostComputerRequest = z.discriminatedUnion("method", [
   }),
   z.object({ ...base, method: z.literal("screenObserve"), ...hostScreenMethods.screenObserve }),
   z.object({ ...base, method: z.literal("screenAct"), ...hostScreenMethods.screenAct }),
+  authorityRevocation,
 ]);
 export type HostComputerRequest = z.infer<typeof hostComputerRequest>;
 
@@ -122,6 +140,7 @@ export type HostComputerFrame<T> =
 
 /** Leave time for the command timeout event and final response to cross the bridge. */
 export function hostComputerDeadlineMs(request: HostComputerRequest) {
+  if (request.method === "authorityRevocation") return 30_000;
   if (request.method === "execute")
     return boundedSandboxCommandTimeoutMs(request.command.timeoutMs) + 30_000;
   if (request.method.startsWith("screen") || request.method.startsWith("app") ||

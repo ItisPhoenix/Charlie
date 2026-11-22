@@ -21,12 +21,14 @@ CANDIDATES = [
     "charlie.app_control",
     "charlie.native_executor",
     "charlie.device_gateway",
+    "charlie.revocation_tombstone",
 ]
 DEVICE_ID = "cmwnr2muf002i07pivtbk1oej"
 
 
 def _load_staged(stage: pathlib.Path, runtime: pathlib.Path):
     sys.path.insert(0, str(runtime))
+    sys.path.insert(0, str(stage))
     for name in CANDIDATES:
         rel = pathlib.Path(*name.split(".")).with_suffix(".py")
         p = stage / rel

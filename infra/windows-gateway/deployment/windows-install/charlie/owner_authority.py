@@ -7,6 +7,7 @@ key is a separate, not-yet-authorized deployment prerequisite.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -16,13 +17,15 @@ import sys
 import time
 import threading
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 logger = logging.getLogger("charlie.owner_authority")
 
 ALG = "Ed25519"
 _ATTESTATION_TTL_SECONDS = 60
 _AUTHORIZATION_TTL_SECONDS = 300
+# Replay retention must outlive every accepted proof, including session proofs.
+_REPLAY_TTL_SECONDS = max(600, _AUTHORIZATION_TTL_SECONDS)
 _EXACT = re.compile(r"^[A-Za-z0-9_.:@-]{1,256}$")
 OPAQUE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _AUDIT_NAME = "consent-audit.jsonl"
@@ -205,48 +208,147 @@ class ReplayGuard:
 _NONCE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 
 
-class FileReplayGuard:
-    """Durable single-use guard. One O_EXCL file per nonce works across Gateway
-    restarts and concurrent processes; the file is removed only after its TTL."""
+@contextlib.contextmanager
+def _exclusive_file_lock(path: Path) -> Iterator[None]:
+    """OS-level cross-process lock; the OS releases it if a process dies."""
+    handle = path.open("a+b")
+    try:
+        handle.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
 
-    def __init__(self, directory: Optional[os.PathLike] = None, *, ttl_seconds: int = 600) -> None:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            handle.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
+class FileReplayGuard:
+    """Durable single-use guard: the claim decision is made under an OS lock.
+
+    Two processes can never both spend a nonce because the read-and-write is
+    serialized by a per-nonce lock; expired claims are replaced in place rather
+    than deleted and recreated. Removal lives only in cleanup(), never consume().
+    """
+
+    def __init__(self, directory: Optional[os.PathLike] = None, *,
+                 ttl_seconds: int = _REPLAY_TTL_SECONDS) -> None:
         base = directory or Path(os.environ["LOCALAPPDATA"]) / "Charlie" / "owner-replay"
         self.directory = Path(base)
-        self.ttl_seconds = int(ttl_seconds)
+        self.ttl_seconds = max(int(ttl_seconds), _AUTHORIZATION_TTL_SECONDS)
         self._lock = threading.Lock()
+
+    def _claim_paths(self, nonce: str) -> tuple[Path, Path]:
+        digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+        return self.directory / f"{digest}.lock", self.directory / f"{digest}.json"
 
     def consume(self, nonce: str, *, now: Optional[int] = None) -> bool:
         current = int(now if now is not None else time.time())
         if not _NONCE.fullmatch(str(nonce or "")):
             return False
-        digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
-        self.directory.mkdir(parents=True, exist_ok=True)
-        path = self.directory / f"{digest}.json"
-        with self._lock:
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                try:
-                    record = json.loads(path.read_text(encoding="utf-8"))
-                    if int(record.get("expiresAt", 0)) > current:
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            lock_path, claim_path = self._claim_paths(nonce)
+            with self._lock, _exclusive_file_lock(lock_path):
+                if claim_path.exists():
+                    try:
+                        record = json.loads(claim_path.read_text(encoding="utf-8"))
+                        if str(record.get("nonce")) != nonce:
+                            return False
+                        expires = int(record["expiresAt"])
+                    except (OSError, ValueError, KeyError, TypeError):
+                        return False  # A partial claim must never be spent again.
+                    if expires > current:
                         return False
-                    path.unlink(missing_ok=True)
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except (OSError, ValueError):
+                payload = json.dumps(
+                    {"nonce": nonce, "expiresAt": current + self.ttl_seconds},
+                    sort_keys=True, separators=(",", ":"),
+                )
+                tmp = self.directory / f".{claim_path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+                try:
+                    with tmp.open("x", encoding="utf-8") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, claim_path)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
                     return False
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"nonce": nonce, "expiresAt": current + self.ttl_seconds}))
-            return True
+                return True
+        except (OSError, ValueError):
+            return False
+
+    def cleanup(self, *, now: Optional[int] = None) -> int:
+        """Remove expired claims only; lock files stay so claims remain atomic."""
+        current = int(now if now is not None else time.time())
+        try:
+            claims = sorted(self.directory.glob("*.json"))
+        except OSError:
+            return 0
+        removed = 0
+        for claim in claims:
+            try:
+                with self._lock, _exclusive_file_lock(claim.with_suffix(".lock")):
+                    try:
+                        if int(json.loads(claim.read_text(encoding="utf-8"))["expiresAt"]) <= current:
+                            claim.unlink(missing_ok=True)
+                            removed += 1
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+            except OSError:
+                continue
+        return removed
 
 
-def _default_replay_guard():
+def _dev_replay_allowed(env=None) -> bool:
+    env = os.environ if env is None else env
+    return (env.get("NODE_ENV") == "development"
+            and env.get("CHARLIE_ENV") != "production")
+
+
+def _default_replay_guard(env=None):
+    env = os.environ if env is None else env
     try:
-        return FileReplayGuard()
-    except (KeyError, OSError):
-        return ReplayGuard()
+        return FileReplayGuard(Path(env["LOCALAPPDATA"]) / "Charlie" / "owner-replay")
+    except (KeyError, OSError) as exc:
+        if _dev_replay_allowed(env):
+            logger.warning("durable replay storage unavailable; using in-memory guard (development only)")
+            return ReplayGuard()
+        raise RuntimeError(
+            "durable replay storage unavailable; in-memory replay protection is forbidden for authority operations"
+        ) from exc
 
 
-_OWNER_REPLAY_GUARD = _default_replay_guard()
+class _LazyOwnerReplayGuard:
+    """Defer fail-closed storage resolution until an authority operation needs it."""
+
+    def __init__(self) -> None:
+        self._guard = None
+
+    def consume(self, nonce: str, *, now: Optional[int] = None) -> bool:
+        if self._guard is None:
+            self._guard = _default_replay_guard()
+        return self._guard.consume(nonce, now=now)
+
+
+_OWNER_REPLAY_GUARD = _LazyOwnerReplayGuard()
 
 
 def create_owner_activation_authorization(
@@ -422,7 +524,7 @@ def assert_production_bypass_disabled(argv=None, env=None, run_origin: Optional[
         return
     if run_origin is not None and run_origin != "owner":
         raise ValueError("verification bypass is forbidden for non-owner-originated execution")
-    explicit_dev = environ.get("NODE_ENV") == "development" or environ.get("CHARLIE_DEV_UNVERIFIED_ALLOWED") == "1"
+    explicit_dev = environ.get("NODE_ENV") == "development" and environ.get("CHARLIE_ENV") != "production"
     if not explicit_dev:
         raise ValueError("insecure owner-verification bypass is forbidden outside explicit development")
 
@@ -457,7 +559,7 @@ def verified_owner_run_context(env=None, now: Optional[int] = None) -> Optional[
         # Production always uses the trusted enrolled store. A caller-supplied
         # key map is accepted only in an explicit development environment.
         dev_env = (environ.get("NODE_ENV") == "development"
-                   or environ.get("CHARLIE_DEV_UNVERIFIED_ALLOWED") == "1")
+                   and environ.get("CHARLIE_ENV") != "production")
         enrolled = load_enrolled_owner_session_keys()
         keys = enrolled or (json.loads(keys_raw) if (keys_raw and dev_env) else {})
         if not isinstance(proof, dict) or not isinstance(keys, dict):
@@ -543,9 +645,10 @@ def audit_authority_event(event: dict, *, dedupe_window: int = 500) -> bool:
 
 def safe_computer_control_status(authority: Optional[dict], *, last_verification: str = "",
                                  now: Optional[int] = None) -> dict:
-    """Read-only status derived from stored authority fields; never includes key material."""
+    """Read-only status from stored fields, not cryptographic verification; no key material."""
     if not authority:
-        return {"exists": False, "active": False, "lastVerificationOutcome": last_verification}
+        return {"exists": False, "active": False, "lastVerificationOutcome": last_verification,
+                "authorizationBasis": "persisted-state"}
     current = int(now if now is not None else time.time())
     expiry = int(authority.get("expires_at", 0) or 0)
     version = int(authority.get("version", 0))
@@ -566,4 +669,5 @@ def safe_computer_control_status(authority: Optional[dict], *, last_verification
         "expiresAt": expiry,
         "revoked": revoked,
         "lastVerificationOutcome": last_verification,
+        "authorizationBasis": "persisted-state",
     }

@@ -2856,3 +2856,30 @@ model CapabilityInstallSpace {
   @@index([spaceId, userId])
   @@map("capability_install_spaces")
 }
+
+/// Durable, authenticated Owner Mode revocation events and delivery state.
+model OwnerRevocationEvent {
+  id           String   @id
+  authorityId  String
+  activationTxn String
+  userId       String
+  spaceId      String
+  deviceId     String
+  pairingId    String
+  scopes       Json
+  origin       String
+  nonce        String   @unique
+  issuedAt     DateTime
+  expiresAt    DateTime
+  status       String   @default("PENDING")
+  attempts     Int      @default(0)
+  nextAttemptAt DateTime @default(now())
+  ackedAt      DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([authorityId, origin, nonce])
+  @@index([status, nextAttemptAt])
+  @@index([userId, spaceId, deviceId])
+  @@map("owner_revocation_events")
+}

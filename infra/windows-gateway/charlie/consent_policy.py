@@ -36,6 +36,8 @@ MODE_STANDING = "standing"
 _CC_VERSION = 1
 _CC_OPERATIONS = frozenset({"appClose", "appLaunch", "appFocus", "windowList",
                             "windowManage", "appDiscover", "appVerify"})
+# New Owner Mode grants get a bounded lifetime; "no expiry" is never indefinite.
+_CC_DEFAULT_TTL_SECONDS = 90 * 24 * 60 * 60
 _OWNER_ID = re.compile(r"^[A-Za-z0-9_.:@-]{1,256}$")
 
 
@@ -147,9 +149,22 @@ def _computer_control(policy: dict) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
-def _pairing_valid(authority: dict, device_id: str) -> bool:
-    """Reject stale authority after re-pairing, tampering or schema drift."""
-    if not authority.get("active") or int(authority.get("version", 0)) != _CC_VERSION:
+def _expiry_valid(authority: dict, now: int) -> bool:
+    """Owner Mode requires a well-formed, positive, still-future expiry."""
+    try:
+        return int(authority.get("expires_at", 0)) > now
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _pairing_valid(authority: dict, device_id: str, *, now: Optional[int] = None) -> bool:
+    """Reject stale, tampered or expired authority after re-pairing."""
+    current = int(now if now is not None else time.time())
+    try:
+        version = int(authority.get("version", 0))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not authority.get("active") or version != _CC_VERSION or not _expiry_valid(authority, current):
         return False
     _, fingerprint = _device_auth()
     if not device_id or not fingerprint:
@@ -158,7 +173,7 @@ def _pairing_valid(authority: dict, device_id: str) -> bool:
             and str(authority.get("pairing_fingerprint")) == fingerprint)
 
 
-def computer_control_attestation(*, challenge: str = "") -> Optional[dict]:
+def computer_control_attestation(*, challenge: str = "", now: Optional[int] = None) -> Optional[dict]:
     """Return a device/owner-bound statement of the local standing authority, or None.
 
     Derived entirely from local protected state; request fields are never echoed
@@ -168,8 +183,14 @@ def computer_control_attestation(*, challenge: str = "") -> Optional[dict]:
     authority = _computer_control(load_policy())
     if not authority:
         return None
+    from charlie import revocation_tombstone as rt
+
+    # A revoked authority can never produce a fresh, replayable attestation.
+    if rt.is_locally_revoked(str(authority.get("authority_id", "")),
+                             str(authority.get("activation_txn", ""))):
+        return None
     device_id, fingerprint = _device_auth()
-    if not device_id or not _pairing_valid(authority, device_id):
+    if not device_id or not _pairing_valid(authority, device_id, now=now):
         return None
     operations = sorted(str(op) for op in authority.get("operations", []))
     if not operations or not set(operations).issubset(_CC_OPERATIONS):
@@ -228,7 +249,7 @@ def grant_computer_control(*, owner: str, granted_by: str = "owner",
         # environment declares otherwise. The CLI always passes it explicitly.
         require_owner_authorization = not (
             os.environ.get("NODE_ENV") == "development"
-            or os.environ.get("CHARLIE_DEV_UNVERIFIED_ALLOWED") == "1"
+            and os.environ.get("CHARLIE_ENV") != "production"
         )
     owner_id = str(owner or "").strip()
     if not _OWNER_ID.fullmatch(owner_id):
@@ -270,9 +291,9 @@ def grant_computer_control(*, owner: str, granted_by: str = "owner",
             "granted_at": now,
             "operations": sorted(_CC_OPERATIONS),
             "active": True,
-            # 0 means no fixed expiry; a positive epoch value is truthfully
-            # reported by status and enforced there.
-            "expires_at": max(0, int(expires_at or 0)),
+            # A non-positive request becomes a bounded default, never "indefinite".
+            "expires_at": (int(expires_at) if expires_at and int(expires_at) > 0
+                           else now + _CC_DEFAULT_TTL_SECONDS),
             "revoked": False,
             # Stored atomically with the grant so recovery can revoke this exact
             # authority even if the caller crashes before reading authority_id.
@@ -301,7 +322,41 @@ def grant_computer_control(*, owner: str, granted_by: str = "owner",
 def revoke_computer_control(*, authority_id: Optional[str] = None,
                             activation_txn: Optional[str] = None) -> int:
     """Revoke only the computerControl authority, leaving all other permissions intact."""
+    # F6: local denial is immediate; propagation to Ubuntu stays pending until
+    # the durable event is acknowledged as delivered by the paired service.
     txn = _validate_activation_txn(activation_txn)
+    from charlie import owner_authority as oa
+    from charlie import revocation_tombstone as rt
+
+    # Resolve the target before changing consent so the tombstone is durable
+    # even if the local consent write fails or the process crashes afterwards.
+    current = _computer_control(load_policy())
+    target = None
+    if current and current.get("active"):
+        if not authority_id or str(current.get("authority_id")) == authority_id:
+            if not txn or str(current.get("activation_txn") or "") == txn:
+                target = current
+    if target is None:
+        return 0
+
+    issued = int(time.time())
+    event_id = f"rv-{target.get('authority_id')}-{issued}-{os.urandom(4).hex()}"
+    device_id, fingerprint = _device_auth()
+    rt.write_local_revocation({
+        "eventId": event_id, "id": event_id,
+        "authorityId": str(target.get("authority_id", "")),
+        "activationTxn": str(target.get("activation_txn", "")),
+        "userId": str(target.get("owner", "")),
+        "spaceId": str(target.get("space_id", "")),
+        "deviceId": device_id,
+        "pairingId": fingerprint,
+        "scopes": sorted(str(op) for op in target.get("operations", [])),
+        "origin": "windows",
+        "nonce": oa.b64u(os.urandom(18)),
+        "issuedAt": issued,
+        "expiresAt": issued + 300,
+    })
+
     def apply(policy: dict) -> int:
         authority = _computer_control(policy)
         if not authority or not authority.get("active"):
@@ -329,12 +384,17 @@ def revoke_computer_control(*, authority_id: Optional[str] = None,
     return mutate_policy(apply)
 
 
-def _computer_control_allows(method: str, device_id: str) -> bool:
-    """Fresh execution-time check; never caches, so revocation takes effect immediately."""
+def _computer_control_allows(method: str, device_id: str, *, now: Optional[int] = None) -> bool:
+    """Fresh execution-time check; never caches, so revocation/expiry takes effect immediately."""
     if method not in _CC_OPERATIONS or not device_id:
         return False
     authority = _computer_control(load_policy())
-    if not authority or not _pairing_valid(authority, device_id):
+    if not authority or not _pairing_valid(authority, device_id, now=now):
+        return False
+    from charlie import revocation_tombstone as rt
+
+    if rt.is_locally_revoked(str(authority.get("authority_id", "")),
+                             str(authority.get("activation_txn", ""))):
         return False
     return method in set(str(op) for op in authority.get("operations", []))
 
@@ -496,7 +556,27 @@ def decide(request: dict) -> tuple[bool, str]:
     """Return (allowed, reason). Fails closed on anything unknown/sensitive."""
     method = request.get("method", "")
     policy = load_policy()
+    now = int(time.time())
     mode = policy.get("mode", MODE_DENY)
+
+    from charlie import revocation_tombstone as rt
+
+    authority = _computer_control(policy)
+    locally_revoked = bool(
+        authority and rt.is_locally_revoked(
+            str(authority.get("authority_id", "")),
+            str(authority.get("activation_txn", "")),
+        )
+    )
+    claimed_id = str(request.get("authorityId") or "")
+    claimed_txn = str(request.get("activationTxn") or request.get("authorityTxn") or "")
+    if (claimed_id or claimed_txn) and rt.is_locally_revoked(claimed_id, claimed_txn):
+        locally_revoked = True
+    # Unrelated scoped grants stay valid; only the revoked authority's own paths
+    # fail closed. appClose also routes through _computer_control_allows below.
+    if locally_revoked and ((method in _CC_OPERATIONS and method != "appClose") or claimed_id):
+        audit_decision(request, False, "computerControl locally revoked")
+        return False, "computerControl authority locally revoked"
 
     # Absolute refusals regardless of mode — never autonomous.
     if method in {"stop", "destroy", "exportWorkspace"}:
@@ -520,12 +600,11 @@ def decide(request: dict) -> tuple[bool, str]:
         if not device_id or not _APP_LABEL.fullmatch(app):
             audit_decision(request, False, "appClose identity missing")
             return False, "appClose requires verified device and app identity"
-        now = int(time.time())
         for grant in _app_close_grants(policy):
             if _valid_grant(grant, device_id, app, now):
                 audit_decision(request, True, "appClose scoped grant " + str(grant.get("grant_id")))
                 return True, "scoped appClose grant"
-        if _computer_control_allows("appClose", device_id):
+        if _computer_control_allows("appClose", device_id, now=now):
             audit_decision(request, True, "computerControl standing authority")
             return True, "owner computerControl standing authority"
         audit_decision(request, False, "appClose no matching scoped grant")
@@ -535,7 +614,7 @@ def decide(request: dict) -> tuple[bool, str]:
     # every decision and bound to the locally authenticated device and pairing.
     if method in _CC_OPERATIONS:
         device_id = str(request.get("_device_id", ""))
-        if device_id and _computer_control_allows(method, device_id):
+        if device_id and _computer_control_allows(method, device_id, now=now):
             audit_decision(request, True, "computerControl standing authority")
             return True, "owner computerControl standing authority"
 
@@ -617,7 +696,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     cc_grant.add_argument("--space", default="", help="target workspace/space id")
     cc_grant.add_argument("--challenge", default="", help="single-use activation challenge")
     cc_grant.add_argument("--expires-at", type=int, default=0,
-                          help="epoch-second expiry for the local authority; 0 means none")
+                          help="epoch-second expiry for the local authority; 0 uses the bounded default")
     cc_grant.add_argument("--owner-proof", default="", help="JSON owner activation authorization")
     cc_grant.add_argument("--owner-public-key", default="",
                           help="JSON map of trusted key id to base64url public key")
@@ -657,7 +736,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise ValueError(f"owner identity not established: {reason}")
         oa.assert_production_bypass_disabled(argv, os.environ, origin)
         explicit_dev = (os.environ.get("NODE_ENV") == "development"
-                        or os.environ.get("CHARLIE_DEV_UNVERIFIED_ALLOWED") == "1")
+                        and os.environ.get("CHARLIE_ENV") != "production")
         if args.owner_public_key and not explicit_dev:
             raise ValueError("caller-supplied owner keys are only allowed in explicit development")
         proof = json.loads(args.owner_proof) if args.owner_proof else None

@@ -6,6 +6,13 @@
  */
 const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const UPDATED_AT = Symbol("authorityUpdatedAt");
+type StampedState = OwnerAuthorityState & { [UPDATED_AT]?: number };
+
+/** One canonical scope form shared by both stores, so revocation matches what was saved. */
+function canonicalScopes(scopes: readonly string[]): string[] {
+  return [...new Set(scopes.map((value) => value.trim().toLowerCase()))].sort();
+}
 
 export interface OwnerAuthorityState {
   authorityId: string;
@@ -47,13 +54,20 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
     },
   ) {}
 
-  async consumeNonce(nonce: string, kind: string, expiresAt: Date, _nowMs?: number): Promise<boolean> {
+  async consumeNonce(
+    nonce: string,
+    kind: string,
+    expiresAt: Date,
+    _nowMs?: number,
+  ): Promise<boolean> {
     if (!NONCE.test(nonce)) return false;
     // Expired nonces are removed first so a spent nonce can be reissued only
     // after its true TTL, and the insert is a single atomic unique-constraint
     // check shared by every API/Worker instance.
     // TIMESTAMP columns are timezone-naive: persist and compare UTC wall-clock values.
-    await this.db.$executeRawUnsafe(`DELETE FROM "authority_replay_nonces" WHERE "expiresAt" <= (NOW() AT TIME ZONE 'UTC')`);
+    await this.db.$executeRawUnsafe(
+      `DELETE FROM "authority_replay_nonces" WHERE "expiresAt" <= (NOW() AT TIME ZONE 'UTC')`,
+    );
     const inserted = await this.db.$executeRawUnsafe(
       `INSERT INTO "authority_replay_nonces" ("nonce", "kind", "expiresAt")
        VALUES ($1, $2, $3) ON CONFLICT ("nonce") DO NOTHING`,
@@ -66,6 +80,10 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
 
   async saveState(state: OwnerAuthorityState): Promise<void> {
     if (!ID.test(state.authorityId)) throw new Error("invalid authority id");
+    const before = await this.db.$queryRawUnsafe<Array<{ revokedAt: Date | string | null }>>(
+      `SELECT "revokedAt" FROM "owner_authority_states" WHERE "authorityId" = $1`, state.authorityId,
+    );
+    if (before[0]?.revokedAt) throw new Error("revoked authority cannot be reactivated");
     await this.db.$executeRawUnsafe(
       `INSERT INTO "owner_authority_states"
          ("authorityId", "userId", "spaceId", "activationTxn", "scopes", "issuedAt", "expiresAt", "revokedAt")
@@ -75,17 +93,21 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
          "scopes" = EXCLUDED."scopes",
          "issuedAt" = EXCLUDED."issuedAt",
          "expiresAt" = EXCLUDED."expiresAt",
-         "revokedAt" = NULL,
-         "updatedAt" = NOW()`,
+         "updatedAt" = NOW()
+       WHERE "owner_authority_states"."revokedAt" IS NULL`,
       state.authorityId,
       state.userId,
       state.spaceId,
       state.activationTxn,
-      JSON.stringify([...new Set(state.scopes)].sort()),
+      JSON.stringify(canonicalScopes(state.scopes)),
       state.issuedAt ? new Date(state.issuedAt).toISOString() : null,
       state.expiresAt ? new Date(state.expiresAt).toISOString() : null,
       null,
     );
+    const after = await this.db.$queryRawUnsafe<Array<{ revokedAt: Date | string | null }>>(
+      `SELECT "revokedAt" FROM "owner_authority_states" WHERE "authorityId" = $1`, state.authorityId,
+    );
+    if (after[0]?.revokedAt) throw new Error("revoked authority cannot be reactivated");
   }
 
   async markRevoked(
@@ -94,11 +116,15 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
     at: Date,
     authorityId?: string | null,
   ): Promise<number> {
-    const values = scopes?.map((value) => value.trim().toLowerCase());
+    const values = scopes && canonicalScopes(scopes);
+    // Compare stored values case-insensitively so legacy mixed-case rows are revocable too.
     return this.db.$executeRawUnsafe(
       `UPDATE "owner_authority_states" SET "revokedAt" = $1, "updatedAt" = NOW()
        WHERE "userId" = $2 AND "spaceId" = $3 AND "revokedAt" IS NULL
-         AND ($4::boolean OR "scopes" ?| $5::text[])
+         AND ($4::boolean OR EXISTS (
+           SELECT 1 FROM jsonb_array_elements_text("scopes") AS stored
+           WHERE lower(btrim(stored)) = ANY($5::text[])
+         ))
          AND ($6::text IS NULL OR "authorityId" = $6)`,
       at.toISOString(),
       scope.userId,
@@ -113,7 +139,7 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
     const rows = await this.db.$queryRawUnsafe<OwnerAuthorityState[]>(
       `SELECT "authorityId", "userId", "spaceId", "activationTxn", "scopes", "issuedAt", "expiresAt", "revokedAt"
        FROM "owner_authority_states" WHERE "userId" = $1 AND "spaceId" = $2
-       ORDER BY "updatedAt" DESC LIMIT 1`,
+       ORDER BY "updatedAt" DESC, "authorityId" DESC LIMIT 1`,
       scope.userId,
       scope.spaceId,
     );
@@ -122,14 +148,18 @@ export class SqlAuthorityPersistence implements AuthorityPersistence {
 
   async revokedIds(ids?: readonly string[]): Promise<string[]> {
     if (ids && !ids.length) return [];
-    const rows = await this.db.$queryRawUnsafe<Array<{ authorityId: string; activationTxn: string | null }>>(
+    const rows = await this.db.$queryRawUnsafe<
+      Array<{ authorityId: string; activationTxn: string | null }>
+    >(
       `SELECT "authorityId", "activationTxn" FROM "owner_authority_states"
        WHERE "revokedAt" IS NOT NULL
          AND ($1::boolean OR "authorityId" = ANY($2::text[]) OR "activationTxn" = ANY($2::text[]))`,
       ids ? false : true,
       ids ? [...ids] : [],
     );
-    return rows.flatMap((row) => [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)));
+    return rows.flatMap((row) =>
+      [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)),
+    );
   }
 }
 
@@ -146,7 +176,12 @@ export class MemoryAuthorityPersistence implements AuthorityPersistence {
     this.nonces = backing?.nonces ?? new Map();
   }
 
-  async consumeNonce(nonce: string, kind: string, expiresAt: Date, nowMs?: number): Promise<boolean> {
+  async consumeNonce(
+    nonce: string,
+    kind: string,
+    expiresAt: Date,
+    nowMs?: number,
+  ): Promise<boolean> {
     if (!NONCE.test(nonce)) return false;
     const now = nowMs ?? Date.now();
     for (const [key, value] of this.nonces) if (value.expiresAt <= now) this.nonces.delete(key);
@@ -160,11 +195,14 @@ export class MemoryAuthorityPersistence implements AuthorityPersistence {
   async saveState(state: OwnerAuthorityState): Promise<void> {
     if (!ID.test(state.authorityId)) throw new Error("invalid authority id");
     const index = this.states.findIndex((row) => row.authorityId === state.authorityId);
-    const next: OwnerAuthorityState = {
+    const existing = index >= 0 ? this.states[index] : undefined;
+    if (existing?.revokedAt) throw new Error("revoked authority cannot be reactivated");
+    const next: StampedState = {
       ...state,
-      scopes: [...new Set(state.scopes)].sort(),
-      revokedAt: state.revokedAt ?? null,
+      scopes: canonicalScopes(state.scopes),
+      revokedAt: existing ? existing.revokedAt : (state.revokedAt ?? null),
     };
+    next[UPDATED_AT] = Date.now();
     if (index >= 0) this.states[index] = next;
     else this.states.push(next);
   }
@@ -175,27 +213,37 @@ export class MemoryAuthorityPersistence implements AuthorityPersistence {
     at: Date,
     authorityId?: string | null,
   ): Promise<number> {
-    const values = scopes?.map((value) => value.trim().toLowerCase());
+    const values = scopes && canonicalScopes(scopes);
     let count = 0;
-    for (const state of this.states) {
-      if (state.userId !== scope.userId || state.spaceId !== scope.spaceId || state.revokedAt) continue;
+    for (const state of this.states as StampedState[]) {
+      if (state.userId !== scope.userId || state.spaceId !== scope.spaceId || state.revokedAt)
+        continue;
       if (authorityId && state.authorityId !== authorityId) continue;
-      if (values && !state.scopes.some((scopeValue) => values.includes(scopeValue))) continue;
+      if (values && !canonicalScopes(state.scopes).some((value) => values.includes(value)))
+        continue;
       state.revokedAt = at.toISOString();
+      state[UPDATED_AT] = Date.now();
       count += 1;
     }
     return count;
   }
 
   async getState(scope: AuthorityScope): Promise<OwnerAuthorityState | null> {
-    return this.states.find((row) => row.userId === scope.userId && row.spaceId === scope.spaceId) ?? null;
+    const rows = (this.states as StampedState[])
+      .filter((row) => row.userId === scope.userId && row.spaceId === scope.spaceId)
+      .sort(
+        (a, b) =>
+          (b[UPDATED_AT] ?? 0) - (a[UPDATED_AT] ?? 0) ||
+          (b.authorityId > a.authorityId ? 1 : b.authorityId < a.authorityId ? -1 : 0),
+      );
+    return rows[0] ?? null;
   }
 
   async revokedIds(ids?: readonly string[]): Promise<string[]> {
     return this.states
       .filter((row) => row.revokedAt)
-      .flatMap((row) => [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)))
-      .filter((value) => !ids || ids.includes(value));
+      .filter((row) => !ids || ids.some((value) => row.authorityId === value || row.activationTxn === value))
+      .flatMap((row) => [row.authorityId, row.activationTxn].filter((v): v is string => Boolean(v)));
   }
 }
 

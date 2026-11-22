@@ -9,6 +9,10 @@ import { recordSecurityEvent, runAsSystem } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
+import {
+  ignoreAuthorityRevocationReport,
+  type AuthorityRevocationReportHook,
+} from "./authority-revocation-report-hook.js";
 import type { HostComputerFrame, HostComputerRequest } from "./host-computer-protocol.js";
 import {
   HOST_COMPUTER_MAX_BYTES,
@@ -202,6 +206,7 @@ export class UserDeviceHub {
   private readonly live = new Map<string, LiveDevice>();
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly onAuthorityRevocationReport: AuthorityRevocationReportHook;
   private closed = false;
 
   constructor(
@@ -209,9 +214,13 @@ export class UserDeviceHub {
       prisma: PrismaClient;
       address: string;
       pingIntervalMs?: number;
+      /** Receives device-originated revocation envelopes; defaults to a no-op. */
+      onAuthorityRevocationReport?: AuthorityRevocationReportHook;
     },
   ) {
     this.address = deps.address;
+    this.onAuthorityRevocationReport =
+      deps.onAuthorityRevocationReport ?? ignoreAuthorityRevocationReport;
     this.timer = setInterval(() => void this.heartbeat(), deps.pingIntervalMs ?? PING_INTERVAL_MS);
     this.timer.unref();
   }
@@ -448,6 +457,15 @@ export class UserDeviceHub {
     }
     const message = userDeviceClientMessage.safeParse(parsed);
     if (!message.success) return;
+    if (message.data.type === "authority_revocation_report") {
+      // Socket is already authenticated; pass only that device's identity as binding.
+      void Promise.resolve(this.onAuthorityRevocationReport({
+        envelope: message.data.envelope,
+        deviceId: entry.device.id,
+        userId: entry.device.userId,
+      })).catch((error) => getLogger().warn("authority revocation report rejected", { error }));
+      return;
+    }
     entry.pending.get(message.data.id)?.push(message.data.frame, text.length);
   }
 

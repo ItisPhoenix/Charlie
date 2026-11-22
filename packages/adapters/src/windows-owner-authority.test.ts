@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   canonicalJson,
   verifyWindowsComputerControlAuthority,
+  verifyWindowsEnrollmentStillCurrent,
   DEFAULT_REQUIRED_OPERATIONS,
   type WindowsTrustStore,
 } from "./windows-owner-authority.js";
@@ -168,5 +169,39 @@ describe("Windows computerControl attestation verifier", () => {
     const result = await verifyWindowsComputerControlAuthority(attestation(key), context, broken);
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("revocation state unavailable");
+  });
+
+  it("re-checks current enrollment and bindings without spending the signature", async () => {
+    const key = keyPair();
+    const signed = attestation(key);
+    const current = deps(key);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, current)).toBe(true);
+    // The freshness check never consumes the single-use signature.
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, current)).toBe(true);
+    expect((await verifyWindowsComputerControlAuthority(signed, context, current)).ok).toBe(true);
+  });
+
+  it("fails the freshness check on revoked, expired, unenrolled or rebound keys", async () => {
+    const key = keyPair();
+    const signed = attestation(key);
+    const now = Math.floor(Date.now() / 1000);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, deps(key, { revoked: true }))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, deps(key, { expiresAt: now - 1 }))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, deps(key, { deviceId: "other" }))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, deps(key, { pairingFingerprint: "b".repeat(64) }))).toBe(false);
+    const emptyStore: WindowsTrustStore = { get: () => null };
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, context, { ...deps(key), trustStore: emptyStore })).toBe(false);
+    // Stale signed expiry can no longer keep a cached key trusted.
+    const stale = attestation(key, { expiresAt: now - 1 });
+    expect(await verifyWindowsEnrollmentStillCurrent(stale, context, deps(key), now)).toBe(false);
+  });
+
+  it("re-checks owner, space and authority bindings on each freshness pass", async () => {
+    const key = keyPair();
+    const signed = attestation(key);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, { ...context, authenticatedOwnerPrincipal: "attacker" }, deps(key))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, { ...context, authenticatedSpaceId: "space-other" }, deps(key))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, { ...context, expectedAuthorityId: "cc-other" }, deps(key))).toBe(false);
+    expect(await verifyWindowsEnrollmentStillCurrent(signed, { ...context, expectedActivationTxn: "txn-other" }, deps(key))).toBe(false);
   });
 });
