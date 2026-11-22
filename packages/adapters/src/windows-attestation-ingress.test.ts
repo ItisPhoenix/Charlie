@@ -81,7 +81,11 @@ function harness(key: ReturnType<typeof keyPair>, opts: { enrolled?: boolean; re
   return { gateway, provider, ctx, persistence, audit, challenges };
 }
 
-function loadersFor(authority: Awaited<ReturnType<typeof acquireWindowsAuthority>>, ownerStarted = true) {
+function loadersFor(
+  authority: Awaited<ReturnType<typeof acquireWindowsAuthority>>,
+  ownerStarted = true,
+  now?: () => number,
+) {
   const prisma = {
     spaceSettingOverride: { findUnique: async () => null },
     userActionApprovalRule: { findMany: async () => [] },
@@ -94,6 +98,7 @@ function loadersFor(authority: Awaited<ReturnType<typeof acquireWindowsAuthority
     ownerStartedRun: ownerStarted, messagingChannelRun: false,
     sourceMessage: { role: "user", blocks: [] }, connectedPlugins: [],
     windowsAuthority: authority ?? undefined,
+    ...(now ? { now } : {}),
   });
 }
 
@@ -157,6 +162,23 @@ describe("real gateway attestation ingress", () => {
       issuedAt: null, expiresAt: null, revokedAt: new Date().toISOString(),
     });
     expect(await loaders.loadVerifiedWindowsAuthority()).toBeNull();
+  });
+
+  it("stops trusting a cached attestation once its signed expiry passes", async () => {
+    const key = keyPair();
+    const h = harness(key);
+    const authority = await acquireWindowsAuthority(h.gateway, h.provider, {
+      userId: OWNER, spaceId: SPACE, deviceId: DEVICE, botId: "bot-1", runId: "run-expiry",
+      signal: new AbortController().signal,
+    });
+    expect(authority).not.toBeNull();
+    const expiresAt = authority!.attestation.expiresAt;
+    let clock = expiresAt - 1;
+    const loaders = loadersFor(authority, true, () => clock);
+    expect(await loaders.loadVerifiedWindowsAuthority()).not.toBeNull();
+    clock = expiresAt;
+    expect(await loaders.loadVerifiedWindowsAuthority()).toBeNull();
+    expect(await loaders.loadOwnerAuthorityRules()).toEqual([]);
   });
 
   it("rejects a replayed attestation and handles concurrent requests independently", async () => {

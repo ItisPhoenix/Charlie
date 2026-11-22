@@ -122,3 +122,9 @@ def test_status_reports_stored_expiry_and_revocation():
     assert oa.safe_computer_control_status(base, now=250)["expiresAt"] == 200
     revoked = oa.safe_computer_control_status({**base, "revoked": True}, now=100)
     assert revoked["active"] is False and revoked["revoked"] is True
+    assert oa.safe_computer_control_status(base, now=100)["authorizationBasis"] == "persisted-state"
+
+
+def test_status_never_claims_cryptographic_verification():
+    missing = oa.safe_computer_control_status(None, last_verification="failed")
+    assert missing["active"] is False and missing["authorizationBasis"] == "persisted-state"

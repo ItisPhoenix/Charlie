@@ -35,4 +35,33 @@ describe("enrolled Windows device key store", () => {
     expect(await store.get("expired")).toBeNull();
     expect(await store.get("malformed")).toBeNull();
   });
+
+  it("re-reads enrollment on each lookup so revocation, expiry and renewal apply", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "phase54-device-"));
+    const path = join(dir, "keys.json");
+    const record = {
+      publicKey: "pub", deviceId: "device-1", pairingFingerprint: "fingerprint-1", expiresAt: now + 10,
+    };
+    const write = (value: object) => writeFileSync(path, JSON.stringify(value), "utf8");
+    write({ keys: { good: record } });
+    let clock = now;
+    const store = loadEnrolledWindowsDeviceKeys(
+      { [WINDOWS_DEVICE_KEYS_PATH_ENV]: path },
+      () => clock,
+    );
+    expect(await store.get("good")).toMatchObject({ deviceId: "device-1" });
+
+    clock = now + 11;
+    expect(await store.get("good")).toBeNull();
+
+    clock = now;
+    write({ keys: { good: { ...record, revoked: true } } });
+    expect(await store.get("good")).toBeNull();
+
+    write({ keys: { good: { ...record, expiresAt: now + 100 } } });
+    expect(await store.get("good")).toMatchObject({ deviceId: "device-1" });
+
+    writeFileSync(path, "{bad", "utf8");
+    expect(await store.get("good")).toBeNull();
+  });
 });

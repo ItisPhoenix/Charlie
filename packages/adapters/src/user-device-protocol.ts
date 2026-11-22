@@ -22,6 +22,11 @@ export type UserDeviceServerMessage = z.infer<typeof userDeviceServerMessage>;
 /** One HostComputerFrame per message, tagged with the request id. */
 export const userDeviceClientMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("frame"), id: z.string().min(1).max(64), frame: z.unknown() }),
+  // Device-originated revocation: a base64url Ed25519 directive envelope.
+  z.object({
+    type: z.literal("authority_revocation_report"),
+    envelope: z.string().min(16).max(16 * 1024).regex(/^[A-Za-z0-9_-]+$/),
+  }),
 ]);
 export type UserDeviceClientMessage = z.infer<typeof userDeviceClientMessage>;
 

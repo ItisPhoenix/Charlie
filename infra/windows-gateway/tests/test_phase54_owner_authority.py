@@ -223,3 +223,32 @@ def test_file_replay_guard_survives_restart_and_concurrency(tmp_path):
 
     # Expired nonces can be spent again after the TTL.
     assert restarted.consume(nonce, now=1800) is True
+
+
+def test_default_replay_guard_fails_closed_without_durable_storage():
+    with pytest.raises(RuntimeError, match="durable replay storage"):
+        oa._default_replay_guard(env={})
+    assert isinstance(oa._default_replay_guard(env={"NODE_ENV": "development"}), oa.ReplayGuard)
+    assert isinstance(
+        oa._default_replay_guard(env={"NODE_ENV": "development"}), oa.ReplayGuard
+    )
+
+
+def test_lazy_owner_replay_guard_fails_closed_at_use_time(monkeypatch):
+    for name in ("LOCALAPPDATA", "NODE_ENV", "CHARLIE_DEV_UNVERIFIED_ALLOWED"):
+        monkeypatch.delenv(name, raising=False)
+    guard = oa._LazyOwnerReplayGuard()
+    with pytest.raises(RuntimeError, match="durable replay storage"):
+        guard.consume("nonce-abcdef123456", now=1000)
+
+    resolved = []
+
+    def fake_default(env=None):
+        resolved.append(1)
+        return oa.ReplayGuard()
+
+    monkeypatch.setattr(oa, "_default_replay_guard", fake_default)
+    dev_guard = oa._LazyOwnerReplayGuard()
+    assert dev_guard.consume("nonce-abcdef123456", now=1000) is True
+    assert dev_guard.consume("nonce-abcdef123456", now=1000) is False
+    assert len(resolved) == 1

@@ -69,6 +69,10 @@ import {
   stripeBillingConfigFromEnv,
   UserDeviceHub,
   UserDevices,
+  applyDeviceRevocationReport,
+  drainAllPendingRevocations,
+  listEnrolledWindowsDeviceKeyIds,
+  loadEnrolledWindowsDeviceKeys,
   userDeviceForwardSecret,
   userDeviceInternalAddress,
   verifyModelServesAgents,
@@ -476,12 +480,41 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
   const activityPush = await createApnsActivityProvider(env.apnsVoip);
   if (activityPush) workActivities = new WorkActivities(prisma, env.encryptionKey, activityPush);
   const userDeviceSecret = userDeviceForwardSecret(env.encryptionKey);
+  const onAuthorityRevocationReport = async ({ envelope, deviceId, userId }: {
+    envelope: string; deviceId: string; userId: string;
+  }) => {
+    const now = Math.floor(Date.now() / 1000);
+    const trust = loadEnrolledWindowsDeviceKeys(process.env, now);
+    for (const keyId of listEnrolledWindowsDeviceKeyIds(process.env, now)) {
+      const record = await trust.get(keyId);
+      if (!record || record.deviceId !== deviceId) continue;
+      const result = await applyDeviceRevocationReport({
+        envelope, prisma, publicKeyBase64Url: record.publicKey, now,
+        expected: { deviceId, userId, pairingId: record.pairingFingerprint, origin: "windows" },
+      });
+      if (result.applied) return;
+    }
+  };
   const userDeviceHub = env.userDevicesEnabled
-    ? new UserDeviceHub({ prisma, address: userDeviceInternalAddress(env.apiHost, env.port) })
+    ? new UserDeviceHub({
+        prisma,
+        address: userDeviceInternalAddress(env.apiHost, env.port),
+        onAuthorityRevocationReport,
+      })
     : undefined;
   const userDevices = userDeviceHub
     ? new UserDevices({ prisma, forwardSecret: userDeviceSecret, hub: userDeviceHub })
     : undefined;
+  if (userDeviceHub && userDevices) {
+    // WSS-only revocation directives: no private key is configured or passed.
+    // Durable events are delivered on the authenticated paired device socket.
+    const drainer = setInterval(() => {
+      void drainAllPendingRevocations({ userDevices, prisma }).catch((error) => {
+        getLogger().warn("revocation outbox drain failed", { error });
+      });
+    }, 5_000);
+    drainer.unref?.();
+  }
   const deviceSessions = {
     prisma,
     devices: userDevices ?? new UserDevices({ prisma, forwardSecret: userDeviceSecret }),

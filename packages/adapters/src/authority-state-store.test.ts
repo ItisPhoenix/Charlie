@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+﻿import { describe, expect, it, vi } from "vitest";
 import { DatabaseNonceGuard, MemoryAuthorityPersistence } from "./authority-state-store.js";
 
 const NONCE_A = "nonce-abcdefghijklmnop";
@@ -65,20 +65,139 @@ describe("persistent authority state", () => {
     const backing = { states: [] as ReturnType<typeof state>[] };
     const db1 = new MemoryAuthorityPersistence(backing);
     await db1.saveState(state());
-    expect((await db1.getState({ userId: "user-owner-1", spaceId: "space-1" }))?.authorityId).toBe("cc-test-1");
+    expect((await db1.getState({ userId: "user-owner-1", spaceId: "space-1" }))?.authorityId).toBe(
+      "cc-test-1",
+    );
 
     const db2 = new MemoryAuthorityPersistence(backing);
-    expect(await db2.markRevoked({ userId: "user-owner-1", spaceId: "space-1" }, undefined, new Date())).toBe(1);
-    expect((await db2.getState({ userId: "user-owner-1", spaceId: "space-1" }))?.revokedAt).not.toBeNull();
+    expect(
+      await db2.markRevoked({ userId: "user-owner-1", spaceId: "space-1" }, undefined, new Date()),
+    ).toBe(1);
+    expect(
+      (await db2.getState({ userId: "user-owner-1", spaceId: "space-1" }))?.revokedAt,
+    ).not.toBeNull();
     expect(await db2.revokedIds()).toContain("cc-test-1");
     expect(await db2.revokedIds()).toContain("txn-1");
   });
 
-  it("re-grant clears a prior revocation", async () => {
+  it("rejects reactivation of a revoked authority and requires a new authority id", async () => {
     const db = new MemoryAuthorityPersistence();
     await db.saveState(state());
     await db.markRevoked({ userId: "user-owner-1", spaceId: "space-1" }, undefined, new Date());
-    await db.saveState(state({ revokedAt: null }));
-    expect((await db.getState({ userId: "user-owner-1", spaceId: "space-1" }))?.revokedAt).toBeNull();
+    await expect(db.saveState(state({ revokedAt: null }))).rejects.toThrow(/reactivated/);
+    await db.saveState(state({ authorityId: "cc-test-2", activationTxn: "txn-2", revokedAt: null }));
+    const current = await db.getState({ userId: "user-owner-1", spaceId: "space-1" });
+    expect(current?.authorityId).toBe("cc-test-2");
+    expect(current?.revokedAt).toBeNull();
+  });
+
+  it("canonicalizes scopes so a targeted revocation matches what was saved", async () => {
+    const db = new MemoryAuthorityPersistence();
+    await db.saveState(state({ scopes: ["Tool:Gmail_Send", " TOOL:Calendar.Read "] }));
+    const scope = { userId: "user-owner-1", spaceId: "space-1" };
+    expect((await db.getState(scope))?.scopes).toEqual(["tool:calendar.read", "tool:gmail_send"]);
+    expect(await db.markRevoked(scope, ["tool:gmail_send"], new Date())).toBe(1);
+    expect((await db.getState(scope))?.revokedAt).not.toBeNull();
+    expect(await db.revokedIds()).toContain("cc-test-1");
+    expect(await db.revokedIds()).toContain("txn-1");
+  });
+
+  it("revokes previously stored mixed-case scopes from a shared backing", async () => {
+    const store = backing();
+    store.states.push(
+      state({
+        authorityId: "cc-legacy",
+        activationTxn: "txn-legacy",
+        scopes: ["Tool:Legacy_Scope"],
+      }),
+    );
+    const db = new MemoryAuthorityPersistence(store);
+    expect(
+      await db.markRevoked(
+        { userId: "user-owner-1", spaceId: "space-1" },
+        ["tool:legacy_scope"],
+        new Date(),
+      ),
+    ).toBe(1);
+    expect(await db.revokedIds()).toContain("cc-legacy");
+    expect(await db.revokedIds()).toContain("txn-legacy");
+  });
+
+  it("revocation leaves unrelated scopes and authorities alone", async () => {
+    const store = backing();
+    const db = new MemoryAuthorityPersistence(store);
+    await db.saveState(
+      state({
+        authorityId: "cc-a",
+        activationTxn: "txn-a",
+        spaceId: "space-a",
+        scopes: ["Tool:A"],
+      }),
+    );
+    await db.saveState(
+      state({
+        authorityId: "cc-b",
+        activationTxn: "txn-b",
+        spaceId: "space-b",
+        scopes: ["tool:b"],
+      }),
+    );
+    expect(
+      await db.markRevoked({ userId: "user-owner-1", spaceId: "space-a" }, ["tool:a"], new Date()),
+    ).toBe(1);
+    expect(
+      (await db.getState({ userId: "user-owner-1", spaceId: "space-a" }))?.revokedAt,
+    ).not.toBeNull();
+    expect(
+      (await db.getState({ userId: "user-owner-1", spaceId: "space-b" }))?.revokedAt,
+    ).toBeNull();
+
+    await db.saveState(
+      state({
+        authorityId: "cc-c",
+        activationTxn: "txn-c",
+        spaceId: "space-c",
+        scopes: ["tool:c"],
+      }),
+    );
+    await db.saveState(
+      state({
+        authorityId: "cc-d",
+        activationTxn: "txn-d",
+        spaceId: "space-c",
+        scopes: ["tool:d"],
+      }),
+    );
+    expect(
+      await db.markRevoked(
+        { userId: "user-owner-1", spaceId: "space-c" },
+        undefined,
+        new Date(),
+        "cc-c",
+      ),
+    ).toBe(1);
+    const sameScope = store.states.filter((row) => row.spaceId === "space-c");
+    expect(sameScope.find((row) => row.authorityId === "cc-c")?.revokedAt).not.toBeNull();
+    expect(sameScope.find((row) => row.authorityId === "cc-d")?.revokedAt).toBeNull();
+  });
+
+  it("getState returns the newest row with a deterministic equal-time tie-break", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-21T10:00:00.000Z"));
+      const db = new MemoryAuthorityPersistence();
+      const scope = { userId: "user-owner-1", spaceId: "space-1" };
+      await db.saveState(state({ authorityId: "cc-a", activationTxn: "txn-a" }));
+      await db.saveState(state({ authorityId: "cc-z", activationTxn: "txn-z" }));
+      expect((await db.getState(scope))?.authorityId).toBe("cc-z");
+
+      vi.setSystemTime(new Date("2026-11-21T10:01:00.000Z"));
+      expect(await db.markRevoked(scope, ["tool:gmail_send"], new Date(), "cc-a")).toBe(1);
+      expect((await db.getState(scope))?.authorityId).toBe("cc-a");
+      expect((await db.getState(scope))?.revokedAt).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
+

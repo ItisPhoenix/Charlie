@@ -1,8 +1,8 @@
 /**
- * Verified owner-authority status. The status command must never report a
- * hardcoded `active`/`revoked`/`expiresAt`: every field comes from persisted
- * state, and any lookup failure fails closed (throws) instead of asserting
- * that an authority exists.
+ * Owner-authority status derived from persisted state. This is not cryptographic
+ * verification: it cross-checks the state row against the persisted grants. The
+ * status command never hardcodes `active`/`revoked`/`expiresAt`, and any lookup
+ * failure fails closed (throws) instead of asserting that an authority exists.
  */
 import { listOwnerAuthorityScopes } from "@rakazo/db";
 import type { AuthorityPersistence, AuthorityScope } from "./authority-state-store.js";
@@ -21,6 +21,8 @@ export interface OwnerAuthorityStatus {
   expiresAt: string | null;
   scopes: string[];
   reason: string;
+  /** Persisted state only; cryptographic verification happens in the attestation verifier. */
+  authorizationBasis: "persisted-state";
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -42,6 +44,7 @@ function result(
     expiresAt: null,
     scopes: [],
     reason,
+    authorizationBasis: "persisted-state",
     ...fields,
   };
 }
@@ -76,11 +79,13 @@ export async function queryOwnerAuthorityStatus(
     scopes: sortedScopes,
   };
 
-  if (!state && !sortedScopes.length) return result("missing", "no persisted authority or grants", common);
+  if (!state && !sortedScopes.length)
+    return result("missing", "no persisted authority or grants", common);
   if (!state) return result("invalid", "grants exist without authority state", common);
   if (!ID.test(state.authorityId)) return result("invalid", "malformed authority id", common);
   if (state.revokedAt) {
-    if (sortedScopes.length) return result("invalid", "revoked authority still has live grants", common);
+    if (sortedScopes.length)
+      return result("invalid", "revoked authority still has live grants", common);
     return result("revoked", `revoked at ${state.revokedAt}`, common);
   }
   if (state.expiresAt && new Date(state.expiresAt).getTime() <= nowMs) {
@@ -91,5 +96,9 @@ export async function queryOwnerAuthorityStatus(
     return result("invalid", "authority state does not match persisted grants", common);
   }
   if (!sortedScopes.length) return result("invalid", "authority has no grants", common);
-  return result("active", "authority state verified", common);
+  return result(
+    "active",
+    "persisted authority state matches grants; not cryptographically verified",
+    common,
+  );
 }
