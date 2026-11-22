@@ -128,7 +128,7 @@ def test_replay_ttl_never_shorter_than_proof_ttl(tmp_path):
 def test_expired_authorization_never_reaches_replay_guard():
     key = oa.generate_signing_key()
     payload = oa.create_owner_activation_authorization(
-        owner="user-owner-1", space_id="space-1", device_id="cmwnr2muf002i07pivtbk1oej",
+        owner="user-owner-1", space_id="space-1", device_id="test-device-owner-activation-001",
         scopes=("computer_control",), challenge="challenge-abcdef123456",
         correlation_id="corr-abcdef123456", ttl_seconds=-1,
         private_pem=key["privatePem"], key_id=key["kid"], now=1000,
@@ -145,7 +145,7 @@ def test_expired_authorization_never_reaches_replay_guard():
     ok, reason = oa.verify_owner_activation_authorization(
         payload, public_keys={key["kid"]: key["publicKey"]},
         authenticated_owner="user-owner-1", authenticated_space_id="space-1",
-        authenticated_device_id="cmwnr2muf002i07pivtbk1oej",
+        authenticated_device_id="test-device-owner-activation-001",
         expected_scopes={"computer_control"}, challenge="challenge-abcdef123456",
         now=1000, guard=spy,
     )
