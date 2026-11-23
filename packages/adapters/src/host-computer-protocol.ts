@@ -29,10 +29,12 @@ const directories = z.discriminatedUnion("action", [
   }),
 ]);
 const base = { botId: z.string().min(1).max(256), runId: z.string().min(1).max(256).optional() };
-// WSS-only, single-use revocation directive over the authenticated paired device transport.
+// Signed, single-use revocation directive carried by the authenticated paired
+// device transport. The envelope is mandatory: there is no unsigned fallback.
 const authorityRevocation = z.object({
   ...base,
   method: z.literal("authorityRevocation"),
+  envelope: z.string().min(16).max(16 * 1024).regex(/^[A-Za-z0-9_-]+$/),
   eventId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
   authorityId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
   activationTxn: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),

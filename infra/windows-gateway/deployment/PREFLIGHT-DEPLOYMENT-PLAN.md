@@ -246,33 +246,64 @@ Revoke only this authority with `python -m charlie.consent_policy revoke-compute
 - Unrelated consent is never touched: revocation is scoped to the single `computer_control` slot and an exact txn/id match. Standing scopes, temporary app-close grants, preferences, pairing and other devices are unaffected.
 - Verification: Windows pytest 86 passed (5 new txn/crash/CLI tests); PowerShell lifecycle and txn recovery tests passed; staged-consent smoke passed; install/rollback dry runs PASS. Ubuntu V12 patch, tests and deploy scripts are unchanged.
 
-## V24 - WSS-only trust for global revocation directives
+## V24/V25 - Signed global revocation directives (Option B)
 
-Owner decision: authenticated paired WSS is the accepted trust boundary for
-Ubuntu-to-Windows revocation directives. This is an explicit architecture choice,
-not a fallback. No directive-level Ed25519 signature is sent or verified on this
-path; the Ubuntu drainer passes no private key and the wire schema has no
-signature or envelope field.
+The earlier WSS-only decision has been superseded by explicit owner authorization.
+WSS transport authentication remains mandatory, but it is no longer the sole
+trust boundary: every Ubuntu-to-Windows revocation directive must now carry a
+valid Ed25519 signature over the complete identity-bound event.
 
-- Why accepted: the directive is DENY-only. It writes a local revocation tombstone
-  and revokes computer control; it never grants a capability. Forging or replaying
-  it cannot elevate privilege, and the Windows consent check remains an independent
-  mandatory local DENY.
-- Mandatory authentication checks: TLS certificate and hostname validation on the
+- WSS transport authentication: TLS certificate and hostname validation on the
   paired endpoint, the paired-device bearer token (hash lookup, constant-time
   comparison, revocation and session checks), and deviceId + connectionId + userId
   route binding on every request. A 401/403 or a TLS mismatch stops the connection
-  with no fallback directive processing.
-- Mandatory binding: exact device, pairing fingerprint, owner, space, authority ID
-  and activation transaction are compared to the locally protected authority before
-  a tombstone is written. Origin must be `ubuntu`. Nonce replay and expiry are
-  rejected, and request/ack correlation requires eventId, authorityId and deviceId
-  to match.
-- Ed25519 is still required elsewhere: owner activation proofs and attestations,
-  device attestations, and the device-originated revocation report that Windows
-  signs with its enrolled device key and Ubuntu verifies with the enrolled public
-  key. Nothing here weakens those checks.
-- Fail-closed and honest status: a disconnected or unauthenticated socket prevents
-  a bound acknowledgement, so the event stays pending and GLOBAL_REVOKED is never
-  claimed from one side. Both enforcement states and both acknowledgements are
-  required before GLOBAL_REVOKED.
+  with no fallback processing.
+- Mandatory directive signature: the API signs the event (id/eventId, authorityId,
+  activationTxn, user, space, device, pairing, scopes, origin, nonce, issuedAt and
+  expiresAt) and sends the base64url envelope. Windows requires the `envelope`
+  field, verifies it with `verify_directive()`, and compares the outer eventId,
+  authorityId and deviceId against the verified signed event.
+- Private/public key separation: the signing private key exists only on Ubuntu;
+  the verification public key exists only on Windows. No private key material is
+  placed in Git, Docker images, the Worker environment, logs, the database or any
+  release manifest.
+
+### Protected key storage and provisioning
+
+- Ubuntu: the API-only key file is mounted read-only into the API container at
+  `/run/secrets/charlie-revocation-signing.key`. `CHARLIE_REVOCATION_SIGNING_KEY_PATH`
+  on the host selects the 0600 regular file to mount; the default `/dev/null`
+  keeps local stacks valid and makes the loader fail closed. The loader rejects
+  symlinks, group/world-accessible files and non-Ed25519 keys.
+- Windows: the Ubuntu public key is pinned in DPAPI-protected local trust state at
+  `%LOCALAPPDATA%\Charlie\ubuntu-revocation-public-key.json`. It is established only
+  by the narrow owner-authorized local operation `rt.enroll_ubuntu_public_key(...)`
+  run on the Windows host. It is never taken from a revocation message, so there
+  is no trust-on-first-use. Provisioning this pin is a separate owner action and
+  a prerequisite before signed directives can be accepted.
+
+### Key rotation
+
+Rotate by generating a new Ed25519 pair on Ubuntu, installing the new private key
+file (0600) and re-pointing `CHARLIE_REVOCATION_SIGNING_KEY_PATH`, then re-running
+`rt.enroll_ubuntu_public_key(...)` with the new public key on Windows. Directives
+signed with the previous key are rejected after the pin is replaced, so sequence
+the change during a maintenance window and rely on outbox retries.
+
+### Fail-closed and honest status
+
+A missing/invalid Ubuntu signing key disables the outbox drain: no unsigned
+directive is sent and no event is acknowledged. A missing/invalid Windows pin,
+a missing envelope, a tampered signature, an identity mismatch, a replayed nonce
+or an expired/future directive are all rejected before the tombstone is written.
+A disconnected or unauthenticated socket prevents a bound acknowledgement, so the
+event stays pending and GLOBAL_REVOKED is never claimed from one side. Both
+enforcement states and both acknowledgements are required before GLOBAL_REVOKED.
+
+### Device-to-Ubuntu signing is unchanged
+
+Windows-originated revocation reports are still signed with the locally enrolled
+device key and verified on Ubuntu with the enrolled device public key. Owner
+activation proofs, owner session proofs and computer-control attestations keep
+their existing Ed25519 verification. No owner mode, consent or pairing behavior
+is changed by this directive-signature requirement.

@@ -1,10 +1,12 @@
 """F6 authenticated revocation tests (TEST/MOCK).
 
-Inbound Ubuntu->Windows directives use the WSS-only contract: no directive-level
-Ed25519 signature is sent or verified. Device-originated reports and owner/device
-attestations keep their Ed25519 verification. Isolated LOCALAPPDATA, in-memory
-DPAPI emulation and a fake websocket. Real subprocesses verify durability. No
-live consent, key, device or gateway is touched.
+Inbound Ubuntu->Windows directives carry a mandatory Ed25519 envelope over the
+complete identity-bound event. WSS authenticates the transport; the signature
+is verified with a pinned Ubuntu public key in protected local trust state.
+Device-originated reports and owner/device attestations keep their own Ed25519
+verification. Isolated LOCALAPPDATA, in-memory DPAPI emulation and a fake
+websocket. Real subprocesses verify durability. No live consent, key, device or
+gateway is touched.
 """
 from __future__ import annotations
 
@@ -32,6 +34,18 @@ TOKEN = "pairing-token-A"
 TXN = "activation-abcdef123"
 PAIRING = hashlib.sha256(TOKEN.encode("utf-8")).hexdigest()
 _GATEWAY_ROOT = str(Path(__file__).resolve().parent.parent)
+# Generated test key only. Never a production key or pinned outside this test.
+SIGNING = oa.generate_signing_key()
+
+
+def signed_envelope(event: dict) -> str:
+    """Mirror the Ubuntu signDirective canonical payload and envelope shape."""
+    payload = {field: event[field] for field in rt._DIRECTIVE_FIELDS if event.get(field) is not None}
+    payload.update({"alg": rt._ALG, "kind": rt._KIND, "issuer": rt._ISSUER})
+    signed = dict(payload)
+    signed["signature"] = oa.sign_payload(payload, SIGNING["privatePem"])
+    return oa.b64u(oa.canonical_json(signed).encode("utf-8"))
+
 
 class FakeWS:
     def __init__(self) -> None:
@@ -60,6 +74,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(dg, "load_device_state", lambda: {
         "deviceId": DEVICE, "token": TOKEN, "url": "https://example.invalid",
     })
+    rt.enroll_ubuntu_public_key(SIGNING["publicKey"])
     return charlie_dir
 
 
@@ -70,19 +85,24 @@ def grant(**kwargs):
     )
 
 
-def directive(*, now=None, nonce=None, **overrides):
-    """Build a flat WSS-only revocation directive: no signature or envelope."""
+def directive(*, now=None, nonce=None, envelope=None, **overrides):
+    """Build a signed revocation directive request with a full identity binding."""
     current = int(now if now is not None else time.time())
-    base = {
-        "id": "rv-directive-abcdef123456", "authorityId": f"cc-{current}-abcdef12",
+    event = {
+        "id": "rv-directive-abcdef123456", "eventId": "rv-directive-abcdef123456",
+        "authorityId": f"cc-{current}-abcdef12",
         "activationTxn": TXN, "userId": OWNER, "spaceId": SPACE,
         "deviceId": DEVICE, "pairingId": PAIRING,
         "scopes": sorted(cp._CC_OPERATIONS), "origin": "ubuntu",
         "nonce": nonce or oa.b64u(os.urandom(18)),
         "issuedAt": current, "expiresAt": current + 300,
     }
-    base.update(overrides)
-    return base
+    event.update(overrides)
+    event.setdefault("eventId", event["id"])
+    request = {field: event.get(field) for field in rt._DIRECTIVE_FIELDS
+               if event.get(field) is not None}
+    request["envelope"] = envelope if envelope is not None else signed_envelope(event)
+    return request
 
 
 def dispatch(gateway, **overrides):
@@ -190,24 +210,86 @@ def test_mismatched_binding_rejected(env, field, value):
     assert rt.get_event("rv-directive-abcdef123456") is None
 
 
-def test_no_ed25519_directive_signature_contract(env, monkeypatch):
-    """The directive path must never claim or perform Ed25519 verification."""
+def test_signed_directive_is_verified(env, monkeypatch):
+    """The directive path must verify the envelope with the pinned public key."""
     authority = grant()
     gateway = dg.DeviceGateway()
     calls = []
+    original = rt.verify_directive
 
-    def refuse(*args, **kwargs):
+    def record(*args, **kwargs):
         calls.append((args, kwargs))
-        raise AssertionError("directive path must not call verify_directive")
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(rt, "verify_directive", refuse)
+    monkeypatch.setattr(rt, "verify_directive", record)
     request = directive(authorityId=authority["authority_id"])
-    assert "signature" not in request and "envelope" not in request
+    assert isinstance(request["envelope"], str) and len(request["envelope"]) >= 16
     ack = asyncio.run(gateway._dispatch("authorityRevocation", request))
     assert ack == {"eventId": request["id"], "authorityId": authority["authority_id"],
                    "deviceId": DEVICE}
-    assert calls == []
+    assert len(calls) == 1
+    assert calls[0][0][1] == SIGNING["publicKey"]
     assert rt.is_locally_revoked(authority["authority_id"], TXN) is True
+
+
+def test_missing_envelope_rejected(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"])
+    del request["envelope"]
+    with pytest.raises(ValueError, match="envelope"):
+        asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert rt.get_event("rv-directive-abcdef123456") is None
+
+
+def test_tampered_envelope_rejected(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(
+        authorityId=authority["authority_id"],
+        envelope=signed_envelope({"id": "rv-directive-abcdef123456",
+                                  "eventId": "rv-directive-abcdef123456",
+                                  "authorityId": f"cc-{int(time.time())}-abcdef12",
+                                  "activationTxn": TXN, "userId": OWNER, "spaceId": SPACE,
+                                  "deviceId": OTHER_DEVICE, "pairingId": PAIRING,
+                                  "scopes": sorted(cp._CC_OPERATIONS), "origin": "ubuntu",
+                                  "nonce": "nonce-tampered-abcdef1234",
+                                  "issuedAt": int(time.time()), "expiresAt": int(time.time()) + 300}),
+    )
+    with pytest.raises(ValueError):
+        asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert rt.get_event("rv-directive-abcdef123456") is None
+
+
+def test_wrong_public_key_rejected(env, monkeypatch):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    monkeypatch.setattr(rt, "load_pinned_ubuntu_public_key",
+                        lambda: oa.generate_signing_key()["publicKey"])
+    with pytest.raises(ValueError):
+        asyncio.run(gateway._dispatch("authorityRevocation",
+                                      directive(authorityId=authority["authority_id"])))
+    assert rt.get_event("rv-directive-abcdef123456") is None
+
+
+def test_missing_public_key_pin_fails_closed(env, monkeypatch):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    monkeypatch.setattr(rt, "load_pinned_ubuntu_public_key", lambda: "")
+    with pytest.raises(ValueError, match="pinned"):
+        asyncio.run(gateway._dispatch("authorityRevocation",
+                                      directive(authorityId=authority["authority_id"])))
+    assert rt.get_event("rv-directive-abcdef123456") is None
+
+
+def test_modified_outer_event_id_rejected(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"])
+    request["eventId"] = "rv-directive-forged-999999"
+    with pytest.raises(ValueError, match="identity"):
+        asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert rt.get_event("rv-directive-forged-999999") is None
 
 
 def test_directive_origin_must_be_ubuntu(env):

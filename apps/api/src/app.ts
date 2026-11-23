@@ -72,6 +72,7 @@ import {
   applyDeviceRevocationReport,
   drainAllPendingRevocations,
   listEnrolledWindowsDeviceKeyIds,
+  loadRevocationSigningKeyPem,
   loadEnrolledWindowsDeviceKeys,
   userDeviceForwardSecret,
   userDeviceInternalAddress,
@@ -506,14 +507,24 @@ async function buildApp(overrides: CreateAppOverrides): Promise<AppHandles> {
     ? new UserDevices({ prisma, forwardSecret: userDeviceSecret, hub: userDeviceHub })
     : undefined;
   if (userDeviceHub && userDevices) {
-    // WSS-only revocation directives: no private key is configured or passed.
-    // Durable events are delivered on the authenticated paired device socket.
-    const drainer = setInterval(() => {
-      void drainAllPendingRevocations({ userDevices, prisma }).catch((error) => {
-        getLogger().warn("revocation outbox drain failed", { error });
-      });
-    }, 5_000);
-    drainer.unref?.();
+    // Fail closed: without a valid protected signing key no directive is sent
+    // and no event is acknowledged. The key is API-only and never passed to
+    // the Worker or any other service.
+    let revocationSigningKeyPem: string | undefined;
+    try {
+      revocationSigningKeyPem = loadRevocationSigningKeyPem(env.revocationSigningKeyFile);
+    } catch {
+      getLogger().warn("revocation outbox drain disabled: no valid signing key");
+    }
+    if (revocationSigningKeyPem) {
+      const drainer = setInterval(() => {
+        void drainAllPendingRevocations({ userDevices, prisma, privateKeyPem: revocationSigningKeyPem! })
+          .catch((error) => {
+            getLogger().warn("revocation outbox drain failed", { error });
+          });
+      }, 5_000);
+      drainer.unref?.();
+    }
   }
   const deviceSessions = {
     prisma,

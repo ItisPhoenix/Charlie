@@ -348,10 +348,16 @@ class DeviceGateway:
             from charlie import owner_authority as oa
             from charlie import revocation_tombstone as rt
 
-            # WSS-only contract: origin is proven by the authenticated paired
-            # socket. No directive-level signature is sent or verified here;
-            # Ed25519 remains mandatory for owner/device attestation and for
-            # device-originated revocation reports.
+            # WSS authenticates the transport; the mandatory Ed25519 signature
+            # authenticates the directive itself. The public key comes only
+            # from the local owner-provisioned pin, never from the message.
+            envelope = request.get("envelope")
+            if (not isinstance(envelope, str) or not 16 <= len(envelope) <= 16 * 1024
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+", envelope)):
+                raise ValueError("revocation directive envelope is required")
+            pinned_key = rt.load_pinned_ubuntu_public_key()
+            if not pinned_key:
+                raise ValueError("no pinned Ubuntu revocation public key")
             now = int(time.time())
             device_id = str(self.state.get("deviceId") or "")
             authority = cp._computer_control(cp.load_policy())
@@ -365,29 +371,29 @@ class DeviceGateway:
                 "spaceId": str(authority.get("space_id", "")),
                 "authorityId": str(authority.get("authority_id", "")),
                 "activationTxn": str(authority.get("activation_txn", "")),
+                "origin": "ubuntu",
             }
             if not all(expected.values()):
                 raise ValueError("incomplete local authority binding")
-            directive = {field: request.get(field) for field in rt._DIRECTIVE_FIELDS}
-            directive.update({"alg": rt._ALG, "kind": rt._KIND, "issuer": rt._ISSUER})
-            # Ubuntu wires the event id as eventId; accept that exact spelling.
-            directive["id"] = request.get("eventId") or directive.get("id")
-            if not rt._valid_directive(directive):
-                raise ValueError("invalid or unbound revocation directive")
-            try:
-                issued, expires = int(directive["issuedAt"]), int(directive["expiresAt"])
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError("invalid or unbound revocation directive")
-            if expires <= now or issued > now + 60:
-                raise ValueError("expired or future revocation directive")
+            # verify_directive checks alg/kind/issuer, signature, expiry, future
+            # skew and every identifier above, fail closed.
+            directive = rt.verify_directive(envelope, pinned_key, now, expected)
+            if directive is None:
+                raise ValueError("invalid or unbound revocation directive signature")
+            # Outer identifiers must match the verified signed event exactly.
+            outer_event_id = str(request.get("eventId") or "")
+            outer_authority_id = str(request.get("authorityId") or "")
+            outer_device_id = str(request.get("deviceId") or "")
+            signed_event_id = str(directive.get("eventId") or directive.get("id") or "")
+            if (not outer_event_id or outer_event_id != signed_event_id
+                    or str(directive.get("id") or "") != outer_event_id
+                    or outer_authority_id != str(directive.get("authorityId") or "")
+                    or outer_device_id != device_id):
+                raise ValueError("revocation directive identity mismatch")
             if str(directive.get("origin") or "") != "ubuntu":
                 raise ValueError("revocation directive origin mismatch")
-            # Exact binding to the locally protected authority on the WSS socket.
-            for key, want in expected.items():
-                if str(directive.get(key) or "") != str(want):
-                    raise ValueError("revocation directive identity mismatch")
-            event_id = str(directive.get("id", ""))
-            authority_id = str(directive.get("authorityId", ""))
+            event_id = outer_event_id
+            authority_id = outer_authority_id
             ack = {"eventId": event_id, "authorityId": authority_id, "deviceId": device_id}
             prior = rt.get_event(event_id)
             if prior and (str(prior.get("authorityId")) == authority_id

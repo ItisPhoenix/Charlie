@@ -1,8 +1,14 @@
 import { generateKeyPairSync } from "node:crypto";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type {
+  OutboxStore, RevocationEventInput,
+} from "./global-revocation-protocol.js";
 import {
-  backoffDelay, createPrismaOutboxStore, deriveRevocationStatus, enqueueRevocation,
-  signDirective, verifyDirective, type OutboxStore, type RevocationEventInput,
+  assertEd25519PrivateKeyPem, backoffDelay, createPrismaOutboxStore, deriveRevocationStatus,
+  enqueueRevocation, loadRevocationSigningKeyPem, signDirective, verifyDirective,
 } from "./global-revocation-protocol.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -61,6 +67,31 @@ describe("global revocation protocol", () => {
     expect(outbox.rows.size).toBe(1);
     expect(backoffDelay(0)).toBe(1000);
     expect(backoffDelay(3)).toBe(8000);
+  });
+
+  it("signs the same event id that is sent as the outer eventId", () => {
+    const env = signDirective({ ...input, eventId: input.id }, pem);
+    const verified = verifyDirective(env, pub, now + 1);
+    expect(verified?.id).toBe("rev-1");
+    expect(verified?.eventId).toBe("rev-1");
+    expect(() => signDirective({ ...input, eventId: "another-id" }, pem)).toThrow(/event id/);
+  });
+
+  it("loads a signing key only from a protected regular file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rev-key-"));
+    try {
+      const keyPath = join(dir, "signing.key");
+      writeFileSync(keyPath, pem);
+      chmodSync(keyPath, 0o600);
+      expect(loadRevocationSigningKeyPem(keyPath)).toBe(pem);
+      expect(assertEd25519PrivateKeyPem(pem)).toBe(pem);
+      chmodSync(keyPath, 0o644);
+      expect(() => loadRevocationSigningKeyPem(keyPath)).toThrow(/protected/);
+      expect(() => loadRevocationSigningKeyPem(undefined)).toThrow(/configured/);
+      expect(() => assertEd25519PrivateKeyPem("not-a-pem")).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("exposes a Prisma outbox factory", () => {

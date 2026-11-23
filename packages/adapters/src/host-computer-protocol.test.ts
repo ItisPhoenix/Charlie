@@ -36,3 +36,32 @@ describe("hostComputerRequest typed app methods", () => {
     ).toBe(true);
   });
 });
+
+describe("authorityRevocation wire contract", () => {
+  const directive = {
+    ...base,
+    method: "authorityRevocation",
+    eventId: "rev-1",
+    authorityId: "auth-1",
+    activationTxn: "txn-1",
+    userId: "owner-1",
+    spaceId: "space-1",
+    deviceId: "device-1",
+    pairingId: "pair-1",
+    scopes: ["computer:control"],
+    origin: "ubuntu",
+    nonce: "nonce-0123456789abcdef",
+    issuedAt: 1000,
+    expiresAt: 1300,
+    envelope: "A".repeat(64),
+  };
+
+  it("requires a bounded base64url envelope", () => {
+    expect(hostComputerRequest.safeParse(directive).success).toBe(true);
+    const { envelope: _envelope, ...unsigned } = directive;
+    expect(hostComputerRequest.safeParse(unsigned).success).toBe(false);
+    expect(hostComputerRequest.safeParse({ ...directive, envelope: "" }).success).toBe(false);
+    expect(hostComputerRequest.safeParse({ ...directive, envelope: "a".repeat(16 * 1024 + 1) }).success).toBe(false);
+    expect(hostComputerRequest.safeParse({ ...directive, envelope: "not/base64+envelope" }).success).toBe(false);
+  });
+});

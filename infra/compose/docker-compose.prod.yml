@@ -506,6 +506,8 @@ services:
       SIGNUPS_ENABLED:
       SIGNUP_ALLOWLIST:
       SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET:?Set SCREEN_PROXY_SECRET in .env}
+      # API-only protected signing key path; never exposed to the Worker.
+      CHARLIE_REVOCATION_SIGNING_KEY_FILE: /run/secrets/charlie-revocation-signing.key
       RAKAZO_DESKTOP_STACK_TOKEN:
       RAKAZO_GIT_SHA:
       SENTRY_BROWSER_DSN: ${SENTRY_BROWSER_DSN:-}
@@ -531,6 +533,8 @@ services:
       - "3100"
     volumes:
       - appdata:/data
+      # /dev/null default fails closed; no unsigned directives are sent.
+      - ${CHARLIE_REVOCATION_SIGNING_KEY_PATH:-/dev/null}:/run/secrets/charlie-revocation-signing.key:ro
     networks:
       - app
       - data

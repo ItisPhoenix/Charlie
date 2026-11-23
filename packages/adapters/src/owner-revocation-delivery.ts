@@ -2,27 +2,33 @@
  * Ubuntu-authoritative Owner Mode revocation delivery over the existing
  * authenticated paired WSS transport. No new endpoint, port or key is used.
  *
- * WSS-only trust decision: the paired TLS socket (certificate + hostname
- * validation, pairing token, device/connection/user binding) authenticates the
- * directive's origin. Revocation is DENY-only and grants no capability, so no
- * directive-level signature is sent or expected. Ed25519 remains mandatory for
- * owner attestations/proofs and device attestations and for device-originated
- * revocation reports. A disconnected socket prevents a bound acknowledgement,
- * so no event is marked ACKED and GLOBAL_REVOKED is never claimed.
+ * The paired TLS socket (certificate + hostname validation, pairing token,
+ * device/connection/user binding) carries the directive, but trust comes from
+ * the Ed25519 signature over the complete identity-bound event. The Windows
+ * receiver verifies that signature with a locally pinned Ubuntu public key and
+ * re-checks every identifier. No unsigned directive is ever sent or acked;
+ * a missing or invalid signing key fails closed. A disconnected socket also
+ * prevents a bound acknowledgement, so no event is marked ACKED and
+ * GLOBAL_REVOKED is never claimed.
  */
-import { SqlAuthorityPersistence, type AuthorityPersistence } from "./authority-state-store.js";
+import type { AuthorityPersistence } from "./authority-state-store.js";
+import { SqlAuthorityPersistence, } from "./authority-state-store.js";
 import type { AuthorityAuditSink } from "./owner-authority-audit.js";
 import { DatabaseAuthorityAudit } from "./owner-authority-audit-db.js";
 import type { HostComputerRequest } from "./host-computer-protocol.js";
+import type {
+  RevocationDirective,
+  RevocationEventInput,
+  RevocationStatus,
+} from "./global-revocation-protocol.js";
 import {
   backoffDelay,
   createPrismaOutboxStore,
   deriveRevocationStatus,
+  assertEd25519PrivateKeyPem,
   enqueueRevocation,
+  signDirective,
   verifyDirective,
-  type RevocationDirective,
-  type RevocationEventInput,
-  type RevocationStatus,
 } from "./global-revocation-protocol.js";
 import type { UserDeviceGateway } from "./user-device-protocol.js";
 
@@ -122,9 +128,11 @@ export interface DeliveryResult {
 export async function drainAllPendingRevocations(args: {
   userDevices: Pick<UserDeviceGateway, "request">;
   prisma: RevocationPrisma;
+  privateKeyPem: string;
   now?: number;
   limit?: number;
 }): Promise<DeliveryResult> {
+  assertEd25519PrivateKeyPem(args.privateKeyPem);
   const store = createPrismaOutboxStore(args.prisma);
   const events = await store.pending(args.now ?? Math.floor(Date.now() / 1000), args.limit ?? 100);
   const total: DeliveryResult = { sent: 0, acked: 0, failed: 0 };
@@ -140,26 +148,33 @@ export async function drainAllPendingRevocations(args: {
 }
 
 /**
- * Delivers pending directives over the authenticated paired socket and records
- * only device acks bound to the same event. The directive carries no signature:
- * WSS authentication and exact binding are the trust boundary.
+ * Delivers signed directives over the authenticated paired socket and records
+ * only device acks bound to the same event. The signature covers the complete
+ * identity-bound event, including the event id that is also sent as eventId.
  */
 export async function deliverPendingRevocations(args: {
   userDevices: Pick<UserDeviceGateway, "request">;
   prisma: RevocationPrisma;
+  privateKeyPem: string;
   userId: string;
   deviceId: string;
   now?: number;
   limit?: number;
 }): Promise<DeliveryResult> {
+  const privateKeyPem = assertEd25519PrivateKeyPem(args.privateKeyPem);
   const now = args.now ?? Math.floor(Date.now() / 1000);
   const store = createPrismaOutboxStore(args.prisma);
   const events = await store.pending(now, args.limit ?? 20);
   const result: DeliveryResult = { sent: 0, acked: 0, failed: 0 };
   for (const event of events) {
+    // Sign the complete event before it reaches the transport. Any signing
+    // failure is handled below as a failed attempt: no request is sent and no
+    // acknowledgement is recorded.
+    const envelope = signDirective({ ...event, eventId: event.id, origin: "ubuntu" }, privateKeyPem);
     const request: HostComputerRequest = {
       botId: "ubuntu-revocation",
       method: "authorityRevocation",
+      envelope,
       eventId: event.id,
       authorityId: event.authorityId,
       activationTxn: event.activationTxn,

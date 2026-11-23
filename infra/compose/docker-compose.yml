@@ -459,6 +459,8 @@ services:
       SIGNUPS_ENABLED:
       SIGNUP_ALLOWLIST:
       SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET:?Set SCREEN_PROXY_SECRET in .env}
+      # API-only: path to the protected signing key mounted read-only below.
+      CHARLIE_REVOCATION_SIGNING_KEY_FILE: /run/secrets/charlie-revocation-signing.key
       RAKAZO_DESKTOP_STACK_TOKEN:
       RAKAZO_GIT_SHA:
       SENTRY_BROWSER_DSN: ${SENTRY_BROWSER_DSN:-}
@@ -493,6 +495,10 @@ services:
       - "127.0.0.1:3100:3100"
     volumes:
       - ../../data:/data
+      # /dev/null keeps a local stack valid without a key; the loader rejects it,
+      # so no unsigned revocation directive can be sent. Never bake key material
+      # into an image or expose this mount to the Worker.
+      - ${CHARLIE_REVOCATION_SIGNING_KEY_PATH:-/dev/null}:/run/secrets/charlie-revocation-signing.key:ro
     depends_on:
       postgres:
         condition: service_healthy

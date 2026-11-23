@@ -36,7 +36,56 @@ _DIRECTIVE_FIELDS = (
 )
 _LOCAL_FIELDS = ("acknowledged", "ackedAt", "writtenAt")
 
+# Pinned Ubuntu signing key. It is provisioned only by an explicit local owner
+# action on this device; it is never taken from a revocation message.
+_PIN_FILE = "ubuntu-revocation-public-key.json"
+_PUBKEY = re.compile(r"^[A-Za-z0-9_-]{32,1024}$")
+
 _WRITE_LOCK = threading.Lock()
+
+
+def ubuntu_public_key_path() -> Path:
+    return Path(os.environ["LOCALAPPDATA"]) / "Charlie" / _PIN_FILE
+
+
+def load_pinned_ubuntu_public_key() -> str:
+    """Return the DPAPI-protected, owner-provisioned Ubuntu public key pin.
+
+    Missing, malformed or unreadable pins fail closed with an empty string.
+    No revocation message can supply or replace this key.
+    """
+    from charlie import owner_authority as oa
+
+    path = ubuntu_public_key_path()
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(oa._unprotect(path.read_bytes()).decode("utf-8"))
+        key = str(data.get("publicKey") or "")
+        if not _PUBKEY.fullmatch(key) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", str(data.get("kid") or "")):
+            return ""
+        oa.unb64u(key)
+        return key
+    except Exception:
+        return ""
+
+
+def enroll_ubuntu_public_key(public_key: str) -> None:
+    """Narrow owner-authorized local pinning operation (run on the Windows host).
+
+    This is the only way to establish trust in Ubuntu's revocation key. It must
+    be invoked by the owner out of band, never from message handling, and never
+    from an incoming revocation directive.
+    """
+    from charlie import owner_authority as oa
+
+    if not isinstance(public_key, str) or not _PUBKEY.fullmatch(public_key):
+        raise ValueError("invalid Ubuntu public key")
+    oa.unb64u(public_key)
+    path = ubuntu_public_key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"publicKey": public_key, "kid": public_key[:16]}
+    path.write_bytes(oa._protect(oa.canonical_json(record).encode("utf-8")))
 
 
 def revocation_path() -> Path:

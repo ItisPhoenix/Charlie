@@ -4,6 +4,7 @@
  * local DENY mechanism. No GLOBAL_REVOKED state is derived from a single side.
  */
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 
 export type RevocationStatus =
   | "ACTIVE" | "LOCAL_REVOKED" | "SERVER_REVOKED"
@@ -57,11 +58,49 @@ function valid(input: RevocationEventInput): boolean {
     && input.expiresAt > input.issuedAt;
 }
 
+const MAX_KEY_FILE_BYTES = 16 * 1024;
+
+/** Fail closed unless the supplied PEM is a usable Ed25519 private key. */
+export function assertEd25519PrivateKeyPem(privateKeyPem: string | undefined): string {
+  if (typeof privateKeyPem !== "string" || !privateKeyPem.trim()) {
+    throw new Error("revocation signing key is not configured");
+  }
+  let key: ReturnType<typeof createPrivateKey>;
+  try {
+    key = createPrivateKey(privateKeyPem);
+  } catch {
+    throw new Error("revocation signing key is invalid");
+  }
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new Error("revocation signing key must be Ed25519");
+  }
+  return privateKeyPem;
+}
+
+/**
+ * Load the signing key from a protected local file. The file must be a regular,
+ * non-symlink file that is not group/world readable or writable. Key material
+ * never comes from the environment, database, logs or an image layer.
+ */
+export function loadRevocationSigningKeyPem(path: string | undefined): string {
+  if (typeof path !== "string" || !path.trim()) {
+    throw new Error("revocation signing key file is not configured");
+  }
+  const stats = lstatSync(path);
+  if (!stats.isFile() || (stats.mode & 0o077) !== 0 || stats.size > MAX_KEY_FILE_BYTES) {
+    throw new Error("revocation signing key file is not a protected regular file");
+  }
+  return assertEd25519PrivateKeyPem(readFileSync(path, "utf8"));
+}
+
 /** Sign a revocation directive with an enrolled Ed25519 key. */
 export function signDirective(input: RevocationEventInput, privateKeyPem: string): string {
   if (!valid(input)) throw new Error("invalid revocation event");
+  if (input.eventId !== undefined && input.eventId !== input.id) {
+    throw new Error("revocation event id and eventId must match");
+  }
   const value: RevocationDirective = {
-    ...input, scopes: [...input.scopes].sort(),
+    ...input, eventId: input.eventId ?? input.id, scopes: [...input.scopes].sort(),
     alg: "Ed25519", kind: "authorityRevocation", issuer: "charlie-global-revocation-v1", signature: "",
   };
   const payload: Record<string, unknown> = {};

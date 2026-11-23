@@ -145,6 +145,8 @@ services:
       # (127.0.0.1) cannot point containers at their own loopback.
       SANDBOX_SUPERVISOR_URL: http://supervisor:7091
       SANDBOX_SUPERVISOR_TOKEN: ${SANDBOX_SUPERVISOR_TOKEN:?Set SANDBOX_SUPERVISOR_TOKEN in .env}
+      # API-only protected signing key path; never exposed to the Worker.
+      CHARLIE_REVOCATION_SIGNING_KEY_FILE: /run/secrets/charlie-revocation-signing.key
       SANDBOX_MAX_COMPUTERS_PER_USER: ${SANDBOX_MAX_COMPUTERS_PER_USER:-0}
       SANDBOX_IDLE_MS: ${SANDBOX_IDLE_MS:-600000}
       COMPUTER_MAX_ACTIVE_MS: ${COMPUTER_MAX_ACTIVE_MS:-7200000}
