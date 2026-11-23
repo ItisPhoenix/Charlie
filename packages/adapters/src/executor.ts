@@ -180,6 +180,7 @@ import {
 import {
   BUILTIN_AGENT_TOOL_NAMES,
   followUpsOffered,
+  GOAL_TOOL_NAMES,
   offeredFleetTools,
   offersAgentConnectionTools,
   selectBuiltinToolsForRun,
@@ -189,10 +190,8 @@ import { historyMyChatsAllowed } from "./run-tools-memory.js";
 import type { UserComputerState } from "./run-tools-user-computer.js";
 import { USER_COMPUTER_SHELL_TOOL, userComputerOwner } from "./run-tools-user-computer.js";
 import { createRunTrustLoaders } from "./run-trust.js";
-import {
-  acquireWindowsAuthority,
-  type VerifiedWindowsAuthority,
-} from "./windows-attestation-ingress.js";
+import type { VerifiedWindowsAuthority } from "./windows-attestation-ingress.js";
+import { acquireWindowsAuthority } from "./windows-attestation-ingress.js";
 import {
   createWindowsAuthorityProvider,
   organizationForSpace,
@@ -1311,6 +1310,7 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
             graphicalToolsAllowed,
             pageBrowserAllowed,
             groupId: thread.groupId,
+            botId: bot.id,
             trigger: run.trigger,
             semanticMemoryEnabled,
             semanticMemoryForgets: Boolean(semanticMemory?.forget),
@@ -1871,6 +1871,9 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
                       )
                     : disabledBuiltinTools,
                 offeredFleetTools: offeredFleetTools(reviewBuiltins),
+                // Guidance is present whenever the executive has any Goal Fabric
+                // control, including inspection/stop tools while dispatch is off.
+                goalToolsOffered: reviewBuiltins.some((tool) => GOAL_TOOL_NAMES.has(tool.name)),
                 followUpsOffered: followUpsOffered(reviewBuiltins, ownerStartedRun),
                 backgroundHelpersAllowed: backgroundHelpersAllowed({
                   threadBotId: thread.botId,

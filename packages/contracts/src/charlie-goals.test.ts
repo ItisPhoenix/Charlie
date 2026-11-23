@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GoalDraftInputSchema } from "./charlie-goals.js";
+import { GoalCreateToolInputSchema, GoalDraftInputSchema } from "./charlie-goals.js";
 
 const input = () => ({
   objective: "Inspect and report service reliability",
@@ -58,6 +58,66 @@ describe("Phase 5 draft-only RPC input", () => {
       GoalDraftInputSchema.safeParse({
         ...input(),
         nodes: [{ ...input().nodes[0], forceSuccess: true, toolOverride: "root" }],
+      }).success,
+    ).toBe(false);
+  });
+});
+
+
+describe("Charlie Goal Fabric tool input", () => {
+  const toolInput = () => ({
+    objective: "Inspect the production runtime and report verified findings",
+    maxConcurrent: 2,
+    nodes: [
+      {
+        key: "inspect",
+        prompt: "Inspect API and Worker health using read-only checks",
+        dependsOn: [],
+        assigneeBotId: "gordon-bot",
+        verificationCriteria: "Compare the live health endpoints and container state",
+      },
+    ],
+  });
+
+  it("accepts a bounded owner objective without caller identity fields", () => {
+    expect(GoalCreateToolInputSchema.parse(toolInput()).nodes).toHaveLength(1);
+  });
+
+  it("rejects model-supplied identity, activation, permission or verification-mode fields", () => {
+    expect(
+      GoalCreateToolInputSchema.safeParse({
+        ...toolInput(),
+        userId: "another-user",
+        spaceId: "another-space",
+        requestKey: "forged-key",
+        activate: false,
+        allowRoot: true,
+        nodes: [
+          {
+            ...toolInput().nodes[0],
+            verification: { mode: "independent", verifierBotId: "self" },
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects oversized graphs and invalid concurrency", () => {
+    expect(
+      GoalCreateToolInputSchema.safeParse({
+        ...toolInput(),
+        maxConcurrent: 99,
+      }).success,
+    ).toBe(false);
+    expect(
+      GoalCreateToolInputSchema.safeParse({
+        ...toolInput(),
+        nodes: Array.from({ length: 65 }, (_, index) => ({
+          key: `node-${index}`,
+          prompt: "Do one bounded step",
+          dependsOn: [],
+          verificationCriteria: "Check the result",
+        })),
       }).success,
     ).toBe(false);
   });

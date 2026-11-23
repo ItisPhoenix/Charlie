@@ -1276,6 +1276,117 @@ export const builtinAgentTools: ConnectorTool[] = [
     readOnly: true,
   },
   {
+    name: "goal_create",
+    description:
+      "Create and activate a durable multi-step objective in Charlie's Goal Fabric. Use only when the owner explicitly asks you to EXECUTE a substantial objective that needs multiple steps, dependencies, parallel specialists, or work that must survive restarts; do not use while merely discussing or brainstorming. Build a small dependency graph with one independently executable task per node. Assign assigneeBotId from the teammate_directory when a specialist fits; omit it to assign the step to Charlie. Every node needs a concrete verificationCriteria. This action creates and activates the graph in one idempotent operation; the owner and Space identity, request key, origin Run and owner-review mode are derived by the server and cannot be supplied. A completed specialist Run is NOT verified completion: the node waits for owner evidence review, and dependent nodes do not dispatch until that review succeeds. Never self-verify or claim the whole goal completed just because a Run completed. Only report a goal as tracked when this tool actually returns ok: true and a goalId; never invent a goal ID or treat conversational delegation as Goal Fabric execution. Only the configured Chief bot in a direct owner chat can use this tool; specialists should send their proposed plan to Charlie.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        objective: { type: "string", minLength: 1, maxLength: 5000 },
+        maxConcurrent: { type: "integer", minimum: 1, maximum: 8 },
+        nodes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 64,
+          items: {
+            type: "object",
+            properties: {
+              key: {
+                type: "string",
+                pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+              },
+              prompt: { type: "string", minLength: 1, maxLength: 4000 },
+              dependsOn: {
+                type: "array",
+                maxItems: 256,
+                items: {
+                  type: "string",
+                  pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$",
+                },
+              },
+              assigneeBotId: {
+                type: "string",
+                description: "Optional active teammate id from teammate_directory; defaults to Charlie.",
+              },
+              verificationCriteria: {
+                type: "string",
+                minLength: 1,
+                maxLength: 1000,
+                description: "Observable evidence required before the owner can verify this step.",
+              },
+            },
+            required: ["key", "prompt", "dependsOn", "verificationCriteria"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["objective", "nodes"],
+      additionalProperties: false,
+    },
+    readOnly: false,
+  },
+  {
+    name: "goal_activate",
+    description: "Activate an existing owner-scoped Charlie goal draft after a previous activation attempt or interrupted turn. The original plan is immutable; all specialist assignments and owner authorization are revalidated. Does not grant tool permissions.",
+    inputSchema: {
+      type: "object",
+      properties: { goalId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["goalId"],
+      additionalProperties: false,
+    },
+    readOnly: false,
+  },
+  {
+    name: "goal_list",
+    description: "List the current owner's durable Charlie goals and their statuses. Only available to Charlie in a direct owner chat.",
+    inputSchema: { type: "object", properties: {} },
+    readOnly: true,
+  },
+  {
+    name: "goal_get",
+    description: "Inspect one owner-scoped Charlie goal, its node statuses, dependencies and recorded evidence. A completed Run may still be awaiting verification.",
+    inputSchema: {
+      type: "object",
+      properties: { goalId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["goalId"],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: "goal_pause",
+    description: "Pause new dispatch for an active owner-scoped Charlie goal. Already-running work may continue; the result reports in-flight Runs.",
+    inputSchema: {
+      type: "object",
+      properties: { goalId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["goalId"],
+      additionalProperties: false,
+    },
+    readOnly: false,
+  },
+  {
+    name: "goal_resume",
+    description: "Resume an owner-paused Charlie goal only when its plan, authority and evidence remain valid. Safety-paused or uncertain goals require repair and cannot be resumed blindly.",
+    inputSchema: {
+      type: "object",
+      properties: { goalId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["goalId"],
+      additionalProperties: false,
+    },
+    readOnly: false,
+  },
+  {
+    name: "goal_cancel",
+    description: "Cancel an owner-scoped Charlie goal. In-flight effects are not claimed to be undone; uncertain work remains explicitly marked.",
+    inputSchema: {
+      type: "object",
+      properties: { goalId: { type: "string", minLength: 1, maxLength: 128 } },
+      required: ["goalId"],
+      additionalProperties: false,
+    },
+    readOnly: false,
+  },
+  {
     name: "scratchpad_list",
     description:
       "List this bot's scratchpad / open-work items (todos and parked work). By default omits completed items.",

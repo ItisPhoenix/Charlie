@@ -5,6 +5,7 @@ import {
 } from "@rakazo/contracts";
 import { BACKGROUND_HELPER_TRIGGER, isBackgroundRunTrigger, isOwnerStartedRun } from "@rakazo/core";
 import { builtinAgentTools } from "./builtin-tools.js";
+import { isGoalFabricExecutiveRun } from "./charlie-executive-identity.js";
 import { selectCloudAgentTools } from "./cloud-agent-tools-select.js";
 import { selectMemoryTools } from "./memory-tools.js";
 import { filterImageReturningComputerTools } from "./model-vision.js";
@@ -27,6 +28,8 @@ export const READ_ONLY_AGENT_TOOLS = new Set([
   "request_takeover",
   "run_subagent",
   "task_catalog",
+  "goal_list",
+  "goal_get",
   "recall_memory",
   "schedule_list",
   "scratchpad_list",
@@ -54,6 +57,21 @@ export const BUILTIN_AGENT_TOOL_NAMES = new Set(builtinAgentTools.map((tool) => 
 const FLEET_TOOL_NAMES_SET: ReadonlySet<string> = new Set(FLEET_TOOL_NAMES);
 
 export const FLEET_WRITE_TOOL_NAMES_SET: ReadonlySet<string> = new Set(FLEET_WRITE_TOOL_NAMES);
+
+export const GOAL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "goal_create",
+  "goal_activate",
+  "goal_list",
+  "goal_get",
+  "goal_cancel",
+  "goal_pause",
+  "goal_resume",
+]);
+const GOAL_DISPATCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "goal_create",
+  "goal_activate",
+  "goal_resume",
+]);
 
 /**
  * The creation intro asks what the bot is for and records the answer on its own profile.
@@ -103,6 +121,11 @@ export function selectBuiltinToolsForRun(options: {
   /** Page browser tools need a graphical computer (Chrome), not model vision. */
   pageBrowserAllowed?: boolean;
   groupId: string | null;
+  /**
+   * The current bot's id (bot.id), never its display name. Goal Fabric tools
+   * belong only to the configured executive bot id from deployment config.
+   */
+  botId?: string;
   trigger: string;
   semanticMemoryEnabled: boolean;
   /** The configured provider can forget individual facts. */
@@ -135,6 +158,13 @@ export function selectBuiltinToolsForRun(options: {
 }) {
   const disabled = disabledBuiltinToolSet(options.disabledBuiltinTools);
   const ownerStartedRun = isOwnerStartedRun(options.trigger, Boolean(options.followUpFromUser));
+  const goalExecutiveRun = isGoalFabricExecutiveRun({
+    botId: options.botId,
+    ownerStartedRun,
+    groupId: options.groupId,
+    messagingChannelRun: options.messagingChannelRun,
+  });
+  const goalDispatchEnabled = process.env.CHARLIE_GOALS_DISPATCH_ENABLED === "true";
   // Claiming is offered only in the owner's own chat, so once the bot claims an address there it
   // can read the mail that follows, such as a sign-up code, in the same run.
   const emailClaimOffered =
@@ -162,6 +192,8 @@ export function selectBuiltinToolsForRun(options: {
   ).filter(
     (tool) =>
       !disabled.has(tool.name) &&
+      (!GOAL_TOOL_NAMES.has(tool.name) || goalExecutiveRun) &&
+      (goalDispatchEnabled || !GOAL_DISPATCH_TOOL_NAMES.has(tool.name)) &&
       (options.trigger !== "created" || CREATED_RUN_TOOL_NAMES.has(tool.name)) &&
       (options.trigger !== BACKGROUND_HELPER_TRIGGER ||
         BACKGROUND_HELPER_TOOL_NAMES.has(tool.name)) &&

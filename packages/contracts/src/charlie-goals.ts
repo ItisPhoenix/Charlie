@@ -112,3 +112,26 @@ export const GoalDraftListSchema = z.strictObject({
     }),
   ),
 });
+
+
+/**
+ * Model-facing input for Charlie's durable Goal Fabric. Identity, idempotency,
+ * activation and verification mode are server-derived, never model-controlled.
+ */
+export const GoalCreateToolInputSchema = z.strictObject({
+  objective: z.string().trim().min(1).max(5000),
+  maxConcurrent: z.number().int().min(1).max(8).optional(),
+  nodes: z
+    .array(
+      z.strictObject({
+        key: GoalKey,
+        prompt: z.string().trim().min(1).max(4000),
+        dependsOn: z.array(GoalKey).max(256),
+        assigneeBotId: GoalKey.optional(),
+        verificationCriteria: z.string().trim().min(1).max(1000),
+      }),
+    )
+    .min(1)
+    .max(64),
+});
+export type GoalCreateToolInput = z.infer<typeof GoalCreateToolInputSchema>;

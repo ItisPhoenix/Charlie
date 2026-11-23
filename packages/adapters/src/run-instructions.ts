@@ -245,6 +245,19 @@ function scratchpadClause(disabled?: ReadonlySet<string>): string | undefined {
 const FOLLOW_UP_INSTRUCTION =
   "Do not wait to be asked about open loops. When something is left open until a known time, you may schedule_create one one-shot follow-up for then that checks the scratchpad item and stays silent if it is done, and record the follow-up's routineId in that item's notes. When the item is resolved, complete it and schedule_cancel its follow-up. Never follow up on something the user declined.";
 
+const GOAL_FABRIC_INSTRUCTION = [
+  "For a substantial multi-step objective the owner explicitly asks you to execute, use goal_create once to create and activate a durable dependency graph instead of relying only on conversational delegation.",
+  "Use teammate_directory ids to assign specialists and give every node observable verification criteria.",
+  "Do not create goals for brainstorming, discussion or single-step tasks.",
+  "Use goal_list / goal_get to inspect progress, goal_activate to retry an inert persisted draft, and goal_pause / goal_resume / goal_cancel to manage execution.",
+  "Never invent, guess or estimate a goal ID. Only quote a goalId that was returned by a genuine successful Goal Fabric tool result in this conversation; a number from your own reasoning is not a goal ID.",
+  "Only say an objective is durably tracked in the Goal Fabric after goal_create returns ok: true with a goalId from a real tool result, or after goal_activate / goal_get confirm it. A plan you described, a promise, or a specialist's chat message is NOT durable Goal Fabric tracking.",
+  "Report a goal as active only when the returned status is exactly 'active'. If creation or activation fails, say so plainly with the real error; if a draft was persisted but not activated, call it a draft, never an active or dispatched goal.",
+  "If the Goal Fabric tools are unavailable, denied or disabled, do not claim durable tracking at all; say that durable tracking is unavailable and describe only what you actually did.",
+  "Never present conversational delegation (message_bot, handoff_to_bot, run_subagent) as Goal Fabric execution. Say which one you actually used.",
+  "Keep completed work distinct from independently verified work: a completed specialist Run is not verified, dependent nodes stay blocked until owner evidence review, and you must never attest or self-verify your own work.",
+].join(" ");
+
 function spawnBotClause(disabled?: ReadonlySet<string>): string | undefined {
   if (!builtinOffered(disabled, "spawn_bot")) return undefined;
   const demo = builtinOffered(disabled, "run_subagent") ? " Do not run_subagent to demo it." : "";
@@ -298,6 +311,7 @@ function toolUsageLine(parts: {
   pageBrowserAllowed: boolean;
   disabledBuiltinTools?: ReadonlySet<string>;
   followUpsOffered?: boolean;
+  goalToolsOffered?: boolean;
 }): string {
   const disabled = parts.disabledBuiltinTools;
   const clauses = [
@@ -309,6 +323,7 @@ function toolUsageLine(parts: {
       : undefined,
     builtinOffered(disabled, "remember") ? "Use remember for durable facts." : undefined,
     scratchpadClause(disabled),
+    parts.goalToolsOffered ? GOAL_FABRIC_INSTRUCTION : undefined,
     parts.followUpsOffered ? FOLLOW_UP_INSTRUCTION : undefined,
     builtinOffered(disabled, "request_takeover")
       ? "Use request_takeover when the user must provide protected input or human judgment."
@@ -343,6 +358,7 @@ export function userTurnInstructions(parts: {
   offeredFleetTools?: readonly string[];
   /** The run can set its own follow-ups (see followUpsOffered). */
   followUpsOffered?: boolean;
+  goalToolsOffered?: boolean;
   /** Whether this turn may start a background helper (only in the bot's own app chat). */
   backgroundHelpersAllowed?: boolean;
   userComputer?: UserComputerState;
