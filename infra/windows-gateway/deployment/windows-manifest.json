@@ -13,7 +13,7 @@
     },
     {
         "artifact":  "windows-install/charlie/device_gateway.py",
-        "sha256":  "4fff7bf885ec207ec07457ed7aef3efec297e1785ef2b74d7edb754bef38c800"
+        "sha256":  "63b591debd7c4a7687de9a8b5c699c5dc6624cfc6a0eac4b24f5a277defda85a"
     },
     {
         "artifact":  "windows-install/charlie/consent_policy.py",
@@ -21,6 +21,6 @@
     },
     {
         "artifact":  "windows-install/charlie/revocation_tombstone.py",
-        "sha256":  "3561869f7fcd1a9983caaa2a227b05f9d44b1610cce8a88e789bffc550124a9a"
+        "sha256":  "fef17c7f2bde3146cae68b6acf9a18d8a04ed528e11d7e41474a874391c85a07"
     }
 ]

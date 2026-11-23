@@ -14,9 +14,9 @@ $expected = @{
   "charlie\desktop\windows.py" = "f7472baf99fd95cb2faff14dda3d8be8c3f43bc5712b7b418834058530d2070d"
   "charlie\app_control.py" = "5451a6b563f5c4029d6f9a930c76f5ff8a9abd3e91f4de0fa9d98ebb0da7f604"
   "charlie\native_executor.py" = "7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5"
-  "charlie\device_gateway.py" = "4fff7bf885ec207ec07457ed7aef3efec297e1785ef2b74d7edb754bef38c800"
+  "charlie\device_gateway.py" = "63b591debd7c4a7687de9a8b5c699c5dc6624cfc6a0eac4b24f5a277defda85a"
   "charlie\consent_policy.py" = "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc"
-  "charlie\revocation_tombstone.py" = "3561869f7fcd1a9983caaa2a227b05f9d44b1610cce8a88e789bffc550124a9a"
+  "charlie\revocation_tombstone.py" = "fef17c7f2bde3146cae68b6acf9a18d8a04ed528e11d7e41474a874391c85a07"
 }
 if (-not $DryRun -and -not $OwnerAuthorized) { throw "Explicit owner authorization is required" }
 if ($DryRun) {

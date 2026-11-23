@@ -7,6 +7,7 @@ allowlisted: no key, token or other secret material is persisted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -62,30 +63,102 @@ def load_pinned_ubuntu_public_key() -> str:
     try:
         data = json.loads(oa._unprotect(path.read_bytes()).decode("utf-8"))
         key = str(data.get("publicKey") or "")
-        if not _PUBKEY.fullmatch(key) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", str(data.get("kid") or "")):
+        kid = str(data.get("kid") or "")
+        if not _PUBKEY.fullmatch(key) or not re.fullmatch(r"[0-9a-f]{32}", kid):
             return ""
-        oa.unb64u(key)
+        der = oa.unb64u(key)
+        if hashlib.sha256(der).hexdigest()[:32] != kid:
+            return ""
+        _assert_ed25519_public_der(der)
         return key
     except Exception:
         return ""
 
 
-def enroll_ubuntu_public_key(public_key: str) -> None:
-    """Narrow owner-authorized local pinning operation (run on the Windows host).
+def _assert_ed25519_public_der(der: bytes) -> None:
+    """Accept only a well-formed DER SPKI Ed25519 public key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
 
-    This is the only way to establish trust in Ubuntu's revocation key. It must
-    be invoked by the owner out of band, never from message handling, and never
-    from an incoming revocation directive.
-    """
+    try:
+        key = serialization.load_der_public_key(der)
+    except Exception as exc:
+        raise ValueError("invalid Ubuntu public key DER") from exc
+    if not isinstance(key, ed25519.Ed25519PublicKey):
+        raise ValueError("Ubuntu public key must be Ed25519")
+
+
+def _ubuntu_key_fingerprint(public_key: str) -> tuple[bytes, str]:
     from charlie import owner_authority as oa
 
     if not isinstance(public_key, str) or not _PUBKEY.fullmatch(public_key):
         raise ValueError("invalid Ubuntu public key")
-    oa.unb64u(public_key)
-    path = ubuntu_public_key_path()
+    der = oa.unb64u(public_key)
+    _assert_ed25519_public_der(der)
+    return der, hashlib.sha256(der).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Durably replace a small file via a unique temp file, fsync and rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    record = {"publicKey": public_key, "kid": public_key[:16]}
-    path.write_bytes(oa._protect(oa.canonical_json(record).encode("utf-8")))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp")
+    try:
+        with tmp.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def enroll_ubuntu_public_key(
+    public_key: str,
+    *,
+    confirm_owner: bool = False,
+    replace: bool = False,
+    replace_confirm: bool = False,
+    expected_previous_fingerprint: Optional[str] = None,
+) -> str:
+    """Narrow, owner-authorized local provisioning interface.
+
+    Run this only on the Windows host, out of band. It is never exposed as a
+    remote gateway request, a bot tool, or a field of a revocation message.
+
+    Returns the SHA-256 fingerprint of the installed DER public key.
+    """
+    from charlie import owner_authority as oa
+
+    if not confirm_owner:
+        raise ValueError("explicit owner confirmation is required to pin the Ubuntu public key")
+    _der, fingerprint = _ubuntu_key_fingerprint(public_key)
+    path = ubuntu_public_key_path()
+    existing: Optional[dict] = None
+    if path.exists():
+        try:
+            data = json.loads(oa._unprotect(path.read_bytes()).decode("utf-8"))
+            existing = data if isinstance(data, dict) else None
+        except Exception:
+            existing = None
+    if existing:
+        existing_key = str(existing.get("publicKey") or "")
+        if existing_key == public_key:
+            print(f"Ubuntu revocation public key already pinned: {fingerprint}")
+            return fingerprint
+        if not replace or not replace_confirm:
+            raise ValueError("explicit replacement confirmation is required")
+        previous = str(existing.get("fingerprint") or "")
+        if not previous or not expected_previous_fingerprint:
+            raise ValueError("expected previous fingerprint is required for rotation")
+        if previous.lower() != expected_previous_fingerprint.strip().lower():
+            raise ValueError("expected previous fingerprint does not match the current pin")
+    print(f"Ubuntu revocation public key SHA-256 fingerprint: {fingerprint}")
+    record = {"publicKey": public_key, "kid": fingerprint[:32], "fingerprint": fingerprint}
+    _atomic_write_bytes(path, oa._protect(oa.canonical_json(record).encode("utf-8")))
+    return fingerprint
 
 
 def revocation_path() -> Path:
@@ -195,6 +268,49 @@ def write_local_revocation(event: dict) -> bool:
     return True
 
 
+def apply_directive_event(event: dict) -> str:
+    """Atomically apply a signed inbound directive using the tombstone store.
+
+    The append-only tombstone is the single durable source of truth for both
+    event-id and nonce deduplication. Both checks and the append happen under
+    the existing cross-process lock, and the record (including its nonce) is
+    written in one atomic replace, so a crash can never spend a nonce without
+    persisting its revocation.
+
+    Returns "applied" or "duplicate"; raises on any conflicting event/nonce.
+    """
+    from charlie import owner_authority as oa
+
+    record = _normalize(event)
+    event_id = record["eventId"]
+    if not event_id or not event_id.startswith("rv-"):
+        raise ValueError("revocation event id must be an rv- identifier")
+    nonce = str(record.get("nonce") or "")
+    if not _NONCE.fullmatch(nonce):
+        raise ValueError("invalid revocation directive nonce")
+    lock_path = _lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _WRITE_LOCK, oa._exclusive_file_lock(lock_path):
+        records, raw_lines = _read_records(revocation_path())
+        for existing in records:
+            existing_id = str(existing.get("eventId") or existing.get("id") or "")
+            existing_nonce = str(existing.get("nonce") or "")
+            if existing_id == event_id:
+                if (existing_nonce == nonce
+                        and str(existing.get("authorityId") or "") == str(record.get("authorityId") or "")
+                        and str(existing.get("deviceId") or "") == str(record.get("deviceId") or "")):
+                    return "duplicate"
+                raise ValueError("revocation directive event id conflict")
+            if existing_nonce == nonce:
+                raise ValueError("revocation directive nonce replay")
+        record.setdefault("writtenAt", int(time.time()))
+        record.setdefault("acknowledged", False)
+        record.setdefault("ackedAt", 0)
+        records.append(record)
+        _rewrite(records, raw_lines)
+    return "applied"
+
+
 def get_event(event_id: str) -> Optional[dict]:
     """Return one durable event by id, or None. Used for idempotent redelivery."""
     target = str(event_id or "")
@@ -294,7 +410,8 @@ def _valid_directive(directive: dict) -> bool:
         issued, expires = int(directive.get("issuedAt", 0)), int(directive.get("expiresAt", 0))
     except (TypeError, ValueError, OverflowError):
         return False
-    return expires > issued
+    # Short-lived delivery envelopes only; a stale event never grants replay.
+    return expires > issued and expires - issued <= 300
 
 
 def verify_directive(envelope: Any, public_key_b64: str, now: int,

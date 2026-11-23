@@ -27,6 +27,7 @@ import {
   deriveRevocationStatus,
   assertEd25519PrivateKeyPem,
   enqueueRevocation,
+  freshDirectiveForDelivery,
   signDirective,
   verifyDirective,
 } from "./global-revocation-protocol.js";
@@ -170,7 +171,8 @@ export async function deliverPendingRevocations(args: {
     // Sign the complete event before it reaches the transport. Any signing
     // failure is handled below as a failed attempt: no request is sent and no
     // acknowledgement is recorded.
-    const envelope = signDirective({ ...event, eventId: event.id, origin: "ubuntu" }, privateKeyPem);
+    const delivered = freshDirectiveForDelivery(event, now);
+    const envelope = signDirective(delivered, privateKeyPem);
     const request: HostComputerRequest = {
       botId: "ubuntu-revocation",
       method: "authorityRevocation",
@@ -185,8 +187,8 @@ export async function deliverPendingRevocations(args: {
       scopes: [...event.scopes],
       origin: "ubuntu",
       nonce: event.nonce,
-      issuedAt: event.issuedAt,
-      expiresAt: event.expiresAt,
+      issuedAt: delivered.issuedAt,
+      expiresAt: delivered.expiresAt,
     };
     try {
       const ack = await firstAck(args.userDevices.request(

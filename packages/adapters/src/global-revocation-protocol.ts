@@ -33,6 +33,10 @@ export interface RevocationDirective extends RevocationEventInput {
   signature: string;
 }
 
+/** Delivery envelopes are short lived; the durable event identity is unchanged. */
+export const DIRECTIVE_MAX_LIFETIME_SECONDS = 300;
+export const DIRECTIVE_CLOCK_SKEW_SECONDS = 60;
+
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 const SIGNED_FIELDS = [
@@ -93,9 +97,30 @@ export function loadRevocationSigningKeyPem(path: string | undefined): string {
   return assertEd25519PrivateKeyPem(readFileSync(path, "utf8"));
 }
 
+/**
+ * Build the event for one delivery attempt. Identity, authority and nonce come
+ * from the durable outbox event; only the freshness window is renewed, so a
+ * retry after the original envelope expired is still verifiable.
+ */
+export function freshDirectiveForDelivery(
+  event: RevocationEventInput, now: number,
+): RevocationEventInput {
+  const issuedAt = Math.floor(now);
+  return {
+    ...event,
+    eventId: event.id,
+    origin: "ubuntu",
+    issuedAt,
+    expiresAt: issuedAt + DIRECTIVE_MAX_LIFETIME_SECONDS,
+  };
+}
+
 /** Sign a revocation directive with an enrolled Ed25519 key. */
 export function signDirective(input: RevocationEventInput, privateKeyPem: string): string {
   if (!valid(input)) throw new Error("invalid revocation event");
+  if (input.expiresAt - input.issuedAt > DIRECTIVE_MAX_LIFETIME_SECONDS) {
+    throw new Error("revocation directive lifetime exceeds 300 seconds");
+  }
   if (input.eventId !== undefined && input.eventId !== input.id) {
     throw new Error("revocation event id and eventId must match");
   }
@@ -118,7 +143,8 @@ export function verifyDirective(
     const value = JSON.parse(Buffer.from(envelope, "base64url").toString("utf8")) as RevocationDirective;
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     if (value.alg !== "Ed25519" || value.kind !== "authorityRevocation" || value.issuer !== "charlie-global-revocation-v1") return null;
-    if (!valid(value) || value.expiresAt <= now || value.issuedAt > now + 60) return null;
+    if (!valid(value) || value.expiresAt <= now ||
+        value.issuedAt > now + DIRECTIVE_CLOCK_SKEW_SECONDS) return null;
     if (expected) {
       for (const key of Object.keys(expected) as Array<keyof RevocationEventInput>) {
         const want = expected[key];

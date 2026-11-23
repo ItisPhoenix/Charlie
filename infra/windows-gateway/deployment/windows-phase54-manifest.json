@@ -6,6 +6,6 @@
   { "artifact": "charlie/voice_pipeline.py", "sha256": "c80a64c7f0c3838847d62643e82ee49013b7c1e63fd618f217ca677a0e31b574" },
   { "artifact": "charlie/voice_response.py", "sha256": "45ea3ccad5b4fe995243f42456a257c1bac996d9bf0289ae892770d9e8bd8a6a" },
   { "artifact": "charlie/consent_policy.py", "sha256": "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc" },
-  { "artifact": "charlie/device_gateway.py", "sha256": "4fff7bf885ec207ec07457ed7aef3efec297e1785ef2b74d7edb754bef38c800" },
-  {"artifact":"charlie/revocation_tombstone.py","sha256":"3561869f7fcd1a9983caaa2a227b05f9d44b1610cce8a88e789bffc550124a9a"}
+  { "artifact": "charlie/device_gateway.py", "sha256": "63b591debd7c4a7687de9a8b5c699c5dc6624cfc6a0eac4b24f5a277defda85a" },
+  {"artifact":"charlie/revocation_tombstone.py","sha256":"fef17c7f2bde3146cae68b6acf9a18d8a04ed528e11d7e41474a874391c85a07"}
 ]

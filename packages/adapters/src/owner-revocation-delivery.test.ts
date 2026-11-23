@@ -324,6 +324,70 @@ describe("owner revocation delivery", () => {
     });
   });
 
+  it("freshly signs a retry after the original envelope expired", async () => {
+    const { prisma } = fakePrisma();
+    const persistence = persistenceWithAuthority();
+    await seedAuthority(persistence, "auth-1");
+    await createUbuntuRevocation(prisma, {
+      ...ubuntuEvent, issuedAt: now - 1000, expiresAt: now - 700,
+    }, { persistence });
+    const requests: HostComputerRequest[] = [];
+    const userDevices = {
+      async *request<T>(_userId: string, request: HostComputerRequest, _signal: AbortSignal) {
+        requests.push(request);
+        const payload = request as unknown as Record<string, unknown>;
+        yield { value: {
+          eventId: payload.eventId, authorityId: payload.authorityId, deviceId: payload.deviceId,
+        } } as T;
+      },
+    } as unknown as Pick<UserDeviceGateway, "request">;
+    const result = await deliverPendingRevocations({
+      userDevices, prisma, privateKeyPem: pem, userId: "owner-1", deviceId: "device-1",
+      now: now + 400,
+    });
+    expect(result).toEqual({ sent: 1, acked: 1, failed: 0 });
+    const envelope = String((requests[0] as unknown as Record<string, unknown>).envelope);
+    const verified = verifyDirective(envelope, pub, now + 400, {
+      id: "rev-1", eventId: "rev-1", authorityId: "auth-1", nonce: ubuntuEvent.nonce,
+    });
+    expect(verified).toMatchObject({ issuedAt: now + 400, expiresAt: now + 700 });
+    // The stale envelope remains invalid; only the fresh attempt is accepted.
+    expect(verifyDirective(envelope, pub, now + 701)).toBeNull();
+  });
+
+  it("redelivers an already applied event safely after an acknowledgement was lost", async () => {
+    const { prisma, rows } = fakePrisma();
+    const persistence = persistenceWithAuthority();
+    await seedAuthority(persistence, "auth-1");
+    await createUbuntuRevocation(prisma, ubuntuEvent, { persistence });
+    const requests: HostComputerRequest[] = [];
+    const userDevices = {
+      async *request<T>(_userId: string, request: HostComputerRequest, _signal: AbortSignal) {
+        requests.push(request);
+        const payload = request as unknown as Record<string, unknown>;
+        yield { value: {
+          eventId: payload.eventId, authorityId: payload.authorityId, deviceId: payload.deviceId,
+        } } as T;
+      },
+    } as unknown as Pick<UserDeviceGateway, "request">;
+    expect(await deliverPendingRevocations({
+      userDevices, prisma, privateKeyPem: pem, userId: "owner-1", deviceId: "device-1", now,
+    })).toEqual({ sent: 1, acked: 1, failed: 0 });
+    // Simulate a lost acknowledgement: the durable event is still SENT.
+    rows.get("rev-1")!.status = "SENT";
+    rows.get("rev-1")!.ackedAt = null;
+    expect(await deliverPendingRevocations({
+      userDevices, prisma, privateKeyPem: pem, userId: "owner-1", deviceId: "device-1",
+      now: now + 400,
+    })).toEqual({ sent: 1, acked: 1, failed: 0 });
+    expect(requests).toHaveLength(2);
+    const first = String((requests[0] as unknown as Record<string, unknown>).envelope);
+    const second = String((requests[1] as unknown as Record<string, unknown>).envelope);
+    expect(second).not.toBe(first);
+    expect(verifyDirective(second, pub, now + 400)).toMatchObject({ id: "rev-1" });
+    expect(rows.get("rev-1")?.status).toBe("ACKED");
+  });
+
   it("never sends an unsigned directive or acknowledges an event without a signing key", async () => {
     for (const privateKeyPem of ["", "   ", "not-a-pem"]) {
       const { prisma, rows } = fakePrisma();

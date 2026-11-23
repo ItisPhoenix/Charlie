@@ -345,7 +345,6 @@ class DeviceGateway:
             return computer_control_attestation(challenge=challenge) or {"active": False}
         if method == "authorityRevocation":
             from charlie import consent_policy as cp
-            from charlie import owner_authority as oa
             from charlie import revocation_tombstone as rt
 
             # WSS authenticates the transport; the mandatory Ed25519 signature
@@ -395,19 +394,15 @@ class DeviceGateway:
             event_id = outer_event_id
             authority_id = outer_authority_id
             ack = {"eventId": event_id, "authorityId": authority_id, "deviceId": device_id}
-            prior = rt.get_event(event_id)
-            if prior and (str(prior.get("authorityId")) == authority_id
-                          and str(prior.get("deviceId")) == device_id):
-                return ack  # Redelivery of an already-applied directive is a no-op.
-            nonce = str(directive.get("nonce", ""))
-            if not oa._OWNER_REPLAY_GUARD.consume(nonce, now=now):
-                raise ValueError("revocation directive replay")
+            # The append-only tombstone now owns both event-id and nonce
+            # deduplication. The check and the write share one cross-process
+            # lock and one atomic replace, so a crash cannot spend a nonce
+            # without applying the revocation. Idempotent redelivery (including
+            # after a lost ack) returns the same bound acknowledgement.
             event = dict(directive)
             event["eventId"] = event_id
-            # The directive came from the authoritative service and is acked on
-            # this same channel, so only locally originated events stay pending.
             event["acknowledged"] = True
-            rt.write_local_revocation(event)
+            rt.apply_directive_event(event)
             return ack
         if method == "listFiles":
             r = ex.dispatch("list_files", {"path": request.get("path", "")})

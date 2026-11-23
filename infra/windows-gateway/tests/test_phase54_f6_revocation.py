@@ -74,7 +74,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(dg, "load_device_state", lambda: {
         "deviceId": DEVICE, "token": TOKEN, "url": "https://example.invalid",
     })
-    rt.enroll_ubuntu_public_key(SIGNING["publicKey"])
+    rt.enroll_ubuntu_public_key(SIGNING["publicKey"], confirm_owner=True)
     return charlie_dir
 
 
@@ -98,6 +98,8 @@ def directive(*, now=None, nonce=None, envelope=None, **overrides):
         "issuedAt": current, "expiresAt": current + 300,
     }
     event.update(overrides)
+    if "id" in overrides and "eventId" not in overrides:
+        event["eventId"] = event["id"]
     event.setdefault("eventId", event["id"])
     request = {field: event.get(field) for field in rt._DIRECTIVE_FIELDS
                if event.get(field) is not None}
@@ -290,6 +292,152 @@ def test_modified_outer_event_id_rejected(env):
     with pytest.raises(ValueError, match="identity"):
         asyncio.run(gateway._dispatch("authorityRevocation", request))
     assert rt.get_event("rv-directive-forged-999999") is None
+
+
+def _unsigned_event(request, **overrides):
+    return {key: value for key, value in request.items() if key != "envelope"} | overrides
+
+
+def test_failed_atomic_write_never_spends_the_nonce(env, monkeypatch):
+    """A crash before the tombstone write must leave the nonce replayable."""
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"],
+                        nonce="nonce-crash-abcdef1234")
+    event = _unsigned_event(request)
+    real_rewrite = rt._rewrite
+
+    def crash(*args, **kwargs):
+        raise OSError("simulated crash before durable write")
+
+    monkeypatch.setattr(rt, "_rewrite", crash)
+    with pytest.raises(OSError):
+        rt.apply_directive_event(event)
+    assert rt.get_event(request["eventId"]) is None
+
+    # Restart equivalent: restore durable write and redeliver the same nonce.
+    monkeypatch.setattr(rt, "_rewrite", real_rewrite)
+    assert rt.apply_directive_event(event) == "applied"
+    assert rt.get_event(request["eventId"])["nonce"] == request["nonce"]
+    assert rt.is_locally_revoked(authority["authority_id"], TXN) is True
+
+
+def test_failed_write_does_not_ack_and_redelivery_succeeds(env, monkeypatch):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"],
+                        nonce="nonce-failwrite-abcdef12")
+    real_rewrite = rt._rewrite
+
+    def crash(*args, **kwargs):
+        raise OSError("simulated failed atomic write")
+
+    monkeypatch.setattr(rt, "_rewrite", crash)
+    with pytest.raises(OSError):
+        asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert rt.get_event(request["eventId"]) is None
+
+    monkeypatch.setattr(rt, "_rewrite", real_rewrite)
+    ack = asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert ack == {"eventId": request["eventId"],
+                   "authorityId": authority["authority_id"], "deviceId": DEVICE}
+
+
+def test_process_restart_and_redelivery(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"],
+                        nonce="nonce-restart-abcdef123")
+    first = asyncio.run(gateway._dispatch("authorityRevocation", request))
+    script = (
+        "import json,os,sys; sys.path.insert(0, os.environ['GW']); "
+        "from charlie import revocation_tombstone as rt; "
+        "print(json.dumps(rt.get_event(sys.argv[1])))"
+    )
+    process_env = os.environ.copy()
+    process_env["GW"] = _GATEWAY_ROOT
+    proc = subprocess.run([sys.executable, "-c", script, request["eventId"]],
+                          cwd=_GATEWAY_ROOT, env=process_env, capture_output=True,
+                          text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    restored = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert restored["nonce"] == request["nonce"]
+    assert restored["acknowledged"] is True
+    # A fresh gateway instance redelivers after the restart and gets the same ack.
+    assert asyncio.run(dg.DeviceGateway()._dispatch("authorityRevocation", request)) == first
+    assert len(rt.revocation_path().read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+def test_duplicate_event_after_success_is_idempotent(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    request = directive(authorityId=authority["authority_id"],
+                        nonce="nonce-duplicate2-abcdef1")
+    first = asyncio.run(gateway._dispatch("authorityRevocation", request))
+    second = asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert first == second
+    stored = rt.revocation_path().read_text(encoding="utf-8")
+    assert len(stored.strip().splitlines()) == 1
+    assert rt.apply_directive_event(_unsigned_event(request)) == "duplicate"
+
+
+def test_same_nonce_with_different_event_id_rejected(env):
+    authority = grant()
+    gateway = dg.DeviceGateway()
+    original = directive(authorityId=authority["authority_id"],
+                         nonce="nonce-shared-abcdef1234")
+    assert asyncio.run(gateway._dispatch("authorityRevocation", original))
+    replay = directive(authorityId=authority["authority_id"],
+                       id="rv-directive-other-1234", nonce="nonce-shared-abcdef1234")
+    with pytest.raises(ValueError, match="nonce replay"):
+        asyncio.run(gateway._dispatch("authorityRevocation", replay))
+    assert rt.get_event("rv-directive-other-1234") is None
+
+
+# --- owner-authorized public-key provisioning -------------------------------
+
+def test_pinning_requires_explicit_owner_confirmation(env):
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="confirmation"):
+        rt.enroll_ubuntu_public_key(key["publicKey"])
+    assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
+
+
+def test_pinning_displays_fingerprint_and_rejects_silent_replacement(env, capsys):
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="replacement"):
+        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True)
+    fingerprint = hashlib.sha256(oa.unb64u(SIGNING["publicKey"])).hexdigest()
+    capsys.readouterr()
+    assert rt.enroll_ubuntu_public_key(SIGNING["publicKey"], confirm_owner=True) == fingerprint
+    assert fingerprint in capsys.readouterr().out
+    assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
+
+
+def test_pinning_rotation_requires_expected_previous_fingerprint(env):
+    previous = hashlib.sha256(oa.unb64u(SIGNING["publicKey"])).hexdigest()
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="previous fingerprint"):
+        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
+                                    replace=True, replace_confirm=True,
+                                    expected_previous_fingerprint="0" * 64)
+    with pytest.raises(ValueError, match="replacement confirmation"):
+        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
+                                    replace=True, replace_confirm=False,
+                                    expected_previous_fingerprint=previous)
+    fingerprint = rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
+                                              replace=True, replace_confirm=True,
+                                              expected_previous_fingerprint=previous)
+    assert fingerprint == hashlib.sha256(oa.unb64u(key["publicKey"])).hexdigest()
+    assert fingerprint[:32] == hashlib.sha256(oa.unb64u(key["publicKey"])).hexdigest()[:32]
+    assert rt.load_pinned_ubuntu_public_key() == key["publicKey"]
+
+
+def test_pinning_rejects_non_ed25519_or_malformed_key(env):
+    for key in ("A" * 64, "not-base64url"):
+        with pytest.raises(ValueError):
+            rt.enroll_ubuntu_public_key(key, confirm_owner=True)
+    assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
 
 
 def test_directive_origin_must_be_ubuntu(env):

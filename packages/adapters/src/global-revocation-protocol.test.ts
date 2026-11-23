@@ -8,7 +8,8 @@ import type {
 } from "./global-revocation-protocol.js";
 import {
   assertEd25519PrivateKeyPem, backoffDelay, createPrismaOutboxStore, deriveRevocationStatus,
-  enqueueRevocation, loadRevocationSigningKeyPem, signDirective, verifyDirective,
+  DIRECTIVE_MAX_LIFETIME_SECONDS, enqueueRevocation, freshDirectiveForDelivery,
+  loadRevocationSigningKeyPem, signDirective, verifyDirective,
 } from "./global-revocation-protocol.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -75,6 +76,23 @@ describe("global revocation protocol", () => {
     expect(verified?.id).toBe("rev-1");
     expect(verified?.eventId).toBe("rev-1");
     expect(() => signDirective({ ...input, eventId: "another-id" }, pem)).toThrow(/event id/);
+  });
+
+  it("refreshes only the freshness window for each delivery attempt", () => {
+    const stale = { ...input, issuedAt: now - 1000, expiresAt: now - 700 };
+    const attempt = freshDirectiveForDelivery(stale, now + 400);
+    expect(attempt.id).toBe(stale.id);
+    expect(attempt.eventId).toBe(stale.id);
+    expect(attempt.authorityId).toBe(stale.authorityId);
+    expect(attempt.pairingId).toBe(stale.pairingId);
+    expect(attempt.nonce).toBe(stale.nonce);
+    expect(attempt.issuedAt).toBe(now + 400);
+    expect(attempt.expiresAt - attempt.issuedAt).toBe(DIRECTIVE_MAX_LIFETIME_SECONDS);
+    const envelope = signDirective(attempt, pem);
+    expect(verifyDirective(envelope, pub, now + 401)).toMatchObject({ id: stale.id });
+    expect(verifyDirective(envelope, pub, now + 701)).toBeNull();
+    expect(() => signDirective({ ...input, expiresAt: input.issuedAt + 301 }, pem))
+      .toThrow(/300 seconds/);
   });
 
   it("loads a signing key only from a protected regular file", () => {

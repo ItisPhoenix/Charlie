@@ -275,12 +275,58 @@ valid Ed25519 signature over the complete identity-bound event.
   on the host selects the 0600 regular file to mount; the default `/dev/null`
   keeps local stacks valid and makes the loader fail closed. The loader rejects
   symlinks, group/world-accessible files and non-Ed25519 keys.
+
+#### Exact Ubuntu key installation and verification
+
+The API image runs as `node`, UID 1000. The host key file must therefore be
+owned by UID 1000 and be mode 0600 (do not relax the mode or grant group/world
+read access to compensate):
+
+```bash
+sudo install -o 1000 -g 1000 -m 0600 <generated-private-key.pem> /etc/charlie/revocation-signing.key
+```
+
+Set `CHARLIE_REVOCATION_SIGNING_KEY_PATH=/etc/charlie/revocation-signing.key`
+in the environment used to render Compose. The only mount is the API service's
+read-only bind mount; the Worker never receives the path or the file:
+
+```yaml
+- ${CHARLIE_REVOCATION_SIGNING_KEY_PATH:-/dev/null}:/run/secrets/charlie-revocation-signing.key:ro
+```
+
+Verify that the running API can actually read the mounted key without printing
+its contents:
+
+```bash
+docker exec <api-container> test -r /run/secrets/charlie-revocation-signing.key
+docker exec <api-container> node -e 'const fs=require("node:fs");const {createPrivateKey}=require("node:crypto");const k=createPrivateKey(fs.readFileSync("/run/secrets/charlie-revocation-signing.key","utf8"));if(k.asymmetricKeyType!=="ed25519")process.exit(1);console.log("REVOCATION_KEY_READABLE=Ed25519")'
+```
+
+A failed check must leave the outbox drain disabled; never fall back to an
+unsigned directive.
 - Windows: the Ubuntu public key is pinned in DPAPI-protected local trust state at
   `%LOCALAPPDATA%\Charlie\ubuntu-revocation-public-key.json`. It is established only
   by the narrow owner-authorized local operation `rt.enroll_ubuntu_public_key(...)`
   run on the Windows host. It is never taken from a revocation message, so there
   is no trust-on-first-use. Provisioning this pin is a separate owner action and
   a prerequisite before signed directives can be accepted.
+
+Exact owner-run local provisioning command (PowerShell on the Windows host,
+after copying the Ubuntu public DER key to a local file):
+
+```powershell
+python -c "from charlie import revocation_tombstone as rt; print(rt.enroll_ubuntu_public_key(open('ubuntu-revocation-public.der.b64','r',encoding='utf-8').read().strip(), confirm_owner=True))"
+```
+
+The command prints the SHA-256 fingerprint before installing the DPAPI-protected
+pin. An existing pin is never silently replaced. Rotation requires both the
+previous fingerprint and explicit confirmation:
+
+```powershell
+python -c "from charlie import revocation_tombstone as rt; print(rt.enroll_ubuntu_public_key(open('new-public.der.b64','r',encoding='utf-8').read().strip(), confirm_owner=True, replace=True, replace_confirm=True, expected_previous_fingerprint='<previous-sha256>'))"
+```
+
+There is no remote gateway request or bot tool for this operation.
 
 ### Key rotation
 
