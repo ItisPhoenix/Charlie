@@ -46,6 +46,72 @@ export type GoalEventView = {
   createdAt: string;
 };
 
+export type GoalArtifactEvidenceView = {
+  artifactId: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  previewable: boolean;
+  truncated: boolean;
+  text: string;
+};
+
+export type GoalRunEvidenceView = {
+  goalId: string;
+  runId: string;
+  nodeKey: string | null;
+  generation: number | null;
+  runKind: "specialist" | "verifier";
+  status: string;
+  botId: string;
+  botName: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  complete: boolean;
+  counts: { messages: number; effects: number; artifacts: number };
+  cursors: { messages: string | null; effects: string | null; artifacts: string | null };
+  messages: Array<{
+    id: string;
+    role: string;
+    seq: number;
+    createdAt: string;
+    text: string;
+    textTruncated: boolean;
+    toolSteps: Array<{
+      label: string;
+      count: number;
+      succeeded: number | null;
+      failed: number | null;
+      stopped: number | null;
+    }>;
+    stepsTruncated: boolean;
+    blocksTruncated: boolean;
+    artifactRefs: Array<{ id: string; name: string | null; mimeType: string | null }>;
+  }>;
+  effects: Array<{
+    id: string;
+    kind: string;
+    status: string;
+    outcome: string;
+    summary: string;
+    summaryTruncated: boolean;
+  }>;
+  artifacts: Array<{
+    id: string;
+    name: string;
+    mimeType: string;
+    size: number;
+    createdAt: string;
+    previewable: boolean;
+  }>;
+};
+
+type EvidenceCursors = {
+  messages?: string;
+  effects?: string;
+  artifacts?: string;
+};
+
 export type GoalDetailView = {
   id: string;
   objective: string;
@@ -83,6 +149,8 @@ type GoalsViewProps = {
   onBack: () => void;
   onSubmitReview: (nodeKey: string, runId: string, summary: string) => Promise<void>;
   onRetryNode: (nodeKey: string) => Promise<void>;
+  onOpenRunEvidence: (runId: string, cursors?: EvidenceCursors) => Promise<GoalRunEvidenceView>;
+  onPreviewArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactEvidenceView>;
 };
 
 const TERMINAL_STATUSES = new Set(["failed", "uncertain", "cancelled"]);
@@ -96,6 +164,151 @@ function evidenceText(evidence: unknown): string {
   }
 }
 
+/** Read-only view of the persisted Run evidence an owner inspects before review. */
+function RunEvidencePanel({
+  evidence,
+  olderPages,
+  loading,
+  error,
+  testId,
+  onPreviewArtifact,
+  preview,
+  previewLoading,
+  previewError,
+  onLoadOlder,
+  olderLoading,
+}: {
+  evidence: GoalRunEvidenceView | null;
+  olderPages: GoalRunEvidenceView[];
+  loading: boolean;
+  error: string | null;
+  testId: string;
+  onPreviewArtifact: (artifactId: string) => void;
+  preview: { artifactId: string; view: GoalArtifactEvidenceView } | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  onLoadOlder: () => void;
+  olderLoading: boolean;
+}) {
+  const pages = evidence ? [evidence, ...olderPages] : [];
+  const hasOlder = Boolean(
+    evidence?.cursors.messages || evidence?.cursors.effects || evidence?.cursors.artifacts,
+  );
+  return (
+    <div data-testid={testId} className="space-y-2 text-body-sm">
+      {loading ? (
+        <p data-testid={`${testId}-loading`} className="text-muted-foreground">
+          <Trans>Loading run evidence…</Trans>
+        </p>
+      ) : null}
+      {error ? (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      ) : null}
+      {evidence ? (
+        <div className="max-h-64 space-y-2 overflow-auto rounded-lg bg-muted p-3 text-label">
+          <p>
+            <Trans>Run</Trans> {evidence.runId} · {evidence.botName} · {evidence.status} ·{" "}
+            <Trans>Generation</Trans> {evidence.generation ?? "—"}
+          </p>
+          {!evidence.complete ? (
+            <p data-testid={`${testId}-incomplete`} className="text-destructive">
+              <Trans>
+                Some evidence is missing or truncated. Owner verification is unavailable.
+              </Trans>
+            </p>
+          ) : null}
+          {pages.flatMap((page) =>
+            page.messages.flatMap((message) =>
+              message.text
+                ? [
+                    <p key={`${page.runId}-${message.id}-text`} data-testid={`${testId}-output`}>
+                      {message.text}
+                    </p>,
+                  ]
+                : [],
+            ),
+          )}
+          {pages.flatMap((page) =>
+            page.messages.flatMap((message) =>
+              message.toolSteps.map((step, index) => (
+                <p
+                  key={`${page.runId}-${message.id}-step-${index}`}
+                  data-testid={`${testId}-tool-step`}
+                >
+                  <Trans>Tool</Trans>: {step.label} ({step.count})
+                </p>
+              )),
+            ),
+          )}
+          {pages.flatMap((page) =>
+            page.effects.map((effect) => (
+              <p key={`${page.runId}-${effect.id}`} data-testid={`${testId}-effect`}>
+                <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
+              </p>
+            )),
+          )}
+          {pages.flatMap((page) =>
+            page.artifacts.map((artifact) => (
+              <span key={`${page.runId}-${artifact.id}`} className="flex items-center gap-2">
+                <span data-testid={`${testId}-artifact`}>
+                  <Trans>Artifact</Trans>: {artifact.name}
+                </span>
+                {artifact.previewable ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid={`${testId}-artifact-preview`}
+                    onClick={() => onPreviewArtifact(artifact.id)}
+                  >
+                    <Trans>Preview</Trans>
+                  </Button>
+                ) : (
+                  <span
+                    data-testid={`${testId}-artifact-unsupported`}
+                    className="text-muted-foreground"
+                  >
+                    <Trans>Preview unavailable for this format</Trans>
+                  </span>
+                )}
+              </span>
+            )),
+          )}
+          {preview ? (
+            <div
+              data-testid={`${testId}-artifact-preview-text`}
+              className="break-words border-t pt-2"
+            >
+              {preview.view.text || previewError}
+            </div>
+          ) : null}
+          {previewLoading ? (
+            <p data-testid={`${testId}-artifact-preview-loading`} className="text-muted-foreground">
+              <Trans>Loading artifact…</Trans>
+            </p>
+          ) : null}
+          {hasOlder ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid={`${testId}-older`}
+              onClick={onLoadOlder}
+              disabled={olderLoading}
+            >
+              {olderLoading ? (
+                <Trans>Loading older evidence…</Trans>
+              ) : (
+                <Trans>Older evidence available</Trans>
+              )}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** Presentational goals view. All mutations are explicit, owner-driven callbacks. */
 export function GoalsView({
   goals,
@@ -107,6 +320,8 @@ export function GoalsView({
   onBack,
   onSubmitReview,
   onRetryNode,
+  onOpenRunEvidence,
+  onPreviewArtifact,
 }: GoalsViewProps) {
   const { t } = useLingui();
   const [reviewing, setReviewing] = useState<GoalNodeView | null>(null);
@@ -115,19 +330,115 @@ export function GoalsView({
   const [retrying, setRetrying] = useState<GoalNodeView | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [evidence, setEvidence] = useState<GoalRunEvidenceView | null>(null);
+  const [evidenceRunId, setEvidenceRunId] = useState<string | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [olderPages, setOlderPages] = useState<GoalRunEvidenceView[]>([]);
+  const [olderLoading, setOlderLoading] = useState(false);
+  const [preview, setPreview] = useState<{
+    artifactId: string;
+    view: GoalArtifactEvidenceView;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const loadEvidence = async (runId: string) => {
+    setEvidence(null);
+    setEvidenceRunId(null);
+    setEvidenceError(null);
+    setOlderPages([]);
+    setPreview(null);
+    setPreviewError(null);
+    setEvidenceLoading(true);
+    try {
+      const loaded = await onOpenRunEvidence(runId);
+      setEvidence(loaded);
+      setEvidenceRunId(loaded.runId);
+    } catch (cause) {
+      setEvidenceError(errorText(cause, t`Run evidence could not be loaded.`));
+    } finally {
+      setEvidenceLoading(false);
+    }
+  };
+
+  const loadOlder = async () => {
+    const last = olderPages.at(-1) ?? evidence;
+    if (!last || !evidenceRunId) return;
+    const cursors = {
+      messages: last.cursors.messages ?? undefined,
+      effects: last.cursors.effects ?? undefined,
+      artifacts: last.cursors.artifacts ?? undefined,
+    };
+    if (!cursors.messages && !cursors.effects && !cursors.artifacts) return;
+    setOlderLoading(true);
+    try {
+      const page = await onOpenRunEvidence(evidenceRunId, cursors);
+      setOlderPages((pages) => [...pages, page]);
+    } catch (cause) {
+      setEvidenceError(errorText(cause, t`Earlier evidence could not be loaded.`));
+    } finally {
+      setOlderLoading(false);
+    }
+  };
+
+  const previewArtifact = async (runId: string, artifactId: string) => {
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const view = await onPreviewArtifact(runId, artifactId);
+      setPreview({ artifactId, view });
+    } catch (cause) {
+      setPreviewError(errorText(cause, t`Artifact preview could not be loaded.`));
+      setPreview({
+        artifactId,
+        view: {
+          artifactId,
+          name: "",
+          mimeType: "",
+          size: 0,
+          previewable: false,
+          truncated: false,
+          text: "",
+        },
+      });
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const openEvidence = (node: GoalNodeView) => {
+    if (!node.runId) return;
+    setActionError(null);
+    setInspecting(true);
+    void loadEvidence(node.runId);
+  };
 
   const openReview = (node: GoalNodeView) => {
     setActionError(null);
     setSummary("");
     setInspected(false);
     setReviewing(node);
+    if (node.runId) void loadEvidence(node.runId);
   };
   const closeReview = () => {
     if (busy) return;
     setReviewing(null);
   };
+  const evidenceReady = Boolean(
+    reviewing?.runId &&
+      evidence &&
+      evidence.complete &&
+      evidenceRunId === reviewing.runId &&
+      !evidenceLoading &&
+      !evidenceError,
+  );
+  const canConfirm = evidenceReady && inspected && summary.trim().length >= 80;
+
   const submitReview = async () => {
-    if (!reviewing?.runId || !inspected || summary.trim().length < 80) return;
+    if (!reviewing?.runId || !canConfirm) return;
     setBusy(true);
     setActionError(null);
     try {
@@ -278,6 +589,16 @@ export function GoalsView({
                     </p>
                   ) : null}
                   <div className="flex gap-2">
+                    {node.runId ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid={`node-evidence-open-${node.key}`}
+                        onClick={() => openEvidence(node)}
+                      >
+                        <Trans>Inspect run evidence</Trans>
+                      </Button>
+                    ) : null}
                     {canReview ? (
                       <Button size="sm" onClick={() => openReview(node)}>
                         <Trans>Review evidence</Trans>
@@ -328,11 +649,21 @@ export function GoalsView({
                   never automatic.
                 </Trans>
               </p>
-              {reviewing.evidence ? (
-                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-label">
-                  {evidenceText(reviewing.evidence)}
-                </pre>
-              ) : null}
+              <RunEvidencePanel
+                evidence={evidence}
+                olderPages={olderPages}
+                loading={evidenceLoading}
+                error={evidenceError}
+                testId="review-run-evidence"
+                onPreviewArtifact={(artifactId) =>
+                  void previewArtifact(evidence?.runId ?? "", artifactId)
+                }
+                preview={preview}
+                previewLoading={previewLoading}
+                previewError={previewError}
+                onLoadOlder={() => void loadOlder()}
+                olderLoading={olderLoading}
+              />
               <label
                 className="flex items-start gap-2 text-body-sm"
                 htmlFor="goal-evidence-checked"
@@ -341,7 +672,7 @@ export function GoalsView({
                   id="goal-evidence-checked"
                   data-testid="review-confirm-checkbox"
                   checked={inspected}
-                  disabled={busy}
+                  disabled={busy || !evidenceReady}
                   onCheckedChange={(checked) => setInspected(checked === true)}
                 />
                 <Trans>I inspected the evidence for this task.</Trans>
@@ -367,12 +698,39 @@ export function GoalsView({
                 </Button>
                 <Button
                   data-testid="review-submit"
-                  disabled={busy || !inspected || summary.trim().length < 80}
+                  disabled={busy || !canConfirm}
                   onClick={() => void submitReview()}
                 >
                   <Trans>Confirm verification</Trans>
                 </Button>
               </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        ) : null}
+
+        {inspecting ? (
+          <Dialog open onOpenChange={(open) => (open ? undefined : setInspecting(false))}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>
+                  <Trans>Run evidence</Trans>
+                </DialogTitle>
+              </DialogHeader>
+              <RunEvidencePanel
+                evidence={evidence}
+                olderPages={olderPages}
+                loading={evidenceLoading}
+                error={evidenceError}
+                testId="node-run-evidence"
+                onPreviewArtifact={(artifactId) =>
+                  void previewArtifact(evidence?.runId ?? "", artifactId)
+                }
+                preview={preview}
+                previewLoading={previewLoading}
+                previewError={previewError}
+                onLoadOlder={() => void loadOlder()}
+                olderLoading={olderLoading}
+              />
             </DialogContent>
           </Dialog>
         ) : null}
@@ -481,6 +839,24 @@ export function GoalsPage() {
             if (!selectedId) return;
             await rpc.charlieGoals.retryNode({ goalId: selectedId, nodeKey });
             await refresh();
+          }}
+          onOpenRunEvidence={async (runId, cursors) => {
+            if (!selectedId) throw new Error("No goal selected.");
+            return await rpc.charlieGoals.runEvidence({
+              goalId: selectedId,
+              runId,
+              ...(cursors?.messages ? { messageCursor: cursors.messages } : {}),
+              ...(cursors?.effects ? { effectCursor: cursors.effects } : {}),
+              ...(cursors?.artifacts ? { artifactCursor: cursors.artifacts } : {}),
+            });
+          }}
+          onPreviewArtifact={async (runId, artifactId) => {
+            if (!selectedId) throw new Error("No goal selected.");
+            return await rpc.charlieGoals.artifactEvidence({
+              goalId: selectedId,
+              runId,
+              artifactId,
+            });
           }}
         />
       </main>

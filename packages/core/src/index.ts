@@ -37,6 +37,7 @@ export * from "./connection-catalog.js";
 export * from "./cron.js";
 export * from "./display-name.js";
 export * from "./echo.js";
+export * from "./effect-outcome.js";
 export * from "./email-typo.js";
 export * from "./events.js";
 export * from "./farewell.js";

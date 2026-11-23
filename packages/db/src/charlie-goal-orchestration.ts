@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
-import type { GoalNodeStatus } from "@rakazo/core";
-import { analyzeGoalGraph, escapePromptData } from "@rakazo/core";
+import type { EffectOutcome, GoalNodeStatus } from "@rakazo/core";
+import { analyzeGoalGraph, effectOutcome, escapePromptData } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import { cancelRunsInTransaction } from "./cancel-runs.js";
+import {
+  assertGoalEvidenceComplete,
+  GoalEvidenceIncompleteError,
+} from "./charlie-goal-evidence.js";
 import type { GoalPlanNodeInput } from "./charlie-goals.js";
 import { normalizeGoalDraft } from "./charlie-goals.js";
 import type {
@@ -146,8 +150,67 @@ function validVerification(
   });
 }
 
+type EffectBlocker = {
+  id: string;
+  runId: string | null;
+  status: string;
+  outcome: EffectOutcome;
+};
+
 /**
- * The full set of checks a goal must pass before the worker may dispatch again.
+ * Every effect belonging to a goal, including runs from earlier retry generations
+ * that are no longer referenced by a node. A finalized ledger row is settled only
+ * when its stored outcome is success; uncertainty and known failures stay blocks.
+ */
+async function goalEffectBlockers(
+  tx: Prisma.TransactionClient,
+  goal: {
+    id: string;
+    spaceId: string;
+    userId: string;
+    nodes: ReadonlyArray<{ runId: string | null }>;
+  },
+): Promise<EffectBlocker[]> {
+  const currentRunIds = [
+    ...new Set(goal.nodes.flatMap((node) => (node.runId ? [node.runId] : []))),
+  ];
+  const goalPrefix = `charlie-goal:${goal.id}:`;
+  const verifierPrefix = `charlie-verify:${goal.id}:`;
+  // Bounded by the plan's 64 nodes and the per-node retry cap; the cap also keeps
+  // a corrupted history from turning this check into an unbounded scan.
+  const MAX_GOAL_RUNS = 512;
+  const historical = await tx.run.findMany({
+    where: {
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      OR: [
+        { clientNonce: { startsWith: goalPrefix } },
+        { clientNonce: { startsWith: verifierPrefix } },
+      ],
+    },
+    select: { id: true },
+    take: MAX_GOAL_RUNS,
+  });
+  if (historical.length >= MAX_GOAL_RUNS) {
+    throw new GoalTransitionError("Too many goal runs to verify effect outcomes.");
+  }
+  const runIds = [...new Set([...currentRunIds, ...historical.map((run) => run.id)])];
+  if (runIds.length === 0) return [];
+  const effects = await tx.externalEffect.findMany({
+    where: { runId: { in: runIds }, spaceId: goal.spaceId },
+    select: { id: true, runId: true, status: true, result: true },
+  });
+  return effects
+    .map((effect) => ({
+      id: effect.id,
+      runId: effect.runId,
+      status: effect.status,
+      outcome: effectOutcome(effect.result),
+    }))
+    .filter((effect) => effect.status !== "completed" || effect.outcome !== "success");
+}
+
+/** The full set of checks a goal must pass before the worker may dispatch again.
  * Shared by generic resumption and by the narrow failed-node recovery path so
  * neither can bypass provenance, ownership or settled-effect guarantees.
  */
@@ -180,31 +243,9 @@ async function assertGoalEvidenceReady(
       throw new GoalTransitionError("A verified Run is no longer completed.");
     }
   }
-  const verifierRuns = await tx.run.findMany({
-    where: {
-      ...scope,
-      clientNonce: { startsWith: `charlie-verify:${goal.id}:` },
-    },
-    select: { id: true },
-  });
-  const runIds = [
-    ...new Set([
-      ...goal.nodes.flatMap((node) => (node.runId ? [node.runId] : [])),
-      ...verifierRuns.map((run) => run.id),
-    ]),
-  ];
-  if (runIds.length) {
-    const unsettled = await tx.externalEffect.findFirst({
-      where: {
-        runId: { in: runIds },
-        spaceId: scope.spaceId,
-        status: { not: "completed" },
-      },
-      select: { id: true },
-    });
-    if (unsettled) {
-      throw new GoalTransitionError("Unsettled external effects block resumption.");
-    }
+  const blockers = await goalEffectBlockers(tx, goal);
+  if (blockers.length) {
+    throw new GoalTransitionError("Unsettled external effects block resumption.");
   }
 }
 
@@ -416,34 +457,20 @@ async function reconcileOneGoal(
       })
     : [];
   const byRun = new Map(runs.map((run) => [run.id, run]));
-  // A terminal Run does not prove its external effects settled. In particular,
-  // an uncertain/approved/executing effect may already have changed the world.
-  // Only durable completed effects are eligible for owner review. Failure,
-  // denial and all unknown states require explicit resolution.
-  const allRunIds = goal.nodes.flatMap((node) => (node.runId ? [node.runId] : []));
-  const unsettled = allRunIds.length
-    ? await tx.externalEffect.findMany({
-        where: {
-          runId: { in: allRunIds },
-          spaceId: goal.spaceId,
-          status: { not: "completed" },
-        },
-        select: { id: true, runId: true, status: true },
-      })
-    : [];
-  const effectBlocks = new Map<string, Array<{ id: string; status: string }>>();
-  for (const effect of unsettled) {
+  // A terminal Run does not prove its external effects settled. A completed
+  // ledger row whose result is uncertain (or a known failure) still needs
+  // explicit resolution, and effects from earlier retry generations count too.
+  const blockers = await goalEffectBlockers(tx, goal);
+  const effectBlocks = new Map<string, EffectBlocker[]>();
+  for (const effect of blockers) {
+    if (!effect.runId) continue;
     const list = effectBlocks.get(effect.runId) ?? [];
-    list.push({ id: effect.id, status: effect.status });
+    list.push(effect);
     effectBlocks.set(effect.runId, list);
   }
   if (
-    goal.nodes.some(
-      (node) =>
-        (node.status === "verified" || node.status === "awaiting_verification") &&
-        node.runId &&
-        effectBlocks.has(node.runId),
-    )
+    blockers.length &&
+    goal.nodes.some((node) => node.status === "verified" || node.status === "awaiting_verification")
   ) {
     await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "paused" } });
     await append("goal.paused", { reason: "settled_run_effect_became_unsettled" });
@@ -658,14 +685,7 @@ async function reconcileOneGoal(
 
     acceptedVerifierRuns.add(verifierRunId);
 
-    const unsettledVerifierEffect = await tx.externalEffect.findFirst({
-      where: {
-        runId: verifierRunId,
-        spaceId: goal.spaceId,
-        status: { not: "completed" },
-      },
-      select: { id: true },
-    });
+    const unsettledVerifierEffect = blockers.some((effect) => effect.runId === verifierRunId);
 
     if (unsettledVerifierEffect) {
       verifierBlock = {
@@ -761,16 +781,7 @@ async function reconcileOneGoal(
           })
         : null;
 
-      const unsettled = source
-        ? await tx.externalEffect.findFirst({
-            where: {
-              runId: source.id,
-              spaceId: goal.spaceId,
-              status: { not: "completed" },
-            },
-            select: { id: true },
-          })
-        : null;
+      const unsettled = source ? blockers.some((effect) => effect.runId === source.id) : false;
 
       const verifier =
         verifierBotId && verifierBotId !== node.assigneeBotId
@@ -1175,18 +1186,11 @@ export function cancelCharlieGoal(
         throw new GoalTransitionError("A physical Run disappeared during cancellation.");
       }
 
-      const unsettledVerifierEffects = verifierRuns.length
-        ? await tx.externalEffect.findMany({
-            where: {
-              runId: { in: verifierRuns.map((run) => run.id) },
-              spaceId: actor.spaceId,
-              status: { not: "completed" },
-            },
-            select: { runId: true },
-          })
-        : [];
+      const verifierRunIds = new Set(verifierRuns.map((run) => run.id));
       const unsettledVerifierRunIds = new Set(
-        unsettledVerifierEffects.map((effect) => effect.runId),
+        (await goalEffectBlockers(tx, goal))
+          .map((effect) => effect.runId)
+          .filter((runId): runId is string => runId !== null && verifierRunIds.has(runId)),
       );
       const byRun = new Map(runs.map((run) => [run.id, run]));
       const cancelled = await cancelRunsInTransaction(
@@ -1533,30 +1537,11 @@ export function attestGoalNode(
         if (!storedPlanMatches(goal)) {
           throw new GoalTransitionError("Goal plan differs from its original digest.");
         }
-        const verifierRuns = await tx.run.findMany({
-          where: { ...scope, clientNonce: { startsWith: `charlie-verify:${goalId}:` } },
-          select: { id: true },
-        });
-        const goalRunIds = [
-          ...new Set([
-            ...goal.nodes.flatMap((node) => (node.runId ? [node.runId] : [])),
-            ...verifierRuns.map((run) => run.id),
-          ]),
-        ];
-        if (goalRunIds.length) {
-          const unsettled = await tx.externalEffect.findFirst({
-            where: {
-              runId: { in: goalRunIds },
-              spaceId: scope.spaceId,
-              status: { not: "completed" },
-            },
-            select: { id: true },
-          });
-          if (unsettled) {
-            throw new GoalTransitionError(
-              "Unsettled external effects block owner verification while paused.",
-            );
-          }
+        // Includes runs from earlier retry generations, not just node.runId.
+        if ((await goalEffectBlockers(tx, goal)).length) {
+          throw new GoalTransitionError(
+            "Unsettled external effects block owner verification while paused.",
+          );
         }
         verifyingWhilePaused = true;
       }
@@ -1599,14 +1584,21 @@ export function attestGoalNode(
       if (!run || review.runId !== run.id) {
         throw new GoalTransitionError("Owner review does not match a completed node run.");
       }
-      const unsettledEffect = await tx.externalEffect.findFirst({
-        where: { runId: run.id, spaceId: scope.spaceId, status: { not: "completed" } },
-        select: { id: true },
-      });
+      const unsettledEffect = (await goalEffectBlockers(tx, goal)).some(
+        (effect) => effect.runId === run.id,
+      );
       if (unsettledEffect) {
         throw new GoalTransitionError(
           "A run effect is not durably completed. Resolve its outcome before verification.",
         );
+      }
+      try {
+        await assertGoalEvidenceComplete(tx, scope, goalId, run.id);
+      } catch (cause) {
+        if (cause instanceof GoalEvidenceIncompleteError) {
+          throw new GoalTransitionError(cause.message);
+        }
+        throw cause;
       }
       const evidence: NodeEvidence = {
         verificationStatus: "verified",
@@ -1718,20 +1710,67 @@ export function retryFailedGoalNode(
 
       const previousRun = await tx.run.findFirst({
         where: { id: node.runId, ...scope },
-        select: { id: true, status: true },
+        select: {
+          id: true,
+          status: true,
+          spaceId: true,
+          userId: true,
+          botId: true,
+          clientNonce: true,
+        },
       });
       if (previousRun?.status !== "failed") {
         throw new GoalTransitionError("The previous run is not terminal and failed.");
       }
-      const unsettledPreviousEffects = await tx.externalEffect.findFirst({
+      // A retry is only a logical reset. The physical Run it replaces must be
+      // provably this node's own, owned by the same owner in the same Space.
+      const expectedNonce = `charlie-goal:${goalId}:${nodeKey}:g${node.generation}`;
+      if (
+        previousRun.spaceId !== goal.spaceId ||
+        previousRun.userId !== goal.userId ||
+        previousRun.clientNonce !== expectedNonce ||
+        previousRun.botId !== node.assigneeBotId
+      ) {
+        throw new GoalTransitionError("Previous run provenance does not match the failed node.");
+      }
+      const provenanceEvents = await tx.charlieGoalEvent.findMany({
         where: {
-          runId: previousRun.id,
-          spaceId: scope.spaceId,
-          status: { not: "completed" },
+          goalId,
+          spaceId: goal.spaceId,
+          userId: goal.userId,
+          type: { in: ["goal.node.dispatched", "goal.node.run_terminal"] },
         },
-        select: { id: true },
+        select: { type: true, payload: true },
       });
-      if (unsettledPreviousEffects) {
+      const eventMatches = (type: string, match: (payload: Record<string, unknown>) => boolean) =>
+        provenanceEvents.some(
+          (event) =>
+            event.type === type &&
+            !!event.payload &&
+            typeof event.payload === "object" &&
+            !Array.isArray(event.payload) &&
+            match(event.payload as Record<string, unknown>),
+        );
+      if (
+        !eventMatches(
+          "goal.node.dispatched",
+          (payload) =>
+            payload.key === nodeKey &&
+            payload.runId === previousRun.id &&
+            payload.assigneeBotId === node.assigneeBotId,
+        ) ||
+        !eventMatches(
+          "goal.node.run_terminal",
+          (payload) =>
+            payload.key === nodeKey &&
+            payload.runId === previousRun.id &&
+            payload.outcome === "failed",
+        )
+      ) {
+        throw new GoalTransitionError("Previous run dispatch and failure are not proven.");
+      }
+      // Includes effects on historical runs from earlier retry generations.
+      if ((await goalEffectBlockers(tx, goal)).length) {
         throw new GoalTransitionError("Previous run effects are not durably settled.");
       }
 

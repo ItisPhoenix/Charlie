@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { globSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -84,6 +85,10 @@ async function main() {
       process.env.PHONE_CALLS_ENABLED = "true";
       process.env.INBOUND_EMAIL_DOMAIN = "bots.rakazo.test";
       process.env.INBOUND_EMAIL_SECRET = "test-inbound-email-secret-test-32chars";
+      // Goals APIs are available in the disposable E2E stack; the fixture below
+      // uses synthetic Runs and effects only, never a real dispatch or host action.
+      process.env.CHARLIE_GOALS_DRAFT_ENABLED = "true";
+      process.env.CHARLIE_GOALS_DISPATCH_ENABLED = "true";
       // The offline wallet, so Settings shows Wallet and sign-in completes without a provider.
       process.env.PAYMENT_WALLET_PROVIDER = "emulator";
       process.env.RAKAZO_NAV_LINKS = JSON.stringify([
@@ -171,7 +176,7 @@ async function main() {
         UserDeviceEmulator,
       },
       { createApp },
-      { drainUnscopedDatabaseAccess, runAsSystem },
+      { activateGoalDraft, createGoalDraft, drainUnscopedDatabaseAccess, runAsSystem },
     ] = await Promise.all([
       import("@rakazo/adapters"),
       import("@rakazo/api/app"),
@@ -210,6 +215,255 @@ async function main() {
       integrationsCatalogUrl: "https://catalog.example.test/",
       userDevices,
     });
+    /** Disposable, synthetic goal evidence. Creates no Run execution or host effect. */
+    async function goalFixture(body: {
+      email: string;
+      action: "seed" | "dispatchRetry" | "attachArtifact";
+      goalId?: string;
+      runId?: string;
+      artifactId?: string;
+    }) {
+      if (
+        !e2e ||
+        (body.action !== "seed" &&
+          body.action !== "dispatchRetry" &&
+          body.action !== "attachArtifact")
+      ) {
+        return Response.json({ error: "unsupported fixture" }, { status: 400 });
+      }
+      try {
+        return await runAsSystem("e2e synthetic goal fixture", async () => {
+          const user = await handles.prisma.user.findFirst({
+            where: { email: body.email },
+            select: { id: true },
+          });
+          const membership = user
+            ? await handles.prisma.spaceMember.findFirst({
+                where: { userId: user.id, role: "owner" },
+                select: { spaceId: true },
+              })
+            : null;
+          if (!user || !membership) {
+            return Response.json({ error: "fixture owner missing" }, { status: 404 });
+          }
+          const spaceId = membership.spaceId;
+          const userId = user.id;
+          const bot = await handles.prisma.bot.findFirst({
+            where: { spaceId, userId, thread: { isNot: null } },
+            select: { id: true, thread: { select: { id: true } } },
+          });
+          if (!bot?.thread) {
+            return Response.json({ error: "fixture specialist missing" }, { status: 404 });
+          }
+          const threadId = bot.thread.id;
+
+          const append = async (goalId: string, type: string, payload: object) => {
+            const last = await handles.prisma.charlieGoalEvent.findFirst({
+              where: { goalId },
+              orderBy: { seq: "desc" },
+              select: { seq: true },
+            });
+            await handles.prisma.charlieGoalEvent.create({
+              data: {
+                goalId,
+                spaceId,
+                userId,
+                seq: (last?.seq ?? 0) + 1,
+                type,
+                payload,
+              },
+            });
+          };
+          const createSyntheticRun = async (
+            goalId: string,
+            nodeKey: string,
+            generation: number,
+          ) => {
+            const task = await handles.prisma.task.create({
+              data: {
+                spaceId,
+                userId,
+                botId: bot.id,
+                threadId,
+                prompt: `Synthetic goal task ${nodeKey}`,
+                status: "completed",
+              },
+            });
+            return await handles.prisma.run.create({
+              data: {
+                spaceId,
+                userId,
+                botId: bot.id,
+                threadId,
+                taskId: task.id,
+                status: "queued",
+                trigger: "routine",
+                clientNonce: `charlie-goal:${goalId}:${nodeKey}:g${generation}`,
+              },
+            });
+          };
+
+          if (body.action === "dispatchRetry") {
+            if (!body.goalId) {
+              return Response.json({ error: "goalId required" }, { status: 400 });
+            }
+            const node = await handles.prisma.charlieGoalNode.findFirst({
+              where: { goalId: body.goalId, key: "broken" },
+              select: { id: true, generation: true },
+            });
+            if (!node) {
+              return Response.json({ error: "retry node missing" }, { status: 404 });
+            }
+            const run = await createSyntheticRun(body.goalId, "broken", node.generation);
+            await handles.prisma.charlieGoalNode.update({
+              where: { id: node.id },
+              data: { status: "running", runId: run.id, attemptCount: { increment: 1 } },
+            });
+            await append(body.goalId, "goal.node.dispatched", {
+              key: "broken",
+              runId: run.id,
+              assigneeBotId: bot.id,
+            });
+            return Response.json({ runId: run.id, generation: node.generation });
+          }
+
+          if (body.action === "attachArtifact") {
+            if (!body.runId || !body.artifactId) {
+              return Response.json({ error: "runId and artifactId required" }, { status: 400 });
+            }
+            const artifact = await handles.prisma.artifact.updateMany({
+              where: { id: body.artifactId, spaceId, userId },
+              data: { runId: body.runId },
+            });
+            if (artifact.count !== 1) {
+              return Response.json({ error: "artifact not found" }, { status: 404 });
+            }
+            return Response.json({ artifactId: body.artifactId, runId: body.runId });
+          }
+
+          const draft = await createGoalDraft(
+            handles.prisma,
+            { spaceId, userId },
+            {
+              objective: "Owner reviews synthetic backup evidence before the goal continues",
+              requestKey: `e2e-goal-${randomUUID()}`,
+              nodes: [
+                {
+                  key: "collect",
+                  prompt: "Collect synthetic backup evidence without touching a host",
+                  dependsOn: [],
+                  verification: {
+                    mode: "owner",
+                    criteria: "Owner checked the synthetic journal entry",
+                  },
+                  assigneeBotId: bot.id,
+                },
+                {
+                  key: "broken",
+                  prompt: "Fail once under synthetic test conditions",
+                  dependsOn: [],
+                  verification: { mode: "owner", criteria: "Owner checked the synthetic failure" },
+                  assigneeBotId: bot.id,
+                },
+              ],
+            },
+          );
+          await activateGoalDraft(handles.prisma, { spaceId, userId }, draft.id);
+          const collectRun = await createSyntheticRun(draft.id, "collect", 1);
+          const brokenRun = await createSyntheticRun(draft.id, "broken", 1);
+          await handles.prisma.run.update({
+            where: { id: collectRun.id },
+            data: { status: "completed", completedAt: new Date() },
+          });
+          await handles.prisma.run.update({
+            where: { id: brokenRun.id },
+            data: { status: "failed", completedAt: new Date() },
+          });
+          for (const [key, runId] of [
+            ["collect", collectRun.id],
+            ["broken", brokenRun.id],
+          ] as const) {
+            await handles.prisma.charlieGoalNode.update({
+              where: { goalId_key: { goalId: draft.id, key } },
+              data: { runId, status: key === "collect" ? "awaiting_verification" : "failed" },
+            });
+            await handles.prisma.externalEffect.create({
+              data: {
+                spaceId,
+                runId,
+                kind: "fixture_read",
+                idempotencyKey: `e2e-effect-${randomUUID()}`,
+                status: "completed",
+                request: { operation: "synthetic fixture evidence; no host effect executed" },
+                result: {
+                  outcome: "success",
+                  status: "completed",
+                  name: "journal.txt",
+                  summary: "Read 42 journal lines from the synthetic backup",
+                  count: 42,
+                },
+              },
+            });
+            await append(draft.id, "goal.node.dispatched", {
+              key,
+              runId,
+              assigneeBotId: bot.id,
+            });
+            await append(draft.id, "goal.node.run_terminal", {
+              key,
+              runId,
+              outcome: key === "collect" ? "awaiting_verification" : "failed",
+            });
+          }
+          await append(draft.id, "goal.paused", {
+            reason: "terminal_node_blocker",
+            blockers: [{ nodeKey: "broken", status: "failed" }],
+          });
+          await handles.prisma.charlieGoal.update({
+            where: { id: draft.id },
+            data: { status: "paused" },
+          });
+          const lastMessage = await handles.prisma.message.findFirst({
+            where: { threadId },
+            orderBy: { seq: "desc" },
+            select: { seq: true },
+          });
+          await handles.prisma.message.create({
+            data: {
+              threadId,
+              seq: (lastMessage?.seq ?? 0) + 1,
+              role: "bot",
+              botId: bot.id,
+              runId: collectRun.id,
+              blocks: [
+                {
+                  kind: "text",
+                  text: "Synthetic backup evidence: the nightly job finished at 03:14 UTC with 42 journal lines.",
+                },
+                {
+                  kind: "steps",
+                  steps: [
+                    { label: "Read synthetic journal", count: 1, outcomes: { succeeded: 1 } },
+                  ],
+                },
+              ],
+            },
+          });
+          return Response.json({
+            goalId: draft.id,
+            collectRunId: collectRun.id,
+            brokenRunId: brokenRun.id,
+            botId: bot.id,
+          });
+        });
+      } catch (error) {
+        return Response.json(
+          { error: error instanceof Error ? error.message : "failed" },
+          { status: 500 },
+        );
+      }
+    }
+
     let activeRequests = 0;
     const requestWaiters = new Set<() => void>();
     const server = serve({
@@ -221,6 +475,9 @@ async function main() {
           return Response.json(userDevices?.requests ?? [], {
             headers: { "cache-control": "no-store" },
           });
+        }
+        if (new URL(request.url).pathname === "/__e2e/goals") {
+          return await goalFixture(await request.json());
         }
         activeRequests += 1;
         try {

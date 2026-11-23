@@ -115,6 +115,113 @@ export const GoalDraftDetailSchema = z.strictObject({
   nodes: z.array(GoalDraftNodeSchema),
 });
 
+const EvidenceCursor = z.string().min(1).max(200).optional();
+
+/** Bounded continuation for unusually large Runs; verification needs a complete set. */
+export const GoalRunEvidenceInputSchema = z.strictObject({
+  goalId: Id,
+  runId: Id,
+  messageCursor: EvidenceCursor,
+  effectCursor: EvidenceCursor,
+  artifactCursor: EvidenceCursor,
+});
+
+/**
+ * Read-only, owner-scoped evidence for one goal Run. Only assistant-visible
+ * output, allowlisted execution-result summaries, artifact references and
+ * effect states are returned: never raw events, tool arguments, hidden
+ * reasoning or internal storage keys.
+ */
+export const GoalRunEvidenceSchema = z.strictObject({
+  goalId: Id,
+  runId: Id,
+  nodeKey: z.string().nullable(),
+  generation: z.number().int().positive().nullable(),
+  runKind: z.enum(["specialist", "verifier"]),
+  status: z.string(),
+  botId: Id,
+  botName: z.string(),
+  startedAt: z.string().nullable(),
+  completedAt: z.string().nullable(),
+  complete: z.boolean(),
+  counts: z.strictObject({
+    messages: z.number().int().nonnegative(),
+    effects: z.number().int().nonnegative(),
+    artifacts: z.number().int().nonnegative(),
+  }),
+  cursors: z.strictObject({
+    messages: z.string().nullable(),
+    effects: z.string().nullable(),
+    artifacts: z.string().nullable(),
+  }),
+  messages: z.array(
+    z.strictObject({
+      id: Id,
+      role: z.string(),
+      seq: z.number().int(),
+      createdAt: z.string(),
+      text: z.string(),
+      textTruncated: z.boolean(),
+      toolSteps: z.array(
+        z.strictObject({
+          label: z.string(),
+          count: z.number().int().nonnegative(),
+          succeeded: z.number().int().nonnegative().nullable(),
+          failed: z.number().int().nonnegative().nullable(),
+          stopped: z.number().int().nonnegative().nullable(),
+        }),
+      ),
+      stepsTruncated: z.boolean(),
+      blocksTruncated: z.boolean(),
+      artifactRefs: z.array(
+        z.strictObject({
+          id: Id,
+          name: z.string().nullable(),
+          mimeType: z.string().nullable(),
+          source: z.string(),
+        }),
+      ),
+    }),
+  ),
+  effects: z.array(
+    z.strictObject({
+      id: Id,
+      kind: z.string(),
+      status: z.string(),
+      outcome: z.enum(["success", "failure", "uncertain", "executing", "denied"]),
+      summary: z.string(),
+      summaryTruncated: z.boolean(),
+    }),
+  ),
+  artifacts: z.array(
+    z.strictObject({
+      id: Id,
+      name: z.string(),
+      mimeType: z.string(),
+      size: z.number().int().nonnegative(),
+      createdAt: z.string(),
+      previewable: z.boolean(),
+    }),
+  ),
+});
+
+export const GoalArtifactEvidenceInputSchema = z.strictObject({
+  goalId: Id,
+  runId: Id,
+  artifactId: Id,
+});
+
+/** Bounded, redacted text preview; no storage key, blob path or credential. */
+export const GoalArtifactEvidenceSchema = z.strictObject({
+  artifactId: Id,
+  name: z.string(),
+  mimeType: z.string(),
+  size: z.number().int().nonnegative(),
+  previewable: z.boolean(),
+  truncated: z.boolean(),
+  text: z.string(),
+});
+
 export const GoalDraftListSchema = z.strictObject({
   goals: z.array(
     z.strictObject({

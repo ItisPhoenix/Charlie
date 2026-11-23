@@ -74,11 +74,71 @@ vi.mock("../lib/query", () => ({ useSpaceQueries: () => ({}) }));
 vi.mock("../lib/rpc", () => ({ rpc: {} }));
 vi.mock("../lib/user-error", () => ({ errorText: (_: unknown, fallback: string) => fallback }));
 
-import type { GoalDetailView, GoalNodeView } from "./GoalsPage";
+import type { GoalDetailView, GoalNodeView, GoalRunEvidenceView } from "./GoalsPage";
 import { GoalsView } from "./GoalsPage";
 
 const SUMMARY =
   "The owner opened the run evidence, compared each observation to the verification criteria, and confirmed the reported result is fully supported.";
+
+const EVIDENCE: GoalRunEvidenceView = {
+  goalId: "goal-1",
+  runId: "run-1",
+  nodeKey: "collect",
+  generation: 1,
+  runKind: "specialist",
+  status: "completed",
+  botId: "bot-1",
+  botName: "Gordon",
+  startedAt: "2026-11-23T00:00:00.000Z",
+  completedAt: "2026-11-23T00:01:00.000Z",
+  complete: true,
+  counts: { messages: 1, effects: 1, artifacts: 1 },
+  cursors: { messages: null, effects: null, artifacts: null },
+  messages: [
+    {
+      id: "message-1",
+      role: "bot",
+      seq: 2,
+      createdAt: "2026-11-23T00:01:00.000Z",
+      text: "Backup completed at 03:14 UTC and the journal entry is 42 bytes long.",
+      textTruncated: false,
+      toolSteps: [{ label: "Read journal", count: 1, succeeded: 1, failed: null, stopped: null }],
+      stepsTruncated: false,
+      blocksTruncated: false,
+      artifactRefs: [{ id: "artifact-1", name: "journal.txt", mimeType: "text/plain" }],
+    },
+  ],
+  effects: [
+    {
+      id: "effect-1",
+      kind: "read",
+      status: "completed",
+      outcome: "success",
+      summary: "status: completed\nname: journal.txt",
+      summaryTruncated: false,
+    },
+  ],
+  artifacts: [
+    {
+      id: "artifact-1",
+      name: "journal.txt",
+      mimeType: "text/plain",
+      size: 42,
+      createdAt: "2026-11-23T00:01:00.000Z",
+      previewable: true,
+    },
+  ],
+};
+
+const PREVIEW = {
+  artifactId: "artifact-1",
+  name: "journal.txt",
+  mimeType: "text/plain",
+  size: 42,
+  previewable: true,
+  truncated: false,
+  text: "journal line 1\njournal line 2",
+};
 
 function node(overrides: Partial<GoalNodeView>): GoalNodeView {
   return {
@@ -147,6 +207,8 @@ async function render(props: Partial<Props>) {
         onBack={() => undefined}
         onSubmitReview={async () => undefined}
         onRetryNode={async () => undefined}
+        onOpenRunEvidence={async () => EVIDENCE}
+        onPreviewArtifact={async () => PREVIEW}
         {...props}
       />,
     );
@@ -159,6 +221,12 @@ function findByText(text: string): HTMLElement {
   );
   if (!target) throw new Error(`Missing button containing ${text}`);
   return target;
+}
+
+function textareaElement(): HTMLTextAreaElement {
+  const target = container.querySelector("textarea");
+  if (!target) throw new Error("Missing evidence summary textarea");
+  return target as HTMLTextAreaElement;
 }
 
 async function click(target: Element) {
@@ -216,10 +284,18 @@ describe("GoalsView", () => {
     await click(findByText("Review evidence"));
     const submit = container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!;
     expect(submit.disabled).toBe(true);
-
     const checkbox = container.querySelector<HTMLInputElement>(
       "[data-testid='review-confirm-checkbox']",
     )!;
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector("[data-testid='review-run-evidence']")?.textContent).toContain(
+      "Backup completed at 03:14 UTC",
+    );
+    expect(checkbox.disabled).toBe(false);
+
     await act(async () => {
       checkbox.click();
     });
@@ -256,5 +332,134 @@ describe("GoalsView", () => {
     expect(onRetryNode).not.toHaveBeenCalled();
     await click(container.querySelector("[data-testid='retry-confirm']")!);
     expect(onRetryNode).toHaveBeenCalledWith("broken");
+  });
+
+  it("displays actual Run output, tool steps, artifacts and effect outcomes before review", async () => {
+    const onOpenRunEvidence = vi.fn(async () => EVIDENCE);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence,
+    });
+
+    await click(container.querySelector("[data-testid='node-evidence-open-collect']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onOpenRunEvidence).toHaveBeenCalledWith("run-1");
+    const panel = container.querySelector("[data-testid='node-run-evidence']")!;
+    expect(panel.querySelector("[data-testid='node-run-evidence-output']")?.textContent).toContain(
+      "Backup completed at 03:14 UTC",
+    );
+    expect(
+      panel.querySelector("[data-testid='node-run-evidence-tool-step']")?.textContent,
+    ).toContain("Read journal");
+    expect(
+      panel.querySelector("[data-testid='node-run-evidence-artifact']")?.textContent,
+    ).toContain("journal.txt");
+    expect(panel.querySelector("[data-testid='node-run-evidence-effect']")?.textContent).toContain(
+      "success",
+    );
+    expect(panel.querySelector("[data-testid='node-run-evidence-effect']")?.textContent).toContain(
+      "journal.txt",
+    );
+  });
+
+  it("opens a bounded artifact preview from the evidence panel", async () => {
+    const onPreviewArtifact = vi.fn(async () => PREVIEW);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onPreviewArtifact,
+    });
+    await click(container.querySelector("[data-testid='node-evidence-open-collect']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='node-run-evidence-artifact-preview']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onPreviewArtifact).toHaveBeenCalledWith("run-1", "artifact-1");
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-artifact-preview-text']")
+        ?.textContent,
+    ).toContain("journal line 1");
+  });
+
+  it("never permits owner verification when evidence is incomplete", async () => {
+    const onSubmitReview = vi.fn(async () => undefined);
+    const incomplete = {
+      ...EVIDENCE,
+      complete: false,
+      cursors: { messages: "older-1", effects: null, artifacts: null },
+    };
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onSubmitReview,
+      onOpenRunEvidence: async () => incomplete,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-incomplete']"),
+    ).not.toBeNull();
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    const submit = container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!;
+    expect(checkbox.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textareaElement(),
+        SUMMARY,
+      );
+      textareaElement().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(true);
+    await click(submit);
+    expect(onSubmitReview).not.toHaveBeenCalled();
+  });
+
+  it("cannot complete owner review when evidence cannot be inspected", async () => {
+    const onSubmitReview = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onSubmitReview,
+      onOpenRunEvidence: async () => {
+        throw new Error("not authorized");
+      },
+    });
+
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    const submit = container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!;
+    expect(checkbox.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        container.querySelector("textarea"),
+        SUMMARY,
+      );
+      container.querySelector("textarea")?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(true);
+    await click(submit);
+    expect(onSubmitReview).not.toHaveBeenCalled();
   });
 });

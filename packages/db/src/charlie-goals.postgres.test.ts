@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readGoalArtifactIdentity, readGoalRunEvidence } from "./charlie-goal-evidence.js";
 import {
   activateGoalDraft,
   attestGoalNode,
@@ -18,7 +19,7 @@ import {
   listGoalDrafts,
   readGoalDraft,
 } from "./charlie-goals.js";
-import type { PrismaClient } from "./client.js";
+import type { Prisma, PrismaClient } from "./client.js";
 import { createDb } from "./client.js";
 import { asSystem, runAsSystem, runAsTenant } from "./row-security.js";
 
@@ -2030,6 +2031,452 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       } finally {
         await cancelCharlieGoal(prisma, actor, staged.goalId);
       }
+    });
+
+    async function setBrokenEffectResult(
+      staged: Awaited<ReturnType<typeof stagedBlockedGoal>>,
+      result: Prisma.InputJsonValue,
+    ) {
+      const effect = await system.externalEffect.findFirstOrThrow({
+        where: { runId: staged.brokenRunId },
+      });
+      await system.externalEffect.update({
+        where: { id: effect.id },
+        data: { status: "completed", result },
+      });
+    }
+
+    it.each([
+      ["an explicit uncertain outcome", { outcome: "uncertain" }],
+      ["a legacy uncertain marker", { error: "outcome unknown", uncertain: true }],
+      ["a stale success marker beside uncertainty", { outcome: "success", uncertain: true }],
+    ])("blocks retry when a completed effect carries %s", async (_label, result) => {
+      const staged = await stagedBlockedGoal(`p5-retry-effect-${Date.now()}`);
+      try {
+        await setBrokenEffectResult(staged, result);
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects paused owner verification for uncertain effects anywhere in the goal", async () => {
+      const staged = await stagedBlockedGoal("p5-paused-review-effect");
+      try {
+        const effect = await system.externalEffect.findFirstOrThrow({
+          where: { runId: staged.collectRunId },
+        });
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { status: "completed", result: { outcome: "uncertain" } },
+        });
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+        ).rejects.toThrow("Unsettled external effects block owner verification");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("keeps historical retry runs covered by readiness checks", async () => {
+      const staged = await stagedBlockedGoal("p5-historical-retry-effects");
+      try {
+        await expect(
+          retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
+        ).resolves.toMatchObject({ generation: 2 });
+        await runAsSystem("Historical retry dispatch", () => reconcileActiveGoalNodes(prisma));
+        const nextRun = await system.run.findFirstOrThrow({
+          where: { spaceId, clientNonce: `charlie-goal:${staged.goalId}:broken:g2` },
+        });
+        expect(nextRun.id).not.toBe(staged.brokenRunId);
+        await setBrokenEffectResult(staged, { outcome: "uncertain" });
+        await pauseCharlieGoal(prisma, actor, staged.goalId);
+        await expect(resumeCharlieGoal(prisma, actor, staged.goalId)).rejects.toThrow(
+          "Unsettled external effects block resumption",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects a retry whose previous run has the wrong nonce", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-wrong-nonce");
+      try {
+        await system.run.update({
+          where: { id: staged.brokenRunId },
+          data: { clientNonce: `charlie-goal:${staged.goalId}:other:g1` },
+        });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "Previous run provenance does not match",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects a retry whose previous run was not dispatched to the assigned specialist", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-wrong-bot");
+      try {
+        const otherBot = await system.bot.create({
+          data: { spaceId, userId, name: "Wrong specialist", color: "red" },
+        });
+        await system.run.update({
+          where: { id: staged.brokenRunId },
+          data: { botId: otherBot.id },
+        });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "Previous run provenance does not match",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("returns actual run evidence only to the goal owner and redacts secret values", async () => {
+      const staged = await stagedBlockedGoal("p5-run-evidence");
+      try {
+        const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+        await system.message.create({
+          data: {
+            threadId: run.threadId,
+            seq: 900_001,
+            role: "bot",
+            botId: run.botId,
+            runId: run.id,
+            blocks: [
+              { kind: "text", text: "Backup verified at 03:14 UTC" },
+              {
+                kind: "steps",
+                steps: [{ label: "Read journal", count: 1, outcomes: { succeeded: 1 } }],
+              },
+              {
+                kind: "text",
+                text: "Do not print https://example.test/cb?api_key=s3cr3t-should-not-leak",
+              },
+            ],
+          },
+        });
+        await system.artifact.create({
+          data: {
+            spaceId,
+            userId,
+            runId: run.id,
+            name: "journal.txt",
+            mimeType: "text/plain",
+            size: 42,
+            hash: "test-hash",
+            storageKey: "test-storage-key",
+          },
+        });
+        const evidence = await readGoalRunEvidence(
+          prisma,
+          actor,
+          staged.goalId,
+          staged.collectRunId,
+        );
+        expect(evidence).toMatchObject({
+          goalId: staged.goalId,
+          runId: staged.collectRunId,
+          nodeKey: "collect",
+          generation: 1,
+          runKind: "specialist",
+        });
+        const text = evidence.messages.map((message) => message.text).join("\n");
+        expect(text).toContain("Backup verified at 03:14 UTC");
+        expect(text).not.toContain("s3cr3t-should-not-leak");
+        expect(evidence.messages.flatMap((message) => message.toolSteps)).toEqual([
+          expect.objectContaining({ label: "Read journal", succeeded: 1 }),
+        ]);
+        expect(evidence.artifacts.map((artifact) => artifact.name)).toContain("journal.txt");
+        expect(evidence.effects.map((effect) => effect.outcome)).toContain("success");
+        await expect(
+          readGoalRunEvidence(prisma, other, staged.goalId, staged.collectRunId),
+        ).rejects.toThrow();
+        await expect(
+          readGoalRunEvidence(
+            prisma,
+            { spaceId: "p5-other-space", userId },
+            staged.goalId,
+            staged.collectRunId,
+          ),
+        ).rejects.toThrow();
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    describe("complete evidence for owner review", () => {
+      const evidenceKey = (name: string) => `p5-${name}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+
+      async function addMessages(runId: string, threadId: string, botId: string, count: number) {
+        const before = await system.message.findMany({
+          where: { threadId },
+          orderBy: { seq: "desc" },
+          take: 1,
+          select: { seq: true },
+        });
+        for (let index = 1; index <= count; index += 1) {
+          await system.message.create({
+            data: {
+              threadId,
+              seq: (before[0]?.seq ?? 0) + index,
+              role: "bot",
+              botId,
+              runId,
+              blocks: [{ kind: "text", text: `Synthetic message ${index}` }],
+            },
+          });
+        }
+      }
+
+      it("exposes allowlisted actual tool result fields and redacts secrets", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("tool-result"));
+        try {
+          const effect = await system.externalEffect.findFirstOrThrow({
+            where: { runId: staged.collectRunId },
+          });
+          await system.externalEffect.update({
+            where: { id: effect.id },
+            data: {
+              result: {
+                outcome: "success",
+                status: "completed",
+                name: "journal.txt",
+                summary: "Read 42 journal lines",
+                error: "api_key=[test-key] token=[test-token]",
+                arguments: { token: "must-not-appear" },
+                details: { reasoning: "must-not-appear" },
+              },
+            },
+          });
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const shown = evidence.effects.map((item) => item.summary).join("\n");
+          expect(shown).toContain("Read 42 journal lines");
+          expect(shown).toContain("journal.txt");
+          expect(shown).not.toContain("must-not-appear");
+          expect(shown).not.toContain("[test-key]");
+          expect(shown).not.toContain("[test-token]");
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("distinguishes failed, uncertain and still-executing results", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("result-states"));
+        try {
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.collectRunId,
+              kind: "fixture_failure",
+              idempotencyKey: `p5-failure-${randomUUID()}`,
+              status: "completed",
+              result: { outcome: "failure", error: "Synthetic tool failure" },
+              request: {},
+            },
+          });
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.collectRunId,
+              kind: "fixture_uncertain",
+              idempotencyKey: `p5-uncertain-${randomUUID()}`,
+              status: "uncertain",
+              result: { error: "Outcome unknown", uncertain: true },
+              request: {},
+            },
+          });
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.collectRunId,
+              kind: "fixture_executing",
+              idempotencyKey: `p5-executing-${randomUUID()}`,
+              status: "executing",
+              request: {},
+            },
+          });
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const byKind = new Map(evidence.effects.map((item) => [item.kind, item.outcome]));
+          expect(byKind.get("fixture_failure")).toBe("failure");
+          expect(byKind.get("fixture_uncertain")).toBe("uncertain");
+          expect(byKind.get("fixture_executing")).toBe("executing");
+          expect(
+            evidence.effects.some(
+              (item) => item.outcome === "success" && item.status !== "completed",
+            ),
+          ).toBe(false);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("authorizes artifact previews and preserves historical artifact access", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("artifact-access"));
+        try {
+          const artifact = await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "journal.txt",
+              mimeType: "text/plain",
+              size: 42,
+              hash: `hash-${randomUUID()}`,
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          await expect(
+            readGoalArtifactIdentity(
+              prisma,
+              actor,
+              staged.goalId,
+              staged.collectRunId,
+              artifact.id,
+            ),
+          ).resolves.toMatchObject({ id: artifact.id, previewable: true });
+          await expect(
+            readGoalArtifactIdentity(
+              prisma,
+              other,
+              staged.goalId,
+              staged.collectRunId,
+              artifact.id,
+            ),
+          ).rejects.toThrow();
+          await expect(
+            readGoalArtifactIdentity(prisma, actor, staged.goalId, staged.brokenRunId, artifact.id),
+          ).rejects.toThrow();
+          await expect(
+            readGoalArtifactIdentity(
+              prisma,
+              { spaceId: "p5-another-space", userId },
+              staged.goalId,
+              staged.collectRunId,
+              artifact.id,
+            ),
+          ).rejects.toThrow();
+
+          await retryFailedGoalNode(prisma, actor, staged.goalId, "broken");
+          const historical = await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.brokenRunId,
+              name: "previous-generation.txt",
+              mimeType: "text/plain",
+              size: 10,
+              hash: `hash-${randomUUID()}`,
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          await expect(
+            readGoalArtifactIdentity(
+              prisma,
+              actor,
+              staged.goalId,
+              staged.brokenRunId,
+              historical.id,
+            ),
+          ).resolves.toMatchObject({ id: historical.id, previewable: true });
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("reports explicit truncation and continuation for oversized pages", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("paging"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          await addMessages(run.id, run.threadId, run.botId, 105);
+          for (let index = 0; index < 105; index += 1) {
+            await system.externalEffect.create({
+              data: {
+                spaceId,
+                runId: run.id,
+                kind: `fixture_bulk_${index}`,
+                idempotencyKey: `p5-bulk-effect-${randomUUID()}`,
+                status: "completed",
+                request: {},
+                result: { outcome: "success" },
+              },
+            });
+          }
+          for (let index = 0; index < 55; index += 1) {
+            await system.artifact.create({
+              data: {
+                spaceId,
+                userId,
+                runId: run.id,
+                name: `bulk-${index}.txt`,
+                mimeType: "text/plain",
+                size: 1,
+                hash: `hash-${randomUUID()}`,
+                storageKey: `key-${randomUUID()}`,
+              },
+            });
+          }
+          const first = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(first.complete).toBe(false);
+          expect(first.messages).toHaveLength(100);
+          expect(first.effects).toHaveLength(100);
+          expect(first.artifacts).toHaveLength(50);
+          expect(first.counts).toMatchObject({ artifacts: 55 });
+          expect(first.cursors.messages).not.toBeNull();
+          expect(first.cursors.effects).not.toBeNull();
+          expect(first.cursors.artifacts).not.toBeNull();
+          // Chronological order inside the page: the newest synthetic message is present.
+          expect(
+            first.messages.some((message) => message.text.includes("Synthetic message 105")),
+          ).toBe(true);
+          const older = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+            {
+              messages: first.cursors.messages!,
+              effects: first.cursors.effects!,
+              artifacts: first.cursors.artifacts!,
+            },
+          );
+          expect(
+            older.messages.some((message) => message.text.includes("Synthetic message 1")),
+          ).toBe(true);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("refuses owner verification while evidence is truncated", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("incomplete-review"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          await addMessages(run.id, run.threadId, run.botId, 105);
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/incomplete/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
     });
   });
 });

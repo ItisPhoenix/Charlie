@@ -11,11 +11,17 @@ import {
   InvalidGoalPlanError,
   listGoalDrafts,
   pauseCharlieGoal,
+  readGoalArtifactIdentity,
   readGoalDraft,
+  readGoalRunEvidence,
   resumeCharlieGoal,
   retryFailedGoalNode,
+  scrubEvidenceText,
 } from "@rakazo/db";
+import { getSpaceArtifactById } from "../artifacts.js";
 import type { RouterContext } from "./context.js";
+
+const ARTIFACT_PREVIEW_BYTES = 64 * 1024;
 
 /**
  * Phase 5 staging API. Draft access and execution transitions have independent,
@@ -92,6 +98,63 @@ export function charlieGoalRoutes(ctx: RouterContext) {
             throw new ORPCError("CONFLICT", { message: error.message });
           }
           throw error;
+        }
+      }),
+      runEvidence: authed.charlieGoals.runEvidence.handler(async ({ context, input }) => {
+        ensureEnabled();
+        return await readGoalRunEvidence(deps.prisma, context.actor, input.goalId, input.runId, {
+          messages: input.messageCursor,
+          effects: input.effectCursor,
+          artifacts: input.artifactCursor,
+        });
+      }),
+      artifactEvidence: authed.charlieGoals.artifactEvidence.handler(async ({ context, input }) => {
+        ensureEnabled();
+        const identity = await readGoalArtifactIdentity(
+          deps.prisma,
+          context.actor,
+          input.goalId,
+          input.runId,
+          input.artifactId,
+        );
+        const base = {
+          artifactId: identity.id,
+          name: identity.name,
+          mimeType: identity.mimeType,
+          size: identity.size,
+        };
+        if (!identity.previewable) {
+          return {
+            ...base,
+            previewable: false,
+            truncated: false,
+            text: "Preview is not available for this file type.",
+          };
+        }
+        // Reuse the existing Space-authorized artifact reader; storage keys and
+        // blob paths never leave the server.
+        const owned = await getSpaceArtifactById(deps, context.actor, {
+          artifactId: identity.id,
+        });
+        const bytes = Buffer.from(owned.contentBase64, "base64");
+        const truncated = bytes.byteLength > ARTIFACT_PREVIEW_BYTES;
+        try {
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(
+            bytes.subarray(0, ARTIFACT_PREVIEW_BYTES),
+          );
+          return {
+            ...base,
+            previewable: true,
+            truncated,
+            text: scrubEvidenceText(text),
+          };
+        } catch {
+          return {
+            ...base,
+            previewable: false,
+            truncated: false,
+            text: "Preview is not available for this file's encoding.",
+          };
         }
       }),
       retryNode: authed.charlieGoals.retryNode.handler(async ({ context, input }) => {

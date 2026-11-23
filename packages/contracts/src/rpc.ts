@@ -58,10 +58,14 @@ import {
   CreateBotFromTemplateOutput,
 } from "./bot-template.js";
 import {
+  GoalArtifactEvidenceInputSchema,
+  GoalArtifactEvidenceSchema,
   GoalDraftDetailSchema,
   GoalDraftInputSchema,
   GoalDraftListSchema,
   GoalDraftSummarySchema,
+  GoalRunEvidenceInputSchema,
+  GoalRunEvidenceSchema,
 } from "./charlie-goals.js";
 import {
   ComputerModeSchema,
@@ -1067,6 +1071,10 @@ export const appContract = {
           goalStatus: z.enum(["active", "paused"]),
         }),
       ),
+    /** Owner-only, read-only evidence for one Run before confirming review. */
+    runEvidence: oc.input(GoalRunEvidenceInputSchema).output(GoalRunEvidenceSchema),
+    /** Owner-only bounded preview of an artifact tied to that Run. */
+    artifactEvidence: oc.input(GoalArtifactEvidenceInputSchema).output(GoalArtifactEvidenceSchema),
     get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
     list: oc.output(GoalDraftListSchema),
   },

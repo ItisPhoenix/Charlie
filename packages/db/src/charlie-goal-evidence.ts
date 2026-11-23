@@ -1,0 +1,494 @@
+import type { EffectOutcome } from "@rakazo/core";
+import { effectOutcome } from "@rakazo/core";
+import { isOwnerRole } from "./billing.js";
+import type { Prisma, PrismaClient } from "./client.js";
+import { runAsTenant } from "./row-security.js";
+import { IsolationError } from "./scope.js";
+
+const MAX_TEXT = 8_000;
+const MAX_SUMMARY = 1_200;
+const MAX_STEPS = 100;
+const MAX_BLOCKS = 100;
+const MAX_CARD_LINES = 40;
+
+export const GOAL_EVIDENCE_PAGE_SIZE = 100;
+export const GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE = 50;
+
+/** A client may read older evidence, but an incomplete set can never be attested. */
+export const GOAL_EVIDENCE_INCOMPLETE_ERROR =
+  "Run evidence is incomplete. Inspect every message, effect and artifact before verification.";
+
+export class GoalEvidenceIncompleteError extends Error {
+  constructor() {
+    super(GOAL_EVIDENCE_INCOMPLETE_ERROR);
+    this.name = "GoalEvidenceIncompleteError";
+  }
+}
+
+const EFFECT_DETAIL_KEYS = [
+  "summary",
+  "message",
+  "text",
+  "error",
+  "reason",
+  "detail",
+  "description",
+  "note",
+] as const;
+
+const EFFECT_FACT_KEYS = [
+  "name",
+  "artifactId",
+  "count",
+  "size",
+  "ok",
+  "written",
+  "submitted",
+  "connected",
+  "dismissed",
+] as const;
+
+type DbClient = PrismaClient | Prisma.TransactionClient;
+type Scope = { spaceId: string; userId: string };
+
+/**
+ * Evidence strings are assistant-visible output, never a raw transcript dump.
+ * Pattern scrubbing is defence in depth: allowlisted field readers below avoid
+ * secret-bearing fields such as ask answers, tool arguments and raw blocks.
+ */
+export function scrubEvidenceText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+      "[redacted]",
+    )
+    .replace(/\b(?:sk|sk-proj)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[redacted]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[redacted]")
+    .replace(/\bAKIA[0-9A-Z]{16}/g, "[redacted]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(
+      /([?&](?:token|api[_-]?key|key|secret|password|passwd|signature|sig)=)[^&#\s]+/gi,
+      "$1[redacted]",
+    )
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|signature)\s*[=:]\s*[^\s,;"']+/gi,
+      "$1=[redacted]",
+    )
+    .replace(/\/\/[^/\s:@]+:[^/\s@]+@/g, "//[redacted]@");
+}
+
+function boundedText(value: unknown, limit: number) {
+  const text = scrubEvidenceText(value).slice(0, limit);
+  return { text, truncated: scrubEvidenceText(value).length > limit };
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function boundedNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
+}
+
+type EvidenceBlock = {
+  text: string;
+  textTruncated: boolean;
+  toolSteps: Array<{
+    label: string;
+    count: number;
+    succeeded: number | null;
+    failed: number | null;
+    stopped: number | null;
+  }>;
+  stepsTruncated: boolean;
+  blocksTruncated: boolean;
+  artifactRefs: Array<{ id: string; name: string | null; mimeType: string | null; source: string }>;
+};
+
+const emptyBlock = (): EvidenceBlock => ({
+  text: "",
+  textTruncated: false,
+  toolSteps: [],
+  stepsTruncated: false,
+  blocksTruncated: false,
+  artifactRefs: [],
+});
+
+/** Read only assistant-visible block fields; never echo raw blocks, answers or tool arguments. */
+export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
+  const output = emptyBlock();
+  if (!Array.isArray(blocks)) return output;
+  const blocksTruncated = blocks.length > MAX_BLOCKS;
+  for (const block of blocks.slice(0, MAX_BLOCKS)) {
+    if (!record(block)) continue;
+    switch (block.kind) {
+      case "text":
+      case "meta":
+      case "progress": {
+        output.text = `${output.text}${output.text ? "\n" : ""}${scrubEvidenceText(block.text)}`;
+        break;
+      }
+      case "card": {
+        if (Array.isArray(block.lines)) {
+          for (const line of block.lines.slice(0, MAX_CARD_LINES)) {
+            if (!record(line)) continue;
+            output.text = `${output.text}${output.text ? "\n" : ""}${scrubEvidenceText(
+              `${String(line.k ?? "")}: ${String(line.v ?? "")}`,
+            )}`;
+          }
+        }
+        break;
+      }
+      case "subagent": {
+        for (const field of ["name", "task", "result"]) {
+          if (typeof block[field] === "string") {
+            output.text = `${output.text}${output.text ? "\n" : ""}${scrubEvidenceText(
+              block[field],
+            )}`;
+          }
+        }
+        break;
+      }
+      case "steps": {
+        if (!Array.isArray(block.steps)) break;
+        if (block.steps.length > MAX_STEPS) output.stepsTruncated = true;
+        for (const step of block.steps.slice(0, MAX_STEPS)) {
+          if (!record(step) || typeof step.label !== "string") continue;
+          const outcomes = record(step.outcomes) ? step.outcomes : {};
+          output.toolSteps.push({
+            label: scrubEvidenceText(step.label).slice(0, 500),
+            count: boundedNumber(step.count) ?? 0,
+            succeeded: boundedNumber(outcomes.succeeded),
+            failed: boundedNumber(outcomes.failed),
+            stopped: boundedNumber(outcomes.stopped),
+          });
+        }
+        break;
+      }
+      case "file":
+      case "image": {
+        if (typeof block.artifactId === "string") {
+          output.artifactRefs.push({
+            id: block.artifactId,
+            name:
+              typeof block.name === "string" ? scrubEvidenceText(block.name).slice(0, 300) : null,
+            mimeType: typeof block.mimeType === "string" ? block.mimeType.slice(0, 100) : null,
+            source: "message",
+          });
+        }
+        break;
+      }
+      case "page": {
+        if (typeof block.pageId === "string") {
+          output.artifactRefs.push({
+            id: block.pageId,
+            name:
+              typeof block.title === "string" ? scrubEvidenceText(block.title).slice(0, 300) : null,
+            mimeType: "page",
+            source: "message",
+          });
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  const text = scrubEvidenceText(output.text);
+  output.text = text.slice(0, MAX_TEXT);
+  output.textTruncated = text.length > MAX_TEXT;
+  output.blocksTruncated = blocksTruncated;
+  return output;
+}
+
+export type EffectPresentation = {
+  outcome: EffectOutcome | "executing" | "denied";
+  summary: string;
+  summaryTruncated: boolean;
+};
+
+/** Only allowlisted result scalars are shown; an unfinished Run can never read as success. */
+export function summarizeEffectResult(result: unknown, status: string): EffectPresentation {
+  const classified = effectOutcome(result);
+  let outcome: EffectPresentation["outcome"];
+  if (status === "denied") outcome = "denied";
+  else if (status === "executing" || status === "approved" || status === "intended")
+    outcome = "executing";
+  else if (status === "uncertain") outcome = "uncertain";
+  else if (status === "failed" || status === "error") outcome = "failure";
+  else if (status !== "completed") outcome = "uncertain";
+  else outcome = classified;
+
+  let detail = "";
+  const facts: string[] = [];
+  if (typeof result === "string") {
+    detail = scrubEvidenceText(result);
+  } else if (record(result)) {
+    for (const key of EFFECT_DETAIL_KEYS) {
+      if (detail) break;
+      if (typeof result[key] === "string") detail = scrubEvidenceText(result[key]);
+    }
+    for (const key of EFFECT_FACT_KEYS) {
+      const value = result[key];
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+        facts.push(scrubEvidenceText(String(value)).slice(0, 120));
+      }
+    }
+  }
+  const raw = facts.length
+    ? `${detail}${detail ? " " : ""}(${facts.join(" · ")})`
+    : detail || "No execution detail recorded";
+  return {
+    outcome,
+    summary: raw.slice(0, MAX_SUMMARY),
+    summaryTruncated: raw.length > MAX_SUMMARY,
+  };
+}
+
+async function loadGoalEvidenceContext(
+  client: DbClient,
+  actor: Scope,
+  goalId: string,
+  runId: string,
+) {
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(goalId) ||
+    !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(runId)
+  ) {
+    throw new IsolationError();
+  }
+  const member = await client.spaceMember.findFirst({
+    where: { spaceId: actor.spaceId, userId: actor.userId, space: { deletingAt: null } },
+    select: { role: true },
+  });
+  if (!member || !isOwnerRole(member.role)) throw new IsolationError();
+  const goal = await client.charlieGoal.findFirst({
+    where: { id: goalId, spaceId: actor.spaceId, userId: actor.userId },
+    select: { id: true, nodes: { select: { runId: true, evidence: true } } },
+  });
+  if (!goal) throw new IsolationError();
+  const run = await client.run.findFirst({
+    where: { id: runId, spaceId: actor.spaceId, userId: actor.userId },
+    select: {
+      id: true,
+      botId: true,
+      bot: { select: { name: true } },
+      threadId: true,
+      status: true,
+      clientNonce: true,
+      startedAt: true,
+      completedAt: true,
+    },
+  });
+  if (!run) throw new IsolationError();
+
+  const nonce = run.clientNonce ?? "";
+  const nonceMatch = /^charlie-(goal|verify):([^:]+):(.+):g(\d+)$/.exec(nonce);
+  const referencedByNode = goal.nodes.some((node) => {
+    if (node.runId === run.id) return true;
+    if (!record(node.evidence)) return false;
+    return node.evidence.runId === run.id || node.evidence.previousRunId === run.id;
+  });
+  if (!referencedByNode && (!nonceMatch || nonceMatch[2] !== goalId)) throw new IsolationError();
+
+  return { goal, run, nonceMatch };
+}
+
+async function loadEvidencePages(
+  client: DbClient,
+  actor: Scope,
+  run: { id: string; threadId: string },
+  cursors: { messages?: string; effects?: string; artifacts?: string },
+) {
+  const validateCursor = (cursor: string | undefined) => {
+    if (cursor && !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(cursor)) throw new IsolationError();
+  };
+  validateCursor(cursors.messages);
+  validateCursor(cursors.effects);
+  validateCursor(cursors.artifacts);
+
+  const [rawMessages, rawEffects, rawArtifacts, messageTotal, effectTotal, artifactTotal] =
+    await Promise.all([
+      client.message.findMany({
+        where: { runId: run.id, threadId: run.threadId },
+        orderBy: [{ seq: "desc" }],
+        take: GOAL_EVIDENCE_PAGE_SIZE + 1,
+        ...(cursors.messages ? { cursor: { id: cursors.messages }, skip: 1 } : {}),
+        select: { id: true, role: true, seq: true, createdAt: true, blocks: true },
+      }),
+      client.externalEffect.findMany({
+        where: { runId: run.id, spaceId: actor.spaceId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: GOAL_EVIDENCE_PAGE_SIZE + 1,
+        ...(cursors.effects ? { cursor: { id: cursors.effects }, skip: 1 } : {}),
+        select: { id: true, kind: true, status: true, result: true },
+      }),
+      client.artifact.findMany({
+        where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE + 1,
+        ...(cursors.artifacts ? { cursor: { id: cursors.artifacts }, skip: 1 } : {}),
+        select: { id: true, name: true, mimeType: true, size: true, createdAt: true },
+      }),
+      client.message.count({ where: { runId: run.id, threadId: run.threadId } }),
+      client.externalEffect.count({ where: { runId: run.id, spaceId: actor.spaceId } }),
+      client.artifact.count({
+        where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
+      }),
+    ]);
+
+  const messages = rawMessages.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
+  const effects = rawEffects.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
+  const artifacts = rawArtifacts.slice(0, GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE).reverse();
+
+  const messageItems = messages.map((message) => {
+    const evidence = goalEvidenceBlocks(message.blocks);
+    return {
+      id: message.id,
+      role: message.role,
+      seq: message.seq,
+      createdAt: message.createdAt.toISOString(),
+      text: evidence.text,
+      textTruncated: evidence.textTruncated,
+      toolSteps: evidence.toolSteps,
+      stepsTruncated: evidence.stepsTruncated,
+      blocksTruncated: evidence.blocksTruncated,
+      artifactRefs: evidence.artifactRefs,
+    };
+  });
+  const effectItems = effects.map((effect) => ({
+    id: effect.id,
+    kind: effect.kind,
+    status: effect.status,
+    ...summarizeEffectResult(effect.result, effect.status),
+  }));
+  const artifactItems = artifacts.map((artifact) => ({
+    id: artifact.id,
+    name: boundedText(artifact.name, 300).text,
+    mimeType: artifact.mimeType.slice(0, 100),
+    size: artifact.size,
+    createdAt: artifact.createdAt.toISOString(),
+    previewable: previewableArtifact(artifact.mimeType),
+  }));
+
+  const truncated =
+    messageItems.some(
+      (item) => item.textTruncated || item.stepsTruncated || item.blocksTruncated,
+    ) || effectItems.some((item) => item.summaryTruncated);
+  const hasMore =
+    rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE ||
+    rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE ||
+    rawArtifacts.length > GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE;
+
+  return {
+    messages: messageItems,
+    effects: effectItems,
+    artifacts: artifactItems,
+    counts: { messages: messageTotal, effects: effectTotal, artifacts: artifactTotal },
+    cursors: {
+      messages: rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE ? (messages[0]?.id ?? null) : null,
+      effects: rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE ? (effects[0]?.id ?? null) : null,
+      artifacts:
+        rawArtifacts.length > GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE ? (artifacts[0]?.id ?? null) : null,
+    },
+    complete: !hasMore && !truncated,
+  };
+}
+
+function previewableArtifact(mimeType: string): boolean {
+  const normalized = mimeType.toLowerCase().split(";")[0]?.trim() ?? "";
+  return (
+    normalized === "text/plain" ||
+    normalized === "text/markdown" ||
+    normalized === "text/csv" ||
+    normalized === "application/json" ||
+    normalized === "application/xml" ||
+    normalized === "text/xml" ||
+    normalized.startsWith("text/")
+  );
+}
+
+export type GoalRunEvidence =
+  ReturnType<typeof readGoalRunEvidence> extends Promise<infer T> ? T : never;
+
+/**
+ * Owner-only, read-only view of the persisted evidence behind one goal Run.
+ * Only the authenticated owner of the goal and Run can read it; nothing here
+ * grants execution permission or exposes raw events, secrets or hidden reasoning.
+ */
+export async function readGoalRunEvidence(
+  prisma: PrismaClient,
+  actor: Scope,
+  goalId: string,
+  runId: string,
+  cursors: { messages?: string; effects?: string; artifacts?: string } = {},
+) {
+  return runAsTenant(actor, async () => {
+    const { goal, run, nonceMatch } = await loadGoalEvidenceContext(prisma, actor, goalId, runId);
+    const pages = await loadEvidencePages(prisma, actor, run, cursors);
+    const generation = nonceMatch ? Number(nonceMatch[4]) : null;
+    return {
+      goalId: goal.id,
+      runId: run.id,
+      nodeKey: nonceMatch ? (nonceMatch[3] ?? null) : null,
+      generation: generation !== null && Number.isSafeInteger(generation) ? generation : null,
+      runKind: (nonceMatch?.[1] === "verify" ? "verifier" : "specialist") as
+        | "verifier"
+        | "specialist",
+      status: run.status,
+      botId: run.botId,
+      botName: run.bot.name,
+      startedAt: run.startedAt?.toISOString() ?? null,
+      completedAt: run.completedAt?.toISOString() ?? null,
+      ...pages,
+    };
+  });
+}
+
+/** Verification requires the whole evidence set to be inspectable in one pass. */
+export async function assertGoalEvidenceComplete(
+  client: DbClient,
+  actor: Scope,
+  goalId: string,
+  runId: string,
+): Promise<void> {
+  const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
+  const pages = await loadEvidencePages(client, actor, run, {});
+  if (!pages.complete) throw new GoalEvidenceIncompleteError();
+}
+
+/** Verify owner, Space, goal Run and artifact association before any preview is served. */
+export async function readGoalArtifactIdentity(
+  prisma: PrismaClient,
+  actor: Scope,
+  goalId: string,
+  runId: string,
+  artifactId: string,
+) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(artifactId)) throw new IsolationError();
+  return runAsTenant(actor, async () => {
+    const { run } = await loadGoalEvidenceContext(prisma, actor, goalId, runId);
+    const artifact = await prisma.artifact.findFirst({
+      where: {
+        id: artifactId,
+        runId: run.id,
+        spaceId: actor.spaceId,
+        userId: actor.userId,
+      },
+      select: { id: true, name: true, mimeType: true, size: true, createdAt: true },
+    });
+    if (!artifact) throw new IsolationError();
+    return {
+      id: artifact.id,
+      name: boundedText(artifact.name, 300).text,
+      mimeType: artifact.mimeType.slice(0, 100),
+      size: artifact.size,
+      createdAt: artifact.createdAt.toISOString(),
+      previewable: previewableArtifact(artifact.mimeType),
+    };
+  });
+}
