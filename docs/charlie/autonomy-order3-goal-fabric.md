@@ -19,7 +19,9 @@ The divergent Order 3 candidate (`charlie/autonomy-order3-goal-fabric-20261123`,
 
 Because `CHARLIE_OWNER_CHIEF_BOT_ID` is unset in both production containers, both paths actually fell back to the name. Combined with the production bot being named `Chief` (not `Charlie`), authorization was inconsistent: tool selection and handler authorization did not agree, and any bot that could be named `Charlie` could appear executive.
 
-Fix: a single shared resolver in `packages/adapters/src/charlie-executive-identity.ts` authorizes only the configured `CHARLIE_OWNER_CHIEF_BOT_ID`, compared against `bot.id` passed from the executor. It fails closed when the variable is unset or blank, never uses bot names, and contains no hardcoded production id. Both tool selection and every goal handler call the same `isGoalFabricExecutiveRun` predicate, so bypassing model tool selection cannot bypass handler authorization.
+Fix: a single shared resolver in `packages/adapters/src/charlie-executive-identity.ts` requires all of: configured `CHARLIE_OWNER_CHIEF_BOT_ID` equals `bot.id`; the authenticated `run.userId` equals `bot.userId`; the run is genuinely owner-started; and there is no group or messaging-channel context. It fails closed when any identity field is absent or blank, never uses bot names, and contains no hardcoded production id. The trigger-derived `ownerStartedRun` boolean is a hint only and is never treated as proof of ownership. Both tool selection and every goal handler call the same `isGoalFabricExecutiveRun` predicate, so bypassing model tool selection cannot bypass handler authorization.
+
+Independent review correction: the deploy script's Chief validation now feeds SQL over stdin with `docker exec -i` and a quoted heredoc, because psql does not interpolate `-v` variables inside a `-c` string. The query counts distinct bot ids and requires an active bot named `Chief`, its direct thread with `thread.userId = bot.userId`, and no group or external-conversation thread.
 
 ## What already existed at the production base
 
@@ -33,7 +35,7 @@ Fix: a single shared resolver in `packages/adapters/src/charlie-executive-identi
 
 1. Strict model-facing `GoalCreateToolInputSchema`: the model supplies only objective, concurrency, task keys/prompts/dependencies, optional teammate ids and observable verification criteria. Owner/Space identity, request key, origin Run, activation permission and verification mode are server-derived.
 2. Registers all seven tools — `goal_create`, `goal_activate`, `goal_list`, `goal_get`, `goal_pause`, `goal_resume`, `goal_cancel` — in contracts, builtin schemas, the executor's exposed tools and the handler map.
-3. Registers the shared executive identity resolver and uses it in both tool selection and handlers. Only a direct, authenticated, owner-started chat of the configured Chief id is allowed; groups, messaging channels, routines and other bots are excluded.
+3. Registers the shared executive identity resolver and uses it in both tool selection and every handler. Only a direct, genuinely owner-started chat of the configured Chief id, run by that bot's actual owner, is allowed; other Space members, groups, messaging channels, routines and other bots are excluded.
 4. Derives owner/Space from the authenticated Run context and the idempotency key from the Run id, preserving existing scoping and retry idempotency.
 5. Creates and activates in one server-side operation; a failed activation leaves an inert persisted draft that can be explicitly retried with `goal_activate`. No dispatch is claimed before activation.
 6. Defaults nodes to owner verification; Chief cannot self-attest.

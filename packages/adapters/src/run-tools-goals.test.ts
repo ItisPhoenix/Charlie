@@ -31,6 +31,8 @@ import { goalTools } from "./run-tools-goals.js";
 // Synthetic ids only: the real production bot id is supplied by deployment config.
 const CHIEF_ID = "chief-synthetic-id-000000000001";
 const OTHER_ID = "other-synthetic-id-00000000002";
+const OWNER_ID = "owner-synthetic-id-00000000001";
+const OTHER_USER_ID = "member-synthetic-id-00000000002";
 
 const prisma = {
   bot: {
@@ -39,14 +41,14 @@ const prisma = {
     ),
   },
 };
-const actor = { spaceId: "space-1", userId: "owner-1" };
+const actor = { spaceId: "space-1", userId: OWNER_ID };
 
 function context(overrides: Record<string, unknown> = {}) {
   return {
     deps: { prisma },
     run: { id: "run-1", spaceId: actor.spaceId, userId: actor.userId },
     runId: "run-1",
-    bot: { id: CHIEF_ID, name: "Chief" },
+    bot: { id: CHIEF_ID, name: "Chief", userId: OWNER_ID },
     thread: { id: "thread-1", groupId: null },
     source: { ownerStartedRun: true, messagingChannelRun: false },
     ...overrides,
@@ -206,11 +208,64 @@ describe("Charlie Goal Fabric handlers", () => {
 
   it("fails closed for an incorrect id even when the bot is named Charlie", async () => {
     const result = await goalTools.goal_create!(
-      context({ bot: { id: OTHER_ID, name: "Charlie" } }),
+      context({ bot: { id: OTHER_ID, name: "Charlie", userId: OWNER_ID } }),
       call(validPlan()),
     );
     expect(result).toMatchObject({ error: expect.stringContaining("configured Chief") });
     expect(createGoalDraft).not.toHaveBeenCalled();
+  });
+
+  it("allows the actual owner with the configured Chief id", async () => {
+    vi.mocked(createGoalDraft).mockResolvedValue({
+      id: "goal-owner",
+      status: "draft",
+      revision: 1,
+      planDigest: "e".repeat(64),
+      created: true,
+      nodeCount: 1,
+    });
+    vi.mocked(activateGoalDraft).mockResolvedValue({
+      id: "goal-owner",
+      status: "active",
+      revision: 1,
+    });
+    const result = await goalTools.goal_create!(context(), call(validPlan()));
+    expect(result).toMatchObject({ ok: true, goalId: "goal-owner", status: "active" });
+    expect(createGoalDraft).toHaveBeenCalled();
+  });
+
+  it("denies the correct Chief id when the authenticated run user is not the bot owner", async () => {
+    const result = await goalTools.goal_create!(
+      context({ run: { id: "run-1", spaceId: actor.spaceId, userId: OTHER_USER_ID } }),
+      call(validPlan()),
+    );
+    expect(result).toMatchObject({ error: expect.stringContaining("configured Chief") });
+    expect(createGoalDraft).not.toHaveBeenCalled();
+  });
+
+  it("denies a different Space member even on a user-written follow-up", async () => {
+    const result = await goalTools.goal_create!(
+      context({
+        run: { id: "run-1", spaceId: actor.spaceId, userId: OTHER_USER_ID },
+        source: { ownerStartedRun: true, messagingChannelRun: false },
+      }),
+      call(validPlan()),
+    );
+    expect(result).toMatchObject({ error: expect.stringContaining("configured Chief") });
+    expect(createGoalDraft).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the owner identity is absent or blank", async () => {
+    for (const overrides of [
+      { run: { id: "run-1", spaceId: actor.spaceId, userId: undefined } },
+      { bot: { id: CHIEF_ID, name: "Chief", userId: undefined } },
+      { run: { id: "run-1", spaceId: actor.spaceId, userId: "" } },
+      { bot: { id: CHIEF_ID, name: "Chief", userId: "   " } },
+    ]) {
+      const result = await goalTools.goal_create!(context(overrides), call(validPlan()));
+      expect(result).toMatchObject({ error: expect.stringContaining("configured Chief") });
+      expect(createGoalDraft).not.toHaveBeenCalled();
+    }
   });
 
   it("fails closed when the Chief id environment variable is unset or blank", async () => {
@@ -228,15 +283,18 @@ describe("Charlie Goal Fabric handlers", () => {
   });
 
   it("bypassing model tool selection cannot bypass handler authorization", async () => {
-    // Call the handler directly (no selection filter) from a non-executive context.
-    const denied = await goalTools.goal_create!(
-      context({
-        thread: { id: "thread-2", groupId: "synthetic-group" },
-        source: { ownerStartedRun: false, messagingChannelRun: false },
-      }),
-      call(validPlan()),
-    );
-    expect(denied).toMatchObject({ error: expect.stringContaining("configured Chief") });
+    // Direct handler invocation, with no selection filter at all. A group run,
+    // a messaging-channel run and a non-owner run must all be denied even when
+    // the configured Chief id is present.
+    for (const overrides of [
+      { thread: { id: "thread-2", groupId: "synthetic-group" } },
+      { source: { ownerStartedRun: true, messagingChannelRun: true } },
+      { source: { ownerStartedRun: false, messagingChannelRun: false } },
+      { run: { id: "run-1", spaceId: actor.spaceId, userId: OTHER_USER_ID } },
+    ]) {
+      const denied = await goalTools.goal_create!(context(overrides), call(validPlan()));
+      expect(denied).toMatchObject({ error: expect.stringContaining("configured Chief") });
+    }
     expect(createGoalDraft).not.toHaveBeenCalled();
   });
 

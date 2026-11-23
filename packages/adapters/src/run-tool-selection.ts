@@ -126,6 +126,10 @@ export function selectBuiltinToolsForRun(options: {
    * belong only to the configured executive bot id from deployment config.
    */
   botId?: string;
+  /** The authenticated user who started the run (run.userId). */
+  runUserId?: string;
+  /** The owner of that bot (bot.userId). Must equal runUserId for goal tools. */
+  botOwnerUserId?: string;
   trigger: string;
   semanticMemoryEnabled: boolean;
   /** The configured provider can forget individual facts. */
@@ -160,6 +164,8 @@ export function selectBuiltinToolsForRun(options: {
   const ownerStartedRun = isOwnerStartedRun(options.trigger, Boolean(options.followUpFromUser));
   const goalExecutiveRun = isGoalFabricExecutiveRun({
     botId: options.botId,
+    runUserId: options.runUserId,
+    botOwnerUserId: options.botOwnerUserId,
     ownerStartedRun,
     groupId: options.groupId,
     messagingChannelRun: options.messagingChannelRun,

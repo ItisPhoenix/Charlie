@@ -1311,6 +1311,8 @@ export function createRunExecutor(executorDeps: ExecutorDeps) {
             pageBrowserAllowed,
             groupId: thread.groupId,
             botId: bot.id,
+            runUserId: run.userId,
+            botOwnerUserId: bot.userId,
             trigger: run.trigger,
             semanticMemoryEnabled,
             semanticMemoryForgets: Boolean(semanticMemory?.forget),

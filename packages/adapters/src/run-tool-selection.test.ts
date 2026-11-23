@@ -4,6 +4,8 @@ import { selectBuiltinToolsForRun } from "./run-tool-selection.js";
 // Synthetic ids only: production credentials never appear in source or tests.
 const CHIEF_ID = "chief-synthetic-id-000000000001";
 const OTHER_ID = "other-synthetic-id-00000000002";
+const OWNER_ID = "owner-synthetic-id-00000000001";
+const OTHER_USER_ID = "member-synthetic-id-00000000002";
 
 const GOAL_TOOLS = [
   "goal_create",
@@ -19,6 +21,8 @@ const base = {
   graphicalToolsAllowed: false,
   groupId: null,
   botId: CHIEF_ID,
+  runUserId: OWNER_ID,
+  botOwnerUserId: OWNER_ID,
   trigger: "user",
   semanticMemoryEnabled: false,
   messagingChannelRun: false,
@@ -38,9 +42,37 @@ describe("Goal Fabric tool selection (configured Chief identity)", () => {
     vi.unstubAllEnvs();
   });
 
-  it("offers every goal tool to the configured Chief id in a direct owner chat", () => {
+  it("allows the actual owner with the configured Chief id in a direct owner chat", () => {
     const offered = names();
     for (const name of GOAL_TOOLS) expect(offered).toContain(name);
+  });
+
+  it("denies the correct Chief id when the authenticated run user is not the bot owner", () => {
+    const offered = names({ runUserId: OTHER_USER_ID, botOwnerUserId: OWNER_ID });
+    for (const name of GOAL_TOOLS) expect(offered).not.toContain(name);
+  });
+
+  it("denies a different Space member even on a user-written follow-up in the bot's Space", () => {
+    const offered = names({
+      trigger: "follow_up",
+      followUpFromUser: true,
+      runUserId: OTHER_USER_ID,
+      botOwnerUserId: OWNER_ID,
+    });
+    for (const name of GOAL_TOOLS) expect(offered).not.toContain(name);
+  });
+
+  it("fails closed when owner identity is missing or blank", () => {
+    for (const overrides of [
+      { runUserId: undefined },
+      { botOwnerUserId: undefined },
+      { runUserId: "" },
+      { botOwnerUserId: "   " },
+      { runUserId: undefined, botOwnerUserId: undefined },
+    ]) {
+      const offered = names(overrides);
+      for (const name of GOAL_TOOLS) expect(offered).not.toContain(name);
+    }
   });
 
   it("authorizes by id, not display name (a bot named Chief with the configured id is allowed)", () => {

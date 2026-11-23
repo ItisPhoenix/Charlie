@@ -19,7 +19,7 @@ import type { ToolHandlers } from "./run-tool-gate.js";
 type GoalActor = { spaceId: string; userId: string };
 
 const GOAL_ACCESS_DENIED =
-  "Goal management requires the configured Chief bot (CHARLIE_OWNER_CHIEF_BOT_ID) in a direct, owner-started chat. No goal was managed.";
+  "Goal management requires the configured Chief bot (CHARLIE_OWNER_CHIEF_BOT_ID) started directly by its owner in a direct, owner-started chat. No goal was managed.";
 
 /**
  * Handler-side authorization. This deliberately re-checks the same identity
@@ -30,6 +30,8 @@ const GOAL_ACCESS_DENIED =
 function ownerExecutiveError(ctx: RunContext): string | undefined {
   return isGoalFabricExecutiveRun({
     botId: ctx.bot.id,
+    runUserId: ctx.run.userId,
+    botOwnerUserId: ctx.bot.userId,
     ownerStartedRun: ctx.source.ownerStartedRun,
     groupId: ctx.thread.groupId,
     messagingChannelRun: ctx.source.messagingChannelRun,

@@ -219,14 +219,22 @@ DB_VERSION="$(docker exec "$DB_ID" psql -XAt -U "$DB_USER" -d "$DB_NAME" -c 'SHO
 }
 
 echo "========== CHIEF IDENTITY VALIDATION =========="
-CHIEF_MATCH_COUNT="$(docker exec "$DB_ID" psql -XAt -U "$DB_USER" -d "$DB_NAME" -v chief_id="$CHIEF_BOT_ID" -c "
-  SELECT count(*)
-  FROM public.\"Bot\" b
-  JOIN public.\"Thread\" t ON t.\"botId\" = b.id AND t.\"groupId\" IS NULL
-  WHERE b.id = :'chief_id'
-    AND b.name = 'Chief'
-    AND b.\"archivedAt\" IS NULL;
-")"
+# psql does not interpolate -v variables inside a -c command string, so feed the
+# SQL over stdin. The quoted heredoc stops the shell from expanding anything;
+# :'chief_id' is interpolated by psql as a safely quoted string literal.
+CHIEF_MATCH_COUNT="$(docker exec -i "$DB_ID" psql -XAt -U "$DB_USER" -d "$DB_NAME" -v chief_id="$CHIEF_BOT_ID" <<'SQL'
+SELECT count(DISTINCT b.id)
+FROM public."Bot" b
+JOIN public."Thread" t
+  ON t."botId" = b.id
+ AND t."userId" = b."userId"
+ AND t."groupId" IS NULL
+ AND t."externalConversationId" IS NULL
+WHERE b.id = :'chief_id'
+  AND b.name = 'Chief'
+  AND b."archivedAt" IS NULL;
+SQL
+)"
 [[ "$CHIEF_MATCH_COUNT" == "1" ]] || {
   echo "The supplied --chief-bot-id does not identify exactly one active bot named 'Chief' with a direct chat in PostgreSQL (matches: $CHIEF_MATCH_COUNT)." >&2
   echo "No deployment configuration was changed." >&2
