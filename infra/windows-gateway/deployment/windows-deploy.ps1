@@ -16,7 +16,7 @@ $expected = @{
   "charlie\native_executor.py" = "7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5"
   "charlie\device_gateway.py" = "63b591debd7c4a7687de9a8b5c699c5dc6624cfc6a0eac4b24f5a277defda85a"
   "charlie\consent_policy.py" = "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc"
-  "charlie\revocation_tombstone.py" = "d035d30ae6fd98d63ad66718551709009dbac9f47dbd6485ea0fbc1fd7a898cc"
+  "charlie\revocation_tombstone.py" = "2b22d0d99e0799b67e6f3a537b2d1214a56764cf10478a8626ee389d344bfd6d"
 }
 if (-not $DryRun -and -not $OwnerAuthorized) { throw "Explicit owner authorization is required" }
 if ($DryRun) {

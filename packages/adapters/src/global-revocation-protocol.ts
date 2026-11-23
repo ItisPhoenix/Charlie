@@ -183,9 +183,15 @@ export function deriveRevocationStatus(input: {
   return "ACTIVE";
 }
 
+export interface OutboxTarget {
+  userId: string;
+  deviceId: string;
+}
+
 export interface OutboxStore {
   create(input: RevocationEventInput): Promise<boolean>;
-  pending(now: number, limit: number): Promise<RevocationEventInput[]>;
+  /** When a target is supplied, only that exact owner/device's events are eligible. */
+  pending(now: number, limit: number, target?: OutboxTarget): Promise<RevocationEventInput[]>;
   markAttempt(id: string, delivered: boolean, nextAttemptAt: number): Promise<void>;
   acknowledge(id: string, at: number): Promise<boolean>;
 }
@@ -226,12 +232,21 @@ export function createPrismaOutboxStore(prisma: {
       });
       return true;
     },
-    async pending(now, limit) {
+    async pending(now, limit, target) {
       const rows = await prisma.ownerRevocationEvent.findMany({
-        where: { status: { in: ["PENDING", "FAILED", "SENT"] }, nextAttemptAt: { lte: new Date(now * 1000) } },
+        where: {
+          status: { in: ["PENDING", "FAILED", "SENT"] },
+          nextAttemptAt: { lte: new Date(now * 1000) },
+          ...(target ? { userId: target.userId, deviceId: target.deviceId } : {}),
+        },
         orderBy: { nextAttemptAt: "asc" }, take: limit,
       });
-      return rows.map((row) => ({
+      // Defense in depth: a store must never hand back a foreign event even if
+      // its query layer is misconfigured.
+      const eligible = target
+        ? rows.filter((row) => row.userId === target.userId && row.deviceId === target.deviceId)
+        : rows;
+      return eligible.map((row) => ({
         id: String(row.id), authorityId: String(row.authorityId), activationTxn: String(row.activationTxn),
         userId: String(row.userId), spaceId: String(row.spaceId), deviceId: String(row.deviceId),
         pairingId: String(row.pairingId), scopes: (row.scopes as string[]) ?? [],

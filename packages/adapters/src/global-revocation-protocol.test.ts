@@ -112,6 +112,33 @@ describe("global revocation protocol", () => {
     }
   });
 
+  it("scopes pending queries to the exact owner and device when targeted", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const foreign = {
+      id: "foreign", authorityId: "auth-2", activationTxn: "txn-2", userId: "owner-2",
+      spaceId: "space-2", deviceId: "device-2", pairingId: "pair-2", scopes: ["computer:control"],
+      origin: "ubuntu", nonce: "nonce-foreign-abcdef12", issuedAt: now, expiresAt: now + 300,
+      status: "PENDING", attempts: 0, nextAttemptAt: new Date(now * 1000),
+    };
+    const fake = {
+      ownerRevocationEvent: {
+        create: async () => ({}),
+        findUnique: async () => null,
+        findMany: async (args: Record<string, unknown>) => {
+          seen.push(args);
+          return [foreign]; // a misconfigured store that ignores its where clause
+        },
+        updateMany: async () => ({ count: 1 }),
+      },
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(fake),
+    };
+    const pending = await createPrismaOutboxStore(fake).pending(now, 10, {
+      userId: "owner-1", deviceId: "device-1",
+    });
+    expect(seen[0]?.where).toMatchObject({ userId: "owner-1", deviceId: "device-1" });
+    expect(pending).toEqual([]); // foreign event never escapes the store
+  });
+
   it("exposes a Prisma outbox factory", () => {
     const fake = {
       ownerRevocationEvent: {

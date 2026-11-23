@@ -259,6 +259,85 @@ describe("owner revocation delivery", () => {
     expect(rows.get("rev-1")?.ackedAt).toBeInstanceOf(Date);
   });
 
+  it("delivers only the exact owner/device events and leaves foreign retry state untouched", async () => {
+    const { prisma, rows } = fakePrisma();
+    const persistence = persistenceWithAuthority();
+    await seedAuthority(persistence, "auth-1");
+    const events = [
+      { ...ubuntuEvent, id: "rev-1", nonce: "nonce-route-owner1dev1", userId: "owner-1", deviceId: "device-1" },
+      { ...ubuntuEvent, id: "rev-2", nonce: "nonce-route-owner1dev2", userId: "owner-1", deviceId: "device-2" },
+      { ...ubuntuEvent, id: "rev-3", nonce: "nonce-route-owner2dev1", userId: "owner-2", deviceId: "device-1" },
+    ];
+    for (const event of events) await createUbuntuRevocation(prisma, event, { persistence });
+    const calls: Array<{ userId: string; deviceId: string; eventId: string }> = [];
+    const userDevices = {
+      async *request<T>(userId: string, request: HostComputerRequest, _signal: AbortSignal, deviceId: string) {
+        const payload = request as unknown as Record<string, unknown>;
+        calls.push({ userId, deviceId, eventId: String(payload.eventId) });
+        yield { value: {
+          eventId: payload.eventId, authorityId: payload.authorityId, deviceId: payload.deviceId,
+        } } as T;
+      },
+    } as unknown as Pick<UserDeviceGateway, "request">;
+
+    const result = await deliverPendingRevocations({
+      userDevices, prisma, privateKeyPem: pem, userId: "owner-1", deviceId: "device-1", now,
+    });
+    expect(result).toEqual({ sent: 1, acked: 1, failed: 0 });
+    expect(calls).toEqual([{ userId: "owner-1", deviceId: "device-1", eventId: "rev-1" }]);
+    expect(rows.get("rev-1")).toMatchObject({ status: "ACKED", attempts: 1 });
+    expect(rows.get("rev-2")).toMatchObject({ status: "PENDING", attempts: 0 });
+    expect(rows.get("rev-3")).toMatchObject({ status: "PENDING", attempts: 0 });
+  });
+
+  it("rejects wrong-device acknowledgements and only retries the targeted device", async () => {
+    const { prisma, rows } = fakePrisma();
+    const persistence = persistenceWithAuthority();
+    await seedAuthority(persistence, "auth-1");
+    await createUbuntuRevocation(prisma, {
+      ...ubuntuEvent, id: "rev-a", nonce: "nonce-routed-a-abcdef",
+      userId: "owner-1", deviceId: "device-1",
+    }, { persistence });
+    await createUbuntuRevocation(prisma, {
+      ...ubuntuEvent, id: "rev-b", nonce: "nonce-routed-b-abcdef",
+      userId: "owner-1", deviceId: "device-2",
+    }, { persistence });
+    const attempted: string[] = [];
+    const userDevices = {
+      async *request<T>(_userId: string, request: HostComputerRequest, _signal: AbortSignal, deviceId: string) {
+        attempted.push(deviceId);
+        const payload = request as unknown as Record<string, unknown>;
+        if (deviceId === "device-2") throw new Error("target device disconnected");
+        // Forged acknowledgement from a different device.
+        yield { value: {
+          eventId: payload.eventId, authorityId: payload.authorityId, deviceId: "device-forged",
+        } } as T;
+      },
+    } as unknown as Pick<UserDeviceGateway, "request">;
+
+    expect(await deliverPendingRevocations({
+      userDevices, prisma, privateKeyPem: pem, userId: "owner-1", deviceId: "device-1", now,
+    })).toEqual({ sent: 0, acked: 0, failed: 1 });
+    expect(attempted).toEqual(["device-1"]);
+    expect(rows.get("rev-a")?.status).toBe("FAILED");
+    expect(rows.get("rev-b")).toMatchObject({ status: "PENDING", attempts: 0 });
+
+    // A bound acknowledgement on the retry succeeds; the other device is still untouched.
+    const bound = {
+      request: async function* <T>(_userId: string, request: HostComputerRequest) {
+        const payload = request as unknown as Record<string, unknown>;
+        yield { value: {
+          eventId: payload.eventId, authorityId: payload.authorityId, deviceId: payload.deviceId,
+        } } as T;
+      },
+    } as unknown as Pick<UserDeviceGateway, "request">;
+    expect(await deliverPendingRevocations({
+      userDevices: bound, prisma, privateKeyPem: pem,
+      userId: "owner-1", deviceId: "device-1", now: now + 2000,
+    })).toEqual({ sent: 1, acked: 1, failed: 0 });
+    expect(rows.get("rev-b")).toMatchObject({ status: "PENDING", attempts: 0 });
+  });
+
   it("sends a signed envelope with full identity binding and no unsigned fallback", async () => {
     const { prisma } = fakePrisma();
     const persistence = persistenceWithAuthority();

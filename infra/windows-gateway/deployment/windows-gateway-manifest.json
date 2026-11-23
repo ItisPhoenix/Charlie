@@ -4,5 +4,5 @@
   { "artifact": "charlie/native_executor.py", "sha256": "7a4c1cf31b2e0ba4e74451dc14ecfa0ab475c5c771e096b8a3097cefc63901b5" },
   { "artifact": "charlie/device_gateway.py", "sha256": "63b591debd7c4a7687de9a8b5c699c5dc6624cfc6a0eac4b24f5a277defda85a" },
   { "artifact": "charlie/consent_policy.py", "sha256": "38c3bf147572bd84733b8d7258abfba77ee1068aec230d528ab9277b538df0cc" },
-  {"artifact":"charlie/revocation_tombstone.py","sha256":"d035d30ae6fd98d63ad66718551709009dbac9f47dbd6485ea0fbc1fd7a898cc"}
+  {"artifact":"charlie/revocation_tombstone.py","sha256":"2b22d0d99e0799b67e6f3a537b2d1214a56764cf10478a8626ee389d344bfd6d"}
 ]

@@ -717,3 +717,52 @@ def test_inbound_revocation_also_denies_protected_actions(env):
     request = {"method": "appLaunch", "app": "Calculator", "_device_id": DEVICE}
     assert cp.decide(request)[0] is False
     assert cp.computer_control_attestation() is None
+
+
+def test_corrupt_journal_cannot_restore_computer_control(env):
+    authority = grant()
+    assert cp.computer_control_attestation() is not None
+    dispatch(dg.DeviceGateway(), authorityId=authority["authority_id"])
+    assert cp.computer_control_attestation() is None
+    path = rt.revocation_path()
+    original = path.read_bytes()
+    corrupted = original + b"\nBROKEN{\n"
+    path.write_bytes(corrupted)
+
+    # A malformed record must be treated as "revoked / integrity unknown".
+    assert rt.is_locally_revoked(authority["authority_id"], TXN) is True
+    assert cp.computer_control_attestation() is None
+    assert cp.computer_control_attestation(challenge="nonce-corrupt-abcdef12") is None
+    request = {"method": "appLaunch", "app": "Calculator", "_device_id": DEVICE}
+    assert cp.decide(request)[0] is False
+    assert cp._computer_control_allows("appFocus", DEVICE) is False
+    # Existing bytes are preserved: no rewrite over an unreadable journal.
+    with pytest.raises((ValueError, OSError)):
+        rt.write_local_revocation({
+            "eventId": "rv-corrupt-journal-1234", "authorityId": authority["authority_id"],
+            "activationTxn": TXN, "userId": OWNER, "spaceId": SPACE, "deviceId": DEVICE,
+            "pairingId": PAIRING, "scopes": ["computer:control"], "origin": "windows",
+            "nonce": "nonce-corrupt-write-1234", "issuedAt": 1000, "expiresAt": 1300,
+        })
+    assert path.read_bytes() == corrupted
+
+
+@pytest.mark.parametrize("corrupt", [b"\xff\xfe\x00bad", b"NOT-JSON\n"])
+def test_unreadable_journal_lookup_denies(env, corrupt):
+    authority = grant()
+    assert cp.computer_control_attestation() is not None
+    path = rt.revocation_path()
+    path.write_bytes(corrupt)
+    assert rt.is_locally_revoked(authority["authority_id"], TXN) is True
+    assert cp.computer_control_attestation() is None
+    assert path.read_bytes() == corrupt
+
+
+def test_io_error_on_journal_lookup_denies(env, tmp_path, monkeypatch):
+    authority = grant()
+    assert cp.computer_control_attestation() is not None
+    unreadable = tmp_path / "journal-is-a-directory"
+    unreadable.mkdir()
+    monkeypatch.setattr(rt, "revocation_path", lambda: unreadable)
+    assert rt.is_locally_revoked(authority["authority_id"], TXN) is True
+    assert cp.computer_control_attestation() is None

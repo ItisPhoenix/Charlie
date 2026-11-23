@@ -236,13 +236,14 @@ def _normalize(event: dict) -> dict:
     return record
 
 
-def _read_records(path: Path, *, strict: bool = False) -> tuple[list[dict], list[str]]:
+def _read_records(path: Path, *, strict: bool = True) -> tuple[list[dict], list[str]]:
     """Return parsed records plus any unparseable raw lines preserved verbatim.
 
     Only a genuinely absent file is an empty journal. Permission, I/O and
-    decoding failures propagate. In strict mode a malformed/non-object record
-    also fails: its nonce history cannot be verified, so callers that dedupe
-    on nonces must never treat it as a harmless raw line.
+    decoding failures propagate. By default a malformed/non-object record also
+    fails: its nonce and revocation history cannot be verified, so no caller
+    may treat it as absence of a revocation. ``strict=False`` is reserved for
+    non-security-critical diagnostics that must preserve raw lines verbatim.
     """
     records: list[dict] = []
     raw_lines: list[str] = []
@@ -404,12 +405,17 @@ def mark_acknowledged(event_id: str) -> bool:
 
 
 def is_locally_revoked(authority_id: str, activation_txn: str = "") -> bool:
-    """Fail closed: True when this authority (or txn) has a durable tombstone."""
+    """Fail closed: True when revoked, or when journal integrity is unknown."""
     wanted_authority = str(authority_id or "")
     wanted_txn = str(activation_txn or "")
     if not wanted_authority and not wanted_txn:
         return False
-    records, _ = _read_records(revocation_path())
+    try:
+        records, _ = _read_records(revocation_path())
+    except (OSError, ValueError, UnicodeError):
+        # A corrupt/unreadable journal cannot prove absence of revocation.
+        # Deny protected actions and refuse to mint attestations.
+        return True
     for record in records:
         authority = str(record.get("authorityId", ""))
         txn = str(record.get("activationTxn", ""))

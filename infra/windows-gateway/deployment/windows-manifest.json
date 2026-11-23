@@ -21,6 +21,6 @@
     },
     {
         "artifact":  "windows-install/charlie/revocation_tombstone.py",
-        "sha256":  "d035d30ae6fd98d63ad66718551709009dbac9f47dbd6485ea0fbc1fd7a898cc"
+        "sha256":  "2b22d0d99e0799b67e6f3a537b2d1214a56764cf10478a8626ee389d344bfd6d"
     }
 ]

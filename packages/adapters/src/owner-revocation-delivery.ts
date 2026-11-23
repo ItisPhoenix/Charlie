@@ -163,11 +163,24 @@ export async function deliverPendingRevocations(args: {
   limit?: number;
 }): Promise<DeliveryResult> {
   const privateKeyPem = assertEd25519PrivateKeyPem(args.privateKeyPem);
+  if (!args.userId?.trim() || !args.deviceId?.trim()) {
+    throw new Error("revocation delivery requires an exact owner and device target");
+  }
   const now = args.now ?? Math.floor(Date.now() / 1000);
   const store = createPrismaOutboxStore(args.prisma);
-  const events = await store.pending(now, args.limit ?? 20);
+  const events = await store.pending(now, args.limit ?? 20, {
+    userId: args.userId, deviceId: args.deviceId,
+  });
   const result: DeliveryResult = { sent: 0, acked: 0, failed: 0 };
+  const attempted = new Set<string>();
   for (const event of events) {
+    // Never sign, send or change retry state for a foreign event, and never
+    // process the same event twice in one batch even if the store returns it
+    // more than once.
+    if (event.userId !== args.userId || event.deviceId !== args.deviceId || attempted.has(event.id)) {
+      continue;
+    }
+    attempted.add(event.id);
     // Sign the complete event before it reaches the transport. Any signing
     // failure is handled below as a failed attempt: no request is sent and no
     // acknowledgement is recorded.
@@ -195,7 +208,7 @@ export async function deliverPendingRevocations(args: {
         args.userId, request, AbortSignal.timeout(30_000), args.deviceId,
       ));
       if (!ack || ack.eventId !== event.id || ack.authorityId !== event.authorityId ||
-          ack.deviceId !== args.deviceId) {
+          ack.deviceId !== event.deviceId || ack.deviceId !== args.deviceId) {
         throw new Error("revocation ack binding mismatch");
       }
       await store.markAttempt(event.id, true, now);
