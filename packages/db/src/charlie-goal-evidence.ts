@@ -14,6 +14,8 @@ const MAX_CARD_LINES = 40;
 export const GOAL_EVIDENCE_PAGE_SIZE = 100;
 export const GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE = 50;
 export const GOAL_ARTIFACT_PREVIEW_BYTES = 64 * 1024;
+/** Explicit full-view resource policy; larger artifacts are never silently downloaded. */
+export const GOAL_ARTIFACT_FULL_VIEW_BYTES = 256 * 1024;
 
 /** A client may read older evidence, but an incomplete set can never be attested. */
 export const GOAL_EVIDENCE_INCOMPLETE_ERROR =
@@ -454,6 +456,7 @@ async function loadEvidencePages(
       effects: GOAL_EVIDENCE_PAGE_SIZE,
       artifacts: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE,
       previewBytes: GOAL_ARTIFACT_PREVIEW_BYTES,
+      fullViewBytes: GOAL_ARTIFACT_FULL_VIEW_BYTES,
     },
     complete: !hasMore && !truncated,
   };
@@ -465,16 +468,28 @@ export function buildArtifactPreview(
   limit = GOAL_ARTIFACT_PREVIEW_BYTES,
 ): { text: string; truncated: boolean; ok: boolean } {
   const truncated = bytes.byteLength > limit;
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, limit));
-    return { text: scrubEvidenceText(text), truncated, ok: true };
-  } catch {
-    return {
-      text: "Preview is not available for this file's encoding.",
-      truncated: false,
-      ok: false,
-    };
+  const prefix = bytes.subarray(0, limit);
+  // A multibyte character can straddle the byte limit. Drop at most three
+  // trailing bytes so a valid UTF-8 file is not mislabelled unsupported, while
+  // still reporting that the preview is truncated.
+  for (let drop = 0; drop <= 3 && drop < prefix.byteLength; drop += 1) {
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(
+        prefix.subarray(0, prefix.byteLength - drop),
+      );
+      return { text: scrubEvidenceText(text), truncated, ok: true };
+    } catch {}
   }
+  return {
+    text: "Preview is not available for this file's encoding.",
+    truncated,
+    ok: false,
+  };
+}
+
+/** Enforced before any full artifact bytes are fetched or decoded. */
+export function canInspectFullArtifact(size: number): boolean {
+  return Number.isFinite(size) && size >= 0 && size <= GOAL_ARTIFACT_FULL_VIEW_BYTES;
 }
 
 function previewableArtifact(mimeType: string): boolean {

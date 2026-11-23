@@ -74,7 +74,13 @@ vi.mock("../lib/query", () => ({ useSpaceQueries: () => ({}) }));
 vi.mock("../lib/rpc", () => ({ rpc: {} }));
 vi.mock("../lib/user-error", () => ({ errorText: (_: unknown, fallback: string) => fallback }));
 
-import type { GoalDetailView, GoalNodeView, GoalRunEvidenceView } from "./GoalsPage";
+import type {
+  GoalArtifactEvidenceView,
+  GoalArtifactFullView,
+  GoalDetailView,
+  GoalNodeView,
+  GoalRunEvidenceView,
+} from "./GoalsPage";
 import { GoalsView } from "./GoalsPage";
 
 const SUMMARY =
@@ -93,7 +99,13 @@ const EVIDENCE: GoalRunEvidenceView = {
   completedAt: "2026-11-23T00:01:00.000Z",
   complete: true,
   counts: { messages: 1, effects: 1, artifacts: 1 },
-  limits: { messages: 100, effects: 100, artifacts: 50, previewBytes: 65536 },
+  limits: {
+    messages: 100,
+    effects: 100,
+    artifacts: 50,
+    previewBytes: 65536,
+    fullViewBytes: 262144,
+  },
   cursors: { messages: null, effects: null, artifacts: null },
   messages: [
     {
@@ -141,6 +153,15 @@ const PREVIEW = {
   size: 42,
   previewable: true,
   truncated: false,
+  text: "journal line 1\njournal line 2",
+};
+
+const FULL_VIEW: GoalArtifactFullView = {
+  artifactId: "artifact-1",
+  ok: true,
+  reason: null,
+  bytes: 42,
+  maxBytes: 262144,
   text: "journal line 1\njournal line 2",
 };
 
@@ -213,7 +234,7 @@ async function render(props: Partial<Props>) {
         onRetryNode={async () => undefined}
         onOpenRunEvidence={async () => EVIDENCE}
         onPreviewArtifact={async () => PREVIEW}
-        onViewFullArtifact={async () => ({ text: PREVIEW.text })}
+        onViewFullArtifact={async () => FULL_VIEW}
         {...props}
       />,
     );
@@ -226,6 +247,12 @@ function findByText(text: string): HTMLElement {
   );
   if (!target) throw new Error(`Missing button containing ${text}`);
   return target;
+}
+
+function submitButton(): HTMLButtonElement {
+  const target = container.querySelector("[data-testid='review-submit']");
+  if (!target) throw new Error("Missing review submit button");
+  return target as HTMLButtonElement;
 }
 
 function textareaElement(): HTMLTextAreaElement {
@@ -469,7 +496,12 @@ describe("GoalsView", () => {
   });
 
   it("shows truncated previews explicitly and requires the full artifact before review", async () => {
-    const onViewFullArtifact = vi.fn(async () => ({ text: "full artifact content" }));
+    const onViewFullArtifact = vi.fn(
+      async (): Promise<GoalArtifactFullView> => ({
+        ...FULL_VIEW,
+        text: "full artifact content",
+      }),
+    );
     const truncatedPreview = { ...PREVIEW, truncated: true, text: "first 64 KiB" };
     const onSubmitReview = vi.fn(async () => undefined);
     await render({
@@ -511,7 +543,7 @@ describe("GoalsView", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(onViewFullArtifact).toHaveBeenCalledWith("artifact-1");
+    expect(onViewFullArtifact).toHaveBeenCalledWith("run-1", "artifact-1");
     expect(
       container.querySelector("[data-testid='review-run-evidence-artifact-full-loaded']"),
     ).not.toBeNull();
@@ -594,5 +626,247 @@ describe("GoalsView", () => {
     expect(
       container.querySelector("[data-testid='node-run-evidence-incomplete']")?.textContent,
     ).toContain("100");
+  });
+
+  it("keeps a truncated artifact blocking after switching to a small artifact", async () => {
+    const twoArtifacts = {
+      ...EVIDENCE,
+      artifacts: [
+        ...EVIDENCE.artifacts,
+        {
+          id: "artifact-large",
+          name: "large.txt",
+          mimeType: "text/plain",
+          size: 70_000,
+          createdAt: "2026-11-23T00:01:00.000Z",
+          previewable: true,
+          nameTruncated: false,
+        },
+      ],
+    };
+    const onPreviewArtifact = vi.fn(async (_runId: string, artifactId: string) => ({
+      ...PREVIEW,
+      artifactId,
+      name: artifactId === "artifact-large" ? "large.txt" : "journal.txt",
+      truncated: artifactId === "artifact-large",
+      text: artifactId === "artifact-large" ? "first 64 KiB" : PREVIEW.text,
+    }));
+    const onViewFullArtifact = vi.fn(
+      async (_runId: string, artifactId: string): Promise<GoalArtifactFullView> => ({
+        ...FULL_VIEW,
+        artifactId,
+        text: "complete large artifact",
+      }),
+    );
+    const onSubmitReview = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence: async () => twoArtifacts,
+      onPreviewArtifact,
+      onViewFullArtifact,
+      onSubmitReview,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(
+      container.querySelector(
+        "[data-testid='review-run-evidence-artifact-preview'][data-artifact='artifact-large']",
+      )!,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']"),
+    ).not.toBeNull();
+
+    // Switching to a small, fully previewed artifact must not clear the debt.
+    await click(
+      container.querySelector(
+        "[data-testid='review-run-evidence-artifact-preview'][data-artifact='artifact-1']",
+      )!,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-preview-truncated']"),
+    ).toBeNull();
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']"),
+    ).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textareaElement(),
+        SUMMARY,
+      );
+      textareaElement().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    expect(checkbox.disabled).toBe(true);
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(true);
+
+    await click(
+      container.querySelector(
+        "[data-testid='review-run-evidence-artifact-full'][data-artifact='artifact-large']",
+      )!,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onViewFullArtifact).toHaveBeenCalledWith("run-1", "artifact-large");
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']"),
+    ).toBeNull();
+    expect(checkbox.disabled).toBe(false);
+    await act(async () => {
+      checkbox.click();
+    });
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(false);
+  });
+
+  it("blocks confirmation while a preview is still loading", async () => {
+    let resolvePreview!: (view: GoalArtifactEvidenceView) => void;
+    const pending = new Promise<GoalArtifactEvidenceView>((resolve) => {
+      resolvePreview = resolve;
+    });
+    const onPreviewArtifact = vi.fn(async () => await pending);
+    const onSubmitReview = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onPreviewArtifact,
+      onSubmitReview,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textareaElement(),
+        SUMMARY,
+      );
+      textareaElement().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-preview']")!);
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-preview-loading']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector<HTMLInputElement>("[data-testid='review-confirm-checkbox']")!
+        .disabled,
+    ).toBe(true);
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(true);
+    await act(async () => {
+      resolvePreview({ ...PREVIEW, truncated: true, text: "first 64 KiB" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector<HTMLInputElement>("[data-testid='review-confirm-checkbox']")!
+        .disabled,
+    ).toBe(true);
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(true);
+    await click(submitButton());
+    expect(onSubmitReview).not.toHaveBeenCalled();
+  });
+
+  it("keeps verification blocked when the full artifact cannot be inspected", async () => {
+    const tooLarge: GoalArtifactFullView = {
+      ...FULL_VIEW,
+      ok: false,
+      reason: "too_large",
+      text: "Full artifact exceeds the view limit.",
+    };
+    const onSubmitReview = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onSubmitReview,
+      onPreviewArtifact: async () => ({ ...PREVIEW, truncated: true }),
+      onViewFullArtifact: async () => tooLarge,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-preview']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-full']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-full-failed']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(true);
+  });
+
+  it("releases cached full-artifact content when an inspection session closes", async () => {
+    const onViewFullArtifact = vi.fn(
+      async (_runId: string, artifactId: string): Promise<GoalArtifactFullView> => ({
+        ...FULL_VIEW,
+        artifactId,
+        text: "full artifact content",
+      }),
+    );
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onPreviewArtifact: async () => ({ ...PREVIEW, truncated: true }),
+      onViewFullArtifact,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-preview']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-full']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-full-loaded']"),
+    ).not.toBeNull();
+    await click(findByText("Cancel"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.querySelector("[data-testid='review-run-evidence']")).toBeNull();
   });
 });

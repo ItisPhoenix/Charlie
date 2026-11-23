@@ -154,6 +154,7 @@ export const GoalRunEvidenceSchema = z.strictObject({
     effects: z.number().int().positive(),
     artifacts: z.number().int().positive(),
     previewBytes: z.number().int().positive(),
+    fullViewBytes: z.number().int().positive(),
   }),
   cursors: z.strictObject({
     messages: z.string().nullable(),
@@ -228,6 +229,22 @@ export const GoalArtifactEvidenceSchema = z.strictObject({
   size: z.number().int().nonnegative(),
   previewable: z.boolean(),
   truncated: z.boolean(),
+  text: z.string(),
+});
+
+export const GoalArtifactFullEvidenceInputSchema = z.strictObject({
+  goalId: Id,
+  runId: Id,
+  artifactId: Id,
+});
+
+/** Full view is bounded; failure keeps owner verification blocked. */
+export const GoalArtifactFullEvidenceSchema = z.strictObject({
+  artifactId: Id,
+  ok: z.boolean(),
+  reason: z.enum(["too_large", "unsupported_encoding"]).nullable(),
+  bytes: z.number().int().nonnegative(),
+  maxBytes: z.number().int().positive(),
   text: z.string(),
 });
 

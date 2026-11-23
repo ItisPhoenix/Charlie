@@ -60,6 +60,8 @@ import {
 import {
   GoalArtifactEvidenceInputSchema,
   GoalArtifactEvidenceSchema,
+  GoalArtifactFullEvidenceInputSchema,
+  GoalArtifactFullEvidenceSchema,
   GoalDraftDetailSchema,
   GoalDraftInputSchema,
   GoalDraftListSchema,
@@ -1075,6 +1077,10 @@ export const appContract = {
     runEvidence: oc.input(GoalRunEvidenceInputSchema).output(GoalRunEvidenceSchema),
     /** Owner-only bounded preview of an artifact tied to that Run. */
     artifactEvidence: oc.input(GoalArtifactEvidenceInputSchema).output(GoalArtifactEvidenceSchema),
+    /** Bounded full-artifact inspection; oversized files are refused, not fetched. */
+    fullArtifactEvidence: oc
+      .input(GoalArtifactFullEvidenceInputSchema)
+      .output(GoalArtifactFullEvidenceSchema),
     get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
     list: oc.output(GoalDraftListSchema),
   },

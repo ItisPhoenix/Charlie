@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildArtifactPreview,
+  canInspectFullArtifact,
+  GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   goalEvidenceBlocks,
   summarizeEffectResult,
@@ -49,6 +51,34 @@ describe("buildArtifactPreview", () => {
     const preview = buildArtifactPreview(new Uint8Array([0xff, 0xfe, 0xfd]));
     expect(preview.ok).toBe(false);
     expect(preview.text).toContain("not available");
+  });
+
+  it("keeps truncation explicit when a multibyte character crosses the exact boundary", () => {
+    // "€" is three bytes. The 65,536-byte prefix ends mid-character.
+    const bytes = new TextEncoder().encode(`${"a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES - 2)}€tail`);
+    const preview = buildArtifactPreview(bytes);
+    expect(preview.ok).toBe(true);
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toBe("a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES - 2));
+  });
+
+  it("preserves truncation even when the bounded prefix cannot be decoded", () => {
+    const bytes = new Uint8Array([
+      ...new TextEncoder().encode("a".repeat(50)),
+      0xff,
+      ...new TextEncoder().encode("a".repeat(50)),
+    ]);
+    const preview = buildArtifactPreview(bytes, 100);
+    expect(preview.truncated).toBe(true);
+    expect(preview.ok).toBe(false);
+  });
+});
+
+describe("full artifact resource policy", () => {
+  it("allows exactly the documented maximum and refuses larger artifacts", () => {
+    expect(canInspectFullArtifact(GOAL_ARTIFACT_FULL_VIEW_BYTES)).toBe(true);
+    expect(canInspectFullArtifact(GOAL_ARTIFACT_FULL_VIEW_BYTES + 1)).toBe(false);
+    expect(canInspectFullArtifact(Number.NaN)).toBe(false);
   });
 });
 

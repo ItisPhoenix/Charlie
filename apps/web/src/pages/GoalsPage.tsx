@@ -18,7 +18,6 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PageLoading } from "../components/PageLoading";
-import { decodeArtifactBase64 } from "../lib/artifact-open.js";
 import { useSpaceQueries } from "../lib/query";
 import { rpc } from "../lib/rpc";
 import { errorText } from "../lib/user-error";
@@ -57,6 +56,15 @@ export type GoalArtifactEvidenceView = {
   text: string;
 };
 
+export type GoalArtifactFullView = {
+  artifactId: string;
+  ok: boolean;
+  reason: "too_large" | "unsupported_encoding" | null;
+  bytes: number;
+  maxBytes: number;
+  text: string;
+};
+
 export type GoalRunEvidenceView = {
   goalId: string;
   runId: string;
@@ -70,7 +78,13 @@ export type GoalRunEvidenceView = {
   completedAt: string | null;
   complete: boolean;
   counts: { messages: number; effects: number; artifacts: number };
-  limits: { messages: number; effects: number; artifacts: number; previewBytes: number };
+  limits: {
+    messages: number;
+    effects: number;
+    artifacts: number;
+    previewBytes: number;
+    fullViewBytes: number;
+  };
   cursors: { messages: string | null; effects: string | null; artifacts: string | null };
   messages: Array<{
     id: string;
@@ -156,7 +170,7 @@ type GoalsViewProps = {
   onRetryNode: (nodeKey: string) => Promise<void>;
   onOpenRunEvidence: (runId: string, cursors?: EvidenceCursors) => Promise<GoalRunEvidenceView>;
   onPreviewArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactEvidenceView>;
-  onViewFullArtifact: (artifactId: string) => Promise<{ text: string }>;
+  onViewFullArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactFullView>;
 };
 
 const TERMINAL_STATUSES = new Set(["failed", "uncertain", "cancelled"]);
@@ -180,6 +194,9 @@ function RunEvidencePanel({
   onPreviewArtifact,
   onViewFullArtifact,
   fullArtifacts,
+  unresolvedArtifacts,
+  fullFailures,
+  fullLoading,
   preview,
   previewLoading,
   previewError,
@@ -194,6 +211,9 @@ function RunEvidencePanel({
   onPreviewArtifact: (artifactId: string) => void;
   onViewFullArtifact: (artifactId: string) => void;
   fullArtifacts: Record<string, string>;
+  unresolvedArtifacts: string[];
+  fullFailures: Record<string, string>;
+  fullLoading: boolean;
   preview: { artifactId: string; view: GoalArtifactEvidenceView } | null;
   previewLoading: boolean;
   previewError: string | null;
@@ -243,6 +263,19 @@ function RunEvidencePanel({
               </Trans>
             </p>
           ) : null}
+          {unresolvedArtifacts.length > 0 ? (
+            <p data-testid={`${testId}-artifacts-unresolved`} className="text-destructive">
+              <Trans>
+                {unresolvedArtifacts.length} truncated artifact(s) still need full inspection. Owner
+                verification is unavailable.
+              </Trans>
+            </p>
+          ) : null}
+          {previewLoading || fullLoading ? (
+            <p data-testid={`${testId}-preview-loading`} className="text-muted-foreground">
+              <Trans>Reading artifact evidence… Owner verification is paused.</Trans>
+            </p>
+          ) : null}
           {truncatedContent ? (
             <p data-testid={`${testId}-content-truncated`} className="text-destructive">
               <Trans>Some message content was omitted. Owner verification is unavailable.</Trans>
@@ -290,14 +323,14 @@ function RunEvidencePanel({
                   >
                     <Trans>Preview</Trans>
                   </Button>
-                  {preview?.artifactId === artifact.id &&
-                  preview.view.truncated &&
-                  fullArtifacts[artifact.id] === undefined ? (
+                  {unresolvedArtifacts.includes(artifact.id) ? (
                     <Button
                       size="sm"
                       variant="ghost"
                       data-testid={`${testId}-artifact-full`}
+                      data-artifact={artifact.id}
                       onClick={() => onViewFullArtifact(artifact.id)}
+                      disabled={fullLoading}
                     >
                       <Trans>View full artifact</Trans>
                     </Button>
@@ -308,6 +341,14 @@ function RunEvidencePanel({
                       className="text-muted-foreground"
                     >
                       <Trans>Full artifact inspected</Trans>
+                    </span>
+                  ) : null}
+                  {fullFailures[artifact.id] ? (
+                    <span
+                      data-testid={`${testId}-artifact-full-failed`}
+                      className="text-destructive"
+                    >
+                      {fullFailures[artifact.id]}
                     </span>
                   ) : null}
                 </>
@@ -409,15 +450,32 @@ export function GoalsView({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [fullArtifacts, setFullArtifacts] = useState<Record<string, string>>({});
+  const [unresolvedArtifacts, setUnresolvedArtifacts] = useState<string[]>([]);
+  const [fullFailures, setFullFailures] = useState<Record<string, string>>({});
+  const [fullLoading, setFullLoading] = useState(false);
+
+  /** Reset only when a new review/run starts, never on an artifact switch. */
+  const resetArtifactInspection = () => {
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+    setFullArtifacts({});
+    setUnresolvedArtifacts([]);
+    setFullFailures({});
+    setFullLoading(false);
+  };
+
+  /** Release cached bytes when an inspection session closes. */
+  const releaseArtifactContent = () => {
+    setFullArtifacts({});
+  };
 
   const loadEvidence = async (runId: string) => {
     setEvidence(null);
     setEvidenceRunId(null);
     setEvidenceError(null);
     setOlderPages([]);
-    setPreview(null);
-    setPreviewError(null);
-    setFullArtifacts({});
+    resetArtifactInspection();
     setEvidenceLoading(true);
     try {
       const loaded = await onOpenRunEvidence(runId);
@@ -460,6 +518,13 @@ export function GoalsView({
     try {
       const view = await onPreviewArtifact(runId, artifactId);
       setPreview({ artifactId, view });
+      // A truncated preview creates a persistent obligation for that artifact.
+      // Switching to another preview must never clear it.
+      if (view.truncated && fullArtifacts[artifactId] === undefined) {
+        setUnresolvedArtifacts((current) =>
+          current.includes(artifactId) ? current : [...current, artifactId],
+        );
+      }
     } catch (cause) {
       setPreviewError(errorText(cause, t`Artifact preview could not be loaded.`));
       setPreview({
@@ -479,14 +544,40 @@ export function GoalsView({
     }
   };
 
-  const viewFullArtifact = async (artifactId: string) => {
-    if (fullArtifacts[artifactId] !== undefined) return;
+  const viewFullArtifact = async (runId: string, artifactId: string) => {
+    if (fullArtifacts[artifactId] !== undefined || fullLoading) return;
     setPreviewError(null);
+    setFullLoading(true);
     try {
-      const full = await onViewFullArtifact(artifactId);
+      const full = await onViewFullArtifact(runId, artifactId);
+      if (!full.ok) {
+        // Keep the obligation unresolved when the full artifact cannot be
+        // inspected, so verification stays blocked.
+        setFullFailures((current) => ({
+          ...current,
+          [artifactId]:
+            full.reason === "too_large"
+              ? t`Full artifact exceeds the view limit.`
+              : full.reason === "unsupported_encoding"
+                ? t`Full artifact is not valid UTF-8.`
+                : t`Full artifact could not be opened.`,
+        }));
+        return;
+      }
       setFullArtifacts((current) => ({ ...current, [artifactId]: full.text }));
+      setUnresolvedArtifacts((current) => current.filter((id) => id !== artifactId));
+      setFullFailures((current) => {
+        const next = { ...current };
+        delete next[artifactId];
+        return next;
+      });
     } catch (cause) {
-      setPreviewError(errorText(cause, t`Full artifact could not be opened.`));
+      setFullFailures((current) => ({
+        ...current,
+        [artifactId]: errorText(cause, t`Full artifact could not be opened.`),
+      }));
+    } finally {
+      setFullLoading(false);
     }
   };
 
@@ -506,13 +597,17 @@ export function GoalsView({
   };
   const closeReview = () => {
     if (busy) return;
+    releaseArtifactContent();
     setReviewing(null);
   };
-  // A truncated artifact preview is not complete evidence until the full
-  // artifact has been opened through the authorized full-read path.
-  const previewBlocked = Boolean(
-    preview?.view.truncated && fullArtifacts[preview.artifactId] === undefined,
-  );
+  const closeInspection = () => {
+    releaseArtifactContent();
+    setInspecting(false);
+  };
+  // A truncated preview remains an obligation for its artifact until the full
+  // content has been retrieved and displayed. Any in-flight read also blocks.
+  const previewBlocked =
+    unresolvedArtifacts.length > 0 || previewLoading || fullLoading || Boolean(previewError);
   const evidenceReady = Boolean(
     reviewing?.runId &&
       evidence &&
@@ -745,8 +840,13 @@ export function GoalsView({
                 onPreviewArtifact={(artifactId) =>
                   void previewArtifact(evidence?.runId ?? "", artifactId)
                 }
-                onViewFullArtifact={(artifactId) => void viewFullArtifact(artifactId)}
+                onViewFullArtifact={(artifactId) =>
+                  void viewFullArtifact(evidence?.runId ?? "", artifactId)
+                }
                 fullArtifacts={fullArtifacts}
+                unresolvedArtifacts={unresolvedArtifacts}
+                fullFailures={fullFailures}
+                fullLoading={fullLoading}
                 preview={preview}
                 previewLoading={previewLoading}
                 previewError={previewError}
@@ -798,7 +898,7 @@ export function GoalsView({
         ) : null}
 
         {inspecting ? (
-          <Dialog open onOpenChange={(open) => (open ? undefined : setInspecting(false))}>
+          <Dialog open onOpenChange={(open) => (open ? undefined : closeInspection())}>
             <DialogContent>
               <DialogHeader>
                 <DialogTitle>
@@ -814,8 +914,13 @@ export function GoalsView({
                 onPreviewArtifact={(artifactId) =>
                   void previewArtifact(evidence?.runId ?? "", artifactId)
                 }
-                onViewFullArtifact={(artifactId) => void viewFullArtifact(artifactId)}
+                onViewFullArtifact={(artifactId) =>
+                  void viewFullArtifact(evidence?.runId ?? "", artifactId)
+                }
                 fullArtifacts={fullArtifacts}
+                unresolvedArtifacts={unresolvedArtifacts}
+                fullFailures={fullFailures}
+                fullLoading={fullLoading}
                 preview={preview}
                 previewLoading={previewLoading}
                 previewError={previewError}
@@ -949,10 +1054,15 @@ export function GoalsPage() {
               artifactId,
             });
           }}
-          onViewFullArtifact={async (artifactId) => {
-            // Existing owner/space-authorized full artifact read path.
-            const full = await rpc.artifacts.getById({ artifactId });
-            return { text: new TextDecoder().decode(decodeArtifactBase64(full.contentBase64)) };
+          onViewFullArtifact={async (runId, artifactId) => {
+            if (!selectedId) throw new Error("No goal selected.");
+            // Goal-scoped, owner-authorized and size-enforced full read path;
+            // the server refuses oversized artifacts before fetching bytes.
+            return await rpc.charlieGoals.fullArtifactEvidence({
+              goalId: selectedId,
+              runId,
+              artifactId,
+            });
           }}
         />
       </main>

@@ -6,7 +6,9 @@ import {
   attestGoalNode,
   buildArtifactPreview,
   cancelCharlieGoal,
+  canInspectFullArtifact,
   createGoalDraft,
+  GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   GoalRequestConflictError,
   GoalTransitionError,
@@ -144,6 +146,56 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           text: preview.text,
         };
       }),
+      fullArtifactEvidence: authed.charlieGoals.fullArtifactEvidence.handler(
+        async ({ context, input }) => {
+          ensureEnabled();
+          const identity = await readGoalArtifactIdentity(
+            deps.prisma,
+            context.actor,
+            input.goalId,
+            input.runId,
+            input.artifactId,
+          );
+          const base = {
+            artifactId: identity.id,
+            maxBytes: GOAL_ARTIFACT_FULL_VIEW_BYTES,
+            bytes: identity.size,
+          };
+          // Check the stored size before fetching or decoding any full bytes.
+          if (!canInspectFullArtifact(identity.size)) {
+            return {
+              ...base,
+              ok: false,
+              reason: "too_large" as const,
+              text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
+            };
+          }
+          const owned = await getSpaceArtifactById(deps, context.actor, {
+            artifactId: identity.id,
+          });
+          const bytes = Buffer.from(owned.contentBase64, "base64");
+          if (bytes.byteLength > GOAL_ARTIFACT_FULL_VIEW_BYTES) {
+            return {
+              ...base,
+              bytes: bytes.byteLength,
+              ok: false,
+              reason: "too_large" as const,
+              text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
+            };
+          }
+          try {
+            const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            return { ...base, ok: true, reason: null, text };
+          } catch {
+            return {
+              ...base,
+              ok: false,
+              reason: "unsupported_encoding" as const,
+              text: "Full artifact is not valid UTF-8. Owner verification is unavailable.",
+            };
+          }
+        },
+      ),
       retryNode: authed.charlieGoals.retryNode.handler(async ({ context, input }) => {
         ensureDispatchEnabled();
         try {
