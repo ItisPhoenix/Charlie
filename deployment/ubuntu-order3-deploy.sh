@@ -458,17 +458,34 @@ NEW_WORKER_ID="$(compose ps -q worker | head -n1)"
 [[ "$(docker inspect -f '{{.Image}}' "$NEW_WORKER_ID")" == "$IMAGE_ID" ]]
 [[ "$(docker exec "$NEW_API_ID" printenv GIT_SHA)" == "$SOURCE_SHA" ]]
 [[ "$(docker exec "$NEW_WORKER_ID" printenv GIT_SHA)" == "$SOURCE_SHA" ]]
-CHIEF_BOT_ID="$CHIEF_BOT_ID" docker exec "$NEW_API_ID" node -e '
-  const expected = process.env.CHIEF_BOT_ID;
+# -e forwards the verified id INTO the container; a host-side env prefix would
+# only set it for docker itself and would let an empty/mismatched container
+# identity pass unnoticed.
+docker exec -e CHIEF_BOT_ID="$CHIEF_BOT_ID" "$NEW_API_ID" node -e '
+  const expected = process.env.CHIEF_BOT_ID || "";
+  const actual = process.env.CHARLIE_OWNER_CHIEF_BOT_ID || "";
+  if (!/^[A-Za-z0-9_-]+$/.test(expected) || !actual || actual !== expected) {
+    console.error("API Chief identity check failed");
+    process.exit(1);
+  }
   if (process.env.CHARLIE_GOALS_DRAFT_ENABLED !== "true" ||
-      process.env.CHARLIE_GOALS_DISPATCH_ENABLED !== "true" ||
-      process.env.CHARLIE_OWNER_CHIEF_BOT_ID !== expected) process.exit(1);
+      process.env.CHARLIE_GOALS_DISPATCH_ENABLED !== "true") {
+    console.error("API Goal Fabric flags check failed");
+    process.exit(1);
+  }
   console.log("API_GOAL_FLAGS_AND_CHIEF=enabled");
 '
-CHIEF_BOT_ID="$CHIEF_BOT_ID" docker exec "$NEW_WORKER_ID" node -e '
-  const expected = process.env.CHIEF_BOT_ID;
-  if (process.env.CHARLIE_GOALS_DISPATCH_ENABLED !== "true" ||
-      process.env.CHARLIE_OWNER_CHIEF_BOT_ID !== expected) process.exit(1);
+docker exec -e CHIEF_BOT_ID="$CHIEF_BOT_ID" "$NEW_WORKER_ID" node -e '
+  const expected = process.env.CHIEF_BOT_ID || "";
+  const actual = process.env.CHARLIE_OWNER_CHIEF_BOT_ID || "";
+  if (!/^[A-Za-z0-9_-]+$/.test(expected) || !actual || actual !== expected) {
+    console.error("Worker Chief identity check failed");
+    process.exit(1);
+  }
+  if (process.env.CHARLIE_GOALS_DISPATCH_ENABLED !== "true") {
+    console.error("Worker Goal Fabric dispatch flag check failed");
+    process.exit(1);
+  }
   console.log("WORKER_GOAL_DISPATCH_AND_CHIEF=enabled");
 '
 docker exec "$NEW_API_ID" node --input-type=module -e '
