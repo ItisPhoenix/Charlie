@@ -469,22 +469,51 @@ export function buildArtifactPreview(
 ): { text: string; truncated: boolean; ok: boolean } {
   const truncated = bytes.byteLength > limit;
   const prefix = bytes.subarray(0, limit);
-  // A multibyte character can straddle the byte limit. Drop at most three
-  // trailing bytes so a valid UTF-8 file is not mislabelled unsupported, while
-  // still reporting that the preview is truncated.
+  const unavailable = (): { text: string; truncated: boolean; ok: boolean } => ({
+    text: "Preview is not available for this file's encoding.",
+    truncated,
+    ok: false,
+  });
+
+  // Validate a bounded window that includes up to four bytes after the prefix.
+  // A streaming decode accepts an incomplete trailing sequence but still throws
+  // on genuinely invalid bytes, so a valid multi-byte character split by the
+  // preview boundary cannot be confused with corrupt input. The bytes after the
+  // window are never read for the preview.
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(
+      bytes.subarray(0, Math.min(bytes.byteLength, limit + 4)),
+      { stream: true },
+    );
+  } catch {
+    return unavailable();
+  }
+
+  if (!truncated) {
+    // Nothing was cut, so there is no boundary to repair. An incomplete or
+    // invalid sequence here means the file itself is not valid UTF-8.
+    try {
+      return {
+        text: scrubEvidenceText(new TextDecoder("utf-8", { fatal: true }).decode(prefix)),
+        truncated: false,
+        ok: true,
+      };
+    } catch {
+      return unavailable();
+    }
+  }
+
+  // The prefix was cut at the byte limit. Drop at most three trailing bytes so
+  // a legal split code point is decoded, while `truncated` stays explicit.
   for (let drop = 0; drop <= 3 && drop < prefix.byteLength; drop += 1) {
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(
         prefix.subarray(0, prefix.byteLength - drop),
       );
-      return { text: scrubEvidenceText(text), truncated, ok: true };
+      return { text: scrubEvidenceText(text), truncated: true, ok: true };
     } catch {}
   }
-  return {
-    text: "Preview is not available for this file's encoding.",
-    truncated,
-    ok: false,
-  };
+  return unavailable();
 }
 
 /** Enforced before any full artifact bytes are fetched or decoded. */

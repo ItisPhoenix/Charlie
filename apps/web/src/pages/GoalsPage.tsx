@@ -14,7 +14,7 @@ import {
 } from "@rakazo/ui-web";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PageLoading } from "../components/PageLoading";
@@ -370,7 +370,7 @@ function RunEvidencePanel({
               >
                 {fullArtifacts[preview.artifactId] ?? preview.view.text}
               </div>
-              {preview.view.truncated ? (
+              {preview.view.truncated && fullArtifacts[preview.artifactId] === undefined ? (
                 <p
                   data-testid={`${testId}-artifact-preview-truncated`}
                   className="text-destructive"
@@ -447,6 +447,10 @@ export function GoalsView({
     artifactId: string;
     view: GoalArtifactEvidenceView;
   } | null>(null);
+  // Per-artifact preview views let a later full read select and display that
+  // same artifact without discarding the requirement held for another one.
+  const [previewViews, setPreviewViews] = useState<Record<string, GoalArtifactEvidenceView>>({});
+  const previewRequest = useRef(0);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [fullArtifacts, setFullArtifacts] = useState<Record<string, string>>({});
@@ -456,7 +460,9 @@ export function GoalsView({
 
   /** Reset only when a new review/run starts, never on an artifact switch. */
   const resetArtifactInspection = () => {
+    previewRequest.current += 1;
     setPreview(null);
+    setPreviewViews({});
     setPreviewError(null);
     setPreviewLoading(false);
     setFullArtifacts({});
@@ -467,6 +473,9 @@ export function GoalsView({
 
   /** Release cached bytes when an inspection session closes. */
   const releaseArtifactContent = () => {
+    previewRequest.current += 1;
+    setPreview(null);
+    setPreviewViews({});
     setFullArtifacts({});
   };
 
@@ -512,20 +521,27 @@ export function GoalsView({
   };
 
   const previewArtifact = async (runId: string, artifactId: string) => {
+    // A superseded request must not rewrite the selected preview or the gate.
+    const request = ++previewRequest.current;
+    const current = () => request === previewRequest.current;
     setPreview(null);
     setPreviewError(null);
     setPreviewLoading(true);
     try {
       const view = await onPreviewArtifact(runId, artifactId);
-      setPreview({ artifactId, view });
-      // A truncated preview creates a persistent obligation for that artifact.
-      // Switching to another preview must never clear it.
+      setPreviewViews((views) => ({ ...views, [artifactId]: view }));
+      // Obligations are per artifact and independent of which preview wins the
+      // race, so switching mid-load can never discard a truncation finding.
       if (view.truncated && fullArtifacts[artifactId] === undefined) {
-        setUnresolvedArtifacts((current) =>
-          current.includes(artifactId) ? current : [...current, artifactId],
-        );
+        setUnresolvedArtifacts((ids) => (ids.includes(artifactId) ? ids : [...ids, artifactId]));
       }
+      if (!current()) return;
+      setPreview({ artifactId, view });
     } catch (cause) {
+      // A failed preview is an inspection gap too: keep it outstanding per
+      // artifact so switching to another preview cannot bypass verification.
+      setUnresolvedArtifacts((ids) => (ids.includes(artifactId) ? ids : [...ids, artifactId]));
+      if (!current()) return;
       setPreviewError(errorText(cause, t`Artifact preview could not be loaded.`));
       setPreview({
         artifactId,
@@ -540,7 +556,7 @@ export function GoalsView({
         },
       });
     } finally {
-      setPreviewLoading(false);
+      if (current()) setPreviewLoading(false);
     }
   };
 
@@ -564,6 +580,23 @@ export function GoalsView({
         }));
         return;
       }
+      // Show the inspected artifact before resolving its obligation. Clearing
+      // the requirement while another artifact's preview is on screen would
+      // mean the full content was retrieved but never actually displayed.
+      const meta = [
+        ...(evidence?.artifacts ?? []),
+        ...olderPages.flatMap((page) => page.artifacts),
+      ].find((item) => item.id === artifactId);
+      const view: GoalArtifactEvidenceView = previewViews[artifactId] ?? {
+        artifactId,
+        name: meta?.name ?? "",
+        mimeType: meta?.mimeType ?? "",
+        size: meta?.size ?? full.bytes,
+        previewable: true,
+        truncated: true,
+        text: "",
+      };
+      setPreview({ artifactId, view });
       setFullArtifacts((current) => ({ ...current, [artifactId]: full.text }));
       setUnresolvedArtifacts((current) => current.filter((id) => id !== artifactId));
       setFullFailures((current) => {
@@ -610,8 +643,7 @@ export function GoalsView({
     unresolvedArtifacts.length > 0 || previewLoading || fullLoading || Boolean(previewError);
   const evidenceReady = Boolean(
     reviewing?.runId &&
-      evidence &&
-      evidence.complete &&
+      evidence?.complete &&
       evidenceRunId === reviewing.runId &&
       !evidenceLoading &&
       !evidenceError &&

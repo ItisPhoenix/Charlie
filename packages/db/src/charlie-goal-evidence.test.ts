@@ -72,6 +72,39 @@ describe("buildArtifactPreview", () => {
     expect(preview.truncated).toBe(true);
     expect(preview.ok).toBe(false);
   });
+
+  it("keeps a four-byte character split at the exact boundary decodable and truncated", () => {
+    const bytes = new TextEncoder().encode(
+      `${"a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES - 1)}\u{1F6E1}tail`,
+    );
+    const preview = buildArtifactPreview(bytes);
+    expect(preview.ok).toBe(true);
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toBe("a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES - 1));
+  });
+
+  it("reports invalid bytes in the final three bytes of a short file as unsupported", () => {
+    const encoder = new TextEncoder();
+    const incomplete = new Uint8Array([...encoder.encode("abc"), 0xe2, 0x82]);
+    expect(buildArtifactPreview(incomplete, 100)).toMatchObject({
+      ok: false,
+      truncated: false,
+    });
+    expect(
+      buildArtifactPreview(new Uint8Array([...encoder.encode("abc"), 0xff]), 100),
+    ).toMatchObject({ ok: false, truncated: false });
+  });
+
+  it("does not accept an invalid continuation at the multi-byte boundary", () => {
+    const bytes = new Uint8Array([
+      ...new TextEncoder().encode("a".repeat(10)),
+      0xe2,
+      0x82,
+      0x41,
+      ...new TextEncoder().encode("a".repeat(10)),
+    ]);
+    expect(buildArtifactPreview(bytes, 12)).toMatchObject({ ok: false, truncated: true });
+  });
 });
 
 describe("full artifact resource policy", () => {
@@ -79,6 +112,8 @@ describe("full artifact resource policy", () => {
     expect(canInspectFullArtifact(GOAL_ARTIFACT_FULL_VIEW_BYTES)).toBe(true);
     expect(canInspectFullArtifact(GOAL_ARTIFACT_FULL_VIEW_BYTES + 1)).toBe(false);
     expect(canInspectFullArtifact(Number.NaN)).toBe(false);
+    expect(canInspectFullArtifact(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(canInspectFullArtifact(-1)).toBe(false);
   });
 });
 
