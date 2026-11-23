@@ -2477,6 +2477,115 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           await cancelCharlieGoal(prisma, actor, staged.goalId);
         }
       });
+
+      it("marks omitted card lines as incomplete and blocks verification", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("card-lines"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          await system.message.create({
+            data: {
+              threadId: run.threadId,
+              seq: 910_001,
+              role: "bot",
+              botId: run.botId,
+              runId: run.id,
+              blocks: [
+                {
+                  kind: "card",
+                  lines: Array.from({ length: 45 }, (_, index) => ({
+                    k: `line-${index}`,
+                    v: `value-${index}`,
+                  })),
+                },
+              ],
+            },
+          });
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(evidence.complete).toBe(false);
+          expect(evidence.messages.some((item) => item.cardLinesTruncated)).toBe(true);
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/incomplete/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("exhausts pagination streams independently without repeating records", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("independent-pages"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          await addMessages(run.id, run.threadId, run.botId, 105);
+          const first = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(first.cursors.messages).not.toBeNull();
+          expect(first.cursors.effects).toBeNull();
+          expect(first.cursors.artifacts).toBeNull();
+          const second = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+            { messages: first.cursors.messages! },
+          );
+          expect(second.messages.some((item) => item.text.includes("Synthetic message 1"))).toBe(
+            true,
+          );
+          expect(second.effects.map((item) => item.id)).toEqual(
+            first.effects.map((item) => item.id),
+          );
+          expect(second.artifacts).toHaveLength(first.artifacts.length);
+          expect(second.cursors.messages).toBeNull();
+          await expect(
+            readGoalRunEvidence(prisma, actor, staged.goalId, staged.collectRunId, {
+              messages: "stale-cursor-not-in-run",
+            }),
+          ).rejects.toThrow();
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("denies verification when effects alone exceed the supported first page", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("oversized-effects"));
+        try {
+          for (let index = 0; index < 101; index += 1) {
+            await system.externalEffect.create({
+              data: {
+                spaceId,
+                runId: staged.collectRunId,
+                kind: `fixture_oversized_${index}`,
+                idempotencyKey: `p5-oversized-${randomUUID()}`,
+                status: "completed",
+                request: {},
+                result: { outcome: "success" },
+              },
+            });
+          }
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(evidence.complete).toBe(false);
+          expect(evidence.cursors.effects).not.toBeNull();
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/incomplete/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
     });
   });
 });

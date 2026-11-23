@@ -149,6 +149,12 @@ export const GoalRunEvidenceSchema = z.strictObject({
     effects: z.number().int().nonnegative(),
     artifacts: z.number().int().nonnegative(),
   }),
+  limits: z.strictObject({
+    messages: z.number().int().positive(),
+    effects: z.number().int().positive(),
+    artifacts: z.number().int().positive(),
+    previewBytes: z.number().int().positive(),
+  }),
   cursors: z.strictObject({
     messages: z.string().nullable(),
     effects: z.string().nullable(),
@@ -173,6 +179,8 @@ export const GoalRunEvidenceSchema = z.strictObject({
       ),
       stepsTruncated: z.boolean(),
       blocksTruncated: z.boolean(),
+      cardLinesTruncated: z.boolean(),
+      contentTruncated: z.boolean(),
       artifactRefs: z.array(
         z.strictObject({
           id: Id,
@@ -201,6 +209,7 @@ export const GoalRunEvidenceSchema = z.strictObject({
       size: z.number().int().nonnegative(),
       createdAt: z.string(),
       previewable: z.boolean(),
+      nameTruncated: z.boolean(),
     }),
   ),
 });

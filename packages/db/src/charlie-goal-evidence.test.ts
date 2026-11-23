@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildArtifactPreview,
+  GOAL_ARTIFACT_PREVIEW_BYTES,
+  goalEvidenceBlocks,
+  summarizeEffectResult,
+} from "./charlie-goal-evidence.js";
+
+describe("goalEvidenceBlocks truncation", () => {
+  it("marks a card with more than 40 lines as truncated", () => {
+    const lines = Array.from({ length: 45 }, (_, index) => ({ k: `k${index}`, v: `v${index}` }));
+    const result = goalEvidenceBlocks([{ kind: "card", lines }]);
+    expect(result.cardLinesTruncated).toBe(true);
+    expect(result.contentTruncated).toBe(true);
+    expect(result.text).toContain("k39: v39");
+    expect(result.text).not.toContain("k40: v40");
+  });
+
+  it("marks overflowing block lists as truncated", () => {
+    const blocks = Array.from({ length: 105 }, () => ({ kind: "text", text: "line" }));
+    const result = goalEvidenceBlocks(blocks);
+    expect(result.blocksTruncated).toBe(true);
+    expect(result.contentTruncated).toBe(true);
+  });
+
+  it("does not mark a small card as truncated", () => {
+    const result = goalEvidenceBlocks([{ kind: "card", lines: [{ k: "one", v: "two" }] }]);
+    expect(result.cardLinesTruncated).toBe(false);
+    expect(result.contentTruncated).toBe(false);
+  });
+});
+
+describe("buildArtifactPreview", () => {
+  it("reports truncation for content over 64 KiB and never returns the tail", () => {
+    const bytes = new TextEncoder().encode("a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES + 100));
+    const preview = buildArtifactPreview(bytes);
+    expect(preview.truncated).toBe(true);
+    expect(preview.text).toHaveLength(GOAL_ARTIFACT_PREVIEW_BYTES);
+  });
+
+  it("is explicit when a preview fits", () => {
+    const preview = buildArtifactPreview(new TextEncoder().encode("short text"));
+    expect(preview.truncated).toBe(false);
+    expect(preview.text).toBe("short text");
+    expect(preview.ok).toBe(true);
+  });
+
+  it("reports an undecodable artifact as unavailable rather than a preview", () => {
+    const preview = buildArtifactPreview(new Uint8Array([0xff, 0xfe, 0xfd]));
+    expect(preview.ok).toBe(false);
+    expect(preview.text).toContain("not available");
+  });
+});
+
+describe("summarizeEffectResult states", () => {
+  it("never reads an unfinished effect as success", () => {
+    expect(summarizeEffectResult({ outcome: "success" }, "executing").outcome).toBe("executing");
+    expect(summarizeEffectResult({ outcome: "success" }, "intended").outcome).toBe("executing");
+  });
+});

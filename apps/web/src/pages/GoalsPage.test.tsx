@@ -93,6 +93,7 @@ const EVIDENCE: GoalRunEvidenceView = {
   completedAt: "2026-11-23T00:01:00.000Z",
   complete: true,
   counts: { messages: 1, effects: 1, artifacts: 1 },
+  limits: { messages: 100, effects: 100, artifacts: 50, previewBytes: 65536 },
   cursors: { messages: null, effects: null, artifacts: null },
   messages: [
     {
@@ -105,6 +106,8 @@ const EVIDENCE: GoalRunEvidenceView = {
       toolSteps: [{ label: "Read journal", count: 1, succeeded: 1, failed: null, stopped: null }],
       stepsTruncated: false,
       blocksTruncated: false,
+      cardLinesTruncated: false,
+      contentTruncated: false,
       artifactRefs: [{ id: "artifact-1", name: "journal.txt", mimeType: "text/plain" }],
     },
   ],
@@ -126,6 +129,7 @@ const EVIDENCE: GoalRunEvidenceView = {
       size: 42,
       createdAt: "2026-11-23T00:01:00.000Z",
       previewable: true,
+      nameTruncated: false,
     },
   ],
 };
@@ -209,6 +213,7 @@ async function render(props: Partial<Props>) {
         onRetryNode={async () => undefined}
         onOpenRunEvidence={async () => EVIDENCE}
         onPreviewArtifact={async () => PREVIEW}
+        onViewFullArtifact={async () => ({ text: PREVIEW.text })}
         {...props}
       />,
     );
@@ -461,5 +466,133 @@ describe("GoalsView", () => {
     expect(submit.disabled).toBe(true);
     await click(submit);
     expect(onSubmitReview).not.toHaveBeenCalled();
+  });
+
+  it("shows truncated previews explicitly and requires the full artifact before review", async () => {
+    const onViewFullArtifact = vi.fn(async () => ({ text: "full artifact content" }));
+    const truncatedPreview = { ...PREVIEW, truncated: true, text: "first 64 KiB" };
+    const onSubmitReview = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onSubmitReview,
+      onPreviewArtifact: async () => truncatedPreview,
+      onViewFullArtifact,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-preview']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-preview-truncated']"),
+    ).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textareaElement(),
+        SUMMARY,
+      );
+      textareaElement().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(true);
+    const disabledCheckbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    expect(disabledCheckbox.disabled).toBe(true);
+    await click(container.querySelector("[data-testid='review-run-evidence-artifact-full']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onViewFullArtifact).toHaveBeenCalledWith("artifact-1");
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-full-loaded']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifact-preview-text']")
+        ?.textContent,
+    ).toContain("full artifact content");
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    expect(checkbox.disabled).toBe(false);
+    await act(async () => {
+      checkbox.click();
+    });
+    expect(textareaElement().value).toHaveLength(SUMMARY.length);
+    expect(
+      container.querySelector<HTMLButtonElement>("[data-testid='review-submit']")!.disabled,
+    ).toBe(false);
+    await click(container.querySelector("[data-testid='review-submit']")!);
+    expect(onSubmitReview).toHaveBeenCalled();
+  });
+
+  it("paginates only streams that still have a cursor", async () => {
+    const onOpenRunEvidence = vi
+      .fn()
+      .mockImplementationOnce(async () => ({
+        ...EVIDENCE,
+        cursors: { messages: "older-message", effects: null, artifacts: null },
+      }))
+      .mockImplementation(async () => ({
+        ...EVIDENCE,
+        cursors: { messages: null, effects: null, artifacts: null },
+      }));
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence,
+    });
+    await click(container.querySelector("[data-testid='node-evidence-open-collect']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onOpenRunEvidence).toHaveBeenCalledTimes(1);
+    await click(container.querySelector("[data-testid='node-run-evidence-older']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onOpenRunEvidence).toHaveBeenCalledTimes(2);
+    expect(onOpenRunEvidence).toHaveBeenLastCalledWith("run-1", {
+      messages: "older-message",
+      effects: undefined,
+      artifacts: undefined,
+    });
+    // The continuation has no remaining cursors, so the button is gone and no
+    // further request can be made for exhausted streams.
+    expect(container.querySelector("[data-testid='node-run-evidence-older']")).toBeNull();
+  });
+
+  it("marks omitted message content and explains the first-page verification limit", async () => {
+    const truncated = {
+      ...EVIDENCE,
+      complete: false,
+      messages: [{ ...EVIDENCE.messages[0]!, contentTruncated: true, cardLinesTruncated: true }],
+    };
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence: async () => truncated,
+    });
+    await click(container.querySelector("[data-testid='node-evidence-open-collect']")!);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-content-truncated']"),
+    ).not.toBeNull();
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-incomplete']")?.textContent,
+    ).toContain("100");
   });
 });

@@ -5,6 +5,7 @@ const SUMMARY =
   "The owner opened the persisted Run evidence, read the actual tool result summary and the artifact preview, compared the observed journal entry with the written verification criteria, and confirmed the reported result is fully supported.";
 
 type SeededGoal = { goalId: string; collectRunId: string; brokenRunId: string; botId: string };
+const LARGE_MARKER = "END_OF_FULL_ARTIFACT";
 type DispatchedRetry = { runId: string; generation: number };
 type RunEvidence = { runId: string; effects: Array<{ outcome: string }> };
 type CreatedArtifact = { id: string };
@@ -38,13 +39,21 @@ test("owner inspects real run evidence, verifies a node and retries a failed nod
       "base64",
     ),
   });
-  await fixture(page, {
-    email,
-    action: "attachArtifact",
-    goalId: seeded.goalId,
-    runId: seeded.collectRunId,
-    artifactId: artifact.id,
+  const largeArtifact = await rpc<CreatedArtifact>(page, "artifacts/create", {
+    botId: seeded.botId,
+    name: "large-journal.txt",
+    mimeType: "text/plain",
+    contentBase64: Buffer.from(`${"y".repeat(70_000)}${LARGE_MARKER}`).toString("base64"),
   });
+  for (const artifactId of [artifact.id, largeArtifact.id]) {
+    await fixture(page, {
+      email,
+      action: "attachArtifact",
+      goalId: seeded.goalId,
+      runId: seeded.collectRunId,
+      artifactId,
+    });
+  }
   await page.reload();
   await expect(page.getByTestId("goal-row")).toHaveCount(1);
   await page.getByTestId("goal-row").getByRole("button").click();
@@ -60,13 +69,17 @@ test("owner inspects real run evidence, verifies a node and retries a failed nod
   await expect(inspected.getByTestId("node-run-evidence-tool-step")).toContainText(
     "Read synthetic journal",
   );
-  await expect(inspected.getByTestId("node-run-evidence-artifact")).toContainText("journal.txt");
+  await expect(inspected.getByTestId("node-run-evidence-artifact").first()).toContainText(
+    "journal.txt",
+  );
   await expect(inspected.getByTestId("node-run-evidence-effect")).toContainText("success");
   await expect(inspected.getByTestId("node-run-evidence-effect")).toContainText(
     "Read 42 journal lines",
   );
   await expect(inspected.getByTestId("node-run-evidence-incomplete")).toHaveCount(0);
-  await inspected.getByTestId("node-run-evidence-artifact-preview").click();
+  await inspected
+    .locator(`[data-testid="node-run-evidence-artifact-preview"][data-artifact="${artifact.id}"]`)
+    .click();
   await expect(inspected.getByTestId("node-run-evidence-artifact-preview-text")).toContainText(
     "Synthetic journal line 1",
   );
@@ -82,8 +95,28 @@ test("owner inspects real run evidence, verifies a node and retries a failed nod
   );
   const submit = page.getByTestId("review-submit");
   await expect(submit).toBeDisabled();
-  await page.getByTestId("review-confirm-checkbox").check();
   await page.getByTestId("review-summary").fill(SUMMARY);
+
+  // A truncated preview is explicit, and confirmation stays blocked until the
+  // owner opens the full artifact through the authorized full-read path.
+  await reviewEvidence
+    .locator(
+      `[data-testid="review-run-evidence-artifact-preview"][data-artifact="${largeArtifact.id}"]`,
+    )
+    .click();
+  await expect(
+    reviewEvidence.getByTestId("review-run-evidence-artifact-preview-truncated"),
+  ).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await reviewEvidence.getByTestId("review-run-evidence-artifact-full").click();
+  await expect(
+    reviewEvidence.getByTestId("review-run-evidence-artifact-full-loaded"),
+  ).toBeVisible();
+  await expect(
+    reviewEvidence.getByTestId("review-run-evidence-artifact-preview-text"),
+  ).toContainText(LARGE_MARKER);
+
+  await page.getByTestId("review-confirm-checkbox").check();
   await expect(submit).toBeEnabled();
   await submit.click();
   await expect(page.getByTestId("node-status-collect")).toHaveText("verified");

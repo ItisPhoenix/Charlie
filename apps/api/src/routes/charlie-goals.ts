@@ -4,8 +4,10 @@ import { analyzeGoalGraph } from "@rakazo/core";
 import {
   activateGoalDraft,
   attestGoalNode,
+  buildArtifactPreview,
   cancelCharlieGoal,
   createGoalDraft,
+  GOAL_ARTIFACT_PREVIEW_BYTES,
   GoalRequestConflictError,
   GoalTransitionError,
   InvalidGoalPlanError,
@@ -16,12 +18,9 @@ import {
   readGoalRunEvidence,
   resumeCharlieGoal,
   retryFailedGoalNode,
-  scrubEvidenceText,
 } from "@rakazo/db";
 import { getSpaceArtifactById } from "../artifacts.js";
 import type { RouterContext } from "./context.js";
-
-const ARTIFACT_PREVIEW_BYTES = 64 * 1024;
 
 /**
  * Phase 5 staging API. Draft access and execution transitions have independent,
@@ -137,25 +136,13 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           artifactId: identity.id,
         });
         const bytes = Buffer.from(owned.contentBase64, "base64");
-        const truncated = bytes.byteLength > ARTIFACT_PREVIEW_BYTES;
-        try {
-          const text = new TextDecoder("utf-8", { fatal: true }).decode(
-            bytes.subarray(0, ARTIFACT_PREVIEW_BYTES),
-          );
-          return {
-            ...base,
-            previewable: true,
-            truncated,
-            text: scrubEvidenceText(text),
-          };
-        } catch {
-          return {
-            ...base,
-            previewable: false,
-            truncated: false,
-            text: "Preview is not available for this file's encoding.",
-          };
-        }
+        const preview = buildArtifactPreview(bytes, GOAL_ARTIFACT_PREVIEW_BYTES);
+        return {
+          ...base,
+          previewable: preview.ok,
+          truncated: preview.truncated,
+          text: preview.text,
+        };
       }),
       retryNode: authed.charlieGoals.retryNode.handler(async ({ context, input }) => {
         ensureDispatchEnabled();

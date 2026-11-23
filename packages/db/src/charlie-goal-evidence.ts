@@ -13,10 +13,11 @@ const MAX_CARD_LINES = 40;
 
 export const GOAL_EVIDENCE_PAGE_SIZE = 100;
 export const GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE = 50;
+export const GOAL_ARTIFACT_PREVIEW_BYTES = 64 * 1024;
 
 /** A client may read older evidence, but an incomplete set can never be attested. */
 export const GOAL_EVIDENCE_INCOMPLETE_ERROR =
-  "Run evidence is incomplete. Inspect every message, effect and artifact before verification.";
+  "Run evidence is incomplete or truncated. The first page supports at most 100 messages, 100 effects and 50 artifacts; inspect the complete set before verification.";
 
 export class GoalEvidenceIncompleteError extends Error {
   constructor() {
@@ -106,6 +107,8 @@ type EvidenceBlock = {
   }>;
   stepsTruncated: boolean;
   blocksTruncated: boolean;
+  cardLinesTruncated: boolean;
+  contentTruncated: boolean;
   artifactRefs: Array<{ id: string; name: string | null; mimeType: string | null; source: string }>;
 };
 
@@ -115,6 +118,8 @@ const emptyBlock = (): EvidenceBlock => ({
   toolSteps: [],
   stepsTruncated: false,
   blocksTruncated: false,
+  cardLinesTruncated: false,
+  contentTruncated: false,
   artifactRefs: [],
 });
 
@@ -134,6 +139,7 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
       }
       case "card": {
         if (Array.isArray(block.lines)) {
+          if (block.lines.length > MAX_CARD_LINES) output.cardLinesTruncated = true;
           for (const line of block.lines.slice(0, MAX_CARD_LINES)) {
             if (!record(line)) continue;
             output.text = `${output.text}${output.text ? "\n" : ""}${scrubEvidenceText(
@@ -159,8 +165,10 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
         for (const step of block.steps.slice(0, MAX_STEPS)) {
           if (!record(step) || typeof step.label !== "string") continue;
           const outcomes = record(step.outcomes) ? step.outcomes : {};
+          const label = boundedText(step.label, 500);
+          if (label.truncated) output.contentTruncated = true;
           output.toolSteps.push({
-            label: scrubEvidenceText(step.label).slice(0, 500),
+            label: label.text,
             count: boundedNumber(step.count) ?? 0,
             succeeded: boundedNumber(outcomes.succeeded),
             failed: boundedNumber(outcomes.failed),
@@ -172,11 +180,13 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
       case "file":
       case "image": {
         if (typeof block.artifactId === "string") {
+          const name = boundedText(block.name, 300);
+          const mimeType = boundedText(block.mimeType, 100);
+          if (name.truncated || mimeType.truncated) output.contentTruncated = true;
           output.artifactRefs.push({
             id: block.artifactId,
-            name:
-              typeof block.name === "string" ? scrubEvidenceText(block.name).slice(0, 300) : null,
-            mimeType: typeof block.mimeType === "string" ? block.mimeType.slice(0, 100) : null,
+            name: typeof block.name === "string" ? name.text : null,
+            mimeType: typeof block.mimeType === "string" ? mimeType.text : null,
             source: "message",
           });
         }
@@ -184,10 +194,11 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
       }
       case "page": {
         if (typeof block.pageId === "string") {
+          const title = boundedText(block.title, 300);
+          if (title.truncated) output.contentTruncated = true;
           output.artifactRefs.push({
             id: block.pageId,
-            name:
-              typeof block.title === "string" ? scrubEvidenceText(block.title).slice(0, 300) : null,
+            name: typeof block.title === "string" ? title.text : null,
             mimeType: "page",
             source: "message",
           });
@@ -202,6 +213,12 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
   output.text = text.slice(0, MAX_TEXT);
   output.textTruncated = text.length > MAX_TEXT;
   output.blocksTruncated = blocksTruncated;
+  output.contentTruncated =
+    output.textTruncated ||
+    output.stepsTruncated ||
+    output.blocksTruncated ||
+    output.cardLinesTruncated ||
+    output.contentTruncated;
   return output;
 }
 
@@ -304,12 +321,43 @@ async function loadEvidencePages(
   run: { id: string; threadId: string },
   cursors: { messages?: string; effects?: string; artifacts?: string },
 ) {
+  // A cursor must name a row in this Run; never reuse a stale cursor from an
+  // exhausted stream or another Run.
   const validateCursor = (cursor: string | undefined) => {
     if (cursor && !/^[A-Za-z0-9][A-Za-z0-9:_-]{0,127}$/.test(cursor)) throw new IsolationError();
   };
   validateCursor(cursors.messages);
   validateCursor(cursors.effects);
   validateCursor(cursors.artifacts);
+  const [validMessages, validEffects, validArtifacts] = await Promise.all([
+    cursors.messages
+      ? client.message.count({
+          where: { id: cursors.messages, runId: run.id, threadId: run.threadId },
+        })
+      : Promise.resolve(0),
+    cursors.effects
+      ? client.externalEffect.count({
+          where: { id: cursors.effects, runId: run.id, spaceId: actor.spaceId },
+        })
+      : Promise.resolve(0),
+    cursors.artifacts
+      ? client.artifact.count({
+          where: {
+            id: cursors.artifacts,
+            runId: run.id,
+            spaceId: actor.spaceId,
+            userId: actor.userId,
+          },
+        })
+      : Promise.resolve(0),
+  ]);
+  if (
+    (cursors.messages && validMessages !== 1) ||
+    (cursors.effects && validEffects !== 1) ||
+    (cursors.artifacts && validArtifacts !== 1)
+  ) {
+    throw new IsolationError();
+  }
 
   const [rawMessages, rawEffects, rawArtifacts, messageTotal, effectTotal, artifactTotal] =
     await Promise.all([
@@ -357,6 +405,8 @@ async function loadEvidencePages(
       toolSteps: evidence.toolSteps,
       stepsTruncated: evidence.stepsTruncated,
       blocksTruncated: evidence.blocksTruncated,
+      cardLinesTruncated: evidence.cardLinesTruncated,
+      contentTruncated: evidence.contentTruncated,
       artifactRefs: evidence.artifactRefs,
     };
   });
@@ -366,23 +416,28 @@ async function loadEvidencePages(
     status: effect.status,
     ...summarizeEffectResult(effect.result, effect.status),
   }));
-  const artifactItems = artifacts.map((artifact) => ({
-    id: artifact.id,
-    name: boundedText(artifact.name, 300).text,
-    mimeType: artifact.mimeType.slice(0, 100),
-    size: artifact.size,
-    createdAt: artifact.createdAt.toISOString(),
-    previewable: previewableArtifact(artifact.mimeType),
-  }));
+  const artifactItems = artifacts.map((artifact) => {
+    const name = boundedText(artifact.name, 300);
+    const mimeType = boundedText(artifact.mimeType, 100);
+    return {
+      id: artifact.id,
+      name: name.text,
+      mimeType: mimeType.text,
+      nameTruncated: name.truncated || mimeType.truncated,
+      size: artifact.size,
+      createdAt: artifact.createdAt.toISOString(),
+      previewable: previewableArtifact(artifact.mimeType),
+    };
+  });
 
   const truncated =
-    messageItems.some(
-      (item) => item.textTruncated || item.stepsTruncated || item.blocksTruncated,
-    ) || effectItems.some((item) => item.summaryTruncated);
-  const hasMore =
-    rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE ||
-    rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE ||
-    rawArtifacts.length > GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE;
+    messageItems.some((item) => item.contentTruncated) ||
+    effectItems.some((item) => item.summaryTruncated) ||
+    artifactItems.some((item) => item.nameTruncated);
+  const hasMoreMessages = rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE;
+  const hasMoreEffects = rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE;
+  const hasMoreArtifacts = rawArtifacts.length > GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE;
+  const hasMore = hasMoreMessages || hasMoreEffects || hasMoreArtifacts;
 
   return {
     messages: messageItems,
@@ -390,13 +445,36 @@ async function loadEvidencePages(
     artifacts: artifactItems,
     counts: { messages: messageTotal, effects: effectTotal, artifacts: artifactTotal },
     cursors: {
-      messages: rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE ? (messages[0]?.id ?? null) : null,
-      effects: rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE ? (effects[0]?.id ?? null) : null,
-      artifacts:
-        rawArtifacts.length > GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE ? (artifacts[0]?.id ?? null) : null,
+      messages: hasMoreMessages ? (messages[0]?.id ?? null) : null,
+      effects: hasMoreEffects ? (effects[0]?.id ?? null) : null,
+      artifacts: hasMoreArtifacts ? (artifacts[0]?.id ?? null) : null,
+    },
+    limits: {
+      messages: GOAL_EVIDENCE_PAGE_SIZE,
+      effects: GOAL_EVIDENCE_PAGE_SIZE,
+      artifacts: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE,
+      previewBytes: GOAL_ARTIFACT_PREVIEW_BYTES,
     },
     complete: !hasMore && !truncated,
   };
+}
+
+/** Bounded, redacted UTF-8 preview. `truncated` is always explicit, never silent. */
+export function buildArtifactPreview(
+  bytes: Uint8Array,
+  limit = GOAL_ARTIFACT_PREVIEW_BYTES,
+): { text: string; truncated: boolean; ok: boolean } {
+  const truncated = bytes.byteLength > limit;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, limit));
+    return { text: scrubEvidenceText(text), truncated, ok: true };
+  } catch {
+    return {
+      text: "Preview is not available for this file's encoding.",
+      truncated: false,
+      ok: false,
+    };
+  }
 }
 
 function previewableArtifact(mimeType: string): boolean {

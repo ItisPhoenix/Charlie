@@ -18,6 +18,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PageLoading } from "../components/PageLoading";
+import { decodeArtifactBase64 } from "../lib/artifact-open.js";
 import { useSpaceQueries } from "../lib/query";
 import { rpc } from "../lib/rpc";
 import { errorText } from "../lib/user-error";
@@ -69,6 +70,7 @@ export type GoalRunEvidenceView = {
   completedAt: string | null;
   complete: boolean;
   counts: { messages: number; effects: number; artifacts: number };
+  limits: { messages: number; effects: number; artifacts: number; previewBytes: number };
   cursors: { messages: string | null; effects: string | null; artifacts: string | null };
   messages: Array<{
     id: string;
@@ -86,6 +88,8 @@ export type GoalRunEvidenceView = {
     }>;
     stepsTruncated: boolean;
     blocksTruncated: boolean;
+    cardLinesTruncated: boolean;
+    contentTruncated: boolean;
     artifactRefs: Array<{ id: string; name: string | null; mimeType: string | null }>;
   }>;
   effects: Array<{
@@ -103,6 +107,7 @@ export type GoalRunEvidenceView = {
     size: number;
     createdAt: string;
     previewable: boolean;
+    nameTruncated: boolean;
   }>;
 };
 
@@ -151,6 +156,7 @@ type GoalsViewProps = {
   onRetryNode: (nodeKey: string) => Promise<void>;
   onOpenRunEvidence: (runId: string, cursors?: EvidenceCursors) => Promise<GoalRunEvidenceView>;
   onPreviewArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactEvidenceView>;
+  onViewFullArtifact: (artifactId: string) => Promise<{ text: string }>;
 };
 
 const TERMINAL_STATUSES = new Set(["failed", "uncertain", "cancelled"]);
@@ -172,6 +178,8 @@ function RunEvidencePanel({
   error,
   testId,
   onPreviewArtifact,
+  onViewFullArtifact,
+  fullArtifacts,
   preview,
   previewLoading,
   previewError,
@@ -184,6 +192,8 @@ function RunEvidencePanel({
   error: string | null;
   testId: string;
   onPreviewArtifact: (artifactId: string) => void;
+  onViewFullArtifact: (artifactId: string) => void;
+  fullArtifacts: Record<string, string>;
   preview: { artifactId: string; view: GoalArtifactEvidenceView } | null;
   previewLoading: boolean;
   previewError: string | null;
@@ -191,9 +201,19 @@ function RunEvidencePanel({
   olderLoading: boolean;
 }) {
   const pages = evidence ? [evidence, ...olderPages] : [];
+  const last = pages.at(-1);
   const hasOlder = Boolean(
-    evidence?.cursors.messages || evidence?.cursors.effects || evidence?.cursors.artifacts,
+    last?.cursors.messages || last?.cursors.effects || last?.cursors.artifacts,
   );
+  const unique = <T extends { id: string }>(items: T[]) => [
+    ...new Map(items.map((item) => [item.id, item])).values(),
+  ];
+  const messages = unique(pages.flatMap((page) => page.messages));
+  const effects = unique(pages.flatMap((page) => page.effects));
+  const artifacts = unique(pages.flatMap((page) => page.artifacts));
+  const truncatedContent = messages.some((message) => message.contentTruncated);
+  const truncatedNames = artifacts.some((artifact) => artifact.nameTruncated);
+
   return (
     <div data-testid={testId} className="space-y-2 text-body-sm">
       {loading ? (
@@ -216,71 +236,115 @@ function RunEvidencePanel({
             <p data-testid={`${testId}-incomplete`} className="text-destructive">
               <Trans>
                 Some evidence is missing or truncated. Owner verification is unavailable.
+              </Trans>{" "}
+              <Trans>
+                The first page supports at most {evidence.limits.messages} messages,{" "}
+                {evidence.limits.effects} effects and {evidence.limits.artifacts} artifacts.
               </Trans>
             </p>
           ) : null}
-          {pages.flatMap((page) =>
-            page.messages.flatMap((message) =>
-              message.text
-                ? [
-                    <p key={`${page.runId}-${message.id}-text`} data-testid={`${testId}-output`}>
-                      {message.text}
-                    </p>,
-                  ]
-                : [],
-            ),
+          {truncatedContent ? (
+            <p data-testid={`${testId}-content-truncated`} className="text-destructive">
+              <Trans>Some message content was omitted. Owner verification is unavailable.</Trans>
+            </p>
+          ) : null}
+          {truncatedNames ? (
+            <p data-testid={`${testId}-artifact-truncated`} className="text-destructive">
+              <Trans>An artifact reference was truncated. Owner verification is unavailable.</Trans>
+            </p>
+          ) : null}
+          {messages.flatMap((message) =>
+            message.text
+              ? [
+                  <p key={`${message.id}-text`} data-testid={`${testId}-output`}>
+                    {message.text}
+                  </p>,
+                ]
+              : [],
           )}
-          {pages.flatMap((page) =>
-            page.messages.flatMap((message) =>
-              message.toolSteps.map((step, index) => (
-                <p
-                  key={`${page.runId}-${message.id}-step-${index}`}
-                  data-testid={`${testId}-tool-step`}
-                >
-                  <Trans>Tool</Trans>: {step.label} ({step.count})
-                </p>
-              )),
-            ),
-          )}
-          {pages.flatMap((page) =>
-            page.effects.map((effect) => (
-              <p key={`${page.runId}-${effect.id}`} data-testid={`${testId}-effect`}>
-                <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
+          {messages.flatMap((message) =>
+            message.toolSteps.map((step, index) => (
+              <p key={`${message.id}-step-${index}`} data-testid={`${testId}-tool-step`}>
+                <Trans>Tool</Trans>: {step.label} ({step.count})
               </p>
             )),
           )}
-          {pages.flatMap((page) =>
-            page.artifacts.map((artifact) => (
-              <span key={`${page.runId}-${artifact.id}`} className="flex items-center gap-2">
-                <span data-testid={`${testId}-artifact`}>
-                  <Trans>Artifact</Trans>: {artifact.name}
-                </span>
-                {artifact.previewable ? (
+          {effects.map((effect) => (
+            <p key={effect.id} data-testid={`${testId}-effect`}>
+              <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
+            </p>
+          ))}
+          {artifacts.map((artifact) => (
+            <span key={artifact.id} className="flex flex-wrap items-center gap-2">
+              <span data-testid={`${testId}-artifact`}>
+                <Trans>Artifact</Trans>: {artifact.name}
+              </span>
+              {artifact.previewable ? (
+                <>
                   <Button
                     size="sm"
                     variant="ghost"
                     data-testid={`${testId}-artifact-preview`}
+                    data-artifact={artifact.id}
                     onClick={() => onPreviewArtifact(artifact.id)}
                   >
                     <Trans>Preview</Trans>
                   </Button>
-                ) : (
-                  <span
-                    data-testid={`${testId}-artifact-unsupported`}
-                    className="text-muted-foreground"
-                  >
-                    <Trans>Preview unavailable for this format</Trans>
-                  </span>
-                )}
-              </span>
-            )),
-          )}
+                  {preview?.artifactId === artifact.id &&
+                  preview.view.truncated &&
+                  fullArtifacts[artifact.id] === undefined ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`${testId}-artifact-full`}
+                      onClick={() => onViewFullArtifact(artifact.id)}
+                    >
+                      <Trans>View full artifact</Trans>
+                    </Button>
+                  ) : null}
+                  {fullArtifacts[artifact.id] !== undefined ? (
+                    <span
+                      data-testid={`${testId}-artifact-full-loaded`}
+                      className="text-muted-foreground"
+                    >
+                      <Trans>Full artifact inspected</Trans>
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <span
+                  data-testid={`${testId}-artifact-unsupported`}
+                  className="text-muted-foreground"
+                >
+                  <Trans>Preview unavailable for this format</Trans>
+                </span>
+              )}
+            </span>
+          ))}
           {preview ? (
-            <div
-              data-testid={`${testId}-artifact-preview-text`}
-              className="break-words border-t pt-2"
-            >
-              {preview.view.text || previewError}
+            <div className="border-t pt-2">
+              <div
+                data-testid={`${testId}-artifact-preview-text`}
+                className="max-h-40 max-w-full overflow-auto break-all whitespace-pre-wrap"
+              >
+                {fullArtifacts[preview.artifactId] ?? preview.view.text}
+              </div>
+              {preview.view.truncated ? (
+                <p
+                  data-testid={`${testId}-artifact-preview-truncated`}
+                  className="text-destructive"
+                >
+                  <Trans>
+                    Only the first {evidence.limits.previewBytes} bytes are shown. Open the full
+                    artifact before verification.
+                  </Trans>
+                </p>
+              ) : null}
+              {previewError ? (
+                <p role="alert" className="text-destructive">
+                  {previewError}
+                </p>
+              ) : null}
             </div>
           ) : null}
           {previewLoading ? (
@@ -322,6 +386,7 @@ export function GoalsView({
   onRetryNode,
   onOpenRunEvidence,
   onPreviewArtifact,
+  onViewFullArtifact,
 }: GoalsViewProps) {
   const { t } = useLingui();
   const [reviewing, setReviewing] = useState<GoalNodeView | null>(null);
@@ -343,6 +408,7 @@ export function GoalsView({
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [fullArtifacts, setFullArtifacts] = useState<Record<string, string>>({});
 
   const loadEvidence = async (runId: string) => {
     setEvidence(null);
@@ -351,6 +417,7 @@ export function GoalsView({
     setOlderPages([]);
     setPreview(null);
     setPreviewError(null);
+    setFullArtifacts({});
     setEvidenceLoading(true);
     try {
       const loaded = await onOpenRunEvidence(runId);
@@ -364,8 +431,11 @@ export function GoalsView({
   };
 
   const loadOlder = async () => {
+    if (olderLoading) return;
     const last = olderPages.at(-1) ?? evidence;
     if (!last || !evidenceRunId) return;
+    // Only streams that still have a cursor are fetched; exhausted streams are
+    // never requested again, so no records repeat and no request is wasted.
     const cursors = {
       messages: last.cursors.messages ?? undefined,
       effects: last.cursors.effects ?? undefined,
@@ -409,6 +479,17 @@ export function GoalsView({
     }
   };
 
+  const viewFullArtifact = async (artifactId: string) => {
+    if (fullArtifacts[artifactId] !== undefined) return;
+    setPreviewError(null);
+    try {
+      const full = await onViewFullArtifact(artifactId);
+      setFullArtifacts((current) => ({ ...current, [artifactId]: full.text }));
+    } catch (cause) {
+      setPreviewError(errorText(cause, t`Full artifact could not be opened.`));
+    }
+  };
+
   const openEvidence = (node: GoalNodeView) => {
     if (!node.runId) return;
     setActionError(null);
@@ -427,13 +508,19 @@ export function GoalsView({
     if (busy) return;
     setReviewing(null);
   };
+  // A truncated artifact preview is not complete evidence until the full
+  // artifact has been opened through the authorized full-read path.
+  const previewBlocked = Boolean(
+    preview?.view.truncated && fullArtifacts[preview.artifactId] === undefined,
+  );
   const evidenceReady = Boolean(
     reviewing?.runId &&
       evidence &&
       evidence.complete &&
       evidenceRunId === reviewing.runId &&
       !evidenceLoading &&
-      !evidenceError,
+      !evidenceError &&
+      !previewBlocked,
   );
   const canConfirm = evidenceReady && inspected && summary.trim().length >= 80;
 
@@ -658,6 +745,8 @@ export function GoalsView({
                 onPreviewArtifact={(artifactId) =>
                   void previewArtifact(evidence?.runId ?? "", artifactId)
                 }
+                onViewFullArtifact={(artifactId) => void viewFullArtifact(artifactId)}
+                fullArtifacts={fullArtifacts}
                 preview={preview}
                 previewLoading={previewLoading}
                 previewError={previewError}
@@ -725,6 +814,8 @@ export function GoalsView({
                 onPreviewArtifact={(artifactId) =>
                   void previewArtifact(evidence?.runId ?? "", artifactId)
                 }
+                onViewFullArtifact={(artifactId) => void viewFullArtifact(artifactId)}
+                fullArtifacts={fullArtifacts}
                 preview={preview}
                 previewLoading={previewLoading}
                 previewError={previewError}
@@ -857,6 +948,11 @@ export function GoalsPage() {
               runId,
               artifactId,
             });
+          }}
+          onViewFullArtifact={async (artifactId) => {
+            // Existing owner/space-authorized full artifact read path.
+            const full = await rpc.artifacts.getById({ artifactId });
+            return { text: new TextDecoder().decode(decodeArtifactBase64(full.contentBase64)) };
           }}
         />
       </main>
