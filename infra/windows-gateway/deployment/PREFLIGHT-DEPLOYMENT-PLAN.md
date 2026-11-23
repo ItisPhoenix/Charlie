@@ -314,16 +314,27 @@ unsigned directive.
 Exact owner-run local provisioning command (PowerShell on the Windows host,
 after copying the Ubuntu public DER key to a local file):
 
+Step 1 — display the proposed key's SHA-256 fingerprint (no state is written):
+
 ```powershell
-python -c "from charlie import revocation_tombstone as rt; print(rt.enroll_ubuntu_public_key(open('ubuntu-revocation-public.der.b64','r',encoding='utf-8').read().strip(), confirm_owner=True))"
+python -c "from charlie import revocation_tombstone as rt; print(rt.describe_ubuntu_public_key(open('ubuntu-revocation-public.der.b64','r',encoding='utf-8').read().strip()))"
 ```
 
-The command prints the SHA-256 fingerprint before installing the DPAPI-protected
-pin. An existing pin is never silently replaced. Rotation requires both the
-previous fingerprint and explicit confirmation:
+Step 2 — after the owner has compared the printed fingerprint out of band,
+install the DPAPI-protected pin using that exact fingerprint as confirmation:
 
 ```powershell
-python -c "from charlie import revocation_tombstone as rt; print(rt.enroll_ubuntu_public_key(open('new-public.der.b64','r',encoding='utf-8').read().strip(), confirm_owner=True, replace=True, replace_confirm=True, expected_previous_fingerprint='<previous-sha256>'))"
+python -c "from charlie import revocation_tombstone as rt; k=open('ubuntu-revocation-public.der.b64','r',encoding='utf-8').read().strip(); print(rt.enroll_ubuntu_public_key(k, confirm_owner=True, confirm_fingerprint='<printed-sha256>'))"
+```
+
+`confirm_owner=True` is not sufficient on its own; the confirmation must repeat
+the displayed fingerprint. An existing pin that cannot be decrypted, parsed or
+validated is never overwritten and requires an explicit owner-authorized
+recovery procedure. Rotation additionally requires the verified previous
+fingerprint and explicit replacement confirmation:
+
+```powershell
+python -c "from charlie import revocation_tombstone as rt; k=open('new-public.der.b64','r',encoding='utf-8').read().strip(); print(rt.describe_ubuntu_public_key(k)); print(rt.enroll_ubuntu_public_key(k, confirm_owner=True, confirm_fingerprint='<new-sha256>', replace=True, replace_confirm=True, expected_previous_fingerprint='<previous-sha256>'))"
 ```
 
 There is no remote gateway request or bot tool for this operation.

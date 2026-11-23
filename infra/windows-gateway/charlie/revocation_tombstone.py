@@ -37,6 +37,12 @@ _DIRECTIVE_FIELDS = (
 )
 _LOCAL_FIELDS = ("acknowledged", "ackedAt", "writtenAt")
 
+# Everything except the two freshness timestamps is immutable for one event id.
+_IMMUTABLE_DIRECTIVE_FIELDS = (
+    "nonce", "authorityId", "activationTxn", "userId", "spaceId", "deviceId",
+    "pairingId", "scopes", "origin",
+)
+
 # Pinned Ubuntu signing key. It is provisioned only by an explicit local owner
 # action on this device; it is never taken from a revocation message.
 _PIN_FILE = "ubuntu-revocation-public-key.json"
@@ -67,7 +73,8 @@ def load_pinned_ubuntu_public_key() -> str:
         if not _PUBKEY.fullmatch(key) or not re.fullmatch(r"[0-9a-f]{32}", kid):
             return ""
         der = oa.unb64u(key)
-        if hashlib.sha256(der).hexdigest()[:32] != kid:
+        fingerprint = hashlib.sha256(der).hexdigest()
+        if fingerprint[:32] != kid or str(data.get("fingerprint") or "") != fingerprint:
             return ""
         _assert_ed25519_public_der(der)
         return key
@@ -115,10 +122,18 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             pass
 
 
+def describe_ubuntu_public_key(public_key: str) -> str:
+    """Display the proposed key's SHA-256 fingerprint before any enrollment."""
+    fingerprint = _ubuntu_key_fingerprint(public_key)[1]
+    print(f"Proposed Ubuntu revocation public key SHA-256 fingerprint: {fingerprint}")
+    return fingerprint
+
+
 def enroll_ubuntu_public_key(
     public_key: str,
     *,
     confirm_owner: bool = False,
+    confirm_fingerprint: Optional[str] = None,
     replace: bool = False,
     replace_confirm: bool = False,
     expected_previous_fingerprint: Optional[str] = None,
@@ -128,34 +143,58 @@ def enroll_ubuntu_public_key(
     Run this only on the Windows host, out of band. It is never exposed as a
     remote gateway request, a bot tool, or a field of a revocation message.
 
+    The fingerprint is displayed first; the owner must then repeat it in
+    ``confirm_fingerprint``. An existing pin that cannot be decrypted, parsed
+    or validated is never overwritten: an explicit owner-authorized recovery
+    (or rotation with its verified previous fingerprint) is required.
+
     Returns the SHA-256 fingerprint of the installed DER public key.
     """
     from charlie import owner_authority as oa
 
-    if not confirm_owner:
-        raise ValueError("explicit owner confirmation is required to pin the Ubuntu public key")
-    _der, fingerprint = _ubuntu_key_fingerprint(public_key)
+    fingerprint = describe_ubuntu_public_key(public_key)
+    if not confirm_owner or not confirm_fingerprint:
+        raise ValueError("explicit owner confirmation with the displayed fingerprint is required")
+    if confirm_fingerprint.strip().lower() != fingerprint:
+        raise ValueError("confirmation fingerprint does not match the proposed key")
+
     path = ubuntu_public_key_path()
     existing: Optional[dict] = None
     if path.exists():
         try:
             data = json.loads(oa._unprotect(path.read_bytes()).decode("utf-8"))
-            existing = data if isinstance(data, dict) else None
-        except Exception:
-            existing = None
-    if existing:
+        except Exception as exc:
+            raise ValueError(
+                "existing Ubuntu pin is unreadable; explicit owner-authorized recovery is required"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ValueError("existing Ubuntu pin is invalid; explicit owner-authorized recovery is required")
+        existing = data
         existing_key = str(existing.get("publicKey") or "")
+        # Validate the installed key itself, then its stored metadata.
+        try:
+            existing_fingerprint = _ubuntu_key_fingerprint(existing_key)[1]
+        except ValueError as exc:
+            raise ValueError(
+                "existing Ubuntu pin is invalid; explicit owner-authorized recovery is required"
+            ) from exc
+        stored_fingerprint = str(existing.get("fingerprint") or "")
+        stored_kid = str(existing.get("kid") or "")
+        if (stored_fingerprint.lower() != existing_fingerprint
+                or stored_kid != existing_fingerprint[:32]):
+            raise ValueError(
+                "existing Ubuntu pin metadata is inconsistent; explicit owner-authorized recovery is required"
+            )
         if existing_key == public_key:
             print(f"Ubuntu revocation public key already pinned: {fingerprint}")
             return fingerprint
         if not replace or not replace_confirm:
             raise ValueError("explicit replacement confirmation is required")
-        previous = str(existing.get("fingerprint") or "")
-        if not previous or not expected_previous_fingerprint:
+        if not expected_previous_fingerprint:
             raise ValueError("expected previous fingerprint is required for rotation")
-        if previous.lower() != expected_previous_fingerprint.strip().lower():
+        if expected_previous_fingerprint.strip().lower() != existing_fingerprint:
             raise ValueError("expected previous fingerprint does not match the current pin")
-    print(f"Ubuntu revocation public key SHA-256 fingerprint: {fingerprint}")
+
     record = {"publicKey": public_key, "kid": fingerprint[:32], "fingerprint": fingerprint}
     _atomic_write_bytes(path, oa._protect(oa.canonical_json(record).encode("utf-8")))
     return fingerprint
@@ -197,25 +236,37 @@ def _normalize(event: dict) -> dict:
     return record
 
 
-def _read_records(path: Path) -> tuple[list[dict], list[str]]:
-    """Return parsed records plus any unparseable raw lines preserved verbatim."""
+def _read_records(path: Path, *, strict: bool = False) -> tuple[list[dict], list[str]]:
+    """Return parsed records plus any unparseable raw lines preserved verbatim.
+
+    Only a genuinely absent file is an empty journal. Permission, I/O and
+    decoding failures propagate. In strict mode a malformed/non-object record
+    also fails: its nonce history cannot be verified, so callers that dedupe
+    on nonces must never treat it as a harmless raw line.
+    """
     records: list[dict] = []
     raw_lines: list[str] = []
     try:
         content = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        if path.exists():
+            raise  # The file disappeared mid-read; that is not an empty journal.
         return records, raw_lines
     for line in content.splitlines():
         if not line.strip():
             continue
         try:
             parsed = json.loads(line)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            if strict:
+                raise ValueError("revocation journal contains malformed JSONL") from exc
             raw_lines.append(line)
             continue
         if isinstance(parsed, dict):
             records.append(parsed)
         else:
+            if strict:
+                raise ValueError("revocation journal contains a non-object record")
             raw_lines.append(line)
     return records, raw_lines
 
@@ -291,14 +342,14 @@ def apply_directive_event(event: dict) -> str:
     lock_path = _lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _WRITE_LOCK, oa._exclusive_file_lock(lock_path):
-        records, raw_lines = _read_records(revocation_path())
+        # Strict read: a malformed record hides nonce history, so fail closed.
+        records, raw_lines = _read_records(revocation_path(), strict=True)
         for existing in records:
             existing_id = str(existing.get("eventId") or existing.get("id") or "")
             existing_nonce = str(existing.get("nonce") or "")
             if existing_id == event_id:
-                if (existing_nonce == nonce
-                        and str(existing.get("authorityId") or "") == str(record.get("authorityId") or "")
-                        and str(existing.get("deviceId") or "") == str(record.get("deviceId") or "")):
+                if all(existing.get(field) == record.get(field)
+                       for field in _IMMUTABLE_DIRECTIVE_FIELDS):
                     return "duplicate"
                 raise ValueError("revocation directive event id conflict")
             if existing_nonce == nonce:

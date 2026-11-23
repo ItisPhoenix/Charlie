@@ -74,7 +74,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(dg, "load_device_state", lambda: {
         "deviceId": DEVICE, "token": TOKEN, "url": "https://example.invalid",
     })
-    rt.enroll_ubuntu_public_key(SIGNING["publicKey"], confirm_owner=True)
+    rt.enroll_ubuntu_public_key(
+        SIGNING["publicKey"], confirm_owner=True,
+        confirm_fingerprint=hashlib.sha256(oa.unb64u(SIGNING["publicKey"])).hexdigest(),
+    )
     return charlie_dir
 
 
@@ -396,38 +399,48 @@ def test_same_nonce_with_different_event_id_rejected(env):
 
 # --- owner-authorized public-key provisioning -------------------------------
 
-def test_pinning_requires_explicit_owner_confirmation(env):
+def enroll(key, **kwargs):
+    """Owner-confirmed enrollment using the displayed SHA-256 fingerprint."""
+    fingerprint = hashlib.sha256(oa.unb64u(key)).hexdigest()
+    options = {"confirm_owner": True, "confirm_fingerprint": fingerprint}
+    options.update(kwargs)
+    return rt.enroll_ubuntu_public_key(key, **options)
+
+
+def test_pinning_requires_confirmation_after_displayed_fingerprint(env, capsys):
     key = oa.generate_signing_key()
     with pytest.raises(ValueError, match="confirmation"):
         rt.enroll_ubuntu_public_key(key["publicKey"])
+    with pytest.raises(ValueError, match="confirmation"):
+        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True)
+    with pytest.raises(ValueError, match="does not match"):
+        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
+                                    confirm_fingerprint="0" * 64)
+    proposed = hashlib.sha256(oa.unb64u(key["publicKey"])).hexdigest()
+    capsys.readouterr()
+    assert rt.describe_ubuntu_public_key(key["publicKey"]) == proposed
+    assert proposed in capsys.readouterr().out
     assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
 
 
-def test_pinning_displays_fingerprint_and_rejects_silent_replacement(env, capsys):
+def test_pinning_rejects_silent_replacement(env):
     key = oa.generate_signing_key()
     with pytest.raises(ValueError, match="replacement"):
-        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True)
-    fingerprint = hashlib.sha256(oa.unb64u(SIGNING["publicKey"])).hexdigest()
-    capsys.readouterr()
-    assert rt.enroll_ubuntu_public_key(SIGNING["publicKey"], confirm_owner=True) == fingerprint
-    assert fingerprint in capsys.readouterr().out
+        enroll(key["publicKey"])
     assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
 
 
-def test_pinning_rotation_requires_expected_previous_fingerprint(env):
+def test_pinning_rotation_requires_previous_fingerprint(env):
     previous = hashlib.sha256(oa.unb64u(SIGNING["publicKey"])).hexdigest()
     key = oa.generate_signing_key()
     with pytest.raises(ValueError, match="previous fingerprint"):
-        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
-                                    replace=True, replace_confirm=True,
-                                    expected_previous_fingerprint="0" * 64)
+        enroll(key["publicKey"], replace=True, replace_confirm=True,
+               expected_previous_fingerprint="0" * 64)
     with pytest.raises(ValueError, match="replacement confirmation"):
-        rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
-                                    replace=True, replace_confirm=False,
-                                    expected_previous_fingerprint=previous)
-    fingerprint = rt.enroll_ubuntu_public_key(key["publicKey"], confirm_owner=True,
-                                              replace=True, replace_confirm=True,
-                                              expected_previous_fingerprint=previous)
+        enroll(key["publicKey"], replace=True, replace_confirm=False,
+               expected_previous_fingerprint=previous)
+    fingerprint = enroll(key["publicKey"], replace=True, replace_confirm=True,
+                         expected_previous_fingerprint=previous)
     assert fingerprint == hashlib.sha256(oa.unb64u(key["publicKey"])).hexdigest()
     assert fingerprint[:32] == hashlib.sha256(oa.unb64u(key["publicKey"])).hexdigest()[:32]
     assert rt.load_pinned_ubuntu_public_key() == key["publicKey"]
@@ -436,8 +449,66 @@ def test_pinning_rotation_requires_expected_previous_fingerprint(env):
 def test_pinning_rejects_non_ed25519_or_malformed_key(env):
     for key in ("A" * 64, "not-base64url"):
         with pytest.raises(ValueError):
-            rt.enroll_ubuntu_public_key(key, confirm_owner=True)
+            rt.enroll_ubuntu_public_key(key, confirm_owner=True,
+                                        confirm_fingerprint="0" * 64)
     assert rt.load_pinned_ubuntu_public_key() == SIGNING["publicKey"]
+
+
+def test_corrupt_existing_pin_is_never_overwritten(env):
+    path = rt.ubuntu_public_key_path()
+    original = path.read_bytes()
+    path.write_text("not-json", encoding="utf-8")
+    corrupted = path.read_bytes()
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="recovery"):
+        enroll(key["publicKey"], replace=True, replace_confirm=True,
+               expected_previous_fingerprint="0" * 64)
+    assert path.read_bytes() == corrupted
+    assert rt.load_pinned_ubuntu_public_key() == ""
+    path.write_bytes(original)
+
+
+def test_unreadable_existing_pin_is_never_overwritten(env, monkeypatch):
+    path = rt.ubuntu_public_key_path()
+    original = path.read_bytes()
+
+    def refuse(_raw):
+        raise OSError("simulated DPAPI unprotect failure")
+
+    monkeypatch.setattr(oa, "_unprotect", refuse)
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="recovery"):
+        enroll(key["publicKey"], replace=True, replace_confirm=True,
+               expected_previous_fingerprint="0" * 64)
+    assert path.read_bytes() == original
+    assert rt.load_pinned_ubuntu_public_key() == ""
+
+
+def test_invalid_existing_pin_is_never_overwritten(env):
+    path = rt.ubuntu_public_key_path()
+    record = {"publicKey": "A" * 64, "kid": "0" * 32, "fingerprint": "0" * 64}
+    path.write_text(oa.canonical_json(record), encoding="utf-8")
+    corrupted = path.read_bytes()
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="recovery"):
+        enroll(key["publicKey"], replace=True, replace_confirm=True,
+               expected_previous_fingerprint="0" * 64)
+    assert path.read_bytes() == corrupted
+    assert rt.load_pinned_ubuntu_public_key() == ""
+
+
+def test_mismatched_existing_pin_metadata_is_never_overwritten(env):
+    path = rt.ubuntu_public_key_path()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["fingerprint"] = "0" * 64
+    path.write_text(oa.canonical_json(record), encoding="utf-8")
+    corrupted = path.read_bytes()
+    key = oa.generate_signing_key()
+    with pytest.raises(ValueError, match="recovery"):
+        enroll(key["publicKey"], replace=True, replace_confirm=True,
+               expected_previous_fingerprint="0" * 64)
+    assert path.read_bytes() == corrupted
+    assert rt.load_pinned_ubuntu_public_key() == ""
 
 
 def test_directive_origin_must_be_ubuntu(env):
@@ -462,6 +533,85 @@ def test_expired_and_replayed_nonce_rejected(env):
     with pytest.raises(ValueError):
         dispatch(gateway, authorityId=authority["authority_id"],
                  id="rv-directive-replayed-1234", nonce="nonce-single-use-abcdef1234")
+
+
+# --- fail-closed journal reads and complete idempotency binding -------------
+
+def test_missing_journal_permits_first_write(env):
+    path = rt.revocation_path()
+    assert not path.exists()
+    assert rt._read_records(path) == ([], [])
+    request = directive(authorityId="cc-missing-journal", nonce="nonce-missing-journal12")
+    assert rt.apply_directive_event(_unsigned_event(request)) == "applied"
+    assert path.exists()
+
+
+def test_read_error_never_treats_existing_journal_as_empty(env, monkeypatch):
+    path = rt.revocation_path()
+    real_read_text = Path.read_text
+
+    def refuse(self, *args, **kwargs):
+        if self == path:
+            raise OSError("simulated read error")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    with pytest.raises(OSError):
+        rt._read_records(path)
+    request = directive(authorityId="cc-read-error", nonce="nonce-read-error-abcdef1")
+    with pytest.raises(OSError):
+        rt.apply_directive_event(_unsigned_event(request))
+    assert not path.exists()
+
+
+def test_invalid_utf8_journal_prevents_writing(env):
+    path = rt.revocation_path()
+    path.write_bytes(b"\xff\xfe\x00invalid")
+    original = path.read_bytes()
+    request = directive(authorityId="cc-bad-utf8", nonce="nonce-bad-utf8-abcdef1")
+    with pytest.raises((UnicodeDecodeError, OSError)):
+        rt.apply_directive_event(_unsigned_event(request))
+    assert path.read_bytes() == original
+
+
+def test_malformed_jsonl_prevents_directive_acceptance(env):
+    path = rt.revocation_path()
+    path.write_text('{"eventId": "rv-existing-abcdef12", "nonce": "nonce-existing-abcdef12"}\nNOT-JSON\n',
+                    encoding="utf-8")
+    original = path.read_bytes()
+    request = directive(authorityId="cc-malformed-journal", nonce="nonce-malformed-journal1")
+    with pytest.raises(ValueError, match="malformed"):
+        rt.apply_directive_event(_unsigned_event(request))
+    assert path.read_bytes() == original
+    assert len(path.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+
+def test_valid_journal_supports_duplicate_detection_and_redelivery(env):
+    authority = grant()
+    request = directive(authorityId=authority["authority_id"],
+                        nonce="nonce-valid-journal1234")
+    event = _unsigned_event(request)
+    assert rt.apply_directive_event(event) == "applied"
+    assert rt.apply_directive_event({**event, "issuedAt": event["issuedAt"] + 300,
+                                     "expiresAt": event["expiresAt"] + 300}) == "duplicate"
+    gateway = dg.DeviceGateway()
+    first = asyncio.run(gateway._dispatch("authorityRevocation", request))
+    assert asyncio.run(gateway._dispatch("authorityRevocation", request)) == first
+    assert len(rt.revocation_path().read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("scopes", ["computer:control", "appClose"]),
+    ("userId", "user-attacker"),
+    ("pairingId", "0" * 64),
+    ("activationTxn", "txn-wrong"),
+])
+def test_same_event_id_with_different_immutable_field_rejected(env, field, value):
+    request = directive(authorityId="cc-immutable-binding", nonce="nonce-immutable-binding1")
+    assert rt.apply_directive_event(_unsigned_event(request)) == "applied"
+    with pytest.raises(ValueError, match="conflict"):
+        rt.apply_directive_event(_unsigned_event(request, **{field: value}))
+    assert len(rt.revocation_path().read_text(encoding="utf-8").strip().splitlines()) == 1
 
 
 # --- acknowledgement and draining ------------------------------------------

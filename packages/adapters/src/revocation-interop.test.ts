@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { RevocationEventInput } from "./global-revocation-protocol.js";
 import { signDirective } from "./global-revocation-protocol.js";
@@ -10,14 +10,25 @@ import { signDirective } from "./global-revocation-protocol.js";
 const gatewayRoot = resolve("infra/windows-gateway");
 const verifier = join(gatewayRoot, "tests", "interop_verify_directive.py");
 const python = process.env.ORDER3_PYTHON ?? "python3";
+const dependencyCheck = spawnSync(python, ["-c", "import cryptography"], { encoding: "utf8" });
+const available = dependencyCheck.status === 0;
+
+// Mandatory in the acceptance environment: an explicitly configured Python
+// must work. Otherwise the test is visibly skipped with a reason.
+if (!available && process.env.ORDER3_PYTHON) {
+  throw new Error(
+    `ORDER3_PYTHON=${python} cannot import cryptography: ${dependencyCheck.stderr?.trim() ?? "unknown error"}`,
+  );
+}
+if (!available) {
+  process.stderr.write(
+    "SKIP cross-language interoperability: python3 has no cryptography module; set ORDER3_PYTHON to a Python that has it\n",
+  );
+}
+const interopIt = available ? it : it.skip;
 
 describe("cross-language Ed25519 revocation interoperability", () => {
-  it("accepts the real TypeScript envelope in the real Python verifier", () => {
-    const dependencyCheck = spawnSync(python, ["-c", "import cryptography"], { encoding: "utf8" });
-    // Without a Python cryptography module there is nothing to verify. Set
-    // ORDER3_PYTHON to a Python installation that has cryptography available.
-    if (dependencyCheck.status !== 0) return;
-
+  interopIt("accepts the real TypeScript envelope in the real Python verifier", () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     const publicKeyBase64Url = publicKey.export({ type: "spki", format: "der" }).toString("base64url");
@@ -58,7 +69,12 @@ describe("cross-language Ed25519 revocation interoperability", () => {
       }));
       const result = spawnSync(python, [verifier, payloadPath], {
         encoding: "utf8",
-        env: { ...process.env, PYTHONPATH: `${gatewayRoot}${process.env.PYTHONPATH ? `:${process.env.PYTHONPATH}` : ""}` },
+        env: {
+          ...process.env,
+          PYTHONPATH: process.env.PYTHONPATH
+            ? `${gatewayRoot}${delimiter}${process.env.PYTHONPATH}`
+            : gatewayRoot,
+        },
       });
       expect(result.status).toBe(0);
       const results = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1) ?? "{}");
