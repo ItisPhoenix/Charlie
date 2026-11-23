@@ -348,7 +348,9 @@ export function readGoalDraft(
       include: {
         nodes: { orderBy: { key: "asc" } },
         edges: { orderBy: [{ sourceId: "asc" }, { targetId: "asc" }] },
-        events: { orderBy: { seq: "asc" }, take: 100 },
+        // Most recent first so callers can read the current pause reason even
+        // when a goal has a long append-only history.
+        events: { orderBy: { seq: "desc" }, take: 100 },
       },
     });
     if (!goal) throw new IsolationError();

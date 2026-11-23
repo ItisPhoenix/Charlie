@@ -408,6 +408,11 @@ function ShellSidebarFooter({
               }
             : undefined
         }
+        onGoals={() => {
+          setMenuOpen(false);
+          closeMobileSidebar();
+          navigate("/app/goals");
+        }}
         links={navLinks}
         onLink={(link) => {
           setMenuOpen(false);

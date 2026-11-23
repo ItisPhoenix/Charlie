@@ -13,6 +13,7 @@ import {
   pauseCharlieGoal,
   readGoalDraft,
   resumeCharlieGoal,
+  retryFailedGoalNode,
 } from "@rakazo/db";
 import type { RouterContext } from "./context.js";
 
@@ -93,6 +94,17 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           throw error;
         }
       }),
+      retryNode: authed.charlieGoals.retryNode.handler(async ({ context, input }) => {
+        ensureDispatchEnabled();
+        try {
+          return await retryFailedGoalNode(deps.prisma, context.actor, input.goalId, input.nodeKey);
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
+      }),
       createDraft: authed.charlieGoals.createDraft.handler(async ({ context, input }) => {
         ensureEnabled();
         try {
@@ -126,6 +138,33 @@ export function charlieGoalRoutes(ctx: RouterContext) {
         );
         const count = (status: string) =>
           goal.nodes.filter((node) => node.status === status).length;
+        const assigneeIds = [
+          ...new Set(
+            goal.nodes.flatMap((node) => (node.assigneeBotId ? [node.assigneeBotId] : [])),
+          ),
+        ];
+        const runIds = [...new Set(goal.nodes.flatMap((node) => (node.runId ? [node.runId] : [])))];
+        const [bots, runs] = await Promise.all([
+          assigneeIds.length
+            ? deps.prisma.bot.findMany({
+                where: { id: { in: assigneeIds }, spaceId: context.actor.spaceId },
+                select: { id: true, name: true },
+              })
+            : Promise.resolve([]),
+          runIds.length
+            ? deps.prisma.run.findMany({
+                where: { id: { in: runIds }, spaceId: context.actor.spaceId },
+                select: { id: true, status: true },
+              })
+            : Promise.resolve([]),
+        ]);
+        const botNames = new Map(bots.map((bot) => [bot.id, bot.name]));
+        const runStatuses = new Map(runs.map((run) => [run.id, run.status]));
+        const lastPause = goal.events.find((event) => event.type === "goal.paused");
+        const pauseReason =
+          lastPause && typeof lastPause.payload === "object" && !Array.isArray(lastPause.payload)
+            ? String((lastPause.payload as Record<string, unknown>).reason ?? "safety_pause")
+            : null;
 
         return {
           id: goal.id,
@@ -137,6 +176,13 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           maxConcurrent: goal.maxConcurrent,
           createdAt: goal.createdAt.toISOString(),
           updatedAt: goal.updatedAt.toISOString(),
+          pauseReason,
+          events: goal.events.map((event) => ({
+            seq: event.seq,
+            type: event.type,
+            payload: event.payload,
+            createdAt: event.createdAt.toISOString(),
+          })),
           progress: {
             total: goal.nodes.length,
             verified: count("verified"),
@@ -157,10 +203,25 @@ export function charlieGoalRoutes(ctx: RouterContext) {
             status: node.status,
             generation: node.generation,
             assigneeBotId: node.assigneeBotId,
+            assigneeName: node.assigneeBotId ? (botNames.get(node.assigneeBotId) ?? null) : null,
             dependsOn: (incoming.get(node.id) ?? []).sort(),
             verification: node.verification,
+            verificationMode:
+              node.verification &&
+              typeof node.verification === "object" &&
+              !Array.isArray(node.verification)
+                ? String((node.verification as Record<string, unknown>).mode ?? "unknown")
+                : "unknown",
+            criteria:
+              node.verification &&
+              typeof node.verification === "object" &&
+              !Array.isArray(node.verification)
+                ? String((node.verification as Record<string, unknown>).criteria ?? "")
+                : "",
             evidence: node.evidence,
             runId: node.runId,
+            runStatus: node.runId ? (runStatuses.get(node.runId) ?? null) : null,
+            attemptCount: node.attemptCount,
           })),
         };
       }),

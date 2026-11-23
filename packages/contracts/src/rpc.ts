@@ -1045,6 +1045,28 @@ export const appContract = {
         }),
       )
       .output(z.strictObject({ status: z.literal("verified") })),
+    /** Explicit, bounded recovery of one failed node. The worker performs the new dispatch. */
+    retryNode: oc
+      .input(
+        z.strictObject({
+          goalId: Id,
+          nodeKey: z
+            .string()
+            .min(1)
+            .max(128)
+            .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/),
+        }),
+      )
+      .output(
+        z.strictObject({
+          id: Id,
+          nodeKey: z.string(),
+          status: z.literal("pending"),
+          generation: z.number().int().positive(),
+          previousRunId: Id,
+          goalStatus: z.enum(["active", "paused"]),
+        }),
+      ),
     get: oc.input(z.strictObject({ goalId: Id })).output(GoalDraftDetailSchema),
     list: oc.output(GoalDraftListSchema),
   },

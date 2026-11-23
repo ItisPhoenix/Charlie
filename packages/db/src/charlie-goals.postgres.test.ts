@@ -10,6 +10,7 @@ import {
   pauseCharlieGoal,
   reconcileActiveGoalNodes,
   resumeCharlieGoal,
+  retryFailedGoalNode,
 } from "./charlie-goal-orchestration.js";
 import {
   createGoalDraft,
@@ -1701,5 +1702,334 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         await cancelCharlieGoal(prisma, actor, goal.id);
       }
     }
+  });
+
+  describe("owner review and failed-node recovery while paused", () => {
+    const reviewOf = (runId: string) => ({
+      runId,
+      evidenceSummary:
+        "The owner opened the persisted run evidence, compared the observed result with the written verification criteria, and confirmed the claimed outcome matches the recorded state.",
+    });
+
+    async function stagedBlockedGoal(requestKey: string) {
+      const bot = await system.bot.create({
+        data: { spaceId, userId, name: `Recovery ${requestKey}`, color: "blue" },
+      });
+      await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+      const input = plan(requestKey);
+      const draft = await createGoalDraft(prisma, actor, {
+        ...input,
+        nodes: [
+          { ...input.nodes[0]!, assigneeBotId: bot.id },
+          {
+            key: "broken",
+            prompt: "Fail once under controlled test conditions",
+            dependsOn: [],
+            verification: { mode: "owner" as const, criteria: "Owner checked failure handling" },
+            assigneeBotId: bot.id,
+          },
+          { ...input.nodes[1]!, dependsOn: ["collect", "broken"], assigneeBotId: bot.id },
+        ],
+      });
+      await activateGoalDraft(prisma, actor, draft.id);
+      expect(
+        await runAsSystem("Recovery first wave", () => reconcileActiveGoalNodes(prisma)),
+      ).toHaveLength(2);
+      const nodes = await system.charlieGoalNode.findMany({ where: { goalId: draft.id } });
+      const collect = nodes.find((node) => node.key === "collect")!;
+      const broken = nodes.find((node) => node.key === "broken")!;
+      await system.run.update({ where: { id: collect.runId! }, data: { status: "completed" } });
+      await system.run.update({ where: { id: broken.runId! }, data: { status: "failed" } });
+      for (const runId of [collect.runId!, broken.runId!]) {
+        await system.externalEffect.create({
+          data: {
+            spaceId,
+            runId,
+            kind: "phase5_test_settled_effect",
+            idempotencyKey: `p5-settled-${randomUUID()}`,
+            status: "completed",
+            request: { operation: "synthetic settled effect; no real host effect executed" },
+          },
+        });
+      }
+      expect(
+        await runAsSystem("Recovery outcome scan", () => reconcileActiveGoalNodes(prisma)),
+      ).toEqual([]);
+      expect((await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status).toBe(
+        "paused",
+      );
+      return {
+        goalId: draft.id,
+        collect,
+        broken,
+        collectRunId: collect.runId!,
+        brokenRunId: broken.runId!,
+      };
+    }
+
+    it("verifies an eligible node while the parent is terminal-blocker paused", async () => {
+      const staged = await stagedBlockedGoal("p5-paused-review");
+      try {
+        expect(
+          (
+            await system.charlieGoalNode.findFirstOrThrow({
+              where: { goalId: staged.goalId, key: "collect" },
+            })
+          ).status,
+        ).toBe("awaiting_verification");
+
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+        ).resolves.toEqual({ status: "verified" });
+
+        const goal = await system.charlieGoal.findUniqueOrThrow({ where: { id: staged.goalId } });
+        // A failed sibling must keep the parent paused; review never resumes or dispatches.
+        expect(goal.status).toBe("paused");
+        expect(
+          await runAsSystem("Paused review dispatch check", () => reconcileActiveGoalNodes(prisma)),
+        ).toEqual([]);
+        expect(
+          await system.run.count({
+            where: { spaceId, clientNonce: { startsWith: `charlie-goal:${staged.goalId}:` } },
+          }),
+        ).toBe(2);
+        const event = await system.charlieGoalEvent.findFirstOrThrow({
+          where: { goalId: staged.goalId, type: "goal.node.owner_verified" },
+        });
+        expect(event.payload).toMatchObject({
+          nodeKey: "collect",
+          runId: staged.collectRunId,
+          whilePaused: true,
+        });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects owner verification for safety pause reasons other than a terminal blocker", async () => {
+      const bot = await system.bot.create({
+        data: { spaceId, userId, name: "Safety pause staged", color: "blue" },
+      });
+      await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+      const input = plan("p5-safety-pause-review");
+      const draft = await createGoalDraft(prisma, actor, {
+        ...input,
+        nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      });
+      await activateGoalDraft(prisma, actor, draft.id);
+      const [runId] = await runAsSystem("Safety pause dispatch", () =>
+        reconcileActiveGoalNodes(prisma),
+      );
+      await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
+      await runAsSystem("Safety pause outcome", () => reconcileActiveGoalNodes(prisma));
+      await pauseCharlieGoal(prisma, actor, draft.id);
+      try {
+        await expect(
+          attestGoalNode(prisma, actor, draft.id, "collect", reviewOf(runId!)),
+        ).rejects.toThrow("does not allow owner verification");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, draft.id);
+      }
+    });
+
+    it("rejects wrong owner, wrong run ID and unsettled effects during paused verification", async () => {
+      const staged = await stagedBlockedGoal("p5-paused-review-guards");
+      try {
+        const review = reviewOf(staged.collectRunId);
+        await expect(
+          attestGoalNode(prisma, other, staged.goalId, "collect", review),
+        ).rejects.toThrow();
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.brokenRunId)),
+        ).rejects.toThrow("does not match a completed node run");
+
+        const effect = await system.externalEffect.findFirstOrThrow({
+          where: { runId: staged.collectRunId },
+        });
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { status: "uncertain" },
+        });
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", review),
+        ).rejects.toThrow("Unsettled external effects");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("retries only a failed node with settled effects and a distinct generation nonce", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-success");
+      try {
+        await expect(
+          retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
+        ).resolves.toMatchObject({
+          nodeKey: "broken",
+          status: "pending",
+          generation: 2,
+          previousRunId: staged.brokenRunId,
+          goalStatus: "active",
+        });
+
+        const retried = await system.charlieGoalNode.findFirstOrThrow({
+          where: { goalId: staged.goalId, key: "broken" },
+        });
+        expect(retried).toMatchObject({ status: "pending", generation: 2, runId: null });
+        expect(retried.evidence).toMatchObject({
+          reason: "owner_retried_failed_node",
+          previousRunId: staged.brokenRunId,
+        });
+        expect(
+          await system.run.findUniqueOrThrow({ where: { id: staged.brokenRunId } }),
+        ).toMatchObject({ status: "failed" });
+
+        const dispatched = await runAsSystem("Retry dispatch", () =>
+          reconcileActiveGoalNodes(prisma),
+        );
+        expect(dispatched).toHaveLength(1);
+        const nextRun = await system.run.findUniqueOrThrow({ where: { id: dispatched[0]! } });
+        expect(nextRun.clientNonce).toBe(`charlie-goal:${staged.goalId}:broken:g2`);
+        expect(nextRun.id).not.toBe(staged.brokenRunId);
+        // A duplicate owner request cannot produce a second Run.
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow();
+        expect(
+          await system.run.count({
+            where: { spaceId, clientNonce: `charlie-goal:${staged.goalId}:broken:g2` },
+          }),
+        ).toBe(1);
+
+        const events = await system.charlieGoalEvent.findMany({
+          where: { goalId: staged.goalId },
+          orderBy: { seq: "asc" },
+        });
+        expect(events.some((event) => event.type === "goal.node.retry_requested")).toBe(true);
+        expect(events.some((event) => event.type === "goal.node.run_terminal")).toBe(true);
+        expect(events.some((event) => event.type === "goal.paused")).toBe(true);
+        expect(events.some((event) => event.type === "goal.resumed")).toBe(true);
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("keeps the parent paused while another failed node is unresolved", async () => {
+      const bot = await system.bot.create({
+        data: { spaceId, userId, name: "Two failures staged", color: "blue" },
+      });
+      await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+      const input = plan("p5-retry-two-failures");
+      const draft = await createGoalDraft(prisma, actor, {
+        ...input,
+        maxConcurrent: 2,
+        nodes: [
+          { ...input.nodes[0]!, assigneeBotId: bot.id },
+          {
+            key: "broken",
+            prompt: "Fail once under controlled test conditions",
+            dependsOn: [],
+            verification: { mode: "owner" as const, criteria: "Owner checked failure handling" },
+            assigneeBotId: bot.id,
+          },
+          {
+            key: "also-broken",
+            prompt: "Fail independently under controlled test conditions",
+            dependsOn: [],
+            verification: { mode: "owner" as const, criteria: "Owner checked second failure" },
+            assigneeBotId: bot.id,
+          },
+        ],
+      });
+      await activateGoalDraft(prisma, actor, draft.id);
+      const runs = await runAsSystem("Two failures dispatch", () =>
+        reconcileActiveGoalNodes(prisma),
+      );
+      expect(runs).toHaveLength(2);
+      const nodes = await system.charlieGoalNode.findMany({ where: { goalId: draft.id } });
+      const broken = nodes.find((node) => node.key === "broken")!;
+      const also = nodes.find((node) => node.key === "also-broken")!;
+      for (const runId of [broken.runId!, also.runId!]) {
+        await system.run.update({ where: { id: runId }, data: { status: "failed" } });
+      }
+      await runAsSystem("Two failures observation", () => reconcileActiveGoalNodes(prisma));
+      try {
+        await expect(retryFailedGoalNode(prisma, actor, draft.id, "broken")).resolves.toMatchObject(
+          {
+            goalStatus: "paused",
+          },
+        );
+        expect(
+          (await system.charlieGoal.findUniqueOrThrow({ where: { id: draft.id } })).status,
+        ).toBe("paused");
+        expect(
+          await runAsSystem("Paused after partial retry", () => reconcileActiveGoalNodes(prisma)),
+        ).toEqual([]);
+      } finally {
+        await cancelCharlieGoal(prisma, actor, draft.id);
+      }
+    });
+
+    it("rejects retry for uncertain, cancelled, running and unsettled-effect nodes", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-guards");
+      try {
+        for (const status of ["uncertain", "cancelled"] as const) {
+          await system.charlieGoalNode.update({
+            where: { id: staged.broken.id },
+            data: { status },
+          });
+          await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+            "Only a failed node",
+          );
+        }
+        await system.charlieGoalNode.update({
+          where: { id: staged.broken.id },
+          data: { status: "running" },
+        });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "Only a failed node",
+        );
+        await system.charlieGoalNode.update({
+          where: { id: staged.broken.id },
+          data: { status: "failed" },
+        });
+        const effect = await system.externalEffect.findFirstOrThrow({
+          where: { runId: staged.brokenRunId },
+        });
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { status: "uncertain" },
+        });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("enforces a bounded number of retries per node", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-limit");
+      try {
+        const latest = await system.charlieGoalEvent.findFirstOrThrow({
+          where: { goalId: staged.goalId },
+          orderBy: { seq: "desc" },
+        });
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          await system.charlieGoalEvent.create({
+            data: {
+              goalId: staged.goalId,
+              spaceId,
+              userId,
+              seq: latest.seq + attempt + 1,
+              type: "goal.node.retry_requested",
+              payload: { nodeKey: "broken", actor: userId },
+            },
+          });
+        }
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "Retry limit reached",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
   });
 });

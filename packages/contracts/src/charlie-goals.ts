@@ -67,10 +67,22 @@ export const GoalDraftNodeSchema = z.strictObject({
   status: z.string(),
   generation: z.number().int(),
   assigneeBotId: Id.nullable(),
+  assigneeName: z.string().nullable(),
   dependsOn: z.array(GoalKey),
   verification: z.unknown(),
+  verificationMode: z.string(),
+  criteria: z.string(),
   evidence: z.unknown(),
   runId: Id.nullable(),
+  runStatus: z.string().nullable(),
+  attemptCount: z.number().int().nonnegative(),
+});
+
+export const GoalEventSchema = z.strictObject({
+  seq: z.number().int().positive(),
+  type: z.string(),
+  payload: z.unknown(),
+  createdAt: z.string(),
 });
 
 export const GoalDraftDetailSchema = z.strictObject({
@@ -83,6 +95,8 @@ export const GoalDraftDetailSchema = z.strictObject({
   maxConcurrent: z.number().int(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  pauseReason: z.string().nullable(),
+  events: z.array(GoalEventSchema),
   progress: z
     .strictObject({
       total: z.number().int().nonnegative(),
@@ -112,7 +126,6 @@ export const GoalDraftListSchema = z.strictObject({
     }),
   ),
 });
-
 
 /**
  * Model-facing input for Charlie's durable Goal Fabric. Identity, idempotency,

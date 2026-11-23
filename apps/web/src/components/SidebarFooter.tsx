@@ -21,6 +21,7 @@ import {
   Settings,
   Smartphone,
   SquareKanban,
+  Target,
   UserPlus,
   UserRound,
 } from "lucide-react";
@@ -41,6 +42,7 @@ type Props = {
   onIntegrations: () => void;
   onSkills: () => void;
   onBoard?: () => void;
+  onGoals?: () => void;
   links?: NavLink[];
   onLink?: (link: NavLink) => void;
   onArtifacts: () => void;
@@ -71,6 +73,7 @@ export function SidebarFooter({
   onIntegrations,
   onSkills,
   onBoard,
+  onGoals,
   links = [],
   onLink,
   onArtifacts,
@@ -212,6 +215,16 @@ export function SidebarFooter({
               >
                 <SquareKanban className="text-muted-foreground" strokeWidth={1.75} />
                 <Trans>Board</Trans>
+              </Button>
+            ) : null}
+            {onGoals ? (
+              <Button
+                variant="ghost"
+                className="h-9 w-full justify-start gap-2.5 font-normal"
+                onClick={onGoals}
+              >
+                <Target className="text-muted-foreground" strokeWidth={1.75} />
+                <Trans>Goals</Trans>
               </Button>
             ) : null}
             {links.map((link) => (
