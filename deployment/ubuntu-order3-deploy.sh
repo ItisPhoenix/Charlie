@@ -418,13 +418,16 @@ set_env_value CHARLIE_GOALS_DISPATCH_ENABLED true
 set_env_value CHARLIE_GOALS_DRAFT_ENABLED true
 set_env_value CHARLIE_OWNER_CHIEF_BOT_ID "$CHIEF_BOT_ID"
 compose -f "$BACKUP_DIR/new-images.yml" -f "$BACKUP_DIR/goal-flags.yml" config > "$BACKUP_DIR/rendered-after.yml"
-CHIEF_BOT_ID="$CHIEF_BOT_ID" compose -f "$BACKUP_DIR/new-images.yml" -f "$BACKUP_DIR/goal-flags.yml" config --format json | node -e '
+compose -f "$BACKUP_DIR/new-images.yml" -f "$BACKUP_DIR/goal-flags.yml" config --format json | CHIEF_BOT_ID="$CHIEF_BOT_ID" node -e '
   let text = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => { text += chunk; });
   process.stdin.on("end", () => {
     const config = JSON.parse(text);
-    const chief = process.env.CHIEF_BOT_ID;
+    const chief = process.env.CHIEF_BOT_ID || "";
+    if (!/^[A-Za-z0-9_-]+$/.test(chief)) {
+      throw new Error("CHIEF_BOT_ID was not forwarded to the validation process");
+    }
     for (const [service, expected] of [
       ["api", {
         CHARLIE_GOALS_DRAFT_ENABLED: "true",
