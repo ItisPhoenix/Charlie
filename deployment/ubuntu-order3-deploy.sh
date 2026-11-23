@@ -224,8 +224,8 @@ echo "========== CHIEF IDENTITY VALIDATION =========="
 # :'chief_id' is interpolated by psql as a safely quoted string literal.
 CHIEF_MATCH_COUNT="$(docker exec -i "$DB_ID" psql -XAt -U "$DB_USER" -d "$DB_NAME" -v chief_id="$CHIEF_BOT_ID" <<'SQL'
 SELECT count(DISTINCT b.id)
-FROM public."Bot" b
-JOIN public."Thread" t
+FROM public.bots b
+JOIN public.threads t
   ON t."botId" = b.id
  AND t."userId" = b."userId"
  AND t."groupId" IS NULL
@@ -243,17 +243,23 @@ SQL
 echo "CHIEF_IDENTITY=VERIFIED"
 
 echo "========== DATABASE MIGRATION SAFETY =========="
+# Migration names are compared byte-for-byte: locale-aware sorting or comm can
+# order identifiers differently and silently hide a pending migration.
 SOURCE_MIGRATIONS="$(
   git ls-tree -r --name-only HEAD -- packages/db/prisma/migrations \
     | sed -n 's#^packages/db/prisma/migrations/\(.*\)/migration.sql$#\1#p' \
-    | sed '/^$/d' | sort -u
+    | sed '/^$/d' | LC_ALL=C sort -u
 )"
 APPLIED_MIGRATIONS="$(
   docker exec "$DB_ID" psql -XAt -U "$DB_USER" -d "$DB_NAME" -c \
     "SELECT migration_name FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY 1;" \
-    | sed '/^$/d' | sort -u
+    | sed '/^$/d' | LC_ALL=C sort -u
 )"
-PENDING_SOURCE_MIGRATIONS="$(comm -13 <(printf '%s\n' "$APPLIED_MIGRATIONS") <(printf '%s\n' "$SOURCE_MIGRATIONS"))"
+PENDING_SOURCE_MIGRATIONS="$(
+  LC_ALL=C comm -13 \
+    <(printf '%s\n' "$APPLIED_MIGRATIONS" | sed '/^$/d' | LC_ALL=C sort -u) \
+    <(printf '%s\n' "$SOURCE_MIGRATIONS" | sed '/^$/d' | LC_ALL=C sort -u)
+)"
 if [[ -n "$PENDING_SOURCE_MIGRATIONS" ]]; then
   echo "DATABASE_MIGRATION_REQUIRED=true" >&2
   echo "The source contains migrations not applied to production:" >&2
