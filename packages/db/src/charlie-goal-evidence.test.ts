@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildArtifactPreview,
   canInspectFullArtifact,
+  decodeGoalArtifactText,
   GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   goalEvidenceBlocks,
@@ -114,6 +115,25 @@ describe("full artifact resource policy", () => {
     expect(canInspectFullArtifact(Number.NaN)).toBe(false);
     expect(canInspectFullArtifact(Number.POSITIVE_INFINITY)).toBe(false);
     expect(canInspectFullArtifact(-1)).toBe(false);
+  });
+});
+
+describe("decodeGoalArtifactText redaction", () => {
+  it("redacts credentials appearing beyond the preview boundary", () => {
+    const token = "SYNTHETIC_NOT_A_REAL_TOKEN_0000";
+    const bytes = new TextEncoder().encode(
+      `${"a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES + 100)}\nbearer ${token}\n`,
+    );
+    const decoded = decodeGoalArtifactText(bytes);
+    expect(decoded.ok).toBe(true);
+    expect(decoded.text).not.toContain(token);
+    expect(decoded.text).toContain("[redacted]");
+  });
+
+  it("returns ok:false for undecodable artifacts without a text preview", () => {
+    const decoded = decodeGoalArtifactText(new Uint8Array([0xff, 0xfe, 0xfd]));
+    expect(decoded.ok).toBe(false);
+    expect(decoded.text).toBe("");
   });
 });
 

@@ -1237,6 +1237,7 @@ model CharlieGoal {
   nodes          CharlieGoalNode[]
   edges          CharlieGoalEdge[]
   events         CharlieGoalEvent[]
+  artifactInspections CharlieGoalArtifactInspection[]
 
   @@unique([id, spaceId, userId])
   @@unique([spaceId, userId, clientNonce])
@@ -1305,6 +1306,28 @@ model CharlieGoalEvent {
   @@unique([goalId, seq])
   @@index([spaceId, userId, goalId, createdAt])
   @@map("charlie_goal_events")
+}
+
+/**
+ * Owner-opened full-artifact inspection proof for goal evidence review. Written
+ * server-side when the owner views a truncated artifact's full content; a
+ * review is refused without it. It records that a full inspection view was
+ * opened, never a claim that the owner read it.
+ */
+model CharlieGoalArtifactInspection {
+  id                 String      @id @default(cuid())
+  goalId             String
+  spaceId            String
+  userId             String
+  runId              String
+  artifactId         String
+  evidencePagesDigest String?
+  inspectedAt        DateTime    @default(now())
+  goal               CharlieGoal @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
+
+  @@unique([spaceId, userId, goalId, runId, artifactId])
+  @@index([goalId, runId])
+  @@map("charlie_goal_artifact_inspections")
 }
 
 model Task {

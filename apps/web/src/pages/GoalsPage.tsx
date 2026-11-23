@@ -450,17 +450,37 @@ export function GoalsView({
   // Per-artifact preview views let a later full read select and display that
   // same artifact without discarding the requirement held for another one.
   const [previewViews, setPreviewViews] = useState<Record<string, GoalArtifactEvidenceView>>({});
-  const previewRequest = useRef(0);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [fullArtifacts, setFullArtifacts] = useState<Record<string, string>>({});
   const [unresolvedArtifacts, setUnresolvedArtifacts] = useState<string[]>([]);
   const [fullFailures, setFullFailures] = useState<Record<string, string>>({});
   const [fullLoading, setFullLoading] = useState(false);
+  // In-flight preview or full reads, one entry per artifact. The server blocks
+  // verification while any required inspection remains unresolved, so the gate
+  // counts every outstanding request, not just the latest selection.
+  const [activeArtifacts, setActiveArtifacts] = useState<string[]>([]);
+  const inspectionSession = useRef(0);
+  const latestInspection = useRef(0);
+
+  const markActive = (artifactId: string) =>
+    setActiveArtifacts((current) =>
+      current.includes(artifactId) ? current : [...current, artifactId],
+    );
+  const markIdle = (artifactId: string) =>
+    setActiveArtifacts((current) => current.filter((id) => id !== artifactId));
+  type InspectionRequest = { artifactId: string; session: number; id: number };
+  const isSessionStale = (request: InspectionRequest) =>
+    inspectionSession.current !== request.session;
+  // Stale means the inspection session changed, or a newer request superseded
+  // the selected preview; its late response must not touch the gate.
+  const isStale = (request: InspectionRequest) =>
+    isSessionStale(request) || latestInspection.current !== request.id;
 
   /** Reset only when a new review/run starts, never on an artifact switch. */
   const resetArtifactInspection = () => {
-    previewRequest.current += 1;
+    inspectionSession.current += 1;
+    latestInspection.current += 1;
     setPreview(null);
     setPreviewViews({});
     setPreviewError(null);
@@ -469,14 +489,17 @@ export function GoalsView({
     setUnresolvedArtifacts([]);
     setFullFailures({});
     setFullLoading(false);
+    setActiveArtifacts([]);
   };
 
   /** Release cached bytes when an inspection session closes. */
   const releaseArtifactContent = () => {
-    previewRequest.current += 1;
+    inspectionSession.current += 1;
+    latestInspection.current += 1;
     setPreview(null);
     setPreviewViews({});
     setFullArtifacts({});
+    setActiveArtifacts([]);
   };
 
   const loadEvidence = async (runId: string) => {
@@ -520,28 +543,44 @@ export function GoalsView({
     }
   };
 
+  const nextInspectionRequest = (artifactId: string): InspectionRequest => {
+    const request = {
+      artifactId,
+      session: inspectionSession.current,
+      id: ++latestInspection.current,
+    };
+    markActive(artifactId);
+    return request;
+  };
+
+  const finishInspectionRequest = (request: InspectionRequest) => {
+    if (!isStale(request)) markIdle(request.artifactId);
+  };
+
   const previewArtifact = async (runId: string, artifactId: string) => {
-    // A superseded request must not rewrite the selected preview or the gate.
-    const request = ++previewRequest.current;
-    const current = () => request === previewRequest.current;
+    const request = nextInspectionRequest(artifactId);
     setPreview(null);
     setPreviewError(null);
     setPreviewLoading(true);
     try {
       const view = await onPreviewArtifact(runId, artifactId);
-      setPreviewViews((views) => ({ ...views, [artifactId]: view }));
       // Obligations are per artifact and independent of which preview wins the
-      // race, so switching mid-load can never discard a truncation finding.
-      if (view.truncated && fullArtifacts[artifactId] === undefined) {
+      // race, so switching mid-load can never discard a truncation finding —
+      // unless the inspection session already closed, in which case late
+      // responses must not modify the gate at all.
+      if (view.truncated && fullArtifacts[artifactId] === undefined && !isSessionStale(request)) {
         setUnresolvedArtifacts((ids) => (ids.includes(artifactId) ? ids : [...ids, artifactId]));
       }
-      if (!current()) return;
+      if (isStale(request)) return;
+      setPreviewViews((views) => ({ ...views, [artifactId]: view }));
       setPreview({ artifactId, view });
     } catch (cause) {
-      // A failed preview is an inspection gap too: keep it outstanding per
-      // artifact so switching to another preview cannot bypass verification.
-      setUnresolvedArtifacts((ids) => (ids.includes(artifactId) ? ids : [...ids, artifactId]));
-      if (!current()) return;
+      if (!isSessionStale(request)) {
+        // A failed preview is an inspection gap too: keep it outstanding per
+        // artifact so switching to another preview cannot bypass verification.
+        setUnresolvedArtifacts((ids) => (ids.includes(artifactId) ? ids : [...ids, artifactId]));
+      }
+      if (isStale(request)) return;
       setPreviewError(errorText(cause, t`Artifact preview could not be loaded.`));
       setPreview({
         artifactId,
@@ -556,16 +595,22 @@ export function GoalsView({
         },
       });
     } finally {
-      if (current()) setPreviewLoading(false);
+      finishInspectionRequest(request);
+      if (!isStale(request)) setPreviewLoading(false);
     }
   };
 
   const viewFullArtifact = async (runId: string, artifactId: string) => {
-    if (fullArtifacts[artifactId] !== undefined || fullLoading) return;
+    if (fullArtifacts[artifactId] !== undefined || activeArtifacts.includes(artifactId)) {
+      // Already inspected, or another read of this artifact is outstanding.
+      return;
+    }
+    const request = nextInspectionRequest(artifactId);
     setPreviewError(null);
     setFullLoading(true);
     try {
       const full = await onViewFullArtifact(runId, artifactId);
+      if (isStale(request)) return;
       if (!full.ok) {
         // Keep the obligation unresolved when the full artifact cannot be
         // inspected, so verification stays blocked.
@@ -605,12 +650,14 @@ export function GoalsView({
         return next;
       });
     } catch (cause) {
+      if (isStale(request)) return;
       setFullFailures((current) => ({
         ...current,
         [artifactId]: errorText(cause, t`Full artifact could not be opened.`),
       }));
     } finally {
-      setFullLoading(false);
+      finishInspectionRequest(request);
+      if (!isStale(request)) setFullLoading(false);
     }
   };
 
@@ -638,9 +685,13 @@ export function GoalsView({
     setInspecting(false);
   };
   // A truncated preview remains an obligation for its artifact until the full
-  // content has been retrieved and displayed. Any in-flight read also blocks.
+  // content has been retrieved and displayed. Any in-flight read blocks too.
   const previewBlocked =
-    unresolvedArtifacts.length > 0 || previewLoading || fullLoading || Boolean(previewError);
+    unresolvedArtifacts.length > 0 ||
+    activeArtifacts.length > 0 ||
+    previewLoading ||
+    fullLoading ||
+    Boolean(previewError);
   const evidenceReady = Boolean(
     reviewing?.runId &&
       evidence?.complete &&

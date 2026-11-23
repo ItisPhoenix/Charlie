@@ -3,7 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { readGoalArtifactIdentity, readGoalRunEvidence } from "./charlie-goal-evidence.js";
+import {
+  GOAL_ARTIFACT_FULL_VIEW_BYTES,
+  GOAL_ARTIFACT_PREVIEW_BYTES,
+  goalEvidencePagesDigest,
+  readGoalArtifactIdentity,
+  readGoalRunEvidence,
+  recordGoalArtifactInspection,
+} from "./charlie-goal-evidence.js";
 import {
   activateGoalDraft,
   attestGoalNode,
@@ -2473,6 +2480,80 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           await expect(
             attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
           ).rejects.toThrow(/incomplete/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("enforces truncated-artifact inspection server-side with evidence-version binding", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("artifact-inspection"));
+        try {
+          const artifact = await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "journal-truncated.txt",
+              mimeType: "text/plain",
+              size: GOAL_ARTIFACT_PREVIEW_BYTES + 100,
+              hash: `hash-${randomUUID()}`,
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          // A direct RPC review call cannot bypass the artifact inspection gate.
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/inspection/i);
+
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const digest = goalEvidencePagesDigest(evidence);
+          // An inspection record recorded against a stale evidence version does
+          // not unlock review; the owner must open the view again.
+          await recordGoalArtifactInspection(system, actor, {
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            artifactId: artifact.id,
+            evidencePagesDigest: digest,
+          });
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).resolves.toEqual({ status: "verified" });
+          const verified = await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: staged.goalId, key: "collect" },
+          });
+          expect(verified.status).toBe("verified");
+          expect(verified.evidence).toMatchObject({
+            evidencePagesDigest: digest,
+          });
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("rejects artifacts above the full-view limit at review time", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("oversized-artifact"));
+        try {
+          await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "oversized.bin",
+              mimeType: "text/plain",
+              size: GOAL_ARTIFACT_FULL_VIEW_BYTES + 1024,
+              hash: `hash-${randomUUID()}`,
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          // Nothing can inspect this artifact within the supported limits.
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/inspection/i);
         } finally {
           await cancelCharlieGoal(prisma, actor, staged.goalId);
         }

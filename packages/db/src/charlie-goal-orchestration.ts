@@ -4,6 +4,7 @@ import { analyzeGoalGraph, effectOutcome, escapePromptData } from "@rakazo/core"
 import { isOwnerRole } from "./billing.js";
 import { cancelRunsInTransaction } from "./cancel-runs.js";
 import {
+  assertGoalArtifactInspections,
   assertGoalEvidenceComplete,
   GoalEvidenceIncompleteError,
 } from "./charlie-goal-evidence.js";
@@ -39,6 +40,8 @@ type NodeEvidence = {
   reviewer: string;
   evidenceSummary: string;
   evidenceDigest: string;
+  /** Digest of the evidence pages at review time; artifact inspection records bind to it. */
+  evidencePagesDigest?: string;
 };
 
 export class GoalTransitionError extends Error {
@@ -1592,8 +1595,13 @@ export function attestGoalNode(
           "A run effect is not durably completed. Resolve its outcome before verification.",
         );
       }
+      let evidencePagesDigest: string | undefined;
       try {
         await assertGoalEvidenceComplete(tx, scope, goalId, run.id);
+        // Server-side artifact inspection enforcement: verification is refused
+        // unless the owner opened each truncated artifact's full view, so a
+        // direct RPC review call cannot bypass the artifact evidence gate.
+        ({ evidencePagesDigest } = await assertGoalArtifactInspections(tx, scope, goalId, run.id));
       } catch (cause) {
         if (cause instanceof GoalEvidenceIncompleteError) {
           throw new GoalTransitionError(cause.message);
@@ -1608,6 +1616,7 @@ export function attestGoalNode(
         reviewedAt: new Date().toISOString(),
         evidenceSummary: summary,
         evidenceDigest: digest,
+        evidencePagesDigest,
       };
       await tx.charlieGoalNode.update({
         where: { id: node.id },

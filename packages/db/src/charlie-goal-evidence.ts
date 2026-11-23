@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { EffectOutcome } from "@rakazo/core";
 import { effectOutcome } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
@@ -22,8 +23,8 @@ export const GOAL_EVIDENCE_INCOMPLETE_ERROR =
   "Run evidence is incomplete or truncated. The first page supports at most 100 messages, 100 effects and 50 artifacts; inspect the complete set before verification.";
 
 export class GoalEvidenceIncompleteError extends Error {
-  constructor() {
-    super(GOAL_EVIDENCE_INCOMPLETE_ERROR);
+  constructor(message: string = GOAL_EVIDENCE_INCOMPLETE_ERROR) {
+    super(message);
     this.name = "GoalEvidenceIncompleteError";
   }
 }
@@ -571,6 +572,147 @@ export async function readGoalRunEvidence(
   });
 }
 
+/** Deterministic digest over the evidence pages, so review binds to their version. */
+export function goalEvidencePagesDigest(pages: {
+  messages: Array<{ id: string; role: string; text: string; createdAt: string }>;
+  effects: Array<{
+    id: string;
+    kind: string;
+    status: string;
+    outcome: string;
+    summary: string;
+  }>;
+  artifacts: Array<{ id: string; name: string; size: number }>;
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        messages: pages.messages.map((message) => [
+          message.id,
+          message.role,
+          message.text,
+          message.createdAt,
+        ]),
+        effects: pages.effects.map((effect) => [
+          effect.id,
+          effect.kind,
+          effect.status,
+          effect.outcome,
+          effect.summary,
+        ]),
+        artifacts: pages.artifacts.map((artifact) => [artifact.id, artifact.name, artifact.size]),
+      }),
+    )
+    .digest("hex");
+}
+
+/** Owner-only record that the full view of an artifact was opened. Idempotent. */
+export function recordGoalArtifactInspection(
+  client: DbClient,
+  actor: Scope,
+  input: { goalId: string; runId: string; artifactId: string; evidencePagesDigest: string },
+): Promise<void> {
+  return runAsTenant(actor, async () => {
+    // Same owner/goal/run/artifact binding as the preview path, so an
+    // inspection row can never be minted for evidence that is not owned
+    // by this Space+Run+artifact from this authenticated owner.
+    await readGoalArtifactIdentity(client, actor, input.goalId, input.runId, input.artifactId);
+    const scopeKey = {
+      spaceId: actor.spaceId,
+      userId: actor.userId,
+      goalId: input.goalId,
+      runId: input.runId,
+      artifactId: input.artifactId,
+    };
+    const existing = await client.charlieGoalArtifactInspection.findUnique({
+      where: { spaceId_userId_goalId_runId_artifactId: scopeKey },
+      select: { evidencePagesDigest: true },
+    });
+    if (!existing) {
+      try {
+        // The table is append-only for the app role: insert, never update.
+        await client.charlieGoalArtifactInspection.create({
+          data: { ...scopeKey, evidencePagesDigest: input.evidencePagesDigest },
+        });
+      } catch (cause) {
+        // A concurrent replay recorded the same inspection.
+        if (
+          typeof cause !== "object" ||
+          cause === null ||
+          !("code" in cause) ||
+          (cause as { code: string }).code !== "P2002"
+        ) {
+          throw cause;
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Server-side enforcement behind ownerReview: verification is impossible while
+ * the reviewed Run's evidence is incomplete, while an artifact cannot be
+ * inspected within the supported size limits, or while an artifact whose
+ * preview was truncated was not opened by its owner via the full view.
+ */
+export async function assertGoalArtifactInspections(
+  client: DbClient,
+  actor: Scope,
+  goalId: string,
+  runId: string,
+): Promise<{ evidencePagesDigest: string }> {
+  const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
+  const pages = await loadEvidencePages(client, actor, run, {});
+  const evidencePagesDigest = goalEvidencePagesDigest(pages);
+  if (!pages.complete) throw new GoalEvidenceIncompleteError();
+  for (const artifact of pages.artifacts) {
+    // Explicitly reject artifacts that cannot be inspected within the
+    // supported limits at review time; the full view refuses the same files.
+    if (artifact.size > GOAL_ARTIFACT_FULL_VIEW_BYTES) {
+      throw new GoalEvidenceIncompleteError(
+        `Artifact "${artifact.name}" cannot be inspected within the supported size limits; full inspection is unavailable.`,
+      );
+    }
+  }
+  const needsInspection = pages.artifacts.filter(
+    (artifact) => artifact.previewable && artifact.size > GOAL_ARTIFACT_PREVIEW_BYTES,
+  );
+  for (const artifact of needsInspection) {
+    const record = await client.charlieGoalArtifactInspection.findUnique({
+      where: {
+        spaceId_userId_goalId_runId_artifactId: {
+          spaceId: actor.spaceId,
+          userId: actor.userId,
+          goalId,
+          runId,
+          artifactId: artifact.id,
+        },
+      },
+      select: { evidencePagesDigest: true },
+    });
+    // The record proves the owner opened the full view; the digest binds
+    // verification to the exact evidence version that inspection covered.
+    if (record?.evidencePagesDigest !== evidencePagesDigest) {
+      throw new GoalEvidenceIncompleteError(
+        `Artifact "${artifact.name}" still requires full inspection before verification.`,
+      );
+    }
+  }
+  return { evidencePagesDigest };
+}
+
+/** Fatal UTF-8 decode of full artifacts through the same redaction policy as previews. */
+export function decodeGoalArtifactText(bytes: Uint8Array): { text: string; ok: boolean } {
+  try {
+    return {
+      text: scrubEvidenceText(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+      ok: true,
+    };
+  } catch {
+    return { text: "", ok: false };
+  }
+}
+
 /** Verification requires the whole evidence set to be inspectable in one pass. */
 export async function assertGoalEvidenceComplete(
   client: DbClient,
@@ -585,7 +727,7 @@ export async function assertGoalEvidenceComplete(
 
 /** Verify owner, Space, goal Run and artifact association before any preview is served. */
 export async function readGoalArtifactIdentity(
-  prisma: PrismaClient,
+  prisma: DbClient,
   actor: Scope,
   goalId: string,
   runId: string,

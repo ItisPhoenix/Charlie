@@ -8,16 +8,19 @@ import {
   cancelCharlieGoal,
   canInspectFullArtifact,
   createGoalDraft,
+  decodeGoalArtifactText,
   GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   GoalRequestConflictError,
   GoalTransitionError,
+  goalEvidencePagesDigest,
   InvalidGoalPlanError,
   listGoalDrafts,
   pauseCharlieGoal,
   readGoalArtifactIdentity,
   readGoalDraft,
   readGoalRunEvidence,
+  recordGoalArtifactInspection,
   resumeCharlieGoal,
   retryFailedGoalNode,
 } from "@rakazo/db";
@@ -132,6 +135,16 @@ export function charlieGoalRoutes(ctx: RouterContext) {
             text: "Preview is not available for this file type.",
           };
         }
+        // Explicitly reject artifacts that cannot be inspected within the
+        // supported size limits before reading any storage bytes.
+        if (identity.size > GOAL_ARTIFACT_FULL_VIEW_BYTES) {
+          return {
+            ...base,
+            previewable: false,
+            truncated: true,
+            text: "Artifact exceeds the view limit; full inspection is unavailable.",
+          };
+        }
         // Reuse the existing Space-authorized artifact reader; storage keys and
         // blob paths never leave the server.
         const owned = await getSpaceArtifactById(deps, context.actor, {
@@ -183,10 +196,15 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
             };
           }
-          try {
-            const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-            return { ...base, ok: true, reason: null, text };
-          } catch {
+          const inspection = await readGoalRunEvidence(
+            deps.prisma,
+            context.actor,
+            input.goalId,
+            input.runId,
+          );
+          const evidencePagesDigest = goalEvidencePagesDigest(inspection);
+          const decoded = decodeGoalArtifactText(bytes);
+          if (!decoded.ok) {
             return {
               ...base,
               ok: false,
@@ -194,6 +212,16 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               text: "Full artifact is not valid UTF-8. Owner verification is unavailable.",
             };
           }
+          // Record the owner-authorized full view so the review gate can
+          // bind verification to this evidence version. The human attests;
+          // opening the view alone never claims the owner read every byte.
+          await recordGoalArtifactInspection(deps.prisma, context.actor, {
+            goalId: input.goalId,
+            runId: input.runId,
+            artifactId: identity.id,
+            evidencePagesDigest,
+          });
+          return { ...base, ok: true, reason: null, text: decoded.text };
         },
       ),
       retryNode: authed.charlieGoals.retryNode.handler(async ({ context, input }) => {
