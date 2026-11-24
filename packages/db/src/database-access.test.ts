@@ -103,5 +103,11 @@ describe("provisionRuntimeRole", () => {
     expect(grant).toContain("DO $charlie_goal_grants$ BEGIN");
     expect(grant).toContain("END $charlie_goal_grants$;");
     expect(grant).not.toContain("DO $ BEGIN");
+    // Both append-only tables get the guarded REVOKE, so an older release
+    // without one cannot be reverted and the grant still applies when the
+    // table is missing.
+    expect(grant).toContain("to_regclass('public.charlie_goal_artifact_inspections')");
+    expect(grant).toContain('REVOKE UPDATE, DELETE ON TABLE "charlie_goal_artifact_inspections"');
+    expect(grant).toContain('REVOKE UPDATE, DELETE ON TABLE "charlie_goal_events"');
   });
 });
