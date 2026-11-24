@@ -14,6 +14,7 @@ import type { IncomingCallPush, VoipPushProvider } from "./apns-voip.js";
 import { combineSignals } from "./connector-safety.js";
 import { credentialDigest } from "./credential-digest.js";
 import type { PushRecord, PushTokenStore } from "./push-token-store.js";
+import { PushSessionEndedError } from "./push-token-store.js";
 import { readBodyCapped, withAbort } from "./web-ssrf.js";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
@@ -111,6 +112,17 @@ export function expoPushTickets(body: unknown): ExpoPushTicket[] {
   if (data && typeof data === "object") return [data as ExpoPushTicket];
   return [];
 }
+
+/** An explicit Expo acceptance: status `ok` and a non-empty ticket identifier. */
+export function successfulExpoTicket(body: unknown): (ExpoPushTicket & { id: string }) | null {
+  const [ticket] = expoPushTickets(body);
+  if (ticket?.status !== "ok") return null;
+  const id = ticket.id;
+  if (typeof id !== "string" || !id.trim()) return null;
+  return { ...ticket, id };
+}
+
+export const UNCERTAIN_EXPO_RESPONSE = "Expo push response has no successful ticket.";
 
 export function expoPushErrorMessage(body: unknown, status: number): string | undefined {
   const failed = expoPushTickets(body).filter((ticket) => ticket.status === "error");
@@ -367,7 +379,12 @@ export class ExpoPushProvider implements NotificationProvider {
     const failure =
       expoUnauthorizedError(body, status, this.accessToken) ?? expoPushErrorMessage(body, status);
     if (failure) throw new Error(failure);
-    if (ticket?.id) await this.scheduleReceiptCheck(context.userId, token, ticket.id);
+    // A parseable 2xx body is not an acceptance. Only an explicit, identified
+    // `ok` ticket can be recorded as delivered; anything else is provider
+    // uncertainty and must stay retryable.
+    const accepted = successfulExpoTicket(body);
+    if (!accepted) throw new Error(UNCERTAIN_EXPO_RESPONSE);
+    await this.scheduleReceiptCheck(context.userId, token, accepted.id);
     return "delivered";
   }
 
@@ -435,7 +452,8 @@ export class ExpoPushProvider implements NotificationProvider {
    * A token bound to a session is delivered only while that session is still
    * live. A missing row is left for session replacement to retarget; an expired
    * row is removed. The token is read again after the lookup so a handover
-   * during that wait is not sent.
+   * during that wait is not sent. Lookup failures other than a definitive
+   * session end propagate so the caller can retry instead of suppressing.
    */
   private async deliverableToken(userId: string): Promise<PushRecord | undefined> {
     const saved = await this.tokens.load(userId);
@@ -446,8 +464,15 @@ export class ExpoPushProvider implements NotificationProvider {
     try {
       expiresAt = await this.sessionExpiresAt(saved.sessionId);
     } catch (error) {
-      getLogger().error("push session lookup failed", error);
-      return undefined;
+      // Only a definitive session end makes the registration undeliverable.
+      // A temporary database or lookup failure must reach the caller so the
+      // durable notification stays pending and can be retried.
+      if (
+        error instanceof PushSessionEndedError ||
+        (error instanceof Error && error.name === "PushSessionEndedError")
+      )
+        return undefined;
+      throw error;
     }
     if (!expiresAt) return undefined;
     if (expiresAt.getTime() <= Date.now()) {

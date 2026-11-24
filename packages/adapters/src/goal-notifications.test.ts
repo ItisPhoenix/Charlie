@@ -146,6 +146,21 @@ describe("dispatchGoalNotifications", () => {
     expect(h.state.alerts).toHaveLength(0);
   });
 
+  it("leaves a temporary session lookup failure pending and retries it", async () => {
+    const h = harness([pendingRow()]);
+    h.deliver.mockRejectedValueOnce(new Error("database unavailable during push session lookup"));
+    await h.dispatch();
+    expect(h.state.rows[0]).toMatchObject({ state: "pending", attempts: 1 });
+    expect(h.state.rows[0]?.deliveredAt).toBeNull();
+    expect(h.state.rows[0]?.lastError).toContain("database unavailable");
+
+    await h.dispatch();
+    expect(h.state.rows[0]).toMatchObject({ state: "delivered", attempts: 2 });
+    expect(h.state.rows[0]?.deliveredAt).toBeInstanceOf(Date);
+    const ids = h.deliver.mock.calls.map((args) => args[0].deliveryId);
+    expect(new Set(ids)).toEqual(new Set(["event-1"]));
+  });
+
   it("exhausts after five failures and never retries an exhausted row", async () => {
     const h = harness([pendingRow()]);
     h.deliver.mockRejectedValue(new Error("Expo push failed (503)"));

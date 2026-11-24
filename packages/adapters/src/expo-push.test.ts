@@ -8,8 +8,10 @@ import {
   expoPushData,
   expoPushErrorMessage,
   MAX_EXPO_PUSH_RESPONSE_BYTES,
+  successfulExpoTicket,
+  UNCERTAIN_EXPO_RESPONSE,
 } from "./expo-push.js";
-
+import { PushSessionEndedError } from "./push-token-store.js";
 import { MemoryPushTokenStore } from "./push-token-store.test-support.js";
 
 const loadPushToken = async (store: MemoryPushTokenStore, userId: string) =>
@@ -48,6 +50,56 @@ describe("expo push tickets", () => {
         200,
       ),
     ).toBe("DeviceNotRegistered");
+  });
+});
+
+describe("expo push response validation", () => {
+  const message = {
+    kind: "help" as const,
+    title: "Goal needs your verification",
+    body: "Goal g-1 needs review",
+    botId: "b",
+    threadId: "t",
+  };
+
+  const providerFor = async (body: unknown) => {
+    const tokens = new MemoryPushTokenStore();
+    await tokens.save("user-1", "ExponentPushToken[test]");
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(body));
+    vi.stubGlobal("fetch", fetchMock);
+    return { tokens, fetchMock, push: new ExpoPushProvider(tokens, { retryDelaysMs: [0] }) };
+  };
+
+  it.each([
+    ["empty object", {}],
+    ["empty data object", { data: {} }],
+    ["empty data array", { data: [] }],
+    ["missing ticket status", { data: { id: "t1" } }],
+    ["missing ticket id", { data: { status: "ok" } }],
+    ["unknown ticket status", { data: { status: "queued", id: "t1" } }],
+  ])("rejects %s instead of claiming delivery", async (_name, body) => {
+    const { push, fetchMock } = await providerFor(body);
+    await expect(push.deliver(message, notifyContext)).rejects.toThrow(UNCERTAIN_EXPO_RESPONSE);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("records only an explicit ok ticket with an id as delivered", async () => {
+    const body = { data: { status: "ok", id: "t1" } };
+    expect(successfulExpoTicket(body)).toEqual({ status: "ok", id: "t1" });
+    const { push } = await providerFor(body);
+    await expect(push.deliver(message, notifyContext)).resolves.toBe("delivered");
+  });
+
+  it("keeps DeviceNotRegistered as an explicit undeliverable outcome", async () => {
+    const { tokens, push } = await providerFor({
+      data: {
+        status: "error",
+        id: "t1",
+        details: { error: "DeviceNotRegistered" },
+      },
+    });
+    await expect(push.deliver(message, notifyContext)).resolves.toBe("undeliverable");
+    await expect(loadPushToken(tokens, "user-1")).resolves.toBeUndefined();
   });
 });
 
@@ -319,7 +371,7 @@ describe("expo push", () => {
     await expect(loadPushToken(tokens, "user-1")).resolves.toBe("ExponentPushToken[test]");
   });
 
-  it("keeps the token when the session lookup fails", async () => {
+  it("propagates a temporary session lookup failure so the caller can retry", async () => {
     const tokens = new MemoryPushTokenStore();
     await tokens.save("user-1", "ExponentPushToken[test]", "session-1");
     const fetchMock = vi.fn();
@@ -327,6 +379,27 @@ describe("expo push", () => {
     const push = new ExpoPushProvider(tokens, {
       sessionExpiresAt: async () => {
         throw new Error("database unavailable");
+      },
+    });
+
+    await expect(
+      push.deliver(
+        { kind: "completion", title: "done", body: "secret", botId: "b", threadId: "t" },
+        notifyContext,
+      ),
+    ).rejects.toThrow("database unavailable");
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(loadPushToken(tokens, "user-1")).resolves.toBe("ExponentPushToken[test]");
+  });
+
+  it("treats a definitively ended session as undeliverable without sending", async () => {
+    const tokens = new MemoryPushTokenStore();
+    await tokens.save("user-1", "ExponentPushToken[test]", "session-1");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const push = new ExpoPushProvider(tokens, {
+      sessionExpiresAt: async () => {
+        throw new PushSessionEndedError();
       },
     });
 
@@ -882,7 +955,7 @@ describe("expo push access token", () => {
 it("carries sender identity, marks actionable notifications high priority, and bounds UTF-8 payloads", async () => {
   const tokens = new MemoryPushTokenStore();
   await tokens.save("user-1", "ExponentPushToken[test]");
-  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok" } }));
+  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok", id: "ticket" } }));
   vi.stubGlobal("fetch", fetchMock);
   await new ExpoPushProvider(tokens).send(
     {
@@ -912,7 +985,7 @@ it("carries sender identity, marks actionable notifications high priority, and b
 it("uses data-only delivery only for Android builds that registered sender support", async () => {
   const tokens = new MemoryPushTokenStore();
   await tokens.save("user-1", "ExponentPushToken[test]", "", "android_sender");
-  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok" } }));
+  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok", id: "ticket" } }));
   vi.stubGlobal("fetch", fetchMock);
   await new ExpoPushProvider(tokens).send(
     {
@@ -945,7 +1018,7 @@ it("uses data-only delivery only for Android builds that registered sender suppo
 it("carries the larger avatar only to devices without Android's 96px limit", async () => {
   const tokens = new MemoryPushTokenStore();
   await tokens.save("user-1", "ExponentPushToken[iphone]");
-  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok" } }));
+  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok", id: "ticket" } }));
   vi.stubGlobal("fetch", fetchMock);
   await new ExpoPushProvider(tokens).send(
     {
@@ -965,7 +1038,7 @@ it("carries the larger avatar only to devices without Android's 96px limit", asy
 
   const androidTokens = new MemoryPushTokenStore();
   await androidTokens.save("user-2", "ExponentPushToken[droid]", "", "android_sender");
-  const androidFetch = vi.fn(async () => jsonResponse({ data: { status: "ok" } }));
+  const androidFetch = vi.fn(async () => jsonResponse({ data: { status: "ok", id: "ticket" } }));
   fetchMock.mockImplementation(androidFetch);
   await new ExpoPushProvider(androidTokens).send(
     {
@@ -987,7 +1060,7 @@ it("carries the larger avatar only to devices without Android's 96px limit", asy
 it("falls back to the small avatar when no larger one fit the payload", async () => {
   const tokens = new MemoryPushTokenStore();
   await tokens.save("user-3", "ExponentPushToken[iphone]");
-  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok" } }));
+  const fetchMock = vi.fn(async () => jsonResponse({ data: { status: "ok", id: "ticket" } }));
   vi.stubGlobal("fetch", fetchMock);
   await new ExpoPushProvider(tokens).send(
     {
