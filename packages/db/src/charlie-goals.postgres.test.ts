@@ -2826,6 +2826,83 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         }
       }
 
+      it("paginates unequal streams without repeating exhausted records", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("pagination-unequal"));
+        try {
+          const run = await system.run.findUniqueOrThrow({
+            where: { id: staged.collectRunId },
+          });
+          // Messages need two pages; effects and artifacts fit in one.
+          await addMessages(staged.collectRunId, run.threadId, run.botId, 103);
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.collectRunId,
+              kind: "phase5_test_settled_effect",
+              idempotencyKey: `p5-pagination-effect-${randomUUID()}`,
+              status: "completed",
+              request: { operation: "synthetic settled effect; no real host effect executed" },
+              result: { outcome: "success" },
+            },
+          });
+          await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "journal.txt",
+              mimeType: "text/plain",
+              size: 42,
+              hash: "test-hash",
+              storageKey: "test-storage-key",
+            },
+          });
+
+          const first = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(first.counts).toMatchObject({ messages: 103, effects: 2, artifacts: 1 });
+          expect(first.messages).toHaveLength(100);
+          expect(first.effects).toHaveLength(2);
+          expect(first.artifacts).toHaveLength(1);
+          expect(first.cursors).toMatchObject({
+            messages: expect.any(String),
+            effects: null,
+            artifacts: null,
+          });
+          expect(first.complete).toBe(false);
+
+          const second = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+            {
+              messages: first.cursors.messages!,
+            },
+          );
+          expect(second.messages).toHaveLength(3);
+          expect(second.effects).toEqual([]);
+          expect(second.artifacts).toEqual([]);
+          expect(second.cursors).toEqual({ messages: null, effects: null, artifacts: null });
+          expect(second.counts).toMatchObject({ messages: 103, effects: 2, artifacts: 1 });
+          expect(second.complete).toBe(true);
+          const seen = [...first.messages, ...second.messages].map((message) => message.id);
+          expect(new Set(seen).size).toBe(seen.length);
+          expect(
+            new Set([...first.effects, ...second.effects].map((effect) => effect.id)).size,
+          ).toBe(2);
+          expect(
+            new Set([...first.artifacts, ...second.artifacts].map((artifact) => artifact.id)).size,
+          ).toBe(1);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
       it("exposes allowlisted actual tool result fields and redacts secrets", async () => {
         const staged = await stagedBlockedGoal(evidenceKey("tool-result"));
         try {
@@ -3426,11 +3503,12 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           expect(second.messages.some((item) => item.text.includes("Synthetic message 1"))).toBe(
             true,
           );
-          expect(second.effects.map((item) => item.id)).toEqual(
-            first.effects.map((item) => item.id),
-          );
-          expect(second.artifacts).toHaveLength(first.artifacts.length);
-          expect(second.cursors.messages).toBeNull();
+          // Exhausted streams are skipped on continuation instead of being
+          // queried again from their start and repeating the same records.
+          expect(second.effects).toEqual([]);
+          expect(second.artifacts).toEqual([]);
+          expect(second.counts).toMatchObject(first.counts);
+          expect(second.cursors).toEqual({ messages: null, effects: null, artifacts: null });
           await expect(
             readGoalRunEvidence(prisma, actor, staged.goalId, staged.collectRunId, {
               messages: "stale-cursor-not-in-run",

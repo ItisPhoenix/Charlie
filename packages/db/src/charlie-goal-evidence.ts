@@ -436,29 +436,57 @@ async function loadEvidencePages(
     throw new IsolationError();
   }
 
+  // An initial request reads every stream from its start. A continuation only
+  // reads streams whose cursor was supplied; streams without one are exhausted
+  // and must not be queried again, or their newest rows would repeat.
+  const continuation = Boolean(cursors.messages || cursors.effects || cursors.artifacts);
+  const skipMessages = continuation && !cursors.messages;
+  const skipEffects = continuation && !cursors.effects;
+  const skipArtifacts = continuation && !cursors.artifacts;
   const [rawMessages, rawEffects, rawArtifacts, messageTotal, effectTotal, artifactTotal] =
     await Promise.all([
-      client.message.findMany({
-        where: { runId: run.id, threadId: run.threadId },
-        orderBy: [{ seq: "desc" }],
-        take: GOAL_EVIDENCE_PAGE_SIZE + 1,
-        ...(cursors.messages ? { cursor: { id: cursors.messages }, skip: 1 } : {}),
-        select: { id: true, role: true, seq: true, createdAt: true, blocks: true },
-      }),
-      client.externalEffect.findMany({
-        where: { runId: run.id, spaceId: actor.spaceId },
-        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-        take: GOAL_EVIDENCE_PAGE_SIZE + 1,
-        ...(cursors.effects ? { cursor: { id: cursors.effects }, skip: 1 } : {}),
-        select: { id: true, runId: true, kind: true, status: true, request: true, result: true },
-      }),
-      client.artifact.findMany({
-        where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
-        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-        take: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE + 1,
-        ...(cursors.artifacts ? { cursor: { id: cursors.artifacts }, skip: 1 } : {}),
-        select: { id: true, name: true, mimeType: true, size: true, hash: true, createdAt: true },
-      }),
+      skipMessages
+        ? Promise.resolve([] as never[])
+        : client.message.findMany({
+            where: { runId: run.id, threadId: run.threadId },
+            orderBy: [{ seq: "desc" }],
+            take: GOAL_EVIDENCE_PAGE_SIZE + 1,
+            ...(cursors.messages ? { cursor: { id: cursors.messages }, skip: 1 } : {}),
+            select: { id: true, role: true, seq: true, createdAt: true, blocks: true },
+          }),
+      skipEffects
+        ? Promise.resolve([] as never[])
+        : client.externalEffect.findMany({
+            where: { runId: run.id, spaceId: actor.spaceId },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: GOAL_EVIDENCE_PAGE_SIZE + 1,
+            ...(cursors.effects ? { cursor: { id: cursors.effects }, skip: 1 } : {}),
+            select: {
+              id: true,
+              runId: true,
+              kind: true,
+              status: true,
+              request: true,
+              result: true,
+            },
+          }),
+      skipArtifacts
+        ? Promise.resolve([] as never[])
+        : client.artifact.findMany({
+            where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE + 1,
+            ...(cursors.artifacts ? { cursor: { id: cursors.artifacts }, skip: 1 } : {}),
+            select: {
+              id: true,
+              name: true,
+              mimeType: true,
+              size: true,
+              hash: true,
+              createdAt: true,
+            },
+          }),
+      // Totals always describe the whole Run, never the current page.
       client.message.count({ where: { runId: run.id, threadId: run.threadId } }),
       client.externalEffect.count({ where: { runId: run.id, spaceId: actor.spaceId } }),
       client.artifact.count({
