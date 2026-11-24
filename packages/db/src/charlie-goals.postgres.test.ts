@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  assertGoalArtifactInspections,
   GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   goalEvidencePagesDigest,
@@ -2554,6 +2555,139 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           await expect(
             attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
           ).rejects.toThrow(/inspection/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("recovers inspection after evidence changes and requires the new version", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("artifact-recovery"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          const artifact = await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "recovery.txt",
+              mimeType: "text/plain",
+              size: GOAL_ARTIFACT_PREVIEW_BYTES + 100,
+              hash: `hash-${randomUUID()}`,
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          const first = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const firstDigest = goalEvidencePagesDigest(first);
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).rejects.toThrow(/requires full inspection/);
+
+          await recordGoalArtifactInspection(system, actor, {
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            artifactId: artifact.id,
+            evidencePagesDigest: firstDigest,
+          });
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).resolves.toMatchObject({ evidencePagesDigest: firstDigest });
+
+          // Evidence changed: review is denied again and the record is stale.
+          await addMessages(run.id, run.threadId, run.botId, 1);
+          const second = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const secondDigest = goalEvidencePagesDigest(second);
+          expect(secondDigest).not.toBe(firstDigest);
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).rejects.toThrow(/requires full inspection/);
+
+          // Re-inspect against the new evidence version; history stays intact.
+          await recordGoalArtifactInspection(system, actor, {
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            artifactId: artifact.id,
+            evidencePagesDigest: secondDigest,
+          });
+          const records = await system.charlieGoalArtifactInspection.findMany({
+            where: {
+              spaceId,
+              userId,
+              goalId: staged.goalId,
+              runId: staged.collectRunId,
+              artifactId: artifact.id,
+            },
+            orderBy: { inspectedAt: "asc" },
+          });
+          expect(records.map((record) => record.evidencePagesDigest)).toEqual([
+            firstDigest,
+            secondDigest,
+          ]);
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).resolves.toMatchObject({ evidencePagesDigest: secondDigest });
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("invalidates an inspection record when artifact content changes", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("artifact-content-change"));
+        try {
+          const artifact = await system.artifact.create({
+            data: {
+              spaceId,
+              userId,
+              runId: staged.collectRunId,
+              name: "changing.txt",
+              mimeType: "text/plain",
+              size: GOAL_ARTIFACT_PREVIEW_BYTES + 100,
+              hash: "hash-original",
+              storageKey: `key-${randomUUID()}`,
+            },
+          });
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const digest = goalEvidencePagesDigest(evidence);
+          await recordGoalArtifactInspection(system, actor, {
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            artifactId: artifact.id,
+            evidencePagesDigest: digest,
+          });
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).resolves.toMatchObject({ evidencePagesDigest: digest });
+
+          // Content changed (new hash): the recorded inspection is stale again.
+          await system.artifact.update({
+            where: { id: artifact.id },
+            data: { hash: `hash-${randomUUID()}` },
+          });
+          const changed = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          const changedDigest = goalEvidencePagesDigest(changed);
+          expect(changedDigest).not.toBe(digest);
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).rejects.toThrow(/requires full inspection/);
         } finally {
           await cancelCharlieGoal(prisma, actor, staged.goalId);
         }

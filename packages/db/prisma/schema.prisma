@@ -1325,7 +1325,7 @@ model CharlieGoalArtifactInspection {
   inspectedAt        DateTime    @default(now())
   goal               CharlieGoal @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
 
-  @@unique([spaceId, userId, goalId, runId, artifactId])
+  @@unique([spaceId, userId, goalId, runId, artifactId, evidencePagesDigest])
   @@index([goalId, runId])
   @@map("charlie_goal_artifact_inspections")
 }

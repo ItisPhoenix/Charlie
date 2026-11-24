@@ -18,8 +18,8 @@ ALTER TABLE "charlie_goal_artifact_inspections"
     FOREIGN KEY ("goalId", "spaceId", "userId")
     REFERENCES "charlie_goals" ("id", "spaceId", "userId") ON DELETE CASCADE ON UPDATE CASCADE;
 
-CREATE UNIQUE INDEX "charlie_goal_artifact_inspections_spaceId_userId_goalId_runId_artifactId_key"
-  ON "charlie_goal_artifact_inspections" ("spaceId", "userId", "goalId", "runId", "artifactId");
+CREATE UNIQUE INDEX "charlie_goal_artifact_inspections_spaceId_userId_goalId_runId_artifactId_evidencePagesDigest_key"
+  ON "charlie_goal_artifact_inspections" ("spaceId", "userId", "goalId", "runId", "artifactId", "evidencePagesDigest");
 CREATE INDEX "charlie_goal_artifact_inspections_goalId_runId_idx"
   ON "charlie_goal_artifact_inspections" ("goalId", "runId");
 

@@ -229,6 +229,8 @@ export type EffectPresentation = {
   outcome: EffectOutcome | "executing" | "denied";
   summary: string;
   summaryTruncated: boolean;
+  /** A truncation was applied to an individual fact; verification digests record it. */
+  factsTruncated: boolean;
 };
 
 /** Only allowlisted result scalars are shown; an unfinished Run can never read as success. */
@@ -245,6 +247,7 @@ export function summarizeEffectResult(result: unknown, status: string): EffectPr
 
   let detail = "";
   const facts: string[] = [];
+  let factsTruncated = false;
   if (typeof result === "string") {
     detail = scrubEvidenceText(result);
   } else if (record(result)) {
@@ -255,7 +258,9 @@ export function summarizeEffectResult(result: unknown, status: string): EffectPr
     for (const key of EFFECT_FACT_KEYS) {
       const value = result[key];
       if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-        facts.push(scrubEvidenceText(String(value)).slice(0, 120));
+        const raw = String(value);
+        if (raw.length > 120) factsTruncated = true;
+        facts.push(scrubEvidenceText(raw).slice(0, 120));
       }
     }
   }
@@ -266,6 +271,7 @@ export function summarizeEffectResult(result: unknown, status: string): EffectPr
     outcome,
     summary: raw.slice(0, MAX_SUMMARY),
     summaryTruncated: raw.length > MAX_SUMMARY,
+    factsTruncated,
   };
 }
 
@@ -383,7 +389,7 @@ async function loadEvidencePages(
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: GOAL_EVIDENCE_ARTIFACT_PAGE_SIZE + 1,
         ...(cursors.artifacts ? { cursor: { id: cursors.artifacts }, skip: 1 } : {}),
-        select: { id: true, name: true, mimeType: true, size: true, createdAt: true },
+        select: { id: true, name: true, mimeType: true, size: true, hash: true, createdAt: true },
       }),
       client.message.count({ where: { runId: run.id, threadId: run.threadId } }),
       client.externalEffect.count({ where: { runId: run.id, spaceId: actor.spaceId } }),
@@ -425,9 +431,10 @@ async function loadEvidencePages(
     return {
       id: artifact.id,
       name: name.text,
-      mimeType: mimeType.text,
       nameTruncated: name.truncated || mimeType.truncated,
+      mimeType: mimeType.text,
       size: artifact.size,
+      hash: artifact.hash,
       createdAt: artifact.createdAt.toISOString(),
       previewable: previewableArtifact(artifact.mimeType),
     };
@@ -574,33 +581,85 @@ export async function readGoalRunEvidence(
 
 /** Deterministic digest over the evidence pages, so review binds to their version. */
 export function goalEvidencePagesDigest(pages: {
-  messages: Array<{ id: string; role: string; text: string; createdAt: string }>;
+  messages: Array<{
+    id: string;
+    role: string;
+    text: string;
+    textTruncated: boolean;
+    toolSteps: Array<{
+      label: string;
+      count: number;
+      succeeded: number | null;
+      failed: number | null;
+      stopped: number | null;
+    }>;
+    stepsTruncated: boolean;
+    blocksTruncated: boolean;
+    cardLinesTruncated: boolean;
+    contentTruncated: boolean;
+    artifactRefs: Array<{
+      id: string;
+      name: string | null;
+      mimeType: string | null;
+      source: string;
+    }>;
+    createdAt: string;
+  }>;
   effects: Array<{
     id: string;
     kind: string;
     status: string;
     outcome: string;
     summary: string;
+    summaryTruncated: boolean;
+    factsTruncated: boolean;
   }>;
-  artifacts: Array<{ id: string; name: string; size: number }>;
+  artifacts: Array<{
+    id: string;
+    name: string;
+    nameTruncated: boolean;
+    mimeType: string;
+    size: number;
+    hash: string;
+    createdAt: string;
+    previewable: boolean;
+  }>;
 }): string {
   return createHash("sha256")
     .update(
       JSON.stringify({
-        messages: pages.messages.map((message) => [
-          message.id,
-          message.role,
-          message.text,
-          message.createdAt,
-        ]),
-        effects: pages.effects.map((effect) => [
-          effect.id,
-          effect.kind,
-          effect.status,
-          effect.outcome,
-          effect.summary,
-        ]),
-        artifacts: pages.artifacts.map((artifact) => [artifact.id, artifact.name, artifact.size]),
+        messages: pages.messages.map((message) => ({
+          id: message.id,
+          role: message.role,
+          text: message.text,
+          textTruncated: message.textTruncated,
+          toolSteps: message.toolSteps,
+          stepsTruncated: message.stepsTruncated,
+          blocksTruncated: message.blocksTruncated,
+          cardLinesTruncated: message.cardLinesTruncated,
+          contentTruncated: message.contentTruncated,
+          artifactRefs: message.artifactRefs,
+          createdAt: message.createdAt,
+        })),
+        effects: pages.effects.map((effect) => ({
+          id: effect.id,
+          kind: effect.kind,
+          status: effect.status,
+          outcome: effect.outcome,
+          summary: effect.summary,
+          summaryTruncated: effect.summaryTruncated,
+          factsTruncated: effect.factsTruncated,
+        })),
+        artifacts: pages.artifacts.map((artifact) => ({
+          id: artifact.id,
+          name: artifact.name,
+          nameTruncated: artifact.nameTruncated,
+          mimeType: artifact.mimeType,
+          size: artifact.size,
+          hash: artifact.hash,
+          createdAt: artifact.createdAt,
+          previewable: artifact.previewable,
+        })),
       }),
     )
     .digest("hex");
@@ -624,26 +683,28 @@ export function recordGoalArtifactInspection(
       runId: input.runId,
       artifactId: input.artifactId,
     };
-    const existing = await client.charlieGoalArtifactInspection.findUnique({
-      where: { spaceId_userId_goalId_runId_artifactId: scopeKey },
+    const latest = await client.charlieGoalArtifactInspection.findFirst({
+      where: scopeKey,
+      orderBy: [{ inspectedAt: "desc" }, { id: "desc" }],
       select: { evidencePagesDigest: true },
     });
-    if (!existing) {
-      try {
-        // The table is append-only for the app role: insert, never update.
-        await client.charlieGoalArtifactInspection.create({
-          data: { ...scopeKey, evidencePagesDigest: input.evidencePagesDigest },
-        });
-      } catch (cause) {
-        // A concurrent replay recorded the same inspection.
-        if (
-          typeof cause !== "object" ||
-          cause === null ||
-          !("code" in cause) ||
-          (cause as { code: string }).code !== "P2002"
-        ) {
-          throw cause;
-        }
+    // Idempotent when the evidence pages are unchanged; a fresh record is
+    // appended when the evidence changed so history stays intact.
+    if (latest?.evidencePagesDigest === input.evidencePagesDigest) return;
+    try {
+      // The table is append-only for the app role: insert, never update.
+      await client.charlieGoalArtifactInspection.create({
+        data: { ...scopeKey, evidencePagesDigest: input.evidencePagesDigest },
+      });
+    } catch (cause) {
+      // A concurrent replay recorded the same inspection or a newer one first.
+      if (
+        typeof cause !== "object" ||
+        cause === null ||
+        !("code" in cause) ||
+        (cause as { code: string }).code !== "P2002"
+      ) {
+        throw cause;
       }
     }
   });
@@ -678,20 +739,19 @@ export async function assertGoalArtifactInspections(
     (artifact) => artifact.previewable && artifact.size > GOAL_ARTIFACT_PREVIEW_BYTES,
   );
   for (const artifact of needsInspection) {
-    const record = await client.charlieGoalArtifactInspection.findUnique({
+    const record = await client.charlieGoalArtifactInspection.findFirst({
       where: {
-        spaceId_userId_goalId_runId_artifactId: {
-          spaceId: actor.spaceId,
-          userId: actor.userId,
-          goalId,
-          runId,
-          artifactId: artifact.id,
-        },
+        spaceId: actor.spaceId,
+        userId: actor.userId,
+        goalId,
+        runId,
+        artifactId: artifact.id,
       },
+      orderBy: [{ inspectedAt: "desc" }, { id: "desc" }],
       select: { evidencePagesDigest: true },
     });
-    // The record proves the owner opened the full view; the digest binds
-    // verification to the exact evidence version that inspection covered.
+    // The latest record proves the owner opened the full view; the digest
+    // binds verification to the exact evidence version that inspection covered.
     if (record?.evidencePagesDigest !== evidencePagesDigest) {
       throw new GoalEvidenceIncompleteError(
         `Artifact "${artifact.name}" still requires full inspection before verification.`,
@@ -743,7 +803,7 @@ export async function readGoalArtifactIdentity(
         spaceId: actor.spaceId,
         userId: actor.userId,
       },
-      select: { id: true, name: true, mimeType: true, size: true, createdAt: true },
+      select: { id: true, name: true, mimeType: true, size: true, hash: true, createdAt: true },
     });
     if (!artifact) throw new IsolationError();
     return {
@@ -751,6 +811,7 @@ export async function readGoalArtifactIdentity(
       name: boundedText(artifact.name, 300).text,
       mimeType: artifact.mimeType.slice(0, 100),
       size: artifact.size,
+      hash: artifact.hash,
       createdAt: artifact.createdAt.toISOString(),
       previewable: previewableArtifact(artifact.mimeType),
     };

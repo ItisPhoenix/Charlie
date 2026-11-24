@@ -139,6 +139,7 @@ const EVIDENCE: GoalRunEvidenceView = {
       name: "journal.txt",
       mimeType: "text/plain",
       size: 42,
+      hash: "hash-journal",
       createdAt: "2026-11-23T00:01:00.000Z",
       previewable: true,
       nameTruncated: false,
@@ -638,6 +639,7 @@ describe("GoalsView", () => {
           name: "large.txt",
           mimeType: "text/plain",
           size: 70_000,
+          hash: "hash-large",
           createdAt: "2026-11-23T00:01:00.000Z",
           previewable: true,
           nameTruncated: false,
@@ -889,6 +891,7 @@ describe("GoalsView", () => {
           name: "large.txt",
           mimeType: "text/plain",
           size: 70_000,
+          hash: "hash-large",
           createdAt: "2026-11-23T00:01:00.000Z",
           previewable: true,
           nameTruncated: false,
@@ -986,6 +989,7 @@ describe("GoalsView", () => {
           name: `${id}.txt`,
           mimeType: "text/plain",
           size: 70_000,
+          hash: `${id}.hash`,
           createdAt: "2026-11-23T00:01:00.000Z",
           previewable: true,
           nameTruncated: false,
@@ -1142,6 +1146,7 @@ describe("GoalsView", () => {
           name: "large.txt",
           mimeType: "text/plain",
           size: 70_000,
+          hash: "hash-large",
           createdAt: "2026-11-23T00:01:00.000Z",
           previewable: true,
           nameTruncated: false,
@@ -1198,6 +1203,7 @@ describe("GoalsView", () => {
         name: `${id}.txt`,
         mimeType: "text/plain",
         size: 70_000,
+        hash: `${id}.hash`,
         createdAt: "2026-11-23T00:01:00.000Z",
         previewable: true,
         nameTruncated: false,
@@ -1269,6 +1275,112 @@ describe("GoalsView", () => {
       container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']")
         ?.textContent,
     ).toContain("2");
+  });
+
+  it("clears every in-flight inspection request once both full reads finish", async () => {
+    const previewResolvers = new Map<string, (view: GoalArtifactEvidenceView) => void>();
+    const fullResolvers = new Map<string, (view: GoalArtifactFullView) => void>();
+    const largeArtifacts = {
+      ...EVIDENCE,
+      artifacts: ["artifact-a", "artifact-b"].map((id) => ({
+        id,
+        name: `${id}.txt`,
+        mimeType: "text/plain",
+        size: 70_000,
+        hash: `${id}.hash`,
+        createdAt: "2026-11-23T00:01:00.000Z",
+        previewable: true,
+        nameTruncated: false,
+      })),
+    };
+    const onPreviewArtifact = vi.fn(
+      (_runId: string, artifactId: string) =>
+        new Promise<GoalArtifactEvidenceView>((resolve) => {
+          previewResolvers.set(artifactId, resolve);
+        }),
+    );
+    const onViewFullArtifact = vi.fn(
+      (_runId: string, artifactId: string) =>
+        new Promise<GoalArtifactFullView>((resolve) => {
+          fullResolvers.set(artifactId, resolve);
+        }),
+    );
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence: async () => largeArtifacts,
+      onPreviewArtifact,
+      onViewFullArtifact,
+    });
+    await click(findByText("Review evidence"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const previewButton = (id: string) =>
+      container.querySelector(
+        `[data-testid='review-run-evidence-artifact-preview'][data-artifact='${id}']`,
+      )!;
+    const fullButton = (id: string) =>
+      container.querySelector(
+        `[data-testid='review-run-evidence-artifact-full'][data-artifact='${id}']`,
+      )!;
+    await click(previewButton("artifact-a"));
+    await click(previewButton("artifact-b"));
+    await act(async () => {
+      previewResolvers.get("artifact-a")?.({
+        ...PREVIEW,
+        artifactId: "artifact-a",
+        truncated: true,
+      });
+      previewResolvers.get("artifact-b")?.({
+        ...PREVIEW,
+        artifactId: "artifact-b",
+        truncated: true,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Both previews are still an obligation until the full views are opened.
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']")
+        ?.textContent,
+    ).toContain("2");
+    await click(fullButton("artifact-a"));
+    await act(async () => {
+      fullResolvers.get("artifact-a")?.({ ...FULL_VIEW, artifactId: "artifact-a", text: "full a" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // One obligation cleared; the other one is still outstanding.
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']")
+        ?.textContent,
+    ).toContain("1");
+    await click(fullButton("artifact-b"));
+    await act(async () => {
+      fullResolvers.get("artifact-b")?.({ ...FULL_VIEW, artifactId: "artifact-b", text: "full b" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Both full reads finished: no lingering in-flight requests, no obligations.
+    expect(
+      container.querySelector("[data-testid='review-run-evidence-artifacts-unresolved']"),
+    ).toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textareaElement(),
+        SUMMARY,
+      );
+      textareaElement().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='review-confirm-checkbox']",
+    )!;
+    await act(async () => {
+      checkbox.click();
+    });
+    expect(submitButton().disabled).toBe(false);
   });
 
   it("blocks confirmation while a full artifact read is in flight", async () => {

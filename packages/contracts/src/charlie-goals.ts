@@ -208,6 +208,7 @@ export const GoalRunEvidenceSchema = z.strictObject({
       name: z.string(),
       mimeType: z.string(),
       size: z.number().int().nonnegative(),
+      hash: z.string(),
       createdAt: z.string(),
       previewable: z.boolean(),
       nameTruncated: z.boolean(),

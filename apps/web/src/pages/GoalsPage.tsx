@@ -119,6 +119,7 @@ export type GoalRunEvidenceView = {
     name: string;
     mimeType: string;
     size: number;
+    hash: string;
     createdAt: string;
     previewable: boolean;
     nameTruncated: boolean;
@@ -461,26 +462,55 @@ export function GoalsView({
   // counts every outstanding request, not just the latest selection.
   const [activeArtifacts, setActiveArtifacts] = useState<string[]>([]);
   const inspectionSession = useRef(0);
-  const latestInspection = useRef(0);
+  const inspectionSequence = useRef(0);
+  const activeRequests = useRef<Map<string, Set<number>>>(new Map());
+  const latestSelection = useRef(0);
 
-  const markActive = (artifactId: string) =>
-    setActiveArtifacts((current) =>
-      current.includes(artifactId) ? current : [...current, artifactId],
-    );
-  const markIdle = (artifactId: string) =>
-    setActiveArtifacts((current) => current.filter((id) => id !== artifactId));
   type InspectionRequest = { artifactId: string; session: number; id: number };
   const isSessionStale = (request: InspectionRequest) =>
     inspectionSession.current !== request.session;
-  // Stale means the inspection session changed, or a newer request superseded
-  // the selected preview; its late response must not touch the gate.
+  // Stale means the session changed, a newer request superseded this selection,
+  // or the request is no longer outstanding; late responses must not touch the
+  // gate or the selected preview.
   const isStale = (request: InspectionRequest) =>
-    isSessionStale(request) || latestInspection.current !== request.id;
+    isSessionStale(request) ||
+    request.id !== latestSelection.current ||
+    !activeRequests.current.get(request.artifactId)?.has(request.id);
+
+  /** Begin a request for one artifact; every outstanding request is tracked. */
+  const beginInspectionRequest = (artifactId: string): InspectionRequest => {
+    const request: InspectionRequest = {
+      artifactId,
+      session: inspectionSession.current,
+      id: ++inspectionSequence.current,
+    };
+    latestSelection.current = request.id;
+    const requests = activeRequests.current.get(artifactId) ?? new Set<number>();
+    requests.add(request.id);
+    activeRequests.current.set(artifactId, requests);
+    setActiveArtifacts((current) =>
+      current.includes(artifactId) ? current : [...current, artifactId],
+    );
+    return request;
+  };
+
+  /** Every completed request clears its own in-flight state; reports if busy. */
+  const finishInspectionRequest = (request: InspectionRequest): boolean => {
+    const requests = activeRequests.current.get(request.artifactId);
+    if (!requests) return false;
+    requests.delete(request.id);
+    const stillInFlight = requests.size > 0;
+    if (!stillInFlight) activeRequests.current.delete(request.artifactId);
+    setActiveArtifacts((current) => current.filter((id) => activeRequests.current.has(id)));
+    return stillInFlight;
+  };
 
   /** Reset only when a new review/run starts, never on an artifact switch. */
   const resetArtifactInspection = () => {
     inspectionSession.current += 1;
-    latestInspection.current += 1;
+    inspectionSequence.current += 1;
+    latestSelection.current = inspectionSequence.current;
+    activeRequests.current.clear();
     setPreview(null);
     setPreviewViews({});
     setPreviewError(null);
@@ -495,7 +525,9 @@ export function GoalsView({
   /** Release cached bytes when an inspection session closes. */
   const releaseArtifactContent = () => {
     inspectionSession.current += 1;
-    latestInspection.current += 1;
+    inspectionSequence.current += 1;
+    latestSelection.current = inspectionSequence.current;
+    activeRequests.current.clear();
     setPreview(null);
     setPreviewViews({});
     setFullArtifacts({});
@@ -543,22 +575,10 @@ export function GoalsView({
     }
   };
 
-  const nextInspectionRequest = (artifactId: string): InspectionRequest => {
-    const request = {
-      artifactId,
-      session: inspectionSession.current,
-      id: ++latestInspection.current,
-    };
-    markActive(artifactId);
-    return request;
-  };
-
-  const finishInspectionRequest = (request: InspectionRequest) => {
-    if (!isStale(request)) markIdle(request.artifactId);
-  };
+  /** Begin a request for one artifact and mark it in flight. */
 
   const previewArtifact = async (runId: string, artifactId: string) => {
-    const request = nextInspectionRequest(artifactId);
+    const request = beginInspectionRequest(artifactId);
     setPreview(null);
     setPreviewError(null);
     setPreviewLoading(true);
@@ -595,17 +615,17 @@ export function GoalsView({
         },
       });
     } finally {
-      finishInspectionRequest(request);
-      if (!isStale(request)) setPreviewLoading(false);
+      const stillInFlight = finishInspectionRequest(request);
+      if (!stillInFlight && !isSessionStale(request)) setPreviewLoading(false);
     }
   };
 
   const viewFullArtifact = async (runId: string, artifactId: string) => {
-    if (fullArtifacts[artifactId] !== undefined || activeArtifacts.includes(artifactId)) {
+    if (fullArtifacts[artifactId] !== undefined || activeRequests.current.has(artifactId)) {
       // Already inspected, or another read of this artifact is outstanding.
       return;
     }
-    const request = nextInspectionRequest(artifactId);
+    const request = beginInspectionRequest(artifactId);
     setPreviewError(null);
     setFullLoading(true);
     try {
@@ -656,8 +676,8 @@ export function GoalsView({
         [artifactId]: errorText(cause, t`Full artifact could not be opened.`),
       }));
     } finally {
-      finishInspectionRequest(request);
-      if (!isStale(request)) setFullLoading(false);
+      const stillInFlight = finishInspectionRequest(request);
+      if (!stillInFlight && !isSessionStale(request)) setFullLoading(false);
     }
   };
 
