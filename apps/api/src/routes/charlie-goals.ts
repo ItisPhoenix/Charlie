@@ -184,6 +184,17 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
             };
           }
+          // Evidence snapshot drives the recorded digest: the same snapshot is
+          // re-read after retrieval so evidence changes during the read reject.
+          const inspection = await readGoalRunEvidence(
+            deps.prisma,
+            context.actor,
+            input.goalId,
+            input.runId,
+          );
+          const evidencePagesDigest = goalEvidencePagesDigest(inspection);
+          const snapshotArtifact = inspection.artifacts.find((item) => item.id === identity.id);
+          const snapshotHash = snapshotArtifact?.hash ?? identity.hash;
           const owned = await getSpaceArtifactById(deps, context.actor, {
             artifactId: identity.id,
           });
@@ -197,7 +208,7 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
             };
           }
-          if (identity.hash && createHash("sha256").update(bytes).digest("hex") !== identity.hash) {
+          if (snapshotHash && createHash("sha256").update(bytes).digest("hex") !== snapshotHash) {
             return {
               ...base,
               ok: false,
@@ -205,13 +216,6 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               text: "Full artifact no longer matches the recorded content hash. Owner verification is unavailable.",
             };
           }
-          const inspection = await readGoalRunEvidence(
-            deps.prisma,
-            context.actor,
-            input.goalId,
-            input.runId,
-          );
-          const evidencePagesDigest = goalEvidencePagesDigest(inspection);
           const decoded = decodeGoalArtifactText(bytes);
           if (!decoded.ok) {
             return {
@@ -219,6 +223,22 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               ok: false,
               reason: "unsupported_encoding" as const,
               text: "Full artifact is not valid UTF-8. Owner verification is unavailable.",
+            };
+          }
+          // Reject evidence changes during retrieval: verification binds to the
+          // digest captured before the read, so it must still match afterwards.
+          const after = await readGoalRunEvidence(
+            deps.prisma,
+            context.actor,
+            input.goalId,
+            input.runId,
+          );
+          if (goalEvidencePagesDigest(after) !== evidencePagesDigest) {
+            return {
+              ...base,
+              ok: false,
+              reason: "hash_mismatch" as const,
+              text: "Evidence changed during artifact retrieval. Owner verification is unavailable.",
             };
           }
           // Record the owner-authorized full view so the review gate can

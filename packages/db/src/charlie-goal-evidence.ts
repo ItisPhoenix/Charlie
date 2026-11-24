@@ -442,7 +442,7 @@ async function loadEvidencePages(
 
   const truncated =
     messageItems.some((item) => item.contentTruncated) ||
-    effectItems.some((item) => item.summaryTruncated) ||
+    effectItems.some((item) => item.summaryTruncated || item.factsTruncated) ||
     artifactItems.some((item) => item.nameTruncated);
   const hasMoreMessages = rawMessages.length > GOAL_EVIDENCE_PAGE_SIZE;
   const hasMoreEffects = rawEffects.length > GOAL_EVIDENCE_PAGE_SIZE;
@@ -784,13 +784,6 @@ export async function assertGoalEvidenceComplete(
   const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
   const pages = await loadEvidencePages(client, actor, run, {});
   if (!pages.complete) throw new GoalEvidenceIncompleteError();
-  // Individual effect facts are truncated at a cap; that also marks evidence
-  // as not fully inspectable, so it cannot unlock verification.
-  if (pages.effects.some((effect) => effect.factsTruncated)) {
-    throw new GoalEvidenceIncompleteError(
-      "Run evidence includes truncated effect facts. Inspect the complete results before verification.",
-    );
-  }
 }
 
 /** Verify owner, Space, goal Run and artifact association before any preview is served. */

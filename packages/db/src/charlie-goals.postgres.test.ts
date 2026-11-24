@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { GoalRunEvidenceSchema } from "@rakazo/contracts";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertGoalArtifactInspections,
@@ -12,9 +13,6 @@ import {
   readGoalRunEvidence,
   recordGoalArtifactInspection,
 } from "./charlie-goal-evidence.js";
-import {
-  GoalRunEvidenceSchema,
-} from "@rakazo/contracts";
 import {
   activateGoalDraft,
   attestGoalNode,
@@ -2481,6 +2479,37 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         try {
           const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
           await addMessages(run.id, run.threadId, run.botId, 105);
+          await expect(
+            attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+          ).rejects.toThrow(/incomplete/i);
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("marks evidence incomplete when an effect fact is truncated", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("fact-truncation"));
+        try {
+          const run = await system.run.findUniqueOrThrow({ where: { id: staged.collectRunId } });
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: run.id,
+              kind: "fact_truncation_fixture",
+              idempotencyKey: `p5-fact-trunc-${randomUUID()}`,
+              status: "completed",
+              request: {},
+              result: { name: `${"a".repeat(200)}` },
+            },
+          });
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(evidence.effects.some((effect) => effect.factsTruncated)).toBe(true);
+          expect(evidence.complete).toBe(false);
           await expect(
             attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
           ).rejects.toThrow(/incomplete/i);

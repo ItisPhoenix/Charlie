@@ -142,4 +142,12 @@ describe("summarizeEffectResult states", () => {
     expect(summarizeEffectResult({ outcome: "success" }, "executing").outcome).toBe("executing");
     expect(summarizeEffectResult({ outcome: "success" }, "intended").outcome).toBe("executing");
   });
+
+  it("flags truncation when a verification fact exceeds the fact cap", () => {
+    const small = summarizeEffectResult({ name: "journal.txt" }, "completed");
+    expect(small.factsTruncated).toBe(false);
+    expect(small.summary).toContain("journal.txt");
+    const long = summarizeEffectResult({ name: `${"a".repeat(200)}`, count: 1 }, "completed");
+    expect(long.factsTruncated).toBe(true);
+  });
 });
