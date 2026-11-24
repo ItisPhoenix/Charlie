@@ -164,6 +164,36 @@ describe("useBrowserNotifications chat alerts", () => {
     ]);
   });
 
+  it("replaces a retried goal alert with the same stable delivery id", async () => {
+    await open({ botId: "bot-a" });
+    await send({
+      kind: "help",
+      goalId: "goal-9",
+      deliveryId: "event-9",
+      title: "Goal needs your verification",
+      body: "Goal goal-9 has work waiting for owner verification.",
+    });
+    await send({
+      kind: "help",
+      goalId: "goal-9",
+      deliveryId: "event-9",
+      title: "Goal needs your verification",
+      body: "Goal goal-9 has work waiting for owner verification.",
+    });
+    expect(shown()).toEqual([
+      [
+        "Goal needs your verification",
+        "Goal goal-9 has work waiting for owner verification.",
+        "event-9:help",
+      ],
+      [
+        "Goal needs your verification",
+        "Goal goal-9 has work waiting for owner verification.",
+        "event-9:help",
+      ],
+    ]);
+  });
+
   it("opens the alerted chat when clicked", async () => {
     const focus = vi.spyOn(window, "focus").mockImplementation(() => undefined);
     await open({ botId: "bot-a" });

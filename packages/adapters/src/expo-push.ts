@@ -4,6 +4,7 @@ import type {
   AdapterContext,
   BackgroundJobPayloads,
   JobPublisher,
+  NotificationDelivery,
   NotificationMessage,
   NotificationProvider,
 } from "@rakazo/adapter-kit";
@@ -56,7 +57,8 @@ export function expoPushData(
     threadId: message.threadId,
     ...(message.runId ? { runId: message.runId } : {}),
     ...(message.goalId ? { goalId: message.goalId } : {}),
-    deliveryId,
+    // A goal event supplies its own stable id; other sends keep per-occurrence ids.
+    deliveryId: message.deliveryId ?? deliveryId,
     ...(spaceId ? { spaceId } : {}),
     ...(message.groupId ? { groupId: message.groupId } : {}),
   };
@@ -305,7 +307,10 @@ export class ExpoPushProvider implements NotificationProvider {
    * has no token, or Expo said the device is gone and the token was dropped.
    * Neither is an Expo acceptance, so callers must not record a reminder.
    */
-  async deliver(message: NotificationMessage, context: AdapterContext): Promise<ExpoPushDelivery> {
+  async deliver(
+    message: NotificationMessage,
+    context: AdapterContext,
+  ): Promise<NotificationDelivery> {
     const registration = await this.deliverableToken(context.userId);
     if (!registration) return "undeliverable";
     const token = registration.token;
@@ -455,7 +460,7 @@ export class ExpoPushProvider implements NotificationProvider {
   }
 }
 
-export type ExpoPushDelivery = "delivered" | "undeliverable";
+export type ExpoPushDelivery = NotificationDelivery;
 
 function expoAskedToBackOff(status: number, body: unknown): boolean {
   return (

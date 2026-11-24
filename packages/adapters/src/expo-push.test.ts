@@ -182,6 +182,23 @@ describe("expo push", () => {
       threadId: "thread-1",
       deliveryId: "delivery-2",
     });
+    // A retry of one durable goal event keeps its occurrence identity, so a
+    // crash after provider acceptance does not create a second visible notice.
+    expect(
+      expoPushData(
+        {
+          kind: "help",
+          title: "Goal needs your verification",
+          body: "Goal g-1 needs review",
+          botId: "bot-1",
+          threadId: "thread-1",
+          goalId: "goal-1",
+          deliveryId: "event-9",
+        },
+        "space-1",
+        "random-per-send",
+      ),
+    ).toMatchObject({ goalId: "goal-1", deliveryId: "event-9" });
   });
 
   it("does not deliver a token whose session row is gone, and leaves it to be retargeted", async () => {

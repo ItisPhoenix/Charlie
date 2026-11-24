@@ -39,6 +39,25 @@ describePostgres("database-access (PostgreSQL)", () => {
     expect(await hasPrivilege(table, "DELETE")).toBe(false);
   });
 
+  it("keeps the goal notification ledger append-only across repeated provisioning", async () => {
+    await provisionRuntimeRole(migrationUrl!, runtimeUrl!);
+    await provisionRuntimeRole(migrationUrl!, runtimeUrl!);
+    const table = "charlie_goal_notifications";
+    expect(await hasPrivilege(table, "SELECT")).toBe(true);
+    expect(await hasPrivilege(table, "INSERT")).toBe(true);
+    expect(await hasPrivilege(table, "UPDATE")).toBe(true);
+    expect(await hasPrivilege(table, "DELETE")).toBe(false);
+    // Reprovisioning must also repair a broad grant, not merely preserve the
+    // current state. The guarded block runs even when the table exists.
+    await owner.prisma.$executeRawUnsafe(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.${table} TO ${RUNTIME_ROLE}`,
+    );
+    expect(await hasPrivilege(table, "DELETE")).toBe(true);
+    await provisionRuntimeRole(migrationUrl!, runtimeUrl!);
+    expect(await hasPrivilege(table, "DELETE")).toBe(false);
+    expect(await hasPrivilege(table, "UPDATE")).toBe(true);
+  });
+
   it("still protects charlie_goal_events as append-only", async () => {
     await provisionRuntimeRole(migrationUrl!, runtimeUrl!);
     expect(await hasPrivilege("charlie_goal_events", "SELECT")).toBe(true);

@@ -1323,11 +1323,17 @@ model CharlieGoalNotification {
   seq         Int
   kind        String
   createdAt   DateTime  @default(now())
+  /// pending | delivered | suppressed | exhausted. Only `delivered` means a push was accepted.
+  state       String    @default("pending")
+  /// Accepted-at, set only for `delivered`; suppressed and exhausted rows stay null.
   deliveredAt DateTime?
   attempts    Int       @default(0)
+  /// Redacted, bounded provider failure; never contains a push token or message body.
+  lastError   String?
   goal        CharlieGoal @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
 
   @@unique([goalId, seq, userId])
+  @@index([state, createdAt])
   @@index([deliveredAt, createdAt])
   @@index([spaceId, userId])
   @@map("charlie_goal_notifications")

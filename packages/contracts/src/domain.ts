@@ -159,6 +159,8 @@ export const ChatAlertSchema = z.object({
   groupId: Id.optional(),
   /** Durable goal event navigation; never carries evidence or tool arguments. */
   goalId: Id.optional(),
+  /** Stable occurrence id shared with the push, so retries replace the same alert. */
+  deliveryId: Id.optional(),
 });
 export type ChatAlert = z.infer<typeof ChatAlertSchema>;
 

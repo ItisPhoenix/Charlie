@@ -483,9 +483,14 @@ export type IncomingCallNotification = {
   ended?: true;
 };
 
+/** Provider-neutral push outcome. `undeliverable` is never an acceptance. */
+export type NotificationDelivery = "delivered" | "undeliverable";
+
 export interface NotificationProvider {
   describe(): AdapterDescriptor<{ push: boolean; email: boolean }>;
   send(message: NotificationMessage, context: AdapterContext): Promise<void>;
+  /** Preferred when a caller needs the real outcome; `send` only reports acceptance by omission. */
+  deliver?(message: NotificationMessage, context: AdapterContext): Promise<NotificationDelivery>;
   incomingCall?(userId: string, call: IncomingCallNotification): Promise<void>;
 }
 

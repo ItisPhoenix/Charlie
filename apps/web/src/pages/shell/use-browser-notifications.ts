@@ -81,8 +81,9 @@ export function useBrowserNotifications(
         const notification = new Notification(alert.title, {
           body: alert.body,
           ...(icon ? { icon } : {}),
-          // Per durable target and kind: a replay replaces the same notification.
-          tag: `${alert.goalId ?? alert.threadId}:${alert.kind}`,
+          // A retry of one durable event replaces its own alert, even across a
+          // crash between provider acceptance and the database update.
+          tag: `${alert.deliveryId ?? alert.goalId ?? alert.threadId}:${alert.kind}`,
         });
         openChatOnClick(notification, shown.current, () => {
           if (alert.goalId && openGoalRef.current) openGoalRef.current(alert);

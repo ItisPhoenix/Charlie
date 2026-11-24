@@ -109,5 +109,10 @@ describe("provisionRuntimeRole", () => {
     expect(grant).toContain("to_regclass('public.charlie_goal_artifact_inspections')");
     expect(grant).toContain('REVOKE UPDATE, DELETE ON TABLE "charlie_goal_artifact_inspections"');
     expect(grant).toContain('REVOKE UPDATE, DELETE ON TABLE "charlie_goal_events"');
+    // The delivery ledger keeps UPDATE for outcomes but loses DELETE again on
+    // every reprovision, and the guard tolerates a release without the table.
+    expect(grant).toContain("to_regclass('public.charlie_goal_notifications')");
+    expect(grant).toContain('GRANT SELECT, INSERT, UPDATE ON TABLE "charlie_goal_notifications"');
+    expect(grant).toContain('REVOKE DELETE ON TABLE "charlie_goal_notifications"');
   });
 });

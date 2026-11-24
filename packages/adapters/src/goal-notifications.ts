@@ -1,4 +1,8 @@
-import type { NotificationMessage, NotificationProvider } from "@rakazo/adapter-kit";
+import type {
+  NotificationDelivery,
+  NotificationMessage,
+  NotificationProvider,
+} from "@rakazo/adapter-kit";
 import type { PrismaClient, ThreadEvents } from "@rakazo/db";
 import { runAsSystem } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
@@ -7,8 +11,11 @@ import { configuredChiefBotId } from "./charlie-executive-identity.js";
 const MAX_NOTIFICATIONS_PER_PASS = 20;
 const MAX_DELIVERY_ATTEMPTS = 5;
 
+export type GoalNotificationState = "pending" | "delivered" | "suppressed" | "exhausted";
+
 type PendingGoalNotification = {
   id: string;
+  eventId: string;
   goalId: string;
   spaceId: string;
   userId: string;
@@ -57,16 +64,65 @@ export function goalNotificationCopy(
   }
 }
 
+/** Keep a bounded, useful reason without ever storing a token or message body. */
+export function redactDeliveryError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/\s+/g, " ")
+    .replace(/[A-Za-z0-9+/=_-]{24,}/g, "[redacted]")
+    .slice(0, 300);
+}
+
 /** Existing per-Space preferences gate goal notices like other owner alerts. */
 function preferenceEnabled(preference: { help: boolean; finish: boolean } | null, kind: string) {
   if (!preference) return true;
   return kind === "completion" ? preference.finish : preference.help;
 }
 
+/** Conditional writes: another reconciler may have claimed this event already. */
+async function settle(
+  prisma: PrismaClient,
+  row: Pick<PendingGoalNotification, "id" | "attempts">,
+  state: Exclude<GoalNotificationState, "pending">,
+  reason?: string,
+) {
+  return await prisma.charlieGoalNotification.updateMany({
+    where: { id: row.id, state: "pending" },
+    data: {
+      state,
+      attempts: row.attempts + 1,
+      // Only an accepted push is ever recorded as delivered.
+      ...(state === "delivered" ? { deliveredAt: new Date(), lastError: null } : {}),
+      ...(state !== "delivered" && reason ? { lastError: redactDeliveryError(reason) } : {}),
+    },
+  });
+}
+
+async function recordFailure(
+  prisma: PrismaClient,
+  row: Pick<PendingGoalNotification, "id" | "attempts">,
+  error: unknown,
+) {
+  const attempts = row.attempts + 1;
+  return await prisma.charlieGoalNotification.updateMany({
+    where: { id: row.id, state: "pending" },
+    data: {
+      attempts,
+      lastError: redactDeliveryError(error),
+      // Exhaustion is terminal but is never a delivery: deliveredAt stays null.
+      ...(attempts >= MAX_DELIVERY_ATTEMPTS
+        ? { state: "exhausted" satisfies GoalNotificationState }
+        : {}),
+    },
+  });
+}
+
 /**
  * Delivers owner notifications from the durable goal-event ledger. The
- * leader-elected Worker calls this in its existing goal reconciliation pass;
- * a unique ledger key prevents a replay from notifying twice.
+ * leader-elected Worker calls this in its existing goal reconciliation pass.
+ * A unique ledger key and a stable event-derived delivery id make replay safe;
+ * after a provider accepts a push, a crash before the ledger write is retried
+ * as at-least-once delivery rather than being reported as exactly-once.
  */
 export async function dispatchGoalNotifications({
   prisma,
@@ -79,11 +135,12 @@ export async function dispatchGoalNotifications({
 }) {
   await runAsSystem("goal notification delivery", async () => {
     const pending = await prisma.charlieGoalNotification.findMany({
-      where: { deliveredAt: null },
+      where: { state: "pending" },
       orderBy: { createdAt: "asc" },
       take: MAX_NOTIFICATIONS_PER_PASS,
       select: {
         id: true,
+        eventId: true,
         goalId: true,
         spaceId: true,
         userId: true,
@@ -95,7 +152,7 @@ export async function dispatchGoalNotifications({
     for (const row of pending as PendingGoalNotification[]) {
       const copy = goalNotificationCopy(row.kind, row.goalId);
       if (!copy) {
-        await markDelivered(prisma, row.id, row.attempts);
+        await settle(prisma, row, "suppressed", "No owner-facing copy for this event");
         continue;
       }
       try {
@@ -106,10 +163,15 @@ export async function dispatchGoalNotifications({
           }),
           ownerBotForGoal(prisma, row),
         ]);
-        if (!preferenceEnabled(preference, row.kind) || !bot?.thread?.id) {
-          await markDelivered(prisma, row.id, row.attempts);
+        if (!preferenceEnabled(preference, row.kind)) {
+          await settle(prisma, row, "suppressed", "Disabled by the Space notification preference");
           continue;
         }
+        if (!bot?.thread?.id) {
+          await settle(prisma, row, "suppressed", "No owner-scoped chat in this Space");
+          continue;
+        }
+        const deliveryId = row.eventId;
         const message: NotificationMessage = {
           kind: copy.kind,
           title: copy.title,
@@ -117,39 +179,49 @@ export async function dispatchGoalNotifications({
           botId: bot.id,
           threadId: bot.thread.id,
           goalId: row.goalId,
+          deliveryId,
         };
-        // Send first: a failed push must not leave an open-app alert that a
-        // retry would duplicate. The durable row stays pending until both land.
-        if (notifications) {
-          await notifications.send(message, {
-            operationId: "notify",
-            traceId: row.goalId,
-            spaceId: row.spaceId,
-            userId: row.userId,
-            botId: bot.id,
-            signal: new AbortController().signal,
-          });
-        }
-        events?.publishChatAlert?.(row.userId, {
-          kind: copy.kind,
-          title: copy.title,
-          body: copy.body,
+        const context = {
+          operationId: "notify",
+          traceId: row.goalId,
           spaceId: row.spaceId,
+          userId: row.userId,
           botId: bot.id,
-          threadId: bot.thread.id,
-          goalId: row.goalId,
-        });
-        await markDelivered(prisma, row.id, row.attempts);
+          signal: new AbortController().signal,
+        };
+        let outcome: NotificationDelivery | "suppressed" = "suppressed";
+        if (notifications) {
+          outcome = notifications.deliver
+            ? await notifications.deliver(message, context)
+            : await notifications.send(message, context).then(() => "delivered" as const);
+        }
+        // Publish before the ledger write, for accepted and undeliverable pushes
+        // alike. A crash in between retries the push; the stable delivery id
+        // replaces the duplicate alert on the client.
+        void Promise.resolve(
+          events?.publishChatAlert?.(row.userId, {
+            kind: copy.kind,
+            title: copy.title,
+            body: copy.body,
+            spaceId: row.spaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            goalId: row.goalId,
+            deliveryId,
+          }),
+        ).catch((error: unknown) => getLogger().error("goal in-app alert", error));
+        if (outcome === "undeliverable") {
+          await settle(prisma, row, "suppressed", "No deliverable push token for this owner");
+          continue;
+        }
+        if (outcome === "suppressed") {
+          await settle(prisma, row, "suppressed", "No notification provider configured");
+          continue;
+        }
+        await settle(prisma, row, "delivered");
       } catch (error) {
         getLogger().error("goal notification delivery", error);
-        const attempts = row.attempts + 1;
-        await prisma.charlieGoalNotification.updateMany({
-          where: { id: row.id, deliveredAt: null },
-          data: {
-            attempts,
-            ...(attempts >= MAX_DELIVERY_ATTEMPTS ? { deliveredAt: new Date() } : {}),
-          },
-        });
+        await recordFailure(prisma, row, error);
       }
     }
   });
@@ -184,13 +256,5 @@ async function ownerBotForGoal(
     },
     select: { id: true, thread: { select: { id: true } } },
     orderBy: { createdAt: "asc" },
-  });
-}
-
-/** Conditional write: another reconciler may have claimed this event already. */
-async function markDelivered(prisma: PrismaClient, id: string, attempts: number) {
-  await prisma.charlieGoalNotification.updateMany({
-    where: { id, deliveredAt: null },
-    data: { deliveredAt: new Date(), attempts: attempts + 1 },
   });
 }

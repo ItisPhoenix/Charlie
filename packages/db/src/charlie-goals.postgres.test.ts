@@ -210,19 +210,75 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     await append(2);
     const rows = await system.charlieGoalNotification.findMany({
       where: { goalId: created.id },
-      select: { id: true, eventId: true, kind: true, seq: true, deliveredAt: true },
+      select: { id: true, eventId: true, kind: true, seq: true, state: true, deliveredAt: true },
     });
     expect(rows).toMatchObject([
-      { eventId: expect.any(String), kind: "verification", seq: 2, deliveredAt: null },
+      {
+        eventId: expect.any(String),
+        kind: "verification",
+        seq: 2,
+        state: "pending",
+        deliveredAt: null,
+      },
     ]);
     await expect(append(2)).rejects.toThrow();
     const delivered = await runAsSystem("test notification delivery", () =>
       prisma.charlieGoalNotification.updateMany({
-        where: { id: rows[0]!.id, deliveredAt: null },
-        data: { deliveredAt: new Date() },
+        where: { id: rows[0]!.id, state: "pending" },
+        data: { state: "delivered", deliveredAt: new Date() },
       }),
     );
     expect(delivered.count).toBe(1);
+  });
+
+  it("keeps exhausted goal notifications terminal and never records them as delivered", async () => {
+    const created = await createGoalDraft(prisma, actor, plan(`p5-notify-exhaust-${nonce}`));
+    await runAsTenant(actor, () =>
+      prisma.$transaction((tx) =>
+        appendGoalEvent(tx, {
+          goalId: created.id,
+          ...actor,
+          seq: 2,
+          type: "goal.node.run_terminal",
+          payload: { outcome: "failed", runId: "fixture-run" },
+        }),
+      ),
+    );
+    const [row] = await system.charlieGoalNotification.findMany({
+      where: { goalId: created.id },
+      select: { id: true },
+    });
+    await runAsSystem("test exhausted notification", () =>
+      prisma.charlieGoalNotification.update({
+        where: { id: row!.id },
+        data: {
+          state: "exhausted",
+          attempts: 5,
+          lastError: "Expo push failed (503) after 5 attempts",
+        },
+      }),
+    );
+    const pending = await runAsSystem("test pending notification query", () =>
+      prisma.charlieGoalNotification.findMany({
+        where: { state: "pending", goalId: created.id },
+        select: { id: true },
+      }),
+    );
+    expect(pending).toEqual([]);
+    const [stored] = await system.charlieGoalNotification.findMany({
+      where: { goalId: created.id },
+      select: { state: true, deliveredAt: true, lastError: true, attempts: true },
+    });
+    expect(stored).toMatchObject({ state: "exhausted", deliveredAt: null, attempts: 5 });
+    expect(stored?.lastError).toContain("503");
+    await expect(
+      runAsSystem("test invalid notification state", () =>
+        prisma.charlieGoalNotification.update({
+          where: { id: row!.id },
+          data: { state: "verified" },
+        }),
+      ),
+    ).rejects.toThrow();
   });
 
   it("enforces owner-private isolation even between members of one Space", async () => {

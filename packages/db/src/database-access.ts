@@ -102,6 +102,12 @@ async function provisionWith(owner: Client, runtimeUrl: string): Promise<{ warni
       IF to_regclass('public.charlie_goal_events') IS NOT NULL THEN
         REVOKE UPDATE, DELETE ON TABLE "charlie_goal_events" FROM ${RUNTIME_ROLE};
       END IF;
+      -- The delivery ledger is append-only apart from its own delivery state:
+      -- the worker may record an outcome, but nobody may erase the durable row.
+      IF to_regclass('public.charlie_goal_notifications') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE ON TABLE "charlie_goal_notifications" TO ${RUNTIME_ROLE};
+        REVOKE DELETE ON TABLE "charlie_goal_notifications" FROM ${RUNTIME_ROLE};
+      END IF;
     END $charlie_goal_grants$;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public
       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${RUNTIME_ROLE};

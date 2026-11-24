@@ -122,6 +122,8 @@ describe("full artifact resource policy", () => {
 
 describe("decodeGoalArtifactText redaction", () => {
   it("redacts credentials appearing beyond the preview boundary", () => {
+    // Deliberately low-entropy and obviously synthetic: this exercises the
+    // bearer-token redaction path without resembling a real credential.
     const token = "SYNTHETIC_NOT_A_REAL_TOKEN_0000";
     const bytes = new TextEncoder().encode(
       `${"a".repeat(GOAL_ARTIFACT_PREVIEW_BYTES + 100)}\nbearer ${token}\n`,
