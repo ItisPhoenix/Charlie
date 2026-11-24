@@ -1,3 +1,4 @@
+import { DESKTOP_PROTECTION_REFUSAL_PREFIX } from "@rakazo/core";
 import { parse as parseShellCommand } from "shell-quote";
 import {
   braceExpansionHazard,
@@ -638,5 +639,16 @@ export function desktopProtectionGuardMessage(reason: string): string {
       : reason === "command substitution" || reason === "backtick"
         ? " For HTTP authentication, use the client's auth support or python3 -c reading the saved command credential from os.environ. Never print credentials. No request ran, so this refusal does not indicate invalid credentials."
         : "";
-  return `This command was not run: desktop-protection guard: ${reason}. Shell access is still available.${recovery} Do not stop or restart browser or desktop processes.`;
+  return `${DESKTOP_PROTECTION_REFUSAL_PREFIX}${reason}. Shell access is still available.${recovery} Do not stop or restart browser or desktop processes.`;
+}
+
+/**
+ * A tool result that finishes a call as proven non-execution: the guard refused
+ * before anything ran, and the stored outcome records that durable provenance.
+ */
+export function desktopProtectionRefusalResult(reason: string): {
+  error: string;
+  nonExecution: true;
+} {
+  return { error: desktopProtectionGuardMessage(reason), nonExecution: true };
 }

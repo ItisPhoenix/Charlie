@@ -38,7 +38,7 @@ import {
 } from "./computer-tools.js";
 import {
   desktopGuardApplies,
-  desktopProtectionGuardMessage,
+  desktopProtectionRefusalResult,
   protectedComputerLifecycleRefusal,
 } from "./desktop-command-guard.js";
 import { nativeShellCommandArgv, usesNativeShell } from "./native-shell.js";
@@ -376,7 +376,7 @@ export const computerTools: ToolHandlers = {
     const command = String(args.command ?? args.cmd ?? "");
     const refusal = protectedComputerLifecycleRefusal(command);
     if (desktopGuardApplies(ctx.computer) && refusal) {
-      return call.finish({ error: desktopProtectionGuardMessage(refusal) });
+      return call.finish(desktopProtectionRefusalResult(refusal));
     }
     const cwd = resolveBotWorkspaceCwd(
       ctx.computer.mode,

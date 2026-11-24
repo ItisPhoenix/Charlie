@@ -8,7 +8,7 @@ import {
 import type { Artifact, Prisma } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
 import { resolveBotWorkspacePath } from "./computer-support.js";
-import { desktopGuardApplies, desktopProtectionGuardMessage } from "./desktop-command-guard.js";
+import { desktopGuardApplies, desktopProtectionRefusalResult } from "./desktop-command-guard.js";
 import { protectedActivateScriptWriteRefusal } from "./desktop-guard-words.js";
 import { generateMediaFromTool } from "./media-generation-tools.js";
 import { mediaDelivery, scheduleMediaPoll } from "./media-video-poll.js";
@@ -99,7 +99,7 @@ export const fileTools: ToolHandlers = {
     if (desktopGuardApplies(ctx.computer)) {
       const activateRefusal = protectedActivateScriptWriteRefusal(filePath);
       if (activateRefusal) {
-        return call.finish({ error: desktopProtectionGuardMessage(activateRefusal) });
+        return call.finish(desktopProtectionRefusalResult(activateRefusal));
       }
     }
     const content = new TextEncoder().encode(textContentArg(args.content, ""));

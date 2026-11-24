@@ -1,5 +1,7 @@
+import { effectExecution } from "@rakazo/core";
 import { describe, expect, it, vi } from "vitest";
 import { completeExternalEffect, resolveDuplicateEffectGate } from "./approval-effect.js";
+import { desktopProtectionRefusalResult } from "./desktop-command-guard.js";
 import { effectOutcome, replayEffectResult, storeEffectOutcome } from "./effect-outcome.js";
 
 describe("effectOutcome", () => {
@@ -40,14 +42,17 @@ describe("completeExternalEffect records an explicit outcome", () => {
     [{ written: true }, "success"],
     [{ error: "computer disconnected" }, "failure"],
     [{ error: "outcome unknown", uncertain: true }, "uncertain"],
-  ] as const)("stores outcome %s as %s while keeping status completed", async (result, expected) => {
-    const s = store();
-    await expect(completeExternalEffect(s, "effect-1", "executing", result)).resolves.toBe(true);
-    expect(s.externalEffect.updateMany).toHaveBeenCalledWith({
-      where: { id: "effect-1", status: "executing" },
-      data: { status: "completed", result: { ...result, outcome: expected } },
-    });
-  });
+  ] as const)(
+    "stores outcome %s as %s while keeping status completed",
+    async (result, expected) => {
+      const s = store();
+      await expect(completeExternalEffect(s, "effect-1", "executing", result)).resolves.toBe(true);
+      expect(s.externalEffect.updateMany).toHaveBeenCalledWith({
+        where: { id: "effect-1", status: "executing" },
+        data: { status: "completed", result: { ...result, outcome: expected } },
+      });
+    },
+  );
 
   it("leaves a non-object result unchanged", async () => {
     const s = store();
@@ -56,6 +61,19 @@ describe("completeExternalEffect records an explicit outcome", () => {
       where: { id: "effect-1", status: "executing" },
       data: { status: "completed", result: "plain result" },
     });
+  });
+
+  it("stores a guard refusal with durable non-execution provenance", async () => {
+    const s = store();
+    const result = desktopProtectionRefusalResult("pkill chromium");
+    await expect(completeExternalEffect(s, "effect-1", "executing", result)).resolves.toBe(true);
+    const stored = { ...result, outcome: "failure" };
+    expect(s.externalEffect.updateMany).toHaveBeenCalledWith({
+      where: { id: "effect-1", status: "executing" },
+      data: { status: "completed", result: stored },
+    });
+    expect(effectOutcome(stored)).toBe("failure");
+    expect(effectExecution("completed", stored)).toBe("nonExecution");
   });
 });
 
@@ -89,4 +107,3 @@ describe("replay of stored outcomes", () => {
     expect(replayEffectResult(legacy)).toBe(legacy);
   });
 });
-

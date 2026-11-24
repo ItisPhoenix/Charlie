@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { GoalRunEvidenceSchema } from "@rakazo/contracts";
+import { DESKTOP_PROTECTION_REFUSAL_PREFIX } from "@rakazo/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertGoalArtifactInspections,
@@ -2066,6 +2067,190 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
           "not durably settled",
         );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    // Production shape: a completed failure row whose result is the desktop
+    // protection guard's own refusal, so nothing was executed. The marker is
+    // durable provenance; the message alone covers historical rows.
+    const guardRefusalMessage = `${DESKTOP_PROTECTION_REFUSAL_PREFIX}pkill chromium. Shell access is still available.`;
+    const markedGuardRefusal = {
+      error: guardRefusalMessage,
+      nonExecution: true,
+      outcome: "failure",
+    };
+
+    it("retries a failed node after completed guard refusals prove non-execution", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-proven-non-execution");
+      try {
+        // Five refusals on the failed run, as in the production failure set;
+        // the successful run's settled effects are left untouched.
+        await setBrokenEffectResult(staged, markedGuardRefusal);
+        for (let index = 0; index < 4; index += 1) {
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.brokenRunId,
+              kind: "fixture_guard_refusal",
+              idempotencyKey: `p5-refusal-${randomUUID()}`,
+              status: "completed",
+              request: { operation: "synthetic refused command; nothing executed" },
+              result: markedGuardRefusal,
+            },
+          });
+        }
+        await expect(
+          retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
+        ).resolves.toMatchObject({
+          nodeKey: "broken",
+          status: "pending",
+          generation: 2,
+          previousRunId: staged.brokenRunId,
+        });
+        // Nothing historical is rewritten: the failed run and all effects stay.
+        expect(
+          await system.run.findUniqueOrThrow({ where: { id: staged.brokenRunId } }),
+        ).toMatchObject({ status: "failed" });
+        expect(await system.externalEffect.count({ where: { runId: staged.brokenRunId } })).toBe(5);
+        expect(
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: staged.goalId, key: "broken" },
+          }),
+        ).toMatchObject({ status: "pending", generation: 2, runId: null });
+        const retryEvent = await system.charlieGoalEvent.findFirstOrThrow({
+          where: { goalId: staged.goalId, type: "goal.node.retry_requested" },
+        });
+        expect(retryEvent.payload).toMatchObject({
+          previousRunId: staged.brokenRunId,
+          generation: 2,
+        });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("retries after a historical guard refusal without the durable marker", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-legacy-guard-refusal");
+      try {
+        await setBrokenEffectResult(staged, { error: guardRefusalMessage });
+        await expect(
+          retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
+        ).resolves.toMatchObject({ generation: 2 });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it.each([
+      ["an unrelated completed failure", { error: "computer disconnected", outcome: "failure" }],
+      [
+        "an untrusted claim in error text",
+        { error: "This command was not run because the owner cancelled it" },
+      ],
+    ])("keeps blocking retry after %s", async (_label, result) => {
+      const staged = await stagedBlockedGoal(`p5-retry-unproven-${Date.now()}`);
+      try {
+        await setBrokenEffectResult(staged, result);
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("resumes an owner-paused goal after a guard refusal proves non-execution", async () => {
+      const bot = await system.bot.create({
+        data: { spaceId, userId, name: "Resume refusal staged", color: "blue" },
+      });
+      await system.thread.create({ data: { spaceId, userId, botId: bot.id } });
+      const input = plan("p5-resume-non-execution");
+      const draft = await createGoalDraft(prisma, actor, {
+        ...input,
+        nodes: input.nodes.map((node) => ({ ...node, assigneeBotId: bot.id })),
+      });
+      try {
+        await activateGoalDraft(prisma, actor, draft.id);
+        const [runId] = await runAsSystem("Resume refusal dispatch", () =>
+          reconcileActiveGoalNodes(prisma),
+        );
+        const effect = await system.externalEffect.create({
+          data: {
+            spaceId,
+            runId: runId!,
+            kind: "fixture_guard_refusal",
+            idempotencyKey: `p5-resume-refusal-${randomUUID()}`,
+            status: "completed",
+            request: { operation: "synthetic refused command; nothing executed" },
+            result: markedGuardRefusal,
+          },
+        });
+        await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
+        expect(
+          await runAsSystem("Resume refusal reconciliation", () =>
+            reconcileActiveGoalNodes(prisma),
+          ),
+        ).toEqual([]);
+        expect(
+          await system.charlieGoalNode.findFirstOrThrow({
+            where: { goalId: draft.id, key: "collect" },
+          }),
+        ).toMatchObject({ status: "awaiting_verification" });
+
+        expect(await pauseCharlieGoal(prisma, actor, draft.id)).toMatchObject({ status: "paused" });
+        // An unproven failure on the same row keeps the goal fail-closed.
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { result: { error: "computer disconnected", outcome: "failure" } },
+        });
+        await expect(resumeCharlieGoal(prisma, actor, draft.id)).rejects.toThrow(
+          "Unsettled external effects block resumption",
+        );
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { result: markedGuardRefusal },
+        });
+        await expect(resumeCharlieGoal(prisma, actor, draft.id)).resolves.toMatchObject({
+          status: "active",
+        });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, draft.id);
+      }
+    });
+
+    it("permits paused owner verification after a guard refusal proves non-execution", async () => {
+      const staged = await stagedBlockedGoal("p5-paused-review-non-execution");
+      try {
+        const effect = await system.externalEffect.findFirstOrThrow({
+          where: { runId: staged.collectRunId },
+        });
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { status: "completed", result: markedGuardRefusal },
+        });
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+        ).resolves.toEqual({ status: "verified" });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects paused owner verification after an unproven failure", async () => {
+      const staged = await stagedBlockedGoal("p5-paused-review-unproven-failure");
+      try {
+        const effect = await system.externalEffect.findFirstOrThrow({
+          where: { runId: staged.collectRunId },
+        });
+        await system.externalEffect.update({
+          where: { id: effect.id },
+          data: { status: "completed", result: { error: "computer disconnected" } },
+        });
+        await expect(
+          attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
+        ).rejects.toThrow("Unsettled external effects block owner verification");
       } finally {
         await cancelCharlieGoal(prisma, actor, staged.goalId);
       }

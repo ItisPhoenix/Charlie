@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { EffectOutcome, GoalNodeStatus } from "@rakazo/core";
-import { analyzeGoalGraph, effectOutcome, escapePromptData } from "@rakazo/core";
+import type { EffectExecution, GoalNodeStatus } from "@rakazo/core";
+import { analyzeGoalGraph, effectExecution, escapePromptData } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import { cancelRunsInTransaction } from "./cancel-runs.js";
 import {
@@ -157,13 +157,18 @@ type EffectBlocker = {
   id: string;
   runId: string | null;
   status: string;
-  outcome: EffectOutcome;
+  /**
+   * How execution actually proceeded. Only proven non-execution is not a block;
+   * uncertain, pending and known failures stay blocks.
+   */
+  execution: EffectExecution;
 };
 
 /**
  * Every effect belonging to a goal, including runs from earlier retry generations
- * that are no longer referenced by a node. A finalized ledger row is settled only
- * when its stored outcome is success; uncertainty and known failures stay blocks.
+ * that are no longer referenced by a node. A finalized ledger row blocks recovery
+ * unless execution is proven non-execution (the desktop-protection guard's
+ * refusal, durable or legacy); uncertainty and known failures stay blocks.
  */
 async function goalEffectBlockers(
   tx: Prisma.TransactionClient,
@@ -208,9 +213,9 @@ async function goalEffectBlockers(
       id: effect.id,
       runId: effect.runId,
       status: effect.status,
-      outcome: effectOutcome(effect.result),
+      execution: effectExecution(effect.status, effect.result),
     }))
-    .filter((effect) => effect.status !== "completed" || effect.outcome !== "success");
+    .filter((effect) => effect.execution !== "nonExecution" && effect.execution !== "success");
 }
 
 /** The full set of checks a goal must pass before the worker may dispatch again.
