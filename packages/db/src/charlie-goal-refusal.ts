@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { desktopProtectionGuardMessage } from "@rakazo/core";
+import {
+  desktopProtectionGuardMessage,
+  desktopProtectionRefusalReason,
+  guardedOperation,
+  hasUncertainEffectResult,
+} from "@rakazo/core";
 
 /** Append-only goal event that records an audited legacy-refusal decision. */
 export const NON_EXECUTION_RECONCILED_EVENT = "goal.effect.non_execution_reconciled";
@@ -42,6 +47,39 @@ export function parseReconciliation(payload: unknown): ReconciliationRecord | un
   return p as unknown as ReconciliationRecord;
 }
 
+/** The digest of the stored operation the guard refused, when there is one. */
+export function storedOperationDigest(kind: string, request: unknown): string | undefined {
+  const operation = guardedOperation(kind, request);
+  return operation ? createHash("sha256").update(operation).digest("hex") : undefined;
+}
+
+/**
+ * An audited decision only applies to the exact effect it inspected. A changed
+ * operation, result, status or run makes the record stale and fail-closed.
+ */
+export function reconciliationMatches(
+  reconciliation: ReconciliationRecord | undefined,
+  effect: {
+    id: string;
+    runId: string;
+    status: string;
+    kind: string;
+    request: unknown;
+    result: unknown;
+  },
+): boolean {
+  if (!reconciliation || effect.status !== "completed") return false;
+  if (reconciliation.effectId !== effect.id || reconciliation.runId !== effect.runId) return false;
+  if (hasUncertainEffectResult(effect.result)) return false;
+  const result = record(effect.result);
+  return (
+    typeof result?.error === "string" &&
+    result.error === reconciliation.message &&
+    desktopProtectionRefusalReason(result.error) === reconciliation.reason &&
+    storedOperationDigest(effect.kind, effect.request) === reconciliation.operationDigest
+  );
+}
+
 /** Deterministic JSON for the evidence digest, without trusting result shape. */
 function canonical(value: unknown): string | undefined {
   if (value === null || typeof value !== "object") {
@@ -66,7 +104,8 @@ function canonical(value: unknown): string | undefined {
 
 /**
  * The digest an owner inspects and confirms. It binds the confirmation to the
- * exact goal, run, effect, ledger status, stored result and reconciliation state.
+ * exact goal, run, effect, ledger status, stored operation, result and
+ * reconciliation state.
  */
 export function effectEvidenceDigest(input: {
   goalId: string;
@@ -74,6 +113,7 @@ export function effectEvidenceDigest(input: {
   effectId: string;
   kind: string;
   status: string;
+  operationDigest: string | undefined;
   result: unknown;
   reconciliation: "none" | "audited";
 }): string {
@@ -84,6 +124,7 @@ export function effectEvidenceDigest(input: {
     effectId: input.effectId,
     kind: input.kind,
     status: input.status,
+    operationDigest: input.operationDigest ?? "<none>",
     result,
     reconciliation: input.reconciliation,
   });

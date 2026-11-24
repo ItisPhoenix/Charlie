@@ -4,6 +4,7 @@ import {
   buildArtifactPreview,
   canInspectFullArtifact,
   decodeGoalArtifactText,
+  describeOperation,
   GOAL_ARTIFACT_FULL_VIEW_BYTES,
   GOAL_ARTIFACT_PREVIEW_BYTES,
   goalEvidenceBlocks,
@@ -135,6 +136,35 @@ describe("decodeGoalArtifactText redaction", () => {
     const decoded = decodeGoalArtifactText(new Uint8Array([0xff, 0xfe, 0xfd]));
     expect(decoded.ok).toBe(false);
     expect(decoded.text).toBe("");
+  });
+});
+
+describe("describeOperation", () => {
+  it("shows a bounded, redacted shell command", () => {
+    const secret = "a".repeat(60);
+    const shown = describeOperation("shell", {
+      command: `pkill chromium --token=${secret} ${"b".repeat(300)}`,
+    });
+    expect(shown.length).toBeLessThanOrEqual(240);
+    expect(shown).toContain("pkill chromium");
+    expect(shown).toContain("[redacted]");
+    expect(shown).not.toContain(secret);
+    expect(shown.endsWith("…")).toBe(true);
+  });
+
+  it("shows the file path without file contents", () => {
+    const shown = describeOperation("write_file", {
+      path: "scripts/activate",
+      content: "secret body",
+    });
+    expect(shown).toBe("scripts/activate");
+    expect(shown).not.toContain("secret body");
+  });
+
+  it("is explicit when no operation is stored", () => {
+    expect(describeOperation("fixture_send_message", { to: "owner" })).toContain(
+      "No stored operation",
+    );
   });
 });
 

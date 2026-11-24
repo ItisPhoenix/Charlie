@@ -2196,6 +2196,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
                 effectId: id,
                 kind: "shell",
                 status: "completed",
+                operationDigest: refusedCommandDigest,
                 result: legacyGuardRefusal,
                 reconciliation: "none",
               }),
@@ -2273,6 +2274,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
               effectId,
               kind: "fixture_send_message",
               status: "completed",
+              operationDigest: undefined,
               result: legacyGuardRefusal,
               reconciliation: "none",
             }),
@@ -2372,6 +2374,151 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         );
       } finally {
         await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("rejects a confirmation bound to an operation that changed after inspection", async () => {
+      const staged = await stagedBlockedGoal("p5-confirm-changed-operation");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, legacyGuardRefusal);
+        const inspected = await readGoalRunEvidence(
+          prisma,
+          actor,
+          staged.goalId,
+          staged.brokenRunId,
+        );
+        const shown = inspected.effects.find((effect) => effect.id === effectId)!;
+        await system.externalEffect.update({
+          where: { id: effectId },
+          data: { request: { command: "pkill firefox" } },
+        });
+        const current = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
+        expect(current.effects.find((effect) => effect.id === effectId)?.evidenceDigest).not.toBe(
+          shown.evidenceDigest,
+        );
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, {
+            runId: staged.brokenRunId,
+            evidenceDigest: shown.evidenceDigest,
+            note: "Owner inspected the original refused command before it changed.",
+          }),
+        ).rejects.toThrow("inspected evidence changed");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("treats a reconciliation of a changed operation as stale and blocks recovery", async () => {
+      const staged = await stagedBlockedGoal("p5-stale-reconciliation");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, legacyGuardRefusal);
+        const inspected = await readGoalRunEvidence(
+          prisma,
+          actor,
+          staged.goalId,
+          staged.brokenRunId,
+        );
+        const shown = inspected.effects.find((effect) => effect.id === effectId)!;
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, {
+            runId: staged.brokenRunId,
+            evidenceDigest: shown.evidenceDigest,
+            note: "Owner checked the recorded command and the guard's refusal reason.",
+          }),
+        ).resolves.toMatchObject({ reconciled: true });
+        expect(
+          (
+            await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId)
+          ).effects.find((effect) => effect.id === effectId)?.reconciliation,
+        ).toBe("audited");
+
+        // The stored operation drifts after the audit; the old record must not
+        // keep vouching for a different operation.
+        await system.externalEffect.update({
+          where: { id: effectId },
+          data: { request: { command: "pkill firefox" } },
+        });
+        const after = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
+        expect(after.effects.find((effect) => effect.id === effectId)).toMatchObject({
+          reconciliation: "none",
+          operationSummary: "pkill firefox",
+          refusalReason: guardReason,
+        });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("exposes six production-shaped refusals across paged evidence", async () => {
+      const gary = await stagedBlockedGoal("p5-gary-138-effects");
+      const gordon = await stagedBlockedGoal("p5-gordon-6-effects");
+      try {
+        // Gary: 133 settled effects and five guard refusals on one Run.
+        for (let index = 0; index < 137; index += 1) {
+          const refused = index < 5;
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: gary.collectRunId,
+              kind: refused ? "shell" : "phase5_test_settled_effect",
+              idempotencyKey: `p5-gary-${randomUUID()}`,
+              status: "completed",
+              request: refused ? { command: refusedCommand } : { operation: "synthetic settled" },
+              result: refused
+                ? { error: guardRefusalMessage, outcome: "failure" }
+                : { outcome: "success" },
+            },
+          });
+        }
+        // Gordon: five settled effects and one guard refusal.
+        for (let index = 0; index < 5; index += 1) {
+          const refused = index === 0;
+          await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: gordon.collectRunId,
+              kind: refused ? "shell" : "phase5_test_settled_effect",
+              idempotencyKey: `p5-gordon-${randomUUID()}`,
+              status: "completed",
+              request: refused ? { command: refusedCommand } : { operation: "synthetic settled" },
+              result: refused
+                ? { error: guardRefusalMessage, outcome: "failure" }
+                : { outcome: "success" },
+            },
+          });
+        }
+
+        const collectRefusals = async (
+          goalId: string,
+          runId: string,
+        ): Promise<
+          Array<{ id: string; refusalReason: string | null; operationSummary: string }>
+        > => {
+          const found = [];
+          let cursors: { effects?: string } = {};
+          for (let page = 0; page < 5; page += 1) {
+            const shown = await readGoalRunEvidence(prisma, actor, goalId, runId, cursors);
+            found.push(...shown.effects);
+            if (!shown.cursors.effects) break;
+            cursors = { effects: shown.cursors.effects };
+          }
+          return found.filter((effect) => effect.refusalReason !== null);
+        };
+
+        const garyRefusals = await collectRefusals(gary.goalId, gary.collectRunId);
+        const gordonRefusals = await collectRefusals(gordon.goalId, gordon.collectRunId);
+        expect(garyRefusals).toHaveLength(5);
+        expect(gordonRefusals).toHaveLength(1);
+        for (const refusal of [...garyRefusals, ...gordonRefusals]) {
+          expect(refusal.refusalReason).toBe(guardReason);
+          expect(refusal.operationSummary).toBe(refusedCommand);
+        }
+      } finally {
+        await cancelCharlieGoal(prisma, actor, gary.goalId);
+        await cancelCharlieGoal(prisma, actor, gordon.goalId);
       }
     });
 

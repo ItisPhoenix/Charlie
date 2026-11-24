@@ -132,6 +132,7 @@ const EVIDENCE: GoalRunEvidenceView = {
       summaryTruncated: false,
       factsTruncated: false,
       refusalReason: null,
+      operationSummary: "read journal.txt",
       reconciliation: "none",
       evidenceDigest: "a".repeat(64),
     },
@@ -163,6 +164,7 @@ const REFUSAL_EVIDENCE: GoalRunEvidenceView = {
       summaryTruncated: false,
       factsTruncated: false,
       refusalReason: "protected command pkill",
+      operationSummary: "pkill chromium",
       reconciliation: "none",
       evidenceDigest: "b".repeat(64),
     },
@@ -386,6 +388,9 @@ describe("GoalsView", () => {
     });
 
     await click(findByText("Inspect run evidence"));
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-operation']")?.textContent,
+    ).toContain("pkill chromium");
     const open = container.querySelector<HTMLButtonElement>(
       "[data-testid='node-run-evidence-reconcile-refusal']",
     )!;
@@ -394,6 +399,9 @@ describe("GoalsView", () => {
 
     expect(container.querySelector("[data-testid='reconcile-evidence']")?.textContent).toContain(
       "desktop-protection guard",
+    );
+    expect(container.querySelector("[data-testid='reconcile-operation']")?.textContent).toContain(
+      "pkill chromium",
     );
     expect(
       container.querySelector("[data-testid='reconcile-refusal-reason']")?.textContent,

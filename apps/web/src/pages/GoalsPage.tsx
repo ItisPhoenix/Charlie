@@ -115,6 +115,7 @@ export type GoalRunEvidenceView = {
     summaryTruncated: boolean;
     factsTruncated: boolean;
     refusalReason: string | null;
+    operationSummary: string;
     reconciliation: "none" | "audited";
     evidenceDigest: string;
   }>;
@@ -322,9 +323,14 @@ function RunEvidencePanel({
                 <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
               </p>
               {effect.refusalReason ? (
-                <p data-testid={`${testId}-refusal-reason`}>
-                  <Trans>Refusal reason</Trans>: {effect.refusalReason}
-                </p>
+                <>
+                  <p data-testid={`${testId}-operation`}>
+                    <Trans>Refused operation</Trans>: {effect.operationSummary}
+                  </p>
+                  <p data-testid={`${testId}-refusal-reason`}>
+                    <Trans>Refusal reason</Trans>: {effect.refusalReason}
+                  </p>
+                </>
               ) : null}
               {effect.reconciliation === "audited" ? (
                 <p data-testid={`${testId}-reconciled`} className="text-muted-foreground">
@@ -1159,6 +1165,9 @@ export function GoalsView({
               >
                 {reconciling.effect.summary}
               </pre>
+              <p data-testid="reconcile-operation">
+                <Trans>Refused operation</Trans>: {reconciling.effect.operationSummary}
+              </p>
               <p data-testid="reconcile-refusal-reason">
                 <Trans>Refusal reason</Trans>: {reconciling.effect.refusalReason}
               </p>

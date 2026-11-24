@@ -6,7 +6,6 @@ import {
   desktopProtectionRefusalReason,
   effectExecution,
   escapePromptData,
-  guardedOperation,
   hasUncertainEffectResult,
   isGuardNonExecutionAttestation,
 } from "@rakazo/core";
@@ -22,6 +21,8 @@ import {
   effectEvidenceDigest,
   NON_EXECUTION_RECONCILED_EVENT,
   parseReconciliation,
+  reconciliationMatches,
+  storedOperationDigest,
 } from "./charlie-goal-refusal.js";
 import type { GoalPlanNodeInput } from "./charlie-goals.js";
 import { normalizeGoalDraft } from "./charlie-goals.js";
@@ -185,10 +186,6 @@ function resultRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function operationDigest(operation: string | undefined): string | undefined {
-  return operation ? createHash("sha256").update(operation).digest("hex") : undefined;
-}
-
 /**
  * Every effect belonging to a goal, including runs from earlier retry generations
  * that are no longer referenced by a node. A completed row blocks recovery unless
@@ -240,15 +237,13 @@ async function goalEffectBlockers(
       select: { payload: true },
     }),
   ]);
-  const reconciled = new Map<string, ReconciliationRecord>();
-  for (const event of reconciliationEvents) {
-    const record = parseReconciliation(event.payload);
-    if (record) reconciled.set(record.effectId, record);
-  }
+  const reconciliationRecords = reconciliationEvents
+    .map((event) => parseReconciliation(event.payload))
+    .filter((item): item is ReconciliationRecord => Boolean(item));
   return effects
     .map((effect) => {
       const result = resultRecord(effect.result);
-      const digest = operationDigest(guardedOperation(effect.kind, effect.request));
+      const digest = storedOperationDigest(effect.kind, effect.request);
       const attestation = result?.nonExecution;
       let nonExecutionProof: "guard" | "reconciled" | undefined;
       // A guard attestation is only trusted when it matches the tool, the exact
@@ -264,13 +259,9 @@ async function goalEffectBlockers(
       }
       // Legacy rows need an audited owner reconciliation anchored to the same
       // message and operation; a message prefix alone proves nothing.
-      const audited = reconciled.get(effect.id);
       if (
         !nonExecutionProof &&
-        audited &&
-        audited.runId === effect.runId &&
-        audited.operationDigest === digest &&
-        result?.error === audited.message
+        reconciliationRecords.some((item) => reconciliationMatches(item, effect))
       ) {
         nonExecutionProof = "reconciled";
       }
@@ -1781,8 +1772,7 @@ export function reconcileGoalEffectNonExecution(
       if (!reason || hasUncertainEffectResult(effect.result)) {
         throw new GoalTransitionError("The effect is not a proven desktop-protection refusal.");
       }
-      const operation = guardedOperation(effect.kind, effect.request);
-      const digest = operationDigest(operation);
+      const digest = storedOperationDigest(effect.kind, effect.request);
       if (!digest) throw new GoalTransitionError("The stored operation cannot be corroborated.");
       const message = desktopProtectionGuardMessage(reason);
 
@@ -1805,6 +1795,7 @@ export function reconcileGoalEffectNonExecution(
         effectId,
         kind: effect.kind,
         status: effect.status,
+        operationDigest: digest,
         result: effect.result,
       };
       const shownDigest = effectEvidenceDigest({ ...evidence, reconciliation: "none" });

@@ -211,6 +211,8 @@ export const GoalRunEvidenceSchema = z.strictObject({
       factsTruncated: z.boolean(),
       /** The guard's reason when this row is a legacy desktop-protection refusal. */
       refusalReason: z.string().nullable(),
+      /** Bounded, redacted view of the operation; never raw tool arguments. */
+      operationSummary: z.string(),
       reconciliation: z.enum(["none", "audited"]),
       /** Binds owner confirmation to the exact inspected evidence. */
       evidenceDigest: z.string().length(64),

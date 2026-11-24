@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import type { EffectExecution } from "@rakazo/core";
-import { desktopProtectionRefusalReason, effectExecution } from "@rakazo/core";
+import { desktopProtectionRefusalReason, effectExecution, guardedOperation } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import {
   effectEvidenceDigest,
   NON_EXECUTION_RECONCILED_EVENT,
   parseReconciliation,
+  reconciliationMatches,
+  storedOperationDigest,
 } from "./charlie-goal-refusal.js";
 import type { Prisma, PrismaClient } from "./client.js";
 import { runAsTenant } from "./row-security.js";
@@ -238,13 +240,32 @@ export type EffectPresentation = {
   factsTruncated: boolean;
   /** The guard's own reason when this row records a legacy refusal. */
   refusalReason: string | null;
+  /** Bounded, redacted view of the operation the owner is asked to inspect. */
+  operationSummary: string;
 };
+
+const MAX_OPERATION_SUMMARY = 240;
+
+/** Bounded and redacted; raw tool arguments never leave the server. */
+export function describeOperation(kind: string, request: unknown): string {
+  const operation = guardedOperation(kind, request);
+  if (operation === undefined) return "No stored operation is available for inspection.";
+  const scrubbed = scrubEvidenceText(operation).replace(/\s+/g, " ").trim();
+  if (!scrubbed) return "Operation details were redacted.";
+  return scrubbed.length > MAX_OPERATION_SUMMARY
+    ? `${scrubbed.slice(0, MAX_OPERATION_SUMMARY - 1)}…`
+    : scrubbed;
+}
 
 /**
  * Only allowlisted result scalars are shown. Presentation uses the same strict
  * classifier as recovery: missing or malformed outcomes never read as success.
  */
-export function summarizeEffectResult(result: unknown, status: string): EffectPresentation {
+export function summarizeEffectResult(
+  result: unknown,
+  status: string,
+  operation?: { kind: string; request: unknown },
+): EffectPresentation {
   let outcome: EffectPresentation["outcome"];
   if (status === "denied") outcome = "denied";
   else if (status === "executing" || status === "approved" || status === "intended")
@@ -282,6 +303,9 @@ export function summarizeEffectResult(result: unknown, status: string): EffectPr
     summaryTruncated: raw.length > MAX_SUMMARY,
     factsTruncated,
     refusalReason: refusalReason ? scrubEvidenceText(refusalReason).slice(0, 120) : null,
+    operationSummary: operation
+      ? describeOperation(operation.kind, operation.request)
+      : "Operation details unavailable.",
   };
 }
 
@@ -393,7 +417,7 @@ async function loadEvidencePages(
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: GOAL_EVIDENCE_PAGE_SIZE + 1,
         ...(cursors.effects ? { cursor: { id: cursors.effects }, skip: 1 } : {}),
-        select: { id: true, kind: true, status: true, result: true },
+        select: { id: true, runId: true, kind: true, status: true, request: true, result: true },
       }),
       client.artifact.findMany({
         where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
@@ -412,11 +436,9 @@ async function loadEvidencePages(
     where: { goalId, type: NON_EXECUTION_RECONCILED_EVENT },
     select: { payload: true },
   });
-  const reconciledEffectIds = new Set(
-    reconciliationEvents
-      .map((event) => parseReconciliation(event.payload)?.effectId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const reconciliationRecords = reconciliationEvents
+    .map((event) => parseReconciliation(event.payload))
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
   const messages = rawMessages.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
   const effects = rawEffects.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
@@ -440,14 +462,20 @@ async function loadEvidencePages(
     };
   });
   const effectItems = effects.map((effect) => {
-    const reconciliation = reconciledEffectIds.has(effect.id)
+    // Status comes from records that still match the current operation and
+    // result; a stale record never reads as reconciled.
+    const reconciliation = reconciliationRecords.some((item) => reconciliationMatches(item, effect))
       ? ("audited" as const)
       : ("none" as const);
+    const operationDigest = storedOperationDigest(effect.kind, effect.request);
     return {
       id: effect.id,
       kind: effect.kind,
       status: effect.status,
-      ...summarizeEffectResult(effect.result, effect.status),
+      ...summarizeEffectResult(effect.result, effect.status, {
+        kind: effect.kind,
+        request: effect.request,
+      }),
       reconciliation,
       evidenceDigest: effectEvidenceDigest({
         goalId,
@@ -455,6 +483,7 @@ async function loadEvidencePages(
         effectId: effect.id,
         kind: effect.kind,
         status: effect.status,
+        operationDigest,
         result: effect.result,
         reconciliation,
       }),
