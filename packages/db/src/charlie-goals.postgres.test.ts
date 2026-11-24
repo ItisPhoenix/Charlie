@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { GoalRunEvidenceSchema } from "@rakazo/contracts";
-import { DESKTOP_PROTECTION_REFUSAL_PREFIX } from "@rakazo/core";
+import { DESKTOP_PROTECTION_GUARD, desktopProtectionGuardMessage } from "@rakazo/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertGoalArtifactInspections,
@@ -20,6 +20,7 @@ import {
   cancelCharlieGoal,
   pauseCharlieGoal,
   reconcileActiveGoalNodes,
+  reconcileGoalEffectNonExecution,
   resumeCharlieGoal,
   retryFailedGoalNode,
 } from "./charlie-goal-orchestration.js";
@@ -987,7 +988,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         idempotencyKey: `p5-effect-${randomUUID()}`,
         status: "completed",
         request: { operation: "synthetic read-only verification" },
-        result: { observed: true },
+        result: { observed: true, outcome: "success" },
       },
     });
     await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
@@ -1760,6 +1761,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
             idempotencyKey: `p5-settled-${randomUUID()}`,
             status: "completed",
             request: { operation: "synthetic settled effect; no real host effect executed" },
+            result: { outcome: "success" },
           },
         });
       }
@@ -2072,32 +2074,61 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       }
     });
 
-    // Production shape: a completed failure row whose result is the desktop
-    // protection guard's own refusal, so nothing was executed. The marker is
-    // durable provenance; the message alone covers historical rows.
-    const guardRefusalMessage = `${DESKTOP_PROTECTION_REFUSAL_PREFIX}pkill chromium. Shell access is still available.`;
-    const markedGuardRefusal = {
+    // Production shape: a completed failure row holding the guard's own
+    // refusal. New rows carry an attestation bound to the refused operation;
+    // historical rows carry only the message and need audited reconciliation.
+    const guardReason = "protected command pkill";
+    const refusedCommand = "pkill chromium";
+    const guardRefusalMessage = desktopProtectionGuardMessage(guardReason);
+    const refusedCommandDigest = createHash("sha256").update(refusedCommand).digest("hex");
+    const attestedGuardRefusal = {
       error: guardRefusalMessage,
-      nonExecution: true,
+      nonExecution: {
+        guard: DESKTOP_PROTECTION_GUARD,
+        tool: "shell",
+        reason: guardReason,
+        operationDigest: refusedCommandDigest,
+      },
       outcome: "failure",
     };
+    const legacyGuardRefusal = { error: guardRefusalMessage, outcome: "failure" };
 
-    it("retries a failed node after completed guard refusals prove non-execution", async () => {
+    async function stageBrokenGuardRefusal(
+      staged: Awaited<ReturnType<typeof stagedBlockedGoal>>,
+      result: Prisma.InputJsonValue,
+      options?: { status?: string; kind?: string; request?: Prisma.InputJsonValue },
+    ): Promise<string> {
+      const effect = await system.externalEffect.findFirstOrThrow({
+        where: { runId: staged.brokenRunId },
+      });
+      await system.externalEffect.update({
+        where: { id: effect.id },
+        data: {
+          status: options?.status ?? "completed",
+          kind: options?.kind ?? "shell",
+          request: options?.request ?? { command: refusedCommand },
+          result,
+        },
+      });
+      return effect.id;
+    }
+
+    it("retries a failed node after corroborated guard refusals prove non-execution", async () => {
       const staged = await stagedBlockedGoal("p5-retry-proven-non-execution");
       try {
         // Five refusals on the failed run, as in the production failure set;
         // the successful run's settled effects are left untouched.
-        await setBrokenEffectResult(staged, markedGuardRefusal);
+        await stageBrokenGuardRefusal(staged, attestedGuardRefusal);
         for (let index = 0; index < 4; index += 1) {
           await system.externalEffect.create({
             data: {
               spaceId,
               runId: staged.brokenRunId,
-              kind: "fixture_guard_refusal",
+              kind: "shell",
               idempotencyKey: `p5-refusal-${randomUUID()}`,
               status: "completed",
-              request: { operation: "synthetic refused command; nothing executed" },
-              result: markedGuardRefusal,
+              request: { command: refusedCommand },
+              result: attestedGuardRefusal,
             },
           });
         }
@@ -2131,10 +2162,50 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       }
     });
 
-    it("retries after a historical guard refusal without the durable marker", async () => {
-      const staged = await stagedBlockedGoal("p5-retry-legacy-guard-refusal");
+    it("reconciles six historical guard refusals with an audited decision", async () => {
+      const staged = await stagedBlockedGoal("p5-retry-six-legacy-refusals");
       try {
-        await setBrokenEffectResult(staged, { error: guardRefusalMessage });
+        const ids = [await stageBrokenGuardRefusal(staged, legacyGuardRefusal)];
+        for (let index = 0; index < 5; index += 1) {
+          const effect = await system.externalEffect.create({
+            data: {
+              spaceId,
+              runId: staged.brokenRunId,
+              kind: "shell",
+              idempotencyKey: `p5-legacy-refusal-${randomUUID()}`,
+              status: "completed",
+              request: { command: refusedCommand },
+              result: legacyGuardRefusal,
+            },
+          });
+          ids.push(effect.id);
+        }
+        // A message alone is not proof: every refusal blocks until reconciled.
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+        expect(ids).toHaveLength(6);
+        for (const id of ids) {
+          await expect(
+            reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, id),
+          ).resolves.toMatchObject({ effectId: id, reason: guardReason });
+        }
+        const audit = await system.charlieGoalEvent.findMany({
+          where: { goalId: staged.goalId, type: "goal.effect.non_execution_reconciled" },
+        });
+        expect(audit).toHaveLength(6);
+        for (const event of audit) {
+          expect(event.payload).toMatchObject({
+            reason: guardReason,
+            message: guardRefusalMessage,
+            operationDigest: refusedCommandDigest,
+            reconciledBy: userId,
+          });
+        }
+        // No historical effect row was rewritten by the audited decision.
+        expect(
+          await system.externalEffect.findFirstOrThrow({ where: { id: ids[0]! } }),
+        ).toMatchObject({ result: legacyGuardRefusal, status: "completed" });
         await expect(
           retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
         ).resolves.toMatchObject({ generation: 2 });
@@ -2144,18 +2215,45 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
     });
 
     it.each([
-      ["an unrelated completed failure", { error: "computer disconnected", outcome: "failure" }],
       [
-        "an untrusted claim in error text",
-        { error: "This command was not run because the owner cancelled it" },
+        "an executing effect carrying an attestation",
+        attestedGuardRefusal,
+        { status: "executing" },
       ],
-    ])("keeps blocking retry after %s", async (_label, result) => {
-      const staged = await stagedBlockedGoal(`p5-retry-unproven-${Date.now()}`);
+      [
+        "conflicting uncertainty and non-execution markers",
+        { ...attestedGuardRefusal, uncertain: true },
+        {},
+      ],
+      [
+        "a fabricated refusal prefix on a non-guard operation",
+        legacyGuardRefusal,
+        { kind: "fixture_send_message", request: { to: "owner" } },
+      ],
+      ["a null result", null, {}],
+      ["a malformed result", { outcome: "unknown", error: 42 }, {}],
+    ])("keeps blocking retry after %s", async (_label, result, options) => {
+      const staged = await stagedBlockedGoal(`p5-retry-negative-${Date.now()}`);
       try {
-        await setBrokenEffectResult(staged, result);
+        await stageBrokenGuardRefusal(staged, result as Prisma.InputJsonValue, options);
         await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
           "not durably settled",
         );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("refuses to audit a legacy refusal without a corroboratable operation", async () => {
+      const staged = await stagedBlockedGoal("p5-reconcile-unproven");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, legacyGuardRefusal, {
+          kind: "fixture_send_message",
+          request: { to: "owner" },
+        });
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId),
+        ).rejects.toThrow("stored operation cannot be corroborated");
       } finally {
         await cancelCharlieGoal(prisma, actor, staged.goalId);
       }
@@ -2180,11 +2278,11 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           data: {
             spaceId,
             runId: runId!,
-            kind: "fixture_guard_refusal",
+            kind: "shell",
             idempotencyKey: `p5-resume-refusal-${randomUUID()}`,
             status: "completed",
-            request: { operation: "synthetic refused command; nothing executed" },
-            result: markedGuardRefusal,
+            request: { command: refusedCommand },
+            result: attestedGuardRefusal,
           },
         });
         await system.run.update({ where: { id: runId! }, data: { status: "completed" } });
@@ -2210,7 +2308,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         );
         await system.externalEffect.update({
           where: { id: effect.id },
-          data: { result: markedGuardRefusal },
+          data: { result: attestedGuardRefusal },
         });
         await expect(resumeCharlieGoal(prisma, actor, draft.id)).resolves.toMatchObject({
           status: "active",
@@ -2228,7 +2326,12 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         });
         await system.externalEffect.update({
           where: { id: effect.id },
-          data: { status: "completed", result: markedGuardRefusal },
+          data: {
+            status: "completed",
+            kind: "shell",
+            request: { command: refusedCommand },
+            result: attestedGuardRefusal,
+          },
         });
         await expect(
           attestGoalNode(prisma, actor, staged.goalId, "collect", reviewOf(staged.collectRunId)),
@@ -2684,7 +2787,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
               idempotencyKey: `p5-fact-trunc-${randomUUID()}`,
               status: "completed",
               request: {},
-              result: { name: `${"a".repeat(200)}` },
+              result: { name: `${"a".repeat(200)}`, outcome: "success" },
             },
           });
           const evidence = await readGoalRunEvidence(

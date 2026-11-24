@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import type { EffectExecution, GoalNodeStatus } from "@rakazo/core";
-import { analyzeGoalGraph, effectExecution, escapePromptData } from "@rakazo/core";
+import {
+  analyzeGoalGraph,
+  desktopProtectionGuardMessage,
+  desktopProtectionRefusalReason,
+  effectExecution,
+  escapePromptData,
+  guardedOperation,
+  hasUncertainEffectResult,
+  isGuardNonExecutionAttestation,
+} from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
 import { cancelRunsInTransaction } from "./cancel-runs.js";
 import {
@@ -164,11 +173,29 @@ type EffectBlocker = {
   execution: EffectExecution;
 };
 
+function resultRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function operationDigest(operation: string | undefined): string | undefined {
+  return operation ? createHash("sha256").update(operation).digest("hex") : undefined;
+}
+
+type ReconciledNonExecution = {
+  runId: string;
+  reason: string;
+  message: string;
+  operationDigest: string;
+};
+
 /**
  * Every effect belonging to a goal, including runs from earlier retry generations
- * that are no longer referenced by a node. A finalized ledger row blocks recovery
- * unless execution is proven non-execution (the desktop-protection guard's
- * refusal, durable or legacy); uncertainty and known failures stay blocks.
+ * that are no longer referenced by a node. A completed row blocks recovery unless
+ * non-execution is proven by an attestation bound to the stored operation, or by
+ * an audited reconciliation of a legacy guard refusal. Uncertainty and known
+ * failures stay blocks, and pending rows are never accepted as non-execution.
  */
 async function goalEffectBlockers(
   tx: Prisma.TransactionClient,
@@ -204,17 +231,78 @@ async function goalEffectBlockers(
   }
   const runIds = [...new Set([...currentRunIds, ...historical.map((run) => run.id)])];
   if (runIds.length === 0) return [];
-  const effects = await tx.externalEffect.findMany({
-    where: { runId: { in: runIds }, spaceId: goal.spaceId },
-    select: { id: true, runId: true, status: true, result: true },
-  });
+  const [effects, reconciliationEvents] = await Promise.all([
+    tx.externalEffect.findMany({
+      where: { runId: { in: runIds }, spaceId: goal.spaceId },
+      select: { id: true, runId: true, status: true, kind: true, request: true, result: true },
+    }),
+    tx.charlieGoalEvent.findMany({
+      where: { goalId: goal.id, type: "goal.effect.non_execution_reconciled" },
+      select: { payload: true },
+    }),
+  ]);
+  const reconciled = new Map<string, ReconciledNonExecution>();
+  for (const event of reconciliationEvents) {
+    const payload = resultRecord(event.payload);
+    if (!payload || typeof payload.effectId !== "string" || typeof payload.runId !== "string") {
+      continue;
+    }
+    if (
+      typeof payload.reason !== "string" ||
+      typeof payload.message !== "string" ||
+      typeof payload.operationDigest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(payload.operationDigest) ||
+      desktopProtectionGuardMessage(payload.reason) !== payload.message
+    ) {
+      continue;
+    }
+    reconciled.set(payload.effectId, {
+      runId: payload.runId,
+      reason: payload.reason,
+      message: payload.message,
+      operationDigest: payload.operationDigest,
+    });
+  }
   return effects
-    .map((effect) => ({
-      id: effect.id,
-      runId: effect.runId,
-      status: effect.status,
-      execution: effectExecution(effect.status, effect.result),
-    }))
+    .map((effect) => {
+      const result = resultRecord(effect.result);
+      const digest = operationDigest(guardedOperation(effect.kind, effect.request));
+      const attestation = result?.nonExecution;
+      let nonExecutionProof: "guard" | "reconciled" | undefined;
+      // A guard attestation is only trusted when it matches the tool, the exact
+      // refusal message and a digest of the operation stored on the effect.
+      if (
+        isGuardNonExecutionAttestation(attestation) &&
+        attestation.tool === effect.kind &&
+        typeof result?.error === "string" &&
+        desktopProtectionGuardMessage(attestation.reason) === result.error &&
+        attestation.operationDigest === digest
+      ) {
+        nonExecutionProof = "guard";
+      }
+      // Legacy rows need an audited owner reconciliation anchored to the same
+      // message and operation; a message prefix alone proves nothing.
+      const audited = reconciled.get(effect.id);
+      if (
+        !nonExecutionProof &&
+        audited &&
+        audited.runId === effect.runId &&
+        audited.operationDigest === digest &&
+        result?.error === audited.message
+      ) {
+        nonExecutionProof = "reconciled";
+      }
+      return {
+        id: effect.id,
+        runId: effect.runId,
+        status: effect.status,
+        execution: effectExecution({
+          status: effect.status,
+          result: effect.result,
+          nonExecutionProof,
+        }),
+      };
+    })
     .filter((effect) => effect.execution !== "nonExecution" && effect.execution !== "success");
 }
 
@@ -1648,6 +1736,106 @@ export function attestGoalNode(
       });
       await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
       return { status: "verified" as const };
+    }),
+  );
+}
+
+/**
+ * Audited reconciliation for a legacy desktop-protection refusal whose stored
+ * result predates the durable attestation. The owner's decision is recorded as
+ * an append-only goal event; the historical effect row is never rewritten.
+ * Without this, a message prefix alone stays fail-closed.
+ */
+export function reconcileGoalEffectNonExecution(
+  prisma: PrismaClient,
+  actor: { spaceId: string; userId: string },
+  goalId: string,
+  effectId: string,
+): Promise<{ effectId: string; runId: string; reason: string }> {
+  const scope = { spaceId: actor.spaceId, userId: actor.userId };
+  return runAsTenant(scope, () =>
+    prisma.$transaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "charlie_goals"
+        WHERE "id" = ${goalId} AND "spaceId" = ${actor.spaceId}
+          AND "userId" = ${actor.userId}
+        FOR UPDATE
+      `;
+      if (!locked) throw new IsolationError();
+      const member = await tx.spaceMember.findFirst({
+        where: { ...scope, space: { deletingAt: null } },
+        select: { role: true },
+      });
+      if (!member || !isOwnerRole(member.role)) throw new IsolationError();
+
+      const effect = await tx.externalEffect.findFirst({
+        where: { id: effectId, spaceId: scope.spaceId },
+        select: { id: true, runId: true, status: true, kind: true, request: true, result: true },
+      });
+      if (!effect || effect.status !== "completed") {
+        throw new GoalTransitionError("Only a completed effect can be reconciled.");
+      }
+      const run = await tx.run.findFirst({
+        where: {
+          id: effect.runId,
+          ...scope,
+          OR: [
+            { clientNonce: { startsWith: `charlie-goal:${goalId}:` } },
+            { clientNonce: { startsWith: `charlie-verify:${goalId}:` } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (!run) throw new GoalTransitionError("The effect does not belong to this goal.");
+      const result = resultRecord(effect.result);
+      const reason = desktopProtectionRefusalReason(result?.error);
+      if (!reason || hasUncertainEffectResult(effect.result)) {
+        throw new GoalTransitionError("The effect is not a proven desktop-protection refusal.");
+      }
+      const operation = guardedOperation(effect.kind, effect.request);
+      const digest = operationDigest(operation);
+      if (!digest) throw new GoalTransitionError("The stored operation cannot be corroborated.");
+      const message = desktopProtectionGuardMessage(reason);
+
+      const priorEvents = await tx.charlieGoalEvent.findMany({
+        where: { goalId, type: "goal.effect.non_execution_reconciled" },
+        select: { payload: true },
+      });
+      const alreadyAudited = priorEvents.some((event) => {
+        const payload = resultRecord(event.payload);
+        return (
+          payload?.effectId === effectId &&
+          payload.reason === reason &&
+          payload.message === message &&
+          payload.operationDigest === digest
+        );
+      });
+      if (alreadyAudited) return { effectId, runId: effect.runId, reason };
+
+      const last = await tx.charlieGoalEvent.findFirst({
+        where: { goalId },
+        select: { seq: true },
+        orderBy: { seq: "desc" },
+      });
+      await tx.charlieGoalEvent.create({
+        data: {
+          goalId,
+          ...scope,
+          seq: (last?.seq ?? 0) + 1,
+          type: "goal.effect.non_execution_reconciled",
+          payload: {
+            effectId,
+            runId: effect.runId,
+            reason,
+            message,
+            operationDigest: digest,
+            reconciledBy: actor.userId,
+            reconciledAt: new Date().toISOString(),
+            note: "owner-corroborated legacy desktop-protection refusal; effect row unchanged",
+          },
+        },
+      });
+      return { effectId, runId: effect.runId, reason };
     }),
   );
 }

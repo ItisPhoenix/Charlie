@@ -99,7 +99,7 @@ export const fileTools: ToolHandlers = {
     if (desktopGuardApplies(ctx.computer)) {
       const activateRefusal = protectedActivateScriptWriteRefusal(filePath);
       if (activateRefusal) {
-        return call.finish(desktopProtectionRefusalResult(activateRefusal));
+        return call.finish(desktopProtectionRefusalResult(activateRefusal, "write_file", filePath));
       }
     }
     const content = new TextEncoder().encode(textContentArg(args.content, ""));

@@ -15,8 +15,8 @@ export type EffectOutcome = "success" | "failure" | "uncertain";
  *
  * - "success": the effect executed and its outcome is success.
  * - "failure": the effect executed and its outcome is a failure.
- * - "nonExecution": proven the effect never ran (durable marker or the
- *   desktop-protection guard refusal message; see `isNonExecutionResult`).
+ * - "nonExecution": proven never executed (corroborated guard attestation or
+ *   an audited reconciliation), and only on a completed row.
  * - "uncertain": the execution outcome is unknown.
  * - "pending": the effect has not executed yet.
  */
@@ -67,59 +67,115 @@ export function replayEffectResult(result: unknown): unknown {
   return rest;
 }
 
-const NON_EXECUTION_KEY = "nonExecution";
-
-/**
- * Marks a completed result as proven never to have executed: the tool refused
- * before running the effect and recorded that provenance durably.
- */
-export function isNonExecutionResult(value: unknown): boolean {
-  return plainObject(value) && value[NON_EXECUTION_KEY] === true;
-}
-
-/**
- * The message the desktop-protection guard writes when it refuses to run a
- * command. Completed effects carrying it predate the durable non-execution
- * marker; the guard's own message is still trusted evidence that the command
- * was not run.
- */
+/** The exact prefix of the desktop-protection guard's refusal message. */
 export const DESKTOP_PROTECTION_REFUSAL_PREFIX =
   "This command was not run: desktop-protection guard: ";
 
-/** Legacy compatibility: a guard refusal recorded without the durable marker. */
-export function isLegacyDesktopProtectionRefusal(value: unknown): boolean {
-  return (
-    plainObject(value) &&
-    typeof value.error === "string" &&
-    value.error.startsWith(DESKTOP_PROTECTION_REFUSAL_PREFIX)
-  );
+/** The canonical refusal message, the one source of truth for guard behavior. */
+export function desktopProtectionGuardMessage(reason: string): string {
+  const recovery =
+    reason === "heredoc"
+      ? " For ordinary file edits, use the file tools or python3 -c with a quoted script instead of an interpreter heredoc. This refusal does not indicate a filesystem permission error."
+      : reason === "command substitution" || reason === "backtick"
+        ? " For HTTP authentication, use the client's auth support or python3 -c reading the saved command credential from os.environ. Never print credentials. No request ran, so this refusal does not indicate invalid credentials."
+        : "";
+  return `${DESKTOP_PROTECTION_REFUSAL_PREFIX}${reason}. Shell access is still available.${recovery} Do not stop or restart browser or desktop processes.`;
+}
+
+/** Extract the guard reason from a canonical refusal message, if it has one. */
+export function desktopProtectionRefusalReason(message: unknown): string | undefined {
+  if (typeof message !== "string" || !message.startsWith(DESKTOP_PROTECTION_REFUSAL_PREFIX)) {
+    return undefined;
+  }
+  const tail = message.slice(DESKTOP_PROTECTION_REFUSAL_PREFIX.length);
+  const boundary = tail.indexOf(". Shell access is still available");
+  if (boundary <= 0) return undefined;
+  const reason = tail.slice(0, boundary);
+  return desktopProtectionGuardMessage(reason) === message ? reason : undefined;
+}
+
+/** The only operations the desktop-protection guard refuses before running. */
+export function guardedOperation(kind: string, request: unknown): string | undefined {
+  if (!plainObject(request)) return undefined;
+  if (kind === "shell") {
+    const command = typeof request.command === "string" ? request.command : request.cmd;
+    return typeof command === "string" && command.length > 0 ? command : undefined;
+  }
+  if (kind === "write_file" && typeof request.path === "string" && request.path.length > 0) {
+    return request.path;
+  }
+  return undefined;
 }
 
 /**
- * How execution actually proceeded for an effect, the shared classification
- * used by retry, resume, reconciliation and owner verification. Completed rows
- * use `effectOutcome`, so historical effects without a stored marker keep their
- * original classification; uncertainty and proven non-execution take priority.
+ * A durable guard refusal attestation: the guard records the tool, reason and a
+ * digest of the refused operation so a reader can corroborate it against the
+ * stored effect request. A legacy message alone is never an attestation.
  */
-export function effectExecution(status: string, result: unknown): EffectExecution {
-  if (isNonExecutionResult(result) || isLegacyDesktopProtectionRefusal(result)) {
-    return "nonExecution";
+export const DESKTOP_PROTECTION_GUARD = "desktop-protection-guard-v1";
+
+export type GuardNonExecutionAttestation = {
+  guard: typeof DESKTOP_PROTECTION_GUARD;
+  tool: string;
+  reason: string;
+  operationDigest: string;
+};
+
+export function isGuardNonExecutionAttestation(
+  value: unknown,
+): value is GuardNonExecutionAttestation {
+  return (
+    plainObject(value) &&
+    value.guard === DESKTOP_PROTECTION_GUARD &&
+    typeof value.tool === "string" &&
+    typeof value.reason === "string" &&
+    typeof value.operationDigest === "string" &&
+    /^[0-9a-f]{64}$/.test(value.operationDigest)
+  );
+}
+
+/** Explicit uncertainty wins over any success, failure or non-execution marker. */
+export function hasUncertainEffectResult(result: unknown): boolean {
+  if (!plainObject(result)) return false;
+  return result.uncertain === true || declaredOutcome(result[OUTCOME_KEY]) === "uncertain";
+}
+
+export type EffectExecutionInput = {
+  status: string;
+  result?: unknown;
+  /**
+   * Trusted proof of non-execution, set only after the caller corroborates the
+   * stored operation and the guard (or an audited reconciliation).
+   */
+  nonExecutionProof?: "guard" | "reconciled";
+};
+
+/**
+ * The shared classification used by retry, resume, reconciliation and owner
+ * verification. Order matters: lifecycle first, uncertainty second, proof third.
+ *
+ * - Only a completed row can be accepted as non-execution or success.
+ * - Pending and in-flight rows stay pending/uncertain even with a marker.
+ * - Explicit uncertainty always blocks, including beside a non-execution marker.
+ * - Success needs an explicit stored outcome marker; null, missing or malformed
+ *   results fail closed rather than silently reading as success.
+ */
+export function effectExecution({
+  status,
+  result,
+  nonExecutionProof,
+}: EffectExecutionInput): EffectExecution {
+  if (status === "intended" || status === "approved" || status === "denied") return "pending";
+  if (status !== "completed") return "uncertain";
+  if (hasUncertainEffectResult(result)) return "uncertain";
+  if (nonExecutionProof) return "nonExecution";
+  if (
+    plainObject(result) &&
+    result[OUTCOME_KEY] === "success" &&
+    !isFailedEffectResult(result) &&
+    result.isError !== true
+  ) {
+    return "success";
   }
-  switch (status) {
-    case "intended":
-    case "approved":
-    case "denied":
-      return "pending";
-    case "executing":
-    case "uncertain":
-      return "uncertain";
-    case "completed": {
-      const outcome = effectOutcome(result);
-      // effectOutcome only ever returns one of these three values; anything else
-      // must not be read as proven non-execution or success by this classifier.
-      return outcome === "success" ? "success" : outcome === "uncertain" ? "uncertain" : "failure";
-    }
-    default:
-      return "uncertain";
-  }
+  return "failure";
 }

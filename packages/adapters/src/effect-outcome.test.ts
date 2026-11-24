@@ -63,9 +63,13 @@ describe("completeExternalEffect records an explicit outcome", () => {
     });
   });
 
-  it("stores a guard refusal with durable non-execution provenance", async () => {
+  it("stores a guard refusal with a corroboratable attestation", async () => {
     const s = store();
-    const result = desktopProtectionRefusalResult("pkill chromium");
+    const result = desktopProtectionRefusalResult(
+      "protected command pkill",
+      "shell",
+      "pkill chromium",
+    );
     await expect(completeExternalEffect(s, "effect-1", "executing", result)).resolves.toBe(true);
     const stored = { ...result, outcome: "failure" };
     expect(s.externalEffect.updateMany).toHaveBeenCalledWith({
@@ -73,7 +77,21 @@ describe("completeExternalEffect records an explicit outcome", () => {
       data: { status: "completed", result: stored },
     });
     expect(effectOutcome(stored)).toBe("failure");
-    expect(effectExecution("completed", stored)).toBe("nonExecution");
+    // Proof is only accepted by the shared classifier with corroboration.
+    expect(
+      effectExecution({
+        status: "completed",
+        result: stored,
+        nonExecutionProof: "guard",
+      }),
+    ).toBe("nonExecution");
+    expect(
+      effectExecution({
+        status: "executing",
+        result: stored,
+        nonExecutionProof: "guard",
+      }),
+    ).toBe("uncertain");
   });
 });
 

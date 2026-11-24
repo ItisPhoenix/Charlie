@@ -1,4 +1,5 @@
-import { DESKTOP_PROTECTION_REFUSAL_PREFIX } from "@rakazo/core";
+import { createHash } from "node:crypto";
+import { DESKTOP_PROTECTION_GUARD, desktopProtectionGuardMessage } from "@rakazo/core";
 import { parse as parseShellCommand } from "shell-quote";
 import {
   braceExpansionHazard,
@@ -632,23 +633,33 @@ export function isProtectedComputerLifecycleCommand(command: string): boolean {
   return protectedComputerLifecycleRefusal(command) !== undefined;
 }
 
-export function desktopProtectionGuardMessage(reason: string): string {
-  const recovery =
-    reason === "heredoc"
-      ? " For ordinary file edits, use the file tools or python3 -c with a quoted script instead of an interpreter heredoc. This refusal does not indicate a filesystem permission error."
-      : reason === "command substitution" || reason === "backtick"
-        ? " For HTTP authentication, use the client's auth support or python3 -c reading the saved command credential from os.environ. Never print credentials. No request ran, so this refusal does not indicate invalid credentials."
-        : "";
-  return `${DESKTOP_PROTECTION_REFUSAL_PREFIX}${reason}. Shell access is still available.${recovery} Do not stop or restart browser or desktop processes.`;
-}
+export { desktopProtectionGuardMessage };
 
 /**
  * A tool result that finishes a call as proven non-execution: the guard refused
- * before anything ran, and the stored outcome records that durable provenance.
+ * before anything ran, and the attestation binds that fact to the exact stored
+ * operation so a reader can corroborate it later.
  */
-export function desktopProtectionRefusalResult(reason: string): {
+export function desktopProtectionRefusalResult(
+  reason: string,
+  tool: "shell" | "write_file",
+  operation: string,
+): {
   error: string;
-  nonExecution: true;
+  nonExecution: {
+    guard: typeof DESKTOP_PROTECTION_GUARD;
+    tool: string;
+    reason: string;
+    operationDigest: string;
+  };
 } {
-  return { error: desktopProtectionGuardMessage(reason), nonExecution: true };
+  return {
+    error: desktopProtectionGuardMessage(reason),
+    nonExecution: {
+      guard: DESKTOP_PROTECTION_GUARD,
+      tool,
+      reason,
+      operationDigest: createHash("sha256").update(operation).digest("hex"),
+    },
+  };
 }

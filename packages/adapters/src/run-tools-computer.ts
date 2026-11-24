@@ -376,7 +376,7 @@ export const computerTools: ToolHandlers = {
     const command = String(args.command ?? args.cmd ?? "");
     const refusal = protectedComputerLifecycleRefusal(command);
     if (desktopGuardApplies(ctx.computer) && refusal) {
-      return call.finish(desktopProtectionRefusalResult(refusal));
+      return call.finish(desktopProtectionRefusalResult(refusal, "shell", command));
     }
     const cwd = resolveBotWorkspaceCwd(
       ctx.computer.mode,
