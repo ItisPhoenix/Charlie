@@ -164,7 +164,7 @@ const REFUSAL_EVIDENCE: GoalRunEvidenceView = {
       summaryTruncated: false,
       factsTruncated: false,
       refusalReason: "protected command pkill",
-      operationSummary: "pkill chromium",
+      operationSummary: "shell · pkill command",
       reconciliation: "none",
       evidenceDigest: "b".repeat(64),
     },
@@ -390,7 +390,7 @@ describe("GoalsView", () => {
     await click(findByText("Inspect run evidence"));
     expect(
       container.querySelector("[data-testid='node-run-evidence-operation']")?.textContent,
-    ).toContain("pkill chromium");
+    ).toContain("shell · pkill command");
     const open = container.querySelector<HTMLButtonElement>(
       "[data-testid='node-run-evidence-reconcile-refusal']",
     )!;
@@ -401,7 +401,7 @@ describe("GoalsView", () => {
       "desktop-protection guard",
     );
     expect(container.querySelector("[data-testid='reconcile-operation']")?.textContent).toContain(
-      "pkill chromium",
+      "shell · pkill command",
     );
     expect(
       container.querySelector("[data-testid='reconcile-refusal-reason']")?.textContent,
@@ -698,12 +698,94 @@ describe("GoalsView", () => {
     expect(onOpenRunEvidence).toHaveBeenCalledTimes(2);
     expect(onOpenRunEvidence).toHaveBeenLastCalledWith("run-1", {
       messages: "older-message",
-      effects: undefined,
-      artifacts: undefined,
     });
     // The continuation has no remaining cursors, so the button is gone and no
     // further request can be made for exhausted streams.
     expect(container.querySelector("[data-testid='node-run-evidence-older']")).toBeNull();
+  });
+
+  it("paginates mixed stream lengths through the UI without re-requesting exhausted streams", async () => {
+    const first = { ...EVIDENCE, cursors: { messages: "m2", effects: "e2", artifacts: "a2" } };
+    const second = { ...EVIDENCE, cursors: { messages: "m4", effects: null, artifacts: null } };
+    const third = { ...EVIDENCE, cursors: { messages: null, effects: null, artifacts: null } };
+    const onOpenRunEvidence = vi
+      .fn()
+      .mockImplementationOnce(async () => first)
+      .mockImplementationOnce(async () => second)
+      .mockImplementationOnce(async () => third);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n1", key: "collect" })]),
+      onOpenRunEvidence,
+    });
+
+    await click(container.querySelector("[data-testid='node-evidence-open-collect']")!);
+    await click(container.querySelector("[data-testid='node-run-evidence-older']")!);
+    await click(container.querySelector("[data-testid='node-run-evidence-older']")!);
+
+    expect(onOpenRunEvidence).toHaveBeenCalledTimes(3);
+    expect(onOpenRunEvidence.mock.calls[0]).toEqual(["run-1"]);
+    expect(onOpenRunEvidence.mock.calls[1]).toEqual([
+      "run-1",
+      { messages: "m2", effects: "e2", artifacts: "a2" },
+    ]);
+    // Effects and artifacts were exhausted on the second page, so only the
+    // still-active message stream is carried into the third request.
+    expect(onOpenRunEvidence.mock.calls[2]).toEqual(["run-1", { messages: "m4" }]);
+    expect(container.querySelector("[data-testid='node-run-evidence-older']")).toBeNull();
+  });
+
+  it("refreshes paged evidence with the new reconciliation status after confirmation", async () => {
+    const paged = {
+      ...REFUSAL_EVIDENCE,
+      cursors: { messages: "m2", effects: null, artifacts: null },
+    };
+    const older = { ...EVIDENCE, cursors: { messages: null, effects: null, artifacts: null } };
+    const audited = {
+      ...paged,
+      effects: [{ ...REFUSAL_EVIDENCE.effects[0]!, reconciliation: "audited" as const }],
+    };
+    const onOpenRunEvidence = vi
+      .fn()
+      .mockImplementationOnce(async () => paged)
+      .mockImplementationOnce(async () => older)
+      .mockImplementationOnce(async () => audited)
+      .mockImplementationOnce(async () => older);
+    const onReconcileRefusal = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n2", key: "broken", status: "failed", runStatus: "failed" })]),
+      onOpenRunEvidence,
+      onReconcileRefusal,
+    });
+
+    await click(findByText("Inspect run evidence"));
+    await click(container.querySelector("[data-testid='node-run-evidence-older']")!);
+    await click(container.querySelector("[data-testid='node-run-evidence-reconcile-refusal']")!);
+    await act(async () => {
+      container
+        .querySelector<HTMLInputElement>("[data-testid='reconcile-confirm-checkbox']")!
+        .click();
+    });
+    const note = container.querySelector<HTMLTextAreaElement>("[data-testid='reconcile-note']")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        note,
+        AUDIT_NOTE,
+      );
+      note.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(container.querySelector("[data-testid='reconcile-submit']")!);
+
+    expect(onReconcileRefusal).toHaveBeenCalledTimes(1);
+    expect(onOpenRunEvidence).toHaveBeenCalledTimes(4);
+    // Both displayed pages were re-read with their original cursors.
+    expect(onOpenRunEvidence.mock.calls[2]).toEqual(["run-1", {}]);
+    expect(onOpenRunEvidence.mock.calls[3]).toEqual(["run-1", { messages: "m2" }]);
+    expect(container.querySelector("[data-testid='node-run-evidence-reconciled']")).not.toBeNull();
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-reconcile-refusal']"),
+    ).toBeNull();
   });
 
   it("marks omitted message content and explains the first-page verification limit", async () => {

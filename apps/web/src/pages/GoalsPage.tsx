@@ -492,6 +492,9 @@ export function GoalsView({
   const [inspecting, setInspecting] = useState(false);
   const [olderPages, setOlderPages] = useState<GoalRunEvidenceView[]>([]);
   const [olderLoading, setOlderLoading] = useState(false);
+  // One entry per displayed page, aligned with [evidence, ...olderPages]. These
+  // are the cursors that produced each page, so a refresh keeps pagination.
+  const pageCursors = useRef<EvidenceCursors[]>([]);
   const [preview, setPreview] = useState<{
     artifactId: string;
     view: GoalArtifactEvidenceView;
@@ -587,6 +590,7 @@ export function GoalsView({
     setEvidenceRunId(null);
     setEvidenceError(null);
     setOlderPages([]);
+    pageCursors.current = [{}];
     // A reload replaces the inspected rows; any open confirmation must be
     // re-bound to the newly displayed evidence.
     setReconciling(null);
@@ -603,26 +607,45 @@ export function GoalsView({
     }
   };
 
+  /** Only streams that still have a cursor are requested; exhausted ones are omitted. */
+  const activeCursors = (page: GoalRunEvidenceView): EvidenceCursors => {
+    const cursors: EvidenceCursors = {};
+    if (page.cursors.messages) cursors.messages = page.cursors.messages;
+    if (page.cursors.effects) cursors.effects = page.cursors.effects;
+    if (page.cursors.artifacts) cursors.artifacts = page.cursors.artifacts;
+    return cursors;
+  };
+
   const loadOlder = async () => {
     if (olderLoading) return;
     const last = olderPages.at(-1) ?? evidence;
     if (!last || !evidenceRunId) return;
-    // Only streams that still have a cursor are fetched; exhausted streams are
-    // never requested again, so no records repeat and no request is wasted.
-    const cursors = {
-      messages: last.cursors.messages ?? undefined,
-      effects: last.cursors.effects ?? undefined,
-      artifacts: last.cursors.artifacts ?? undefined,
-    };
+    const cursors = activeCursors(last);
     if (!cursors.messages && !cursors.effects && !cursors.artifacts) return;
     setOlderLoading(true);
     try {
       const page = await onOpenRunEvidence(evidenceRunId, cursors);
+      pageCursors.current = [...pageCursors.current, cursors];
       setOlderPages((pages) => [...pages, page]);
     } catch (cause) {
       setEvidenceError(errorText(cause, t`Earlier evidence could not be loaded.`));
     } finally {
       setOlderLoading(false);
+    }
+  };
+
+  /** Re-read every displayed page with its own cursor after a decision. */
+  const refreshEvidence = async (runId: string) => {
+    try {
+      const pages = await Promise.all(
+        pageCursors.current.map((cursors) => onOpenRunEvidence(runId, cursors)),
+      );
+      if (pages.length === 0) return;
+      setEvidence(pages[0]!);
+      setOlderPages(pages.slice(1));
+      setEvidenceRunId(pages[0]!.runId);
+    } catch (cause) {
+      setEvidenceError(errorText(cause, t`Evidence could not be refreshed.`));
     }
   };
 
@@ -825,6 +848,9 @@ export function GoalsView({
     setActionError(null);
     try {
       await onReconcileRefusal(reconciling.runId, reconciling.effect, reconcileNote.trim());
+      // Re-read every displayed page with its saved cursor so the new status is
+      // shown immediately without resetting the owner's position in history.
+      await refreshEvidence(reconciling.runId);
       setReconciling(null);
       toast.success(t`Refusal reconciliation saved.`);
     } catch (cause) {

@@ -15,6 +15,7 @@ export type ReconciliationRecord = {
   reason: string;
   message: string;
   operationDigest: string;
+  resultDigest: string;
   note: string;
   reconciledBy: string;
   reconciledAt: string;
@@ -36,12 +37,14 @@ export function parseReconciliation(payload: unknown): ReconciliationRecord | un
     p.reason,
     p.message,
     p.operationDigest,
+    p.resultDigest,
     p.note,
     p.reconciledBy,
     p.reconciledAt,
   ];
   if (fields.some((field) => typeof field !== "string" || field.length === 0)) return undefined;
   if (!/^[0-9a-f]{64}$/.test(p.operationDigest as string)) return undefined;
+  if (!/^[0-9a-f]{64}$/.test(p.resultDigest as string)) return undefined;
   if (desktopProtectionGuardMessage(p.reason as string) !== p.message) return undefined;
   if (Number.isNaN(Date.parse(p.reconciledAt as string))) return undefined;
   return p as unknown as ReconciliationRecord;
@@ -76,7 +79,8 @@ export function reconciliationMatches(
     typeof result?.error === "string" &&
     result.error === reconciliation.message &&
     desktopProtectionRefusalReason(result.error) === reconciliation.reason &&
-    storedOperationDigest(effect.kind, effect.request) === reconciliation.operationDigest
+    storedOperationDigest(effect.kind, effect.request) === reconciliation.operationDigest &&
+    resultDigest(effect.result) === reconciliation.resultDigest
   );
 }
 
@@ -100,6 +104,13 @@ function canonical(value: unknown): string | undefined {
     parts.push(`${JSON.stringify(key)}:${encoded}`);
   }
   return `{${parts.join(",")}}`;
+}
+
+/** Canonical hash of the stored result, recorded with an audited decision. */
+export function resultDigest(result: unknown): string {
+  return createHash("sha256")
+    .update(canonical(result) ?? '"<unrepresentable>"')
+    .digest("hex");
 }
 
 /**

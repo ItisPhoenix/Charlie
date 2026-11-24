@@ -22,6 +22,7 @@ import {
   NON_EXECUTION_RECONCILED_EVENT,
   parseReconciliation,
   reconciliationMatches,
+  resultDigest,
   storedOperationDigest,
 } from "./charlie-goal-refusal.js";
 import type { GoalPlanNodeInput } from "./charlie-goals.js";
@@ -1780,13 +1781,15 @@ export function reconcileGoalEffectNonExecution(
         where: { goalId, type: NON_EXECUTION_RECONCILED_EVENT },
         select: { payload: true },
       });
+      const currentResultDigest = resultDigest(effect.result);
       const alreadyAudited = priorEvents.some((event) => {
         const payload = parseReconciliation(event.payload);
         return (
           payload?.effectId === effectId &&
           payload.reason === reason &&
           payload.message === message &&
-          payload.operationDigest === digest
+          payload.operationDigest === digest &&
+          payload.resultDigest === currentResultDigest
         );
       });
       const evidence = {
@@ -1828,6 +1831,7 @@ export function reconcileGoalEffectNonExecution(
             reason,
             message,
             operationDigest: digest,
+            resultDigest: currentResultDigest,
             reconciledBy: actor.userId,
             reconciledAt: new Date().toISOString(),
             note,

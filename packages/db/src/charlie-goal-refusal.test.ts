@@ -5,6 +5,7 @@ import type { ReconciliationRecord } from "./charlie-goal-refusal.js";
 import {
   effectEvidenceDigest,
   reconciliationMatches,
+  resultDigest,
   storedOperationDigest,
 } from "./charlie-goal-refusal.js";
 
@@ -34,6 +35,7 @@ const reconciliation: ReconciliationRecord = {
   reason: "protected command pkill",
   message,
   operationDigest: operationDigest!,
+  resultDigest: resultDigest(effect.result),
   note: "Owner inspected the stored command and the guard refusal reason.",
   reconciledBy: "owner-1",
   reconciledAt: "2026-11-24T00:00:00.000Z",
@@ -76,6 +78,12 @@ describe("reconciliationMatches", () => {
           error: desktopProtectionGuardMessage("protected command kill"),
           outcome: "failure",
         },
+      }),
+    ).toBe(false);
+    expect(
+      reconciliationMatches(reconciliation, {
+        ...effect,
+        result: { ...effect.result, note: "added after the audit" },
       }),
     ).toBe(false);
     expect(reconciliationMatches(reconciliation, { ...effect, status: "executing" })).toBe(false);

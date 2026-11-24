@@ -240,21 +240,54 @@ export type EffectPresentation = {
   factsTruncated: boolean;
   /** The guard's own reason when this row records a legacy refusal. */
   refusalReason: string | null;
-  /** Bounded, redacted view of the operation the owner is asked to inspect. */
+  /** Allowlisted structural view of the operation, never its raw arguments. */
   operationSummary: string;
 };
 
-const MAX_OPERATION_SUMMARY = 240;
+/** Only these command names are ever named in an owner-facing summary. */
+const SHELL_STRUCTURES = new Set([
+  "kill",
+  "pkill",
+  "killall",
+  "xkill",
+  "systemctl",
+  "service",
+  "rm",
+  "source",
+  ".",
+  "eval",
+  "bash",
+  "sh",
+  "python",
+  "python3",
+  "tee",
+  "cat",
+  "mv",
+  "cp",
+]);
 
-/** Bounded and redacted; raw tool arguments never leave the server. */
+/**
+ * A fixed set of descriptions derived from the stored operation's shape. Raw
+ * shell arguments, paths and credential values are never returned: the owner
+ * gets the guard's own reason plus this structural category to inspect.
+ */
 export function describeOperation(kind: string, request: unknown): string {
   const operation = guardedOperation(kind, request);
   if (operation === undefined) return "No stored operation is available for inspection.";
-  const scrubbed = scrubEvidenceText(operation).replace(/\s+/g, " ").trim();
-  if (!scrubbed) return "Operation details were redacted.";
-  return scrubbed.length > MAX_OPERATION_SUMMARY
-    ? `${scrubbed.slice(0, MAX_OPERATION_SUMMARY - 1)}…`
-    : scrubbed;
+  if (kind === "shell") {
+    const verb = (operation.trim().split(/[\s;&|]+/)[0] ?? "").split("/").pop() ?? "";
+    return SHELL_STRUCTURES.has(verb)
+      ? `shell · ${verb} command`
+      : "shell · command structure withheld";
+  }
+  if (kind === "write_file") {
+    const target = operation.toLowerCase();
+    if (target.includes("activate")) return "file write · activation script";
+    if (target.includes("browser-profiles")) return "file write · browser profile path";
+    if (/\.x\d+-lock/.test(target)) return "file write · display lock path";
+    return "file write · path withheld";
+  }
+  return "operation structure withheld";
 }
 
 /**

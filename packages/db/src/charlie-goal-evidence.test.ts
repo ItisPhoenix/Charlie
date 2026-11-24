@@ -140,24 +140,30 @@ describe("decodeGoalArtifactText redaction", () => {
 });
 
 describe("describeOperation", () => {
-  it("shows a bounded, redacted shell command", () => {
+  it("names only an allowlisted command structure, never arguments or credentials", () => {
     const secret = "a".repeat(60);
     const shown = describeOperation("shell", {
       command: `pkill chromium --token=${secret} ${"b".repeat(300)}`,
     });
-    expect(shown.length).toBeLessThanOrEqual(240);
-    expect(shown).toContain("pkill chromium");
-    expect(shown).toContain("[redacted]");
+    expect(shown).toBe("shell · pkill command");
+    expect(shown).not.toContain("chromium");
     expect(shown).not.toContain(secret);
-    expect(shown.endsWith("…")).toBe(true);
+    expect(shown).not.toContain("token");
   });
 
-  it("shows the file path without file contents", () => {
+  it("withholds structures outside the allowlist", () => {
+    expect(describeOperation("shell", { command: "curl https://user:pass@example.test" })).toBe(
+      "shell · command structure withheld",
+    );
+  });
+
+  it("classifies file writes without exposing a path or file contents", () => {
     const shown = describeOperation("write_file", {
       path: "scripts/activate",
       content: "secret body",
     });
-    expect(shown).toBe("scripts/activate");
+    expect(shown).toBe("file write · activation script");
+    expect(shown).not.toContain("scripts/activate");
     expect(shown).not.toContain("secret body");
   });
 

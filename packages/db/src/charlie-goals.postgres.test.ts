@@ -2441,9 +2441,44 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         const after = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
         expect(after.effects.find((effect) => effect.id === effectId)).toMatchObject({
           reconciliation: "none",
-          operationSummary: "pkill firefox",
+          operationSummary: "shell · pkill command",
           refusalReason: guardReason,
         });
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("invalidates an audited record when the inspected result changes", async () => {
+      const staged = await stagedBlockedGoal("p5-audit-result-change");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, legacyGuardRefusal);
+        const inspected = await readGoalRunEvidence(
+          prisma,
+          actor,
+          staged.goalId,
+          staged.brokenRunId,
+        );
+        const shown = inspected.effects.find((effect) => effect.id === effectId)!;
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, {
+            runId: staged.brokenRunId,
+            evidenceDigest: shown.evidenceDigest,
+            note: "Owner checked the stored operation and the guard refusal reason.",
+          }),
+        ).resolves.toMatchObject({ reconciled: true });
+
+        // The refusal message stays canonical, but an added result field means
+        // the audit no longer vouches for the result the owner inspected.
+        await system.externalEffect.update({
+          where: { id: effectId },
+          data: { result: { ...legacyGuardRefusal, note: "added after the audit" } },
+        });
+        const after = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
+        expect(after.effects.find((effect) => effect.id === effectId)?.reconciliation).toBe("none");
         await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
           "not durably settled",
         );
@@ -2514,7 +2549,7 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         expect(gordonRefusals).toHaveLength(1);
         for (const refusal of [...garyRefusals, ...gordonRefusals]) {
           expect(refusal.refusalReason).toBe(guardReason);
-          expect(refusal.operationSummary).toBe(refusedCommand);
+          expect(refusal.operationSummary).toBe("shell · pkill command");
         }
       } finally {
         await cancelCharlieGoal(prisma, actor, gary.goalId);
