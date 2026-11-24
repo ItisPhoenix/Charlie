@@ -16,6 +16,7 @@ import {
   assertGoalEvidenceComplete,
   GoalEvidenceIncompleteError,
 } from "./charlie-goal-evidence.js";
+import { appendGoalEvent } from "./charlie-goal-notifications.js";
 import type { ReconciliationRecord } from "./charlie-goal-refusal.js";
 import {
   effectEvidenceDigest,
@@ -416,14 +417,12 @@ export function activateGoalDraft(
         throw new GoalTransitionError("A specialist has no owner-scoped active chat.");
       }
       await tx.charlieGoal.update({ where: { id: goalId }, data: { status: "active" } });
-      await tx.charlieGoalEvent.create({
-        data: {
-          goalId,
-          ...scope,
-          seq: 2,
-          type: "goal.activated",
-          payload: { planDigest: goal.planDigest, revision: goal.revision },
-        },
+      await appendGoalEvent(tx, {
+        goalId,
+        ...scope,
+        seq: 2,
+        type: "goal.activated",
+        payload: { planDigest: goal.planDigest, revision: goal.revision },
       });
       return { id: goalId, status: "active" as const, revision: goal.revision };
     }),
@@ -494,8 +493,13 @@ async function reconcileOneGoal(
     )?.seq ?? 0;
   const append = async (type: string, payload: Prisma.InputJsonValue) => {
     sequence += 1;
-    await tx.charlieGoalEvent.create({
-      data: { goalId, spaceId: goal.spaceId, userId: goal.userId, seq: sequence, type, payload },
+    await appendGoalEvent(tx, {
+      goalId,
+      spaceId: goal.spaceId,
+      userId: goal.userId,
+      seq: sequence,
+      type,
+      payload,
     });
   };
   if (!storedPlanMatches(goal)) {
@@ -1351,17 +1355,15 @@ export function cancelCharlieGoal(
         orderBy: { seq: "desc" },
         select: { seq: true },
       });
-      await tx.charlieGoalEvent.create({
-        data: {
-          goalId: goal.id,
-          ...scope,
-          seq: (latest?.seq ?? 0) + 1,
-          type: "goal.cancelled",
-          payload: {
-            cancelledRuns: cancelled.length,
-            uncertainNodes,
-            note: "In-flight external effects require separate reconciliation",
-          },
+      await appendGoalEvent(tx, {
+        goalId: goal.id,
+        ...scope,
+        seq: (latest?.seq ?? 0) + 1,
+        type: "goal.cancelled",
+        payload: {
+          cancelledRuns: cancelled.length,
+          uncertainNodes,
+          note: "In-flight external effects require separate reconciliation",
         },
       });
       return {
@@ -1427,15 +1429,13 @@ async function appendOwnerSteeringEvent(
     select: { seq: true },
     orderBy: { seq: "desc" },
   });
-  await tx.charlieGoalEvent.create({
-    data: {
-      goalId: goal.id,
-      spaceId: goal.spaceId,
-      userId: goal.userId,
-      seq: (last?.seq ?? 0) + 1,
-      type,
-      payload,
-    },
+  await appendGoalEvent(tx, {
+    goalId: goal.id,
+    spaceId: goal.spaceId,
+    userId: goal.userId,
+    seq: (last?.seq ?? 0) + 1,
+    type,
+    payload,
   });
 }
 
@@ -1694,18 +1694,16 @@ export function attestGoalNode(
         select: { seq: true },
         orderBy: { seq: "desc" },
       });
-      await tx.charlieGoalEvent.create({
-        data: {
-          goalId,
-          ...scope,
-          seq: (last?.seq ?? 0) + 1,
-          type: "goal.node.owner_verified",
-          payload: {
-            nodeKey,
-            runId: run.id,
-            evidenceDigest: evidence.evidenceDigest,
-            ...(verifyingWhilePaused ? { whilePaused: true } : {}),
-          },
+      await appendGoalEvent(tx, {
+        goalId,
+        ...scope,
+        seq: (last?.seq ?? 0) + 1,
+        type: "goal.node.owner_verified",
+        payload: {
+          nodeKey,
+          runId: run.id,
+          evidenceDigest: evidence.evidenceDigest,
+          ...(verifyingWhilePaused ? { whilePaused: true } : {}),
         },
       });
       await tx.charlieGoal.update({ where: { id: goalId }, data: { updatedAt: new Date() } });
@@ -1819,23 +1817,21 @@ export function reconcileGoalEffectNonExecution(
         select: { seq: true },
         orderBy: { seq: "desc" },
       });
-      await tx.charlieGoalEvent.create({
-        data: {
-          goalId,
-          ...scope,
-          seq: (last?.seq ?? 0) + 1,
-          type: NON_EXECUTION_RECONCILED_EVENT,
-          payload: {
-            effectId,
-            runId: effect.runId,
-            reason,
-            message,
-            operationDigest: digest,
-            resultDigest: currentResultDigest,
-            reconciledBy: actor.userId,
-            reconciledAt: new Date().toISOString(),
-            note,
-          },
+      await appendGoalEvent(tx, {
+        goalId,
+        ...scope,
+        seq: (last?.seq ?? 0) + 1,
+        type: NON_EXECUTION_RECONCILED_EVENT,
+        payload: {
+          effectId,
+          runId: effect.runId,
+          reason,
+          message,
+          operationDigest: digest,
+          resultDigest: currentResultDigest,
+          reconciledBy: actor.userId,
+          reconciledAt: new Date().toISOString(),
+          note,
         },
       });
       return { effectId, runId: effect.runId, reason, reconciled: true as const };

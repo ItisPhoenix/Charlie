@@ -312,6 +312,41 @@ afterEach(async () => {
 });
 
 describe("GoalsView", () => {
+  it("shows attention in the list and dependencies in the detail", async () => {
+    const goal = {
+      id: "goal-1",
+      objective: "Verify the backup result",
+      status: "paused",
+      updatedAt: "2026-11-23T00:00:00.000Z",
+      progress: {
+        total: 2,
+        verified: 0,
+        awaitingVerification: 1,
+        running: 0,
+        pending: 1,
+        failed: 1,
+        uncertain: 0,
+        cancelled: 0,
+      },
+      needsAttention: true,
+    };
+    await render({ goals: [goal] });
+    expect(container.querySelector('[data-testid="goal-attention-goal-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="goal-list"]')?.textContent).toContain("0/2");
+    await render({
+      goals: [goal],
+      detail: detail([
+        node({ dependsOn: ["prepare"] }),
+        node({ id: "node-2", key: "broken", status: "failed", runId: null }),
+      ]),
+      selectedGoalId: "goal-1",
+    });
+    expect(container.querySelector('[data-testid="goal-detail"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="node-deps-collect"]')?.textContent).toContain(
+      "prepare",
+    );
+  });
+
   it("shows the pause reason and clearly marks failed and uncertain tasks", async () => {
     await render({
       selectedGoalId: "goal-1",

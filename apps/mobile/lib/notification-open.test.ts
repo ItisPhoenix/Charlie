@@ -3,6 +3,7 @@ import {
   notificationOpenTarget,
   notificationOpenTargetFromLink,
   notificationResponseRoute,
+  notificationRouteId,
   threadRouteId,
   threadRouteSpaceOnFocus,
   threadSpaceRequest,
@@ -220,5 +221,38 @@ describe("notification space switch", () => {
         switchFailed: false,
       }).activeSpaceId,
     ).toBe("space-1");
+  });
+});
+
+describe("goal notification deep links", () => {
+  it("opens the exact goal from a push payload, even with a chat attached", () => {
+    expect(
+      notificationOpenTarget({
+        kind: "help",
+        botId: "chief-1",
+        threadId: "thread-1",
+        goalId: "goal-9",
+        spaceId: "space-2",
+      }),
+    ).toEqual({ pathname: "/goal", params: { goalId: "goal-9", spaceId: "space-2" } });
+  });
+
+  it("parses a cold-start link and gives one route identity per goal", () => {
+    expect(
+      notificationOpenTargetFromLink("rakazo://goal?goalId=goal-9&spaceId=space-2&botId=chief-1"),
+    ).toEqual({ pathname: "/goal", params: { goalId: "goal-9", spaceId: "space-2" } });
+    expect(notificationRouteId("/goal", { goalId: "goal-9" })).toBe(
+      notificationRouteId("/goal", { goalId: "goal-9", spaceId: "space-3" }),
+    );
+    expect(notificationRouteId("/goal", { goalId: "goal-9" })).not.toBe(
+      notificationRouteId("/goal", { goalId: "goal-10" }),
+    );
+  });
+
+  it("still switches the space when a goal arrives from another Space", () => {
+    expect(threadSpaceRequest(["space-2"], "space-1")).toEqual({
+      action: "switch",
+      spaceId: "space-2",
+    });
   });
 });

@@ -1,5 +1,9 @@
 export type NotificationRoute =
   | {
+      pathname: "/goal";
+      params: { goalId: string; spaceId?: string };
+    }
+  | {
       pathname: "/thread";
       params: { botId: string; threadId?: string; spaceId?: string; name?: string };
     }
@@ -16,6 +20,17 @@ export type ThreadSpaceRequest =
 export function threadRouteId(name: string, params: Record<string, unknown>): string | undefined {
   const ownerId = params.groupId ?? params.botId;
   return typeof ownerId === "string" && ownerId ? JSON.stringify([name, ownerId]) : undefined;
+}
+
+/** A goal notification has no thread owner; its durable goal id is the route identity. */
+export function notificationRouteId(
+  name: string,
+  params: Record<string, unknown>,
+): string | undefined {
+  const goalId = params.goalId;
+  if (name === "/goal" && typeof goalId === "string" && goalId)
+    return JSON.stringify([name, goalId]);
+  return threadRouteId(name, params);
 }
 
 function singleRouteParam(value: string | string[] | undefined): string | undefined {
@@ -41,8 +56,11 @@ function notificationField(data: Record<string, unknown>, key: string): string |
 export function notificationOpenTarget(data: unknown): NotificationRoute | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const record = data as Record<string, unknown>;
-  const threadId = notificationField(record, "threadId");
+  const goalId = notificationField(record, "goalId");
   const spaceId = notificationField(record, "spaceId");
+  // A goal deep link wins over its related chat: the owner asked about the goal.
+  if (goalId) return { pathname: "/goal", params: { goalId, ...(spaceId ? { spaceId } : {}) } };
+  const threadId = notificationField(record, "threadId");
   const name = notificationField(record, "name");
   const shared = {
     ...(threadId ? { threadId } : {}),
@@ -67,9 +85,15 @@ export function notificationOpenTargetFromLink(url: string): NotificationRoute |
   const screen = (parsed.hostname || parsed.pathname.replace(/^\//, "")).replace(/\/$/, "");
   const data: Record<string, string> = {};
   for (const [key, value] of parsed.searchParams) data[key] = value;
-  if (screen === "thread") {
+  if (screen === "goal") {
+    delete data.botId;
+    delete data.threadId;
+    delete data.groupId;
+  } else if (screen === "thread") {
+    delete data.goalId;
     delete data.groupId;
   } else if (screen === "group-thread") {
+    delete data.goalId;
     delete data.botId;
   } else {
     return null;

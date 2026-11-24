@@ -12,177 +12,30 @@ import {
   Textarea,
   toast,
 } from "@rakazo/ui-web";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft } from "lucide-react";
 import { useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { PageLoading } from "../components/PageLoading";
-import { useSpaceQueries } from "../lib/query";
-import { rpc } from "../lib/rpc";
+import type {
+  EvidenceCursors,
+  GoalArtifactEvidenceView,
+  GoalNodeView,
+  GoalRunEvidenceView,
+  GoalsViewProps,
+} from "../lib/goals-view";
+import { goalNeedsAttention, useGoalsController } from "../lib/goals-view";
 import { errorText } from "../lib/user-error";
 import { WindowChrome } from "./WindowChrome";
 
-export type GoalNodeView = {
-  id: string;
-  key: string;
-  prompt: string;
-  status: string;
-  generation: number;
-  assigneeBotId: string | null;
-  assigneeName: string | null;
-  runId: string | null;
-  runStatus: string | null;
-  verificationMode: string;
-  criteria: string;
-  evidence: unknown;
-  attemptCount: number;
-};
-
-export type GoalEventView = {
-  seq: number;
-  type: string;
-  payload: unknown;
-  createdAt: string;
-};
-
-export type GoalArtifactEvidenceView = {
-  artifactId: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  previewable: boolean;
-  truncated: boolean;
-  text: string;
-};
-
-export type GoalArtifactFullView = {
-  artifactId: string;
-  ok: boolean;
-  reason: "too_large" | "unsupported_encoding" | "hash_mismatch" | null;
-  bytes: number;
-  maxBytes: number;
-  text: string;
-};
-
-export type GoalRunEvidenceView = {
-  goalId: string;
-  runId: string;
-  nodeKey: string | null;
-  generation: number | null;
-  runKind: "specialist" | "verifier";
-  status: string;
-  botId: string;
-  botName: string;
-  startedAt: string | null;
-  completedAt: string | null;
-  complete: boolean;
-  counts: { messages: number; effects: number; artifacts: number };
-  limits: {
-    messages: number;
-    effects: number;
-    artifacts: number;
-    previewBytes: number;
-    fullViewBytes: number;
-  };
-  cursors: { messages: string | null; effects: string | null; artifacts: string | null };
-  messages: Array<{
-    id: string;
-    role: string;
-    seq: number;
-    createdAt: string;
-    text: string;
-    textTruncated: boolean;
-    toolSteps: Array<{
-      label: string;
-      count: number;
-      succeeded: number | null;
-      failed: number | null;
-      stopped: number | null;
-    }>;
-    stepsTruncated: boolean;
-    blocksTruncated: boolean;
-    cardLinesTruncated: boolean;
-    contentTruncated: boolean;
-    artifactRefs: Array<{ id: string; name: string | null; mimeType: string | null }>;
-  }>;
-  effects: Array<{
-    id: string;
-    kind: string;
-    status: string;
-    outcome: string;
-    summary: string;
-    summaryTruncated: boolean;
-    factsTruncated: boolean;
-    refusalReason: string | null;
-    operationSummary: string;
-    reconciliation: "none" | "audited";
-    evidenceDigest: string;
-  }>;
-  artifacts: Array<{
-    id: string;
-    name: string;
-    mimeType: string;
-    size: number;
-    hash: string;
-    createdAt: string;
-    previewable: boolean;
-    nameTruncated: boolean;
-  }>;
-};
-
-type EvidenceCursors = {
-  messages?: string;
-  effects?: string;
-  artifacts?: string;
-};
-
-export type GoalDetailView = {
-  id: string;
-  objective: string;
-  status: string;
-  pauseReason: string | null;
-  updatedAt: string;
-  progress?: {
-    total: number;
-    verified: number;
-    awaitingVerification: number;
-    running: number;
-    pending: number;
-    failed: number;
-    uncertain: number;
-    cancelled: number;
-  };
-  nodes: GoalNodeView[];
-  events: GoalEventView[];
-};
-
-type GoalSummary = {
-  id: string;
-  objective: string;
-  status: string;
-  updatedAt: string;
-};
-
-type GoalsViewProps = {
-  goals: GoalSummary[];
-  detail: GoalDetailView | null;
-  selectedGoalId: string | null;
-  loading: boolean;
-  error: string | null;
-  onSelectGoal: (id: string) => void;
-  onBack: () => void;
-  onSubmitReview: (nodeKey: string, runId: string, summary: string) => Promise<void>;
-  onRetryNode: (nodeKey: string) => Promise<void>;
-  onReconcileRefusal: (
-    runId: string,
-    effect: GoalRunEvidenceView["effects"][number],
-    note: string,
-  ) => Promise<void>;
-  onOpenRunEvidence: (runId: string, cursors?: EvidenceCursors) => Promise<GoalRunEvidenceView>;
-  onPreviewArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactEvidenceView>;
-  onViewFullArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactFullView>;
-};
+export type {
+  GoalArtifactEvidenceView,
+  GoalArtifactFullView,
+  GoalDetailView,
+  GoalEventView,
+  GoalNodeView,
+  GoalRunEvidenceView,
+} from "../lib/goals-view";
 
 const TERMINAL_STATUSES = new Set(["failed", "uncertain", "cancelled"]);
 
@@ -958,7 +811,9 @@ export function GoalsView({
                       className={`rounded-full border px-2 py-0.5 text-label ${
                         terminal
                           ? "border-destructive/40 text-destructive"
-                          : "border-border text-muted-foreground"
+                          : node.status === "awaiting_verification"
+                            ? "border-warning/40 text-warning"
+                            : "border-border text-muted-foreground"
                       }`}
                     >
                       {node.status}
@@ -973,6 +828,14 @@ export function GoalsView({
                     <Trans>Run</Trans>:{" "}
                     <span data-testid={`node-run-${node.key}`}>{node.runId ?? "—"}</span>
                   </p>
+                  {node.dependsOn?.length ? (
+                    <p
+                      data-testid={`node-deps-${node.key}`}
+                      className="text-label text-muted-foreground"
+                    >
+                      <Trans>Depends on</Trans>: {node.dependsOn.join(", ")}
+                    </p>
+                  ) : null}
                   <p className="text-label text-muted-foreground">
                     <Trans>Verification criteria</Trans>: {node.criteria || "—"}
                   </p>
@@ -1274,9 +1137,23 @@ export function GoalsView({
               onClick={() => onSelectGoal(goal.id)}
             >
               <span className="min-w-0 space-y-1">
-                <span className="block truncate text-body font-medium">{goal.objective}</span>
+                <span className="flex items-center gap-2">
+                  <span className="block truncate text-body font-medium">{goal.objective}</span>
+                  {goalNeedsAttention(goal) ? (
+                    <span
+                      data-testid={`goal-attention-${goal.id}`}
+                      role="img"
+                      aria-label={t`Needs owner attention`}
+                      className="size-2 shrink-0 rounded-full bg-warning"
+                    />
+                  ) : null}
+                </span>
                 <span className="block text-label text-muted-foreground">
-                  {goal.status} · {new Date(goal.updatedAt).toLocaleString()}
+                  {goal.status}
+                  {goal.progress
+                    ? ` · ${goal.progress.verified}/${goal.progress.total} verified`
+                    : ""}{" "}
+                  · {new Date(goal.updatedAt).toLocaleString()}
                 </span>
               </span>
             </Button>
@@ -1290,25 +1167,9 @@ export function GoalsView({
 /** Owner-scoped goals screen. The server derives owner identity from the session. */
 export function GoalsPage() {
   const { t } = useLingui();
-  const queries = useSpaceQueries();
-  const queryClient = useQueryClient();
-  const list = useQuery(queries.charlieGoals.list.queryOptions());
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const detail = useQuery({
-    ...queries.charlieGoals.get.queryOptions({ input: { goalId: selectedId ?? "" } }),
-    enabled: Boolean(selectedId),
-  });
-
-  const refresh = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: queries.charlieGoals.list.key() }),
-      selectedId
-        ? queryClient.invalidateQueries({
-            queryKey: queries.charlieGoals.get.key({ input: { goalId: selectedId } }),
-          })
-        : Promise.resolve(),
-    ]);
-  };
+  const [searchParams] = useSearchParams();
+  const [selectedId, setSelectedId] = useState<string | null>(searchParams.get("goal"));
+  const view = useGoalsController({ selectedGoalId: selectedId, onSelectGoal: setSelectedId });
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-hidden bg-background text-foreground">
@@ -1319,70 +1180,7 @@ export function GoalsPage() {
         </Link>
       </header>
       <main className="min-h-0 flex-1 overflow-y-auto">
-        <GoalsView
-          goals={list.data?.goals ?? []}
-          detail={detail.data ?? null}
-          selectedGoalId={selectedId}
-          loading={list.isPending || (Boolean(selectedId) && detail.isPending)}
-          error={list.error ? errorText(list.error, t`Goals are unavailable.`) : null}
-          onSelectGoal={setSelectedId}
-          onBack={() => setSelectedId(null)}
-          onSubmitReview={async (nodeKey, runId, evidenceSummary) => {
-            if (!selectedId) return;
-            await rpc.charlieGoals.ownerReview({
-              goalId: selectedId,
-              nodeKey,
-              runId,
-              evidenceSummary,
-            });
-            await refresh();
-          }}
-          onRetryNode={async (nodeKey) => {
-            if (!selectedId) return;
-            await rpc.charlieGoals.retryNode({ goalId: selectedId, nodeKey });
-            await refresh();
-          }}
-          onReconcileRefusal={async (runId, effect, note) => {
-            if (!selectedId) throw new Error("No goal selected.");
-            await rpc.charlieGoals.reconcileRefusal({
-              goalId: selectedId,
-              runId,
-              effectId: effect.id,
-              evidenceDigest: effect.evidenceDigest,
-              note,
-              confirmed: true,
-            });
-            await refresh();
-          }}
-          onOpenRunEvidence={async (runId, cursors) => {
-            if (!selectedId) throw new Error("No goal selected.");
-            return await rpc.charlieGoals.runEvidence({
-              goalId: selectedId,
-              runId,
-              ...(cursors?.messages ? { messageCursor: cursors.messages } : {}),
-              ...(cursors?.effects ? { effectCursor: cursors.effects } : {}),
-              ...(cursors?.artifacts ? { artifactCursor: cursors.artifacts } : {}),
-            });
-          }}
-          onPreviewArtifact={async (runId, artifactId) => {
-            if (!selectedId) throw new Error("No goal selected.");
-            return await rpc.charlieGoals.artifactEvidence({
-              goalId: selectedId,
-              runId,
-              artifactId,
-            });
-          }}
-          onViewFullArtifact={async (runId, artifactId) => {
-            if (!selectedId) throw new Error("No goal selected.");
-            // Goal-scoped, owner-authorized and size-enforced full read path;
-            // the server refuses oversized artifacts before fetching bytes.
-            return await rpc.charlieGoals.fullArtifactEvidence({
-              goalId: selectedId,
-              runId,
-              artifactId,
-            });
-          }}
-        />
+        <GoalsView {...view} />
       </main>
     </div>
   );

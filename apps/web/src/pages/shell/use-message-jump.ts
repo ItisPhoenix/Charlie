@@ -189,6 +189,9 @@ export function useMessageJump({
       return;
     }
     if (!active) return;
+    // A goal notification cold-starts or switches into this chat with the goal
+    // id in the URL. Keep the param so a reload restores the same detail view.
+    if (searchParams.get("goal") && !inGroup) setPanel("goals");
     if (routineId && routinesBotId === active.id) {
       const routine = routines.find((item) => item.id === routineId);
       if (routine) {

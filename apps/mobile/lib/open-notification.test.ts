@@ -19,7 +19,7 @@ vi.mock("./settings-sheet", () => ({
 
 import * as Notifications from "expo-notifications";
 import { router } from "expo-router";
-import { threadRouteId } from "./notification-open";
+import { notificationRouteId } from "./notification-open";
 import { openNotificationResponse } from "./open-notification";
 import { loadSessionToken } from "./session";
 import { closeSettingsSheet } from "./settings-sheet";
@@ -65,7 +65,7 @@ describe("opening a notification tap", () => {
     expect(router.push).toHaveBeenCalledTimes(1);
     expect(router.push).toHaveBeenCalledWith(
       { pathname: "/thread", params: { botId: "bot-1", threadId: "thread-1" } },
-      { dangerouslySingular: threadRouteId },
+      { dangerouslySingular: notificationRouteId },
     );
     expect(Notifications.clearLastNotificationResponse).not.toHaveBeenCalled();
   });
@@ -128,7 +128,7 @@ describe("opening a notification tap", () => {
     expect(router.push).toHaveBeenCalledTimes(1);
     expect(router.push).toHaveBeenCalledWith(
       { pathname: "/thread", params: { botId: "bot-2", threadId: "thread-2" } },
-      { dangerouslySingular: threadRouteId },
+      { dangerouslySingular: notificationRouteId },
     );
   });
 

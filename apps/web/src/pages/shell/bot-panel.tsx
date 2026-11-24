@@ -63,15 +63,18 @@ function advancedValues(bot: Bot) {
   ] as const;
 }
 
-export type BotPanelTab = "computer" | "routines" | "pages" | "settings";
+export type BotPanelTab = "computer" | "routines" | "pages" | "goals" | "settings";
 
-/** A bot's profile above its Computer, Routines, Pages and Advanced tabs. */
+/** A bot's profile above its Computer, Routines, Pages, Goals and Advanced tabs. */
 export function BotSettings({
   bot,
   tab = "settings",
   onTabChange,
   computer,
   routines,
+  goals,
+  goalsAvailable = false,
+  goalsAttention = false,
   memoryProviderConfigured,
   onSave,
   onExport,
@@ -84,6 +87,9 @@ export function BotSettings({
   onTabChange?: (tab: BotPanelTab) => void;
   computer?: ReactNode;
   routines?: ReactNode;
+  goals?: ReactNode;
+  goalsAvailable?: boolean;
+  goalsAttention?: boolean;
   focusModel?: number;
   onOpenConnections?: () => void;
   /** Unused: the skill sections read and save the shared cached skill list. */
@@ -538,6 +544,19 @@ export function BotSettings({
           <TabsTrigger value="pages">
             <Trans>Pages</Trans>
           </TabsTrigger>
+          {goalsAvailable ? (
+            <TabsTrigger value="goals" data-testid="goals-tab" aria-label={t`Goals`}>
+              <Trans>Goals</Trans>
+              {goalsAttention ? (
+                <span
+                  data-testid="goals-tab-attention"
+                  aria-hidden="true"
+                  title={t`Goals need owner attention`}
+                  className="ms-1 size-2 rounded-full bg-warning"
+                />
+              ) : null}
+            </TabsTrigger>
+          ) : null}
           <TabsTrigger value="settings">
             <Trans>Advanced</Trans>
           </TabsTrigger>
@@ -550,6 +569,10 @@ export function BotSettings({
         </TabsContent>
         <TabsContent value="pages" className="pt-4">
           {tab === "pages" ? <PagesList botId={bot.id} /> : null}
+        </TabsContent>
+        {/* Kept mounted so an opened goal survives switching to another tab. */}
+        <TabsContent value="goals" className="pt-4" keepMounted data-testid="goals-tab-content">
+          {goals}
         </TabsContent>
         {/* Stays mounted so scratchpad and knowledge drafts survive a tab switch. */}
         <TabsContent value="settings" keepMounted data-testid="bot-settings-advanced">

@@ -1,7 +1,7 @@
 import * as Notifications from "expo-notifications";
 import { router } from "expo-router";
 import { useEffect } from "react";
-import { notificationResponseRoute, threadRouteId } from "./notification-open";
+import { notificationResponseRoute, notificationRouteId } from "./notification-open";
 import { loadSessionToken } from "./session";
 import { closeSettingsSheet } from "./settings-sheet";
 
@@ -49,7 +49,7 @@ export async function openNotificationResponse(
       return false;
     }
     closeSettingsSheet();
-    router.push(target, { dangerouslySingular: threadRouteId });
+    router.push(target, { dangerouslySingular: notificationRouteId });
     clearNotificationResponseIfCurrent(response);
     return true;
   } catch {

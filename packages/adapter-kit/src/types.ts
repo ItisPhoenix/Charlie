@@ -914,6 +914,8 @@ export interface NotificationMessage {
   runId?: string;
   /** Group chat that owns threadId, so a tap does not open the bot's direct thread. */
   groupId?: string;
+  /** Durable goal to open on tap. Never contains evidence or tool arguments. */
+  goalId?: string;
   /** Unread chats to show on the app icon, when the sender knows them. */
   badge?: number;
 }

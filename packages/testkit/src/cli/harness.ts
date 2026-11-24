@@ -255,6 +255,9 @@ async function main() {
           if (!bot?.thread) {
             return Response.json({ error: "fixture specialist missing" }, { status: 404 });
           }
+          // Only this synthetic goal fixture marks its bot as the configured
+          // Chief, so panel visibility can be tested without a production id.
+          if (body.chief === true) process.env.CHARLIE_OWNER_CHIEF_BOT_ID = bot.id;
           const threadId = bot.thread.id;
 
           const append = async (goalId: string, type: string, payload: object) => {

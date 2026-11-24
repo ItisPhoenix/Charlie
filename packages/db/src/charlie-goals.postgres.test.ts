@@ -14,6 +14,7 @@ import {
   readGoalRunEvidence,
   recordGoalArtifactInspection,
 } from "./charlie-goal-evidence.js";
+import { appendGoalEvent } from "./charlie-goal-notifications.js";
 import {
   activateGoalDraft,
   attestGoalNode,
@@ -190,6 +191,38 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         where: { spaceId, userId, clientNonce: "p5-replay-2" },
       }),
     ).toBe(1);
+  });
+
+  it("queues one owner notification per durable event and refuses a replayed sequence", async () => {
+    const created = await createGoalDraft(prisma, actor, plan(`p5-notify-${nonce}`));
+    const append = (seq: number) =>
+      runAsTenant(actor, () =>
+        prisma.$transaction((tx) =>
+          appendGoalEvent(tx, {
+            goalId: created.id,
+            ...actor,
+            seq,
+            type: "goal.node.run_terminal",
+            payload: { outcome: "awaiting_verification", runId: "fixture-run" },
+          }),
+        ),
+      );
+    await append(2);
+    const rows = await system.charlieGoalNotification.findMany({
+      where: { goalId: created.id },
+      select: { id: true, eventId: true, kind: true, seq: true, deliveredAt: true },
+    });
+    expect(rows).toMatchObject([
+      { eventId: expect.any(String), kind: "verification", seq: 2, deliveredAt: null },
+    ]);
+    await expect(append(2)).rejects.toThrow();
+    const delivered = await runAsSystem("test notification delivery", () =>
+      prisma.charlieGoalNotification.updateMany({
+        where: { id: rows[0]!.id, deliveredAt: null },
+        data: { deliveredAt: new Date() },
+      }),
+    );
+    expect(delivered.count).toBe(1);
   });
 
   it("enforces owner-private isolation even between members of one Space", async () => {

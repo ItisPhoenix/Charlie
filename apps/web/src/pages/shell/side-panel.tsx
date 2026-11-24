@@ -43,6 +43,9 @@ export function ShellSidePanel({
   booting,
   computerPanel,
   routinesPanel,
+  goalsPanel,
+  goalsAvailable = false,
+  goalsAttention = false,
   routineEditorProps,
   openBot,
   openCreatedBot,
@@ -71,6 +74,9 @@ export function ShellSidePanel({
   booting: boolean;
   computerPanel: ReactNode;
   routinesPanel: ReactNode;
+  goalsPanel: ReactNode;
+  goalsAvailable?: boolean;
+  goalsAttention?: boolean;
   routineEditorProps: ComponentProps<typeof RoutineEditor> | null;
   openBot: (botId: string) => void;
   openCreatedBot: (bot: Bot) => void;
@@ -85,7 +91,11 @@ export function ShellSidePanel({
   const { t } = useLingui();
   const open = Boolean(panel && (active || activeGroup || panel === "import-agent"));
   const botTab =
-    panel === "computer" || panel === "routines" || panel === "pages" || panel === "settings"
+    panel === "computer" ||
+    panel === "routines" ||
+    panel === "pages" ||
+    panel === "goals" ||
+    panel === "settings"
       ? panel
       : null;
 
@@ -197,6 +207,9 @@ export function ShellSidePanel({
               }}
               computer={computerPanel}
               routines={routinesPanel}
+              goals={goalsPanel}
+              goalsAvailable={goalsAvailable}
+              goalsAttention={goalsAttention}
               focusModel={modelFocusRequest}
               onOpenConnections={() => openSettings("models")}
               memoryProviderConfigured={memoryProviderConfigured}

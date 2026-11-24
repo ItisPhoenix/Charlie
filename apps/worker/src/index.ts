@@ -20,7 +20,6 @@ import {
   createApnsVoipProvider,
   createArtifactStore,
   createCloudAgentConnection,
-  reconcileCharlieGoals,
   createConnectorRuntime,
   createDeadJobPruner,
   createMediaGenerationProvider,
@@ -35,6 +34,7 @@ import {
   createRunSecretWriter,
   createTicketChangeNotifier,
   databaseCapacityBackoffMs,
+  dispatchGoalNotifications,
   ExpoPushProvider,
   GraphileJobPublisher,
   homeStorageSweeper,
@@ -49,6 +49,7 @@ import {
   RunJobPublisher,
   RunStarter,
   RunWorkerHost,
+  reconcileCharlieGoals,
   resolvePiSessionRoot,
   resolveSandboxProvider,
   runRuntimeEnvFromProcess,
@@ -264,6 +265,9 @@ async function main() {
         process.env.CHARLIE_GOALS_DISPATCH_ENABLED === "true"
           ? async () => {
               await reconcileCharlieGoals({ prisma, jobs });
+              // Same leader-elected pass: durable owner events become pushes and
+              // live alerts, with the delivery ledger preventing duplicates.
+              await dispatchGoalNotifications({ prisma, notifications, events });
             }
           : undefined,
       reconcileHomeStorage: homeStorageSweeper(home),

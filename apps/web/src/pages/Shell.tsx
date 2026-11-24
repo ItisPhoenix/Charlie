@@ -54,6 +54,7 @@ import { setCallMinimized, startCall, useCallSession } from "../lib/call-session
 import { composerEnterToSendPreference } from "../lib/composer-enter-to-send-pref";
 import { computersAreUnavailable } from "../lib/computer-sandbox";
 import { desktopBridge } from "../lib/desktop";
+import { useChiefGoalsCapability, useGoalsAttention } from "../lib/goals-view";
 import { hasOpenDialog } from "../lib/has-open-dialog";
 import { PagesProvider, usePagesForChat } from "../lib/pages";
 import { markAfterPaint, markOnce } from "../lib/performance";
@@ -77,6 +78,7 @@ import { Composer } from "./shell/composer";
 import { ComputerOverlay } from "./shell/computer-overlay";
 import { ComputerPanel } from "./shell/computer-panel";
 import type { CreateBotDialogInput } from "./shell/create-bot-dialog";
+import { GoalsPanel } from "./shell/goals-panel";
 import type { ImportSetupTarget } from "./shell/import-setup-card";
 import { KeyboardShortcutsDialog } from "./shell/keyboard-shortcuts-dialog";
 import { ShellDialogs, useShellDialogs } from "./shell/shell-dialogs";
@@ -199,7 +201,13 @@ function SpaceShell() {
   const rightPanel = useRightPanel({ searchParams, setSearchParams });
   const { panel, setPanel, modelFocusRequest, setModelFocusRequest } = rightPanel;
   const lastBotTab = useRef<Panel>("routines");
-  if (panel === "routines" || panel === "computer" || panel === "pages" || panel === "settings")
+  if (
+    panel === "routines" ||
+    panel === "computer" ||
+    panel === "pages" ||
+    panel === "goals" ||
+    panel === "settings"
+  )
     lastBotTab.current = panel;
   const [peerConversation, setPeerConversation] = usePreloadRecoveryState<{
     peerBotId: string;
@@ -275,6 +283,7 @@ function SpaceShell() {
     : panel === "computer" ||
       panel === "routines" ||
       panel === "pages" ||
+      panel === "goals" ||
       panel === "settings" ||
       panel === "routine";
   // Until the route names the chat reopened from cache, that chat stands in for it.
@@ -298,6 +307,10 @@ function SpaceShell() {
     [active?.color, active?.id],
   );
   const activeGroup = groups.find((group) => group.id === groupId);
+  // Server-derived configured identity: never a bot name or a client-side guess.
+  const configuredChiefBotId = useChiefGoalsCapability();
+  const goalsAvailable = Boolean(active && !inGroup && active.id === configuredChiefBotId);
+  const goalsAttention = useGoalsAttention(goalsAvailable);
   const activeBotId = useRef<string | undefined>(inGroup ? undefined : active?.id);
   activeBotId.current = inGroup ? undefined : active?.id;
   const activeGroupId = useRef<string | undefined>(groupId);
@@ -453,6 +466,16 @@ function SpaceShell() {
       openChat: (alert) => {
         setMobileSidebarOpen(false);
         navigate(alert.groupId ? `/app/g/${alert.groupId}` : `/app/${alert.botId}`);
+      },
+      openGoal: (alert) => {
+        if (!alert.goalId) return;
+        const goal = encodeURIComponent(alert.goalId);
+        const path = configuredChiefBotId
+          ? `/app/${configuredChiefBotId}?goal=${goal}`
+          : `/app/goals?goal=${goal}`;
+        setMobileSidebarOpen(false);
+        // openSpaceChat handles the Space boundary and cold bootstrap first.
+        openSpaceChatRef.current(alert.spaceId, path);
       },
       meId: userId,
     },
@@ -1066,8 +1089,11 @@ function SpaceShell() {
             voiceReady={Boolean(voiceStatus?.ready)}
             inCall={Boolean(active) && call?.botId === active?.id}
             panelOpen={chatPanelOpen}
+            goalsAvailable={goalsAvailable}
+            goalsAttention={goalsAttention}
             onOpenNavigation={() => setMobileSidebarOpen(true)}
             onTogglePanel={toggleChatPanel}
+            onOpenGoals={() => setPanel("goals")}
             onCall={(bot) => {
               if (call?.botId === bot.id) {
                 setCallMinimized(false);
@@ -1295,6 +1321,13 @@ function SpaceShell() {
             onStop={() => void stopRun()}
           />
         }
+        goalsPanel={
+          goalsAvailable ? (
+            <GoalsPanel initialGoalId={searchParams.get("goal") ?? undefined} />
+          ) : null
+        }
+        goalsAvailable={goalsAvailable}
+        goalsAttention={goalsAttention}
         routineEditorProps={routineEditorProps}
         openBot={openBot}
         openCreatedBot={openCreatedBot}

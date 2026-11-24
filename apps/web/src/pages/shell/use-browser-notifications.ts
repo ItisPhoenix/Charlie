@@ -21,6 +21,8 @@ type ChatAlertOptions = {
   activeBotId: RefObject<string | undefined>;
   activeGroupId: RefObject<string | undefined>;
   openChat: (chat: Pick<ChatAlert, "botId" | "groupId">) => void;
+  /** Opens a durable goal from a notification, never inferred from message text. */
+  openGoal?: (goal: Pick<ChatAlert, "goalId" | "spaceId">) => void;
   /** The signed-in person, whose own messages never notify them. */
   meId: string | undefined;
 };
@@ -47,13 +49,15 @@ function openChatOnClick(
 export function useBrowserNotifications(
   bots: Bot[],
   botsRef: RefObject<Bot[]>,
-  { rpc, activeBotId, activeGroupId, openChat, meId }: ChatAlertOptions,
+  { rpc, activeBotId, activeGroupId, openChat, openGoal, meId }: ChatAlertOptions,
 ) {
   const meIdRef = useRef(meId);
   meIdRef.current = meId;
   useEffect(() => prepareNotificationIcons(bots), [bots]);
   const openChatRef = useRef(openChat);
   openChatRef.current = openChat;
+  const openGoalRef = useRef(openGoal);
+  openGoalRef.current = openGoal;
   const shown = useRef(new Set<Notification>());
   useEffect(() => {
     let active = true;
@@ -77,10 +81,13 @@ export function useBrowserNotifications(
         const notification = new Notification(alert.title, {
           body: alert.body,
           ...(icon ? { icon } : {}),
-          // Per chat and kind: a repeat replaces its copy, but a question after a reply still pops up.
-          tag: `${alert.threadId}:${alert.kind}`,
+          // Per durable target and kind: a replay replaces the same notification.
+          tag: `${alert.goalId ?? alert.threadId}:${alert.kind}`,
         });
-        openChatOnClick(notification, shown.current, () => openChatRef.current(alert));
+        openChatOnClick(notification, shown.current, () => {
+          if (alert.goalId && openGoalRef.current) openGoalRef.current(alert);
+          else openChatRef.current(alert);
+        });
       } catch {
         // Some browsers only allow notifications from a service worker.
       }

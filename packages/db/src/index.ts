@@ -14,6 +14,7 @@ export * from "./bot-instructions.js";
 export * from "./bot-update.js";
 export * from "./cancel-runs.js";
 export * from "./charlie-goal-evidence.js";
+export * from "./charlie-goal-notifications.js";
 export * from "./charlie-goal-orchestration.js";
 export * from "./charlie-goals.js";
 export * from "./chat-alerts.js";

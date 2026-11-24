@@ -240,6 +240,7 @@ describeWithDatabase("API authorization and resource isolation", () => {
   it("creates a private inert Charlie goal draft through the authenticated API", async () => {
     const prior = process.env.CHARLIE_GOALS_DRAFT_ENABLED;
     const dispatchPrior = process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
+    const chiefPrior = process.env.CHARLIE_OWNER_CHIEF_BOT_ID;
     process.env.CHARLIE_GOALS_DRAFT_ENABLED = "true";
     delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;
     try {
@@ -317,7 +318,33 @@ describeWithDatabase("API authorization and resource isolation", () => {
         scope.spaceId,
       );
       expect(cancelled).toMatchObject({ status: "cancelled", uncertainNodes: 0 });
+
+      // The panel capability is server-derived from configured identity, never
+      // a display name, and is scoped to the authenticated owner and Space.
+      const ownerBot = await db.bot.findFirst({
+        where: { spaceId: scope.spaceId, userId: scope.userId },
+        select: { id: true },
+      });
+      process.env.CHARLIE_OWNER_CHIEF_BOT_ID = ownerBot?.id ?? "";
+      const capability = await rpc<{ chiefBotId: string | null }>(
+        app,
+        owner,
+        "charlieGoals/capability",
+        {},
+        scope.spaceId,
+      );
+      expect(capability.chiefBotId).toBe(ownerBot?.id ?? null);
+      const otherCapability = await rpc<{ chiefBotId: string | null }>(
+        app,
+        other,
+        "charlieGoals/capability",
+        {},
+        peer.spaceId,
+      );
+      expect(otherCapability.chiefBotId).toBeNull();
     } finally {
+      if (chiefPrior === undefined) delete process.env.CHARLIE_OWNER_CHIEF_BOT_ID;
+      else process.env.CHARLIE_OWNER_CHIEF_BOT_ID = chiefPrior;
       if (prior === undefined) delete process.env.CHARLIE_GOALS_DRAFT_ENABLED;
       else process.env.CHARLIE_GOALS_DRAFT_ENABLED = prior;
       if (dispatchPrior === undefined) delete process.env.CHARLIE_GOALS_DISPATCH_ENABLED;

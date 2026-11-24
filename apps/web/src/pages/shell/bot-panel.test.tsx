@@ -315,6 +315,38 @@ it("shows the profile and the Advanced tab's controls", async () => {
   ]);
 });
 
+it("adds a fifth Goals tab only when the server grants Chief visibility", async () => {
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <BotSettings
+          bot={bot("Billing")}
+          tab="goals"
+          goalsAvailable
+          goalsAttention
+          goals={<div data-testid="goals-panel" />}
+          onTabChange={() => undefined}
+          onOpenConnections={() => undefined}
+          memoryProviderConfigured={false}
+          onSave={onSave}
+          onExport={onExport}
+          onClear={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
+    "Computer",
+    "Routines",
+    "Pages",
+    "Goals",
+    "Advanced",
+  ]);
+  expect(container.querySelector('[data-testid="goals-tab-attention"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="goals-panel"]')).not.toBeNull();
+});
+
 describe("BotSettings model choices", () => {
   it("offers an email address under the name until the bot has one", async () => {
     vi.mocked(rpc.bots.emailAddress).mockResolvedValueOnce({ domain: "bots.test", address: null });

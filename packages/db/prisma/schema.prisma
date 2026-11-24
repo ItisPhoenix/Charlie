@@ -1237,6 +1237,7 @@ model CharlieGoal {
   nodes          CharlieGoalNode[]
   edges          CharlieGoalEdge[]
   events         CharlieGoalEvent[]
+  notifications  CharlieGoalNotification[]
   artifactInspections CharlieGoalArtifactInspection[]
 
   @@unique([id, spaceId, userId])
@@ -1306,6 +1307,30 @@ model CharlieGoalEvent {
   @@unique([goalId, seq])
   @@index([spaceId, userId, goalId, createdAt])
   @@map("charlie_goal_events")
+}
+
+/**
+ * Durable delivery ledger for owner notifications derived from goal events.
+ * One row per (goal, event sequence, owner); the unique key makes replay and
+ * retries idempotent without mutating the append-only event log.
+ */
+model CharlieGoalNotification {
+  id          String    @id @default(cuid())
+  eventId     String    @unique
+  goalId      String
+  spaceId     String
+  userId      String
+  seq         Int
+  kind        String
+  createdAt   DateTime  @default(now())
+  deliveredAt DateTime?
+  attempts    Int       @default(0)
+  goal        CharlieGoal @relation(fields: [goalId, spaceId, userId], references: [id, spaceId, userId], onDelete: Cascade)
+
+  @@unique([goalId, seq, userId])
+  @@index([deliveredAt, createdAt])
+  @@index([spaceId, userId])
+  @@map("charlie_goal_notifications")
 }
 
 /**

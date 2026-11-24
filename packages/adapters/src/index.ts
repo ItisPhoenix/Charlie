@@ -12,6 +12,7 @@ export {
 export * from "./artifact-store-factory.js";
 export * from "./artifacts.js";
 export * from "./audit-forwarding.js";
+export * from "./authority-revocation-report-hook.js";
 export * from "./auto-review.js";
 export * from "./auto-review-factory.js";
 export * from "./aws-kms-key-provider.js";
@@ -43,6 +44,11 @@ export * from "./builtin-tool-bridge.js";
 export * from "./builtin-tools.js";
 export { loadUserIncomingCalls, settleCallRequest } from "./call-request.js";
 export * from "./cartesia-voice.js";
+export {
+  CHIEF_BOT_ID_ENV,
+  configuredChiefBotId,
+  isGoalFabricExecutiveRun,
+} from "./charlie-executive-identity.js";
 export * from "./charlie-goal-reconciler.js";
 export * from "./chat-sdk-surface.js";
 export * from "./child-bots.js";
@@ -92,6 +98,8 @@ export * from "./favicon.js";
 export * from "./fish-audio-voice.js";
 export * from "./fleet-tools.js";
 export * from "./github-webhook-emulator.js";
+export * from "./global-revocation-protocol.js";
+export * from "./goal-notifications.js";
 export * from "./graphql-connectors.js";
 export * from "./group-handoff.js";
 export * from "./home.js";
@@ -149,6 +157,7 @@ export * from "./openai-compatible-url.js";
 export * from "./openai-compatible-voice.js";
 export * from "./openai-voice.js";
 export * from "./openrouter-usage.js";
+export * from "./owner-revocation-delivery.js";
 export * from "./page-browser-session.js";
 export * from "./page-share-secrets.js";
 export * from "./paid-services-factory.js";
@@ -219,15 +228,12 @@ export { dispatcherFetch } from "./undici-fetch.js";
 export * from "./user-device-emulator.js";
 export * from "./user-device-gateway.js";
 export * from "./user-device-protocol.js";
-export * from "./authority-revocation-report-hook.js";
-export * from "./global-revocation-protocol.js";
-export * from "./owner-revocation-delivery.js";
-export * from "./windows-device-key-store.js";
 export * from "./voice-factory.js";
 export * from "./wakeup.js";
 export * from "./web-limits.js";
 export * from "./web-provider-factory.js";
 export * from "./web-ssrf.js";
 export * from "./web-tools.js";
+export * from "./windows-device-key-store.js";
 export * from "./work-activity.js";
 export * from "./wrapped-env.js";

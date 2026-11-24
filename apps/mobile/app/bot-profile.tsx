@@ -158,6 +158,16 @@ export default function BotProfile() {
           onPress={() => router.push({ pathname: "/routines", params: { botId, name } })}
         />
         <SettingsRow
+          key="goals"
+          accessibilityRole="button"
+          chevron="right"
+          title={t("Goals")}
+          leading={
+            <NativeSymbol ios="target" android="flag-outline" color={tokens.mutedForeground} />
+          }
+          onPress={() => router.push("/goals")}
+        />
+        <SettingsRow
           key="pages"
           accessibilityRole="button"
           chevron="right"

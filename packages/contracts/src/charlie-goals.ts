@@ -85,6 +85,23 @@ export const GoalEventSchema = z.strictObject({
   createdAt: z.string(),
 });
 
+export const GoalStatusCountsSchema = z.strictObject({
+  total: z.number().int().nonnegative(),
+  verified: z.number().int().nonnegative(),
+  awaitingVerification: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  uncertain: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+});
+
+export const GoalProgressSchema = GoalStatusCountsSchema.extend({
+  ready: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
+  validGraph: z.boolean(),
+});
+
 export const GoalDraftDetailSchema = z.strictObject({
   id: Id,
   objective: z.string(),
@@ -97,21 +114,7 @@ export const GoalDraftDetailSchema = z.strictObject({
   updatedAt: z.string(),
   pauseReason: z.string().nullable(),
   events: z.array(GoalEventSchema),
-  progress: z
-    .strictObject({
-      total: z.number().int().nonnegative(),
-      verified: z.number().int().nonnegative(),
-      awaitingVerification: z.number().int().nonnegative(),
-      running: z.number().int().nonnegative(),
-      pending: z.number().int().nonnegative(),
-      failed: z.number().int().nonnegative(),
-      uncertain: z.number().int().nonnegative(),
-      cancelled: z.number().int().nonnegative(),
-      ready: z.number().int().nonnegative(),
-      blocked: z.number().int().nonnegative(),
-      validGraph: z.boolean(),
-    })
-    .optional(),
+  progress: GoalProgressSchema.optional(),
   nodes: z.array(GoalDraftNodeSchema),
 });
 
@@ -294,6 +297,9 @@ export const GoalDraftListSchema = z.strictObject({
       status: z.string(),
       revision: z.number().int(),
       updatedAt: z.string(),
+      progress: GoalStatusCountsSchema.optional(),
+      /** True when a task needs owner attention or a goal halted on uncertain work. */
+      needsAttention: z.boolean().optional(),
     }),
   ),
 });

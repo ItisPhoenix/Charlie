@@ -1011,6 +1011,8 @@ export const appContract = {
   },
   /** Staging-only durable goal drafts: disabled unless explicitly enabled. No execution routes. */
   charlieGoals: {
+    /** Server-derived Chief identity for the current owner and Space, never a display name. */
+    capability: oc.output(z.strictObject({ chiefBotId: Id.nullable() })),
     createDraft: oc.input(GoalDraftInputSchema).output(GoalDraftSummarySchema),
     /** This is inert unless the separately gated Worker dispatch mode is enabled. */
     activate: oc

@@ -558,6 +558,20 @@ function LayoutContent() {
                         ...chatRouteHeader(route, t, { split, inboxHidden, foldActive }, canInvite),
                       })}
                     />
+                    <Stack.Screen name="goals" options={glassHeaderOptions(t("Goals"))} />
+                    <Stack.Screen name="goal" options={glassHeaderOptions(t("Goal"))} />
+                    <Stack.Screen
+                      name="goal-evidence"
+                      options={glassHeaderOptions(t("Run evidence"))}
+                    />
+                    <Stack.Screen
+                      name="goal-review"
+                      options={glassHeaderOptions(t("Review evidence"))}
+                    />
+                    <Stack.Screen
+                      name="goal-refusal"
+                      options={glassHeaderOptions(t("Reconcile refusal"))}
+                    />
                     <Stack.Screen name="routines" options={glassHeaderOptions(t("Routines"))} />
                     <Stack.Screen name="routine" options={glassHeaderOptions(t("Routine"))} />
                     <Stack.Screen

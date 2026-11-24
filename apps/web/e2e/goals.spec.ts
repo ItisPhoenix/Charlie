@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { captureScreenshot, completeOnboarding, rpc, signup } from "./helpers";
+import { captureScreenshot, completeOnboarding, openBotPanelTab, rpc, signup } from "./helpers";
 
 const SUMMARY =
   "The owner opened the persisted Run evidence, read the actual tool result summary and the artifact preview, compared the observed journal entry with the written verification criteria, and confirmed the reported result is fully supported.";
@@ -155,4 +155,34 @@ test("owner inspects real run evidence, verifies a node and retries a failed nod
   expect(previous.runId).toBe(seeded.brokenRunId);
   expect(previous.effects.some((effect) => effect.outcome === "success")).toBe(true);
   await captureScreenshot(page, testInfo, "goals-retry-generation");
+});
+
+test("Chief opens the Goals panel from chat and keeps the tab after reload", async ({
+  page,
+}, testInfo) => {
+  const email = `goals-panel-${Date.now()}@rakazo.test`;
+  await signup(page, email, "password12", "Goals Panel");
+  await completeOnboarding(page);
+  const seeded = await fixture<SeededGoal>(page, { email, action: "seed", chief: true });
+  await page.goto(`/app/${seeded.botId}`);
+
+  // One click from Chief's chat opens the fifth panel tab.
+  await page.getByTestId("chief-goals-trigger").click();
+  await expect(page.getByRole("tab", { name: "Goals" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("goals-panel")).toBeVisible();
+  await expect(page.getByTestId("goals-panel").getByTestId("goal-row")).toHaveCount(1);
+  await expect(page.getByTestId("goals-panel").getByTestId(/^goal-attention-/)).toBeVisible();
+  await captureScreenshot(page, testInfo, "goals-chief-panel");
+
+  // Detail opens inside the panel, without leaving the chat.
+  await page.getByTestId("goals-panel").getByTestId("goal-row").getByRole("button").click();
+  await expect(page.getByTestId("goals-panel").getByTestId("goal-detail")).toBeVisible();
+  await expect(page.getByTestId("goals-panel").getByTestId("goal-pause-reason")).toHaveText(
+    "terminal_node_blocker",
+  );
+
+  await page.reload();
+  await openBotPanelTab(page, "Goals");
+  await expect(page.getByTestId("goals-panel")).toBeVisible();
+  await expect(page.getByTestId("goals-panel").getByTestId("goal-row")).toHaveCount(1);
 });

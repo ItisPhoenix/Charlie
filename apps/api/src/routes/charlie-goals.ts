@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ORPCError } from "@orpc/server";
+import { configuredChiefBotId } from "@rakazo/adapters";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { analyzeGoalGraph } from "@rakazo/core";
 import {
@@ -29,6 +30,43 @@ import {
 import { getSpaceArtifactById } from "../artifacts.js";
 import type { RouterContext } from "./context.js";
 
+type GoalStatusCounts = {
+  total: number;
+  verified: number;
+  awaitingVerification: number;
+  running: number;
+  pending: number;
+  failed: number;
+  uncertain: number;
+  cancelled: number;
+};
+
+/** Counts shared by the goal index and detail, so both report the same progress. */
+function countGoalStatuses(nodes: ReadonlyArray<{ status: string }>): GoalStatusCounts {
+  const count = (status: string) => nodes.filter((node) => node.status === status).length;
+  return {
+    total: nodes.length,
+    verified: count("verified"),
+    awaitingVerification: count("awaiting_verification"),
+    running: count("running"),
+    pending: count("pending"),
+    failed: count("failed"),
+    uncertain: count("uncertain"),
+    cancelled: count("cancelled"),
+  };
+}
+
+/** Owner attention is derived from durable node state, never from model text. */
+function needsOwnerAttention(status: string, counts: GoalStatusCounts): boolean {
+  return (
+    counts.awaitingVerification > 0 ||
+    counts.failed > 0 ||
+    counts.uncertain > 0 ||
+    status === "failed" ||
+    status === "uncertain"
+  );
+}
+
 /**
  * Phase 5 staging API. Draft access and execution transitions have independent,
  * disabled-by-default deployment gates. Activation is owner-authorized, but
@@ -48,6 +86,27 @@ export function charlieGoalRoutes(ctx: RouterContext) {
   };
   return {
     charlieGoals: {
+      /**
+       * Server-authoritative capability for owner-facing Goals UI. The configured
+       * Chief id is resolved from deployment configuration and must belong to the
+       * authenticated owner's bot in this Space. Display names are never used.
+       */
+      capability: authed.charlieGoals.capability.handler(async ({ context }) => {
+        const configured = configuredChiefBotId();
+        if (!configured || process.env.CHARLIE_GOALS_DRAFT_ENABLED !== "true") {
+          return { chiefBotId: null };
+        }
+        const bot = await deps.prisma.bot.findFirst({
+          where: {
+            id: configured,
+            userId: context.actor.userId,
+            spaceId: context.actor.spaceId,
+            archivedAt: null,
+          },
+          select: { id: true },
+        });
+        return { chiefBotId: bot?.id ?? null };
+      }),
       // Cancellation must remain available when execution is disabled by flag.
       // Authenticated owner+tenant scope is verified by the database operation.
       cancel: authed.charlieGoals.cancel.handler(async ({ context, input }) => {
@@ -318,8 +377,7 @@ export function charlieGoalRoutes(ctx: RouterContext) {
             status: node.status as GoalNodeStatus,
           })),
         );
-        const count = (status: string) =>
-          goal.nodes.filter((node) => node.status === status).length;
+        const counts = countGoalStatuses(goal.nodes);
         const assigneeIds = [
           ...new Set(
             goal.nodes.flatMap((node) => (node.assigneeBotId ? [node.assigneeBotId] : [])),
@@ -366,14 +424,7 @@ export function charlieGoalRoutes(ctx: RouterContext) {
             createdAt: event.createdAt.toISOString(),
           })),
           progress: {
-            total: goal.nodes.length,
-            verified: count("verified"),
-            awaitingVerification: count("awaiting_verification"),
-            running: count("running"),
-            pending: count("pending"),
-            failed: count("failed"),
-            uncertain: count("uncertain"),
-            cancelled: count("cancelled"),
+            ...counts,
             ready: graph.ok ? graph.ready.length : 0,
             blocked: graph.ok ? graph.blocked.length : goal.nodes.length,
             validGraph: graph.ok,
@@ -411,13 +462,19 @@ export function charlieGoalRoutes(ctx: RouterContext) {
         ensureEnabled();
         const goals = await listGoalDrafts(deps.prisma, context.actor);
         return {
-          goals: goals.map((goal) => ({
-            id: goal.id,
-            objective: goal.objective,
-            status: goal.status,
-            revision: goal.revision,
-            updatedAt: goal.updatedAt.toISOString(),
-          })),
+          goals: goals.map((goal) => {
+            const nodes = "nodes" in goal ? goal.nodes : [];
+            const counts = countGoalStatuses(nodes);
+            return {
+              id: goal.id,
+              objective: goal.objective,
+              status: goal.status,
+              revision: goal.revision,
+              updatedAt: goal.updatedAt.toISOString(),
+              progress: counts,
+              needsAttention: needsOwnerAttention(goal.status, counts),
+            };
+          }),
         };
       }),
     },

@@ -1,7 +1,7 @@
 import { useLingui } from "@lingui/react/macro";
 import type { Bot, Group, ThreadSnapshot } from "@rakazo/contracts";
 import { BotAvatar, Button, GroupAvatar } from "@rakazo/ui-web";
-import { Gift, Menu, Phone } from "lucide-react";
+import { Gift, Menu, Phone, Target } from "lucide-react";
 import { useState } from "react";
 import { IconTooltip } from "../../components/IconTooltip";
 import { InviteDialog } from "../../components/InviteDialog";
@@ -19,8 +19,11 @@ export function ChatHeader({
   voiceReady,
   inCall,
   panelOpen,
+  goalsAvailable = false,
+  goalsAttention = false,
   onOpenNavigation,
   onTogglePanel,
+  onOpenGoals,
   onCall,
 }: {
   inGroup: boolean;
@@ -32,8 +35,11 @@ export function ChatHeader({
   voiceReady: boolean;
   inCall: boolean;
   panelOpen: boolean;
+  goalsAvailable?: boolean;
+  goalsAttention?: boolean;
   onOpenNavigation: () => void;
   onTogglePanel: () => void;
+  onOpenGoals?: () => void;
   onCall: (bot: Bot) => void;
 }) {
   const { t } = useLingui();
@@ -81,6 +87,28 @@ export function ChatHeader({
         </span>
       </Button>
       <div className="flex items-center justify-self-end gap-2">
+        {goalsAvailable && !inGroup && active && onOpenGoals ? (
+          <IconTooltip label={t`Goals`}>
+            <Button
+              variant="floating"
+              size="icon-lg"
+              data-testid="chief-goals-trigger"
+              aria-label={t`Open goals`}
+              onClick={onOpenGoals}
+              className="app-no-drag relative"
+            >
+              <Target strokeWidth={1.6} className="size-[17px]" />
+              {goalsAttention ? (
+                <span
+                  data-testid="chief-goals-attention"
+                  role="img"
+                  aria-label={t`Goals need owner attention`}
+                  className="absolute top-1 right-1 size-2 rounded-full bg-warning"
+                />
+              ) : null}
+            </Button>
+          </IconTooltip>
+        ) : null}
         {phoneCallsEnabled && !inGroup && active ? (
           <IconTooltip label={inCall ? t`Open call` : t`Call`}>
             <Button

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Actor } from "@rakazo/contracts";
 import { analyzeGoalGraph, GOAL_GRAPH_LIMITS } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
+import { appendGoalEvent } from "./charlie-goal-notifications.js";
 import type { PrismaClient } from "./client.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
@@ -297,18 +298,16 @@ export async function createGoalDraft(
         );
         if (edges.length) await tx.charlieGoalEdge.createMany({ data: edges });
 
-        await tx.charlieGoalEvent.create({
-          data: {
-            goalId: goal.id,
-            ...scope,
-            seq: 1,
-            type: "goal.drafted",
-            payload: {
-              planDigest: input.planDigest,
-              nodeCount: input.nodes.length,
-              readyKeys: input.ready,
-              requestDigest: createHash("sha256").update(input.requestKey).digest("hex"),
-            },
+        await appendGoalEvent(tx, {
+          goalId: goal.id,
+          ...scope,
+          seq: 1,
+          type: "goal.drafted",
+          payload: {
+            planDigest: input.planDigest,
+            nodeCount: input.nodes.length,
+            readyKeys: input.ready,
+            requestDigest: createHash("sha256").update(input.requestKey).digest("hex"),
           },
         });
         return resolve(goal, true);
@@ -372,7 +371,14 @@ export async function listGoalDrafts(
     if (!member || !isOwnerRole(member.role)) throw new IsolationError();
     return prisma.charlieGoal.findMany({
       where: scope,
-      select: { id: true, objective: true, status: true, revision: true, updatedAt: true },
+      select: {
+        id: true,
+        objective: true,
+        status: true,
+        revision: true,
+        updatedAt: true,
+        nodes: { select: { status: true } },
+      },
       take: 50,
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     });
