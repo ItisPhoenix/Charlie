@@ -13,6 +13,9 @@ import {
   recordGoalArtifactInspection,
 } from "./charlie-goal-evidence.js";
 import {
+  GoalRunEvidenceSchema,
+} from "@rakazo/contracts";
+import {
   activateGoalDraft,
   attestGoalNode,
   cancelCharlieGoal,
@@ -2635,6 +2638,59 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           await expect(
             assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
           ).resolves.toMatchObject({ evidencePagesDigest: secondDigest });
+
+          // Back to evidence version A: the original record still matches, so
+          // re-inspection is idempotent and review unblocks immediately.
+          await system.message.deleteMany({ where: { runId: staged.collectRunId } });
+          const reverted = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(goalEvidencePagesDigest(reverted)).toBe(firstDigest);
+          await recordGoalArtifactInspection(system, actor, {
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            artifactId: artifact.id,
+            evidencePagesDigest: firstDigest,
+          });
+          const recordsAfterRevert = await system.charlieGoalArtifactInspection.findMany({
+            where: {
+              spaceId,
+              userId,
+              goalId: staged.goalId,
+              runId: staged.collectRunId,
+              artifactId: artifact.id,
+            },
+          });
+          expect(recordsAfterRevert.map((record) => record.evidencePagesDigest)).toEqual([
+            firstDigest,
+            secondDigest,
+          ]);
+          await expect(
+            assertGoalArtifactInspections(system, actor, staged.goalId, staged.collectRunId),
+          ).resolves.toMatchObject({ evidencePagesDigest: firstDigest });
+        } finally {
+          await cancelCharlieGoal(prisma, actor, staged.goalId);
+        }
+      });
+
+      it("returns run evidence that parses against the strict RPC contract", async () => {
+        const staged = await stagedBlockedGoal(evidenceKey("rpc-contract"));
+        try {
+          const evidence = await readGoalRunEvidence(
+            prisma,
+            actor,
+            staged.goalId,
+            staged.collectRunId,
+          );
+          expect(GoalRunEvidenceSchema.parse(evidence)).toMatchObject({
+            goalId: staged.goalId,
+            runId: staged.collectRunId,
+            complete: true,
+          });
+          expect(GoalRunEvidenceSchema.safeParse(evidence).success).toBe(true);
         } finally {
           await cancelCharlieGoal(prisma, actor, staged.goalId);
         }

@@ -131,6 +131,7 @@ const EVIDENCE: GoalRunEvidenceView = {
       outcome: "success",
       summary: "status: completed\nname: journal.txt",
       summaryTruncated: false,
+      factsTruncated: false,
     },
   ],
   artifacts: [

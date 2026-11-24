@@ -739,6 +739,8 @@ export async function assertGoalArtifactInspections(
     (artifact) => artifact.previewable && artifact.size > GOAL_ARTIFACT_PREVIEW_BYTES,
   );
   for (const artifact of needsInspection) {
+    // Match the record directly against the current evidence digest: an older
+    // record (from a previous evidence version) does not unlock verification.
     const record = await client.charlieGoalArtifactInspection.findFirst({
       where: {
         spaceId: actor.spaceId,
@@ -746,13 +748,12 @@ export async function assertGoalArtifactInspections(
         goalId,
         runId,
         artifactId: artifact.id,
+        evidencePagesDigest,
       },
-      orderBy: [{ inspectedAt: "desc" }, { id: "desc" }],
       select: { evidencePagesDigest: true },
     });
-    // The latest record proves the owner opened the full view; the digest
-    // binds verification to the exact evidence version that inspection covered.
-    if (record?.evidencePagesDigest !== evidencePagesDigest) {
+    // The record proves the owner opened the full view for this exact evidence version.
+    if (!record) {
       throw new GoalEvidenceIncompleteError(
         `Artifact "${artifact.name}" still requires full inspection before verification.`,
       );
@@ -783,6 +784,13 @@ export async function assertGoalEvidenceComplete(
   const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
   const pages = await loadEvidencePages(client, actor, run, {});
   if (!pages.complete) throw new GoalEvidenceIncompleteError();
+  // Individual effect facts are truncated at a cap; that also marks evidence
+  // as not fully inspectable, so it cannot unlock verification.
+  if (pages.effects.some((effect) => effect.factsTruncated)) {
+    throw new GoalEvidenceIncompleteError(
+      "Run evidence includes truncated effect facts. Inspect the complete results before verification.",
+    );
+  }
 }
 
 /** Verify owner, Space, goal Run and artifact association before any preview is served. */

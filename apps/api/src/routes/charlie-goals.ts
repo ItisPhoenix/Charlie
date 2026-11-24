@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import type { GoalNodeStatus } from "@rakazo/core";
 import { analyzeGoalGraph } from "@rakazo/core";
@@ -194,6 +195,14 @@ export function charlieGoalRoutes(ctx: RouterContext) {
               ok: false,
               reason: "too_large" as const,
               text: "Full artifact exceeds the view limit. Owner verification is unavailable.",
+            };
+          }
+          if (identity.hash && createHash("sha256").update(bytes).digest("hex") !== identity.hash) {
+            return {
+              ...base,
+              ok: false,
+              reason: "hash_mismatch" as const,
+              text: "Full artifact no longer matches the recorded content hash. Owner verification is unavailable.",
             };
           }
           const inspection = await readGoalRunEvidence(

@@ -59,7 +59,7 @@ export type GoalArtifactEvidenceView = {
 export type GoalArtifactFullView = {
   artifactId: string;
   ok: boolean;
-  reason: "too_large" | "unsupported_encoding" | null;
+  reason: "too_large" | "unsupported_encoding" | "hash_mismatch" | null;
   bytes: number;
   maxBytes: number;
   text: string;
@@ -113,6 +113,7 @@ export type GoalRunEvidenceView = {
     outcome: string;
     summary: string;
     summaryTruncated: boolean;
+    factsTruncated: boolean;
   }>;
   artifacts: Array<{
     id: string;
@@ -232,7 +233,9 @@ function RunEvidencePanel({
   const messages = unique(pages.flatMap((page) => page.messages));
   const effects = unique(pages.flatMap((page) => page.effects));
   const artifacts = unique(pages.flatMap((page) => page.artifacts));
-  const truncatedContent = messages.some((message) => message.contentTruncated);
+  const truncatedContent =
+    messages.some((message) => message.contentTruncated) ||
+    effects.some((effect) => effect.summaryTruncated || effect.factsTruncated);
   const truncatedNames = artifacts.some((artifact) => artifact.nameTruncated);
 
   return (
@@ -641,7 +644,9 @@ export function GoalsView({
               ? t`Full artifact exceeds the view limit.`
               : full.reason === "unsupported_encoding"
                 ? t`Full artifact is not valid UTF-8.`
-                : t`Full artifact could not be opened.`,
+                : full.reason === "hash_mismatch"
+                  ? t`Full artifact does not match the recorded content hash.`
+                  : t`Full artifact could not be opened.`,
         }));
         return;
       }

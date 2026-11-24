@@ -200,6 +200,7 @@ export const GoalRunEvidenceSchema = z.strictObject({
       outcome: z.enum(["success", "failure", "uncertain", "executing", "denied"]),
       summary: z.string(),
       summaryTruncated: z.boolean(),
+      factsTruncated: z.boolean(),
     }),
   ),
   artifacts: z.array(
@@ -243,7 +244,7 @@ export const GoalArtifactFullEvidenceInputSchema = z.strictObject({
 export const GoalArtifactFullEvidenceSchema = z.strictObject({
   artifactId: Id,
   ok: z.boolean(),
-  reason: z.enum(["too_large", "unsupported_encoding"]).nullable(),
+  reason: z.enum(["too_large", "unsupported_encoding", "hash_mismatch"]).nullable(),
   bytes: z.number().int().nonnegative(),
   maxBytes: z.number().int().positive(),
   text: z.string(),
