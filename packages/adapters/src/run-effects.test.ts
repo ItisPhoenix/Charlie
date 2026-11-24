@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
+import { guardedOperation, isGuardNonExecutionAttestation } from "@rakazo/core";
 import { RunHistoryWriteError } from "@rakazo/db";
 import { describe, expect, it, vi } from "vitest";
+import { desktopProtectionRefusalResult } from "./desktop-command-guard.js";
 import { legacyPiToolCallId, recordEffect, runScopedToolExecutionId } from "./run-effects.js";
 
 type Effect = {
@@ -59,6 +62,37 @@ const effect = (idempotencyKey: string, runId: string, spaceId = "space-a"): Eff
   spaceId,
   status: "completed",
   result: { privateResult: "synthetic foreign result" },
+});
+
+describe("persisted guard-refusal requests", () => {
+  it.each([
+    { kind: "shell", request: { command: "pkill chromium" }, reason: "protected command pkill" },
+    {
+      kind: "write_file",
+      request: { path: "scripts/activate", content: "echo ok" },
+      reason: "activate script",
+    },
+  ])(
+    "corroborates the $kind request format recorded by the gate",
+    async ({ kind, request, reason }) => {
+      const f = fixture();
+      await recordEffect(f.deps, run("guard-run"), kind, `guard-${kind}`, request);
+      const stored = [...f.stored.values()][0]!;
+      const operation = guardedOperation(stored.kind, stored.request);
+      expect(operation).toBe(kind === "shell" ? "pkill chromium" : "scripts/activate");
+      const refusal = desktopProtectionRefusalResult(
+        reason,
+        kind as "shell" | "write_file",
+        operation!,
+      );
+      expect(isGuardNonExecutionAttestation(refusal.nonExecution)).toBe(true);
+      expect(refusal.nonExecution).toMatchObject({
+        tool: stored.kind,
+        reason,
+        operationDigest: createHash("sha256").update(operation!).digest("hex"),
+      });
+    },
+  );
 });
 
 describe("executor tool effect ownership", () => {

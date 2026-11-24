@@ -197,10 +197,23 @@ export const GoalRunEvidenceSchema = z.strictObject({
       id: Id,
       kind: z.string(),
       status: z.string(),
-      outcome: z.enum(["success", "failure", "uncertain", "executing", "denied"]),
+      outcome: z.enum([
+        "success",
+        "failure",
+        "uncertain",
+        "executing",
+        "denied",
+        "nonExecution",
+        "pending",
+      ]),
       summary: z.string(),
       summaryTruncated: z.boolean(),
       factsTruncated: z.boolean(),
+      /** The guard's reason when this row is a legacy desktop-protection refusal. */
+      refusalReason: z.string().nullable(),
+      reconciliation: z.enum(["none", "audited"]),
+      /** Binds owner confirmation to the exact inspected evidence. */
+      evidenceDigest: z.string().length(64),
     }),
   ),
   artifacts: z.array(
@@ -215,6 +228,27 @@ export const GoalRunEvidenceSchema = z.strictObject({
       nameTruncated: z.boolean(),
     }),
   ),
+});
+
+/**
+ * Explicit owner decision for a legacy guard refusal. The digest is the one
+ * shown with the inspected evidence; the server recomputes it and refuses if
+ * the row changed before confirmation.
+ */
+export const GoalRefusalReconcileInputSchema = z.strictObject({
+  goalId: Id,
+  runId: Id,
+  effectId: Id,
+  evidenceDigest: z.string().length(64),
+  note: z.string().trim().min(20).max(2000),
+  confirmed: z.literal(true),
+});
+
+export const GoalRefusalReconcileSchema = z.strictObject({
+  effectId: Id,
+  runId: Id,
+  reason: z.string(),
+  reconciled: z.literal(true),
 });
 
 export const GoalArtifactEvidenceInputSchema = z.strictObject({

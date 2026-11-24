@@ -17,6 +17,12 @@ import {
   assertGoalEvidenceComplete,
   GoalEvidenceIncompleteError,
 } from "./charlie-goal-evidence.js";
+import type { ReconciliationRecord } from "./charlie-goal-refusal.js";
+import {
+  effectEvidenceDigest,
+  NON_EXECUTION_RECONCILED_EVENT,
+  parseReconciliation,
+} from "./charlie-goal-refusal.js";
 import type { GoalPlanNodeInput } from "./charlie-goals.js";
 import { normalizeGoalDraft } from "./charlie-goals.js";
 import type {
@@ -183,13 +189,6 @@ function operationDigest(operation: string | undefined): string | undefined {
   return operation ? createHash("sha256").update(operation).digest("hex") : undefined;
 }
 
-type ReconciledNonExecution = {
-  runId: string;
-  reason: string;
-  message: string;
-  operationDigest: string;
-};
-
 /**
  * Every effect belonging to a goal, including runs from earlier retry generations
  * that are no longer referenced by a node. A completed row blocks recovery unless
@@ -237,31 +236,14 @@ async function goalEffectBlockers(
       select: { id: true, runId: true, status: true, kind: true, request: true, result: true },
     }),
     tx.charlieGoalEvent.findMany({
-      where: { goalId: goal.id, type: "goal.effect.non_execution_reconciled" },
+      where: { goalId: goal.id, type: NON_EXECUTION_RECONCILED_EVENT },
       select: { payload: true },
     }),
   ]);
-  const reconciled = new Map<string, ReconciledNonExecution>();
+  const reconciled = new Map<string, ReconciliationRecord>();
   for (const event of reconciliationEvents) {
-    const payload = resultRecord(event.payload);
-    if (!payload || typeof payload.effectId !== "string" || typeof payload.runId !== "string") {
-      continue;
-    }
-    if (
-      typeof payload.reason !== "string" ||
-      typeof payload.message !== "string" ||
-      typeof payload.operationDigest !== "string" ||
-      !/^[0-9a-f]{64}$/.test(payload.operationDigest) ||
-      desktopProtectionGuardMessage(payload.reason) !== payload.message
-    ) {
-      continue;
-    }
-    reconciled.set(payload.effectId, {
-      runId: payload.runId,
-      reason: payload.reason,
-      message: payload.message,
-      operationDigest: payload.operationDigest,
-    });
+    const record = parseReconciliation(event.payload);
+    if (record) reconciled.set(record.effectId, record);
   }
   return effects
     .map((effect) => {
@@ -1751,7 +1733,8 @@ export function reconcileGoalEffectNonExecution(
   actor: { spaceId: string; userId: string },
   goalId: string,
   effectId: string,
-): Promise<{ effectId: string; runId: string; reason: string }> {
+  confirmation: { runId: string; evidenceDigest: string; note: string },
+): Promise<{ effectId: string; runId: string; reason: string; reconciled: true }> {
   const scope = { spaceId: actor.spaceId, userId: actor.userId };
   return runAsTenant(scope, () =>
     prisma.$transaction(async (tx) => {
@@ -1786,7 +1769,13 @@ export function reconcileGoalEffectNonExecution(
         },
         select: { id: true },
       });
-      if (!run) throw new GoalTransitionError("The effect does not belong to this goal.");
+      if (!run || confirmation.runId !== effect.runId) {
+        throw new GoalTransitionError("The effect does not belong to this run and goal.");
+      }
+      const note = confirmation.note.trim();
+      if (note.length < 20 || note.length > 2000) {
+        throw new GoalTransitionError("A meaningful audit note is required.");
+      }
       const result = resultRecord(effect.result);
       const reason = desktopProtectionRefusalReason(result?.error);
       if (!reason || hasUncertainEffectResult(effect.result)) {
@@ -1798,11 +1787,11 @@ export function reconcileGoalEffectNonExecution(
       const message = desktopProtectionGuardMessage(reason);
 
       const priorEvents = await tx.charlieGoalEvent.findMany({
-        where: { goalId, type: "goal.effect.non_execution_reconciled" },
+        where: { goalId, type: NON_EXECUTION_RECONCILED_EVENT },
         select: { payload: true },
       });
       const alreadyAudited = priorEvents.some((event) => {
-        const payload = resultRecord(event.payload);
+        const payload = parseReconciliation(event.payload);
         return (
           payload?.effectId === effectId &&
           payload.reason === reason &&
@@ -1810,7 +1799,26 @@ export function reconcileGoalEffectNonExecution(
           payload.operationDigest === digest
         );
       });
-      if (alreadyAudited) return { effectId, runId: effect.runId, reason };
+      const evidence = {
+        goalId,
+        runId: effect.runId,
+        effectId,
+        kind: effect.kind,
+        status: effect.status,
+        result: effect.result,
+      };
+      const shownDigest = effectEvidenceDigest({ ...evidence, reconciliation: "none" });
+      const auditedDigest = effectEvidenceDigest({ ...evidence, reconciliation: "audited" });
+      // The owner confirms the exact evidence shown by runEvidence. A changed
+      // result, status or reconciliation state invalidates the confirmation.
+      if (
+        confirmation.evidenceDigest !== (alreadyAudited ? auditedDigest : shownDigest) ||
+        !/^[0-9a-f]{64}$/.test(confirmation.evidenceDigest)
+      ) {
+        throw new GoalTransitionError("The inspected evidence changed before confirmation.");
+      }
+      if (alreadyAudited)
+        return { effectId, runId: effect.runId, reason, reconciled: true as const };
 
       const last = await tx.charlieGoalEvent.findFirst({
         where: { goalId },
@@ -1822,7 +1830,7 @@ export function reconcileGoalEffectNonExecution(
           goalId,
           ...scope,
           seq: (last?.seq ?? 0) + 1,
-          type: "goal.effect.non_execution_reconciled",
+          type: NON_EXECUTION_RECONCILED_EVENT,
           payload: {
             effectId,
             runId: effect.runId,
@@ -1831,11 +1839,11 @@ export function reconcileGoalEffectNonExecution(
             operationDigest: digest,
             reconciledBy: actor.userId,
             reconciledAt: new Date().toISOString(),
-            note: "owner-corroborated legacy desktop-protection refusal; effect row unchanged",
+            note,
           },
         },
       });
-      return { effectId, runId: effect.runId, reason };
+      return { effectId, runId: effect.runId, reason, reconciled: true as const };
     }),
   );
 }

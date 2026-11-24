@@ -24,6 +24,7 @@ import {
   resumeCharlieGoal,
   retryFailedGoalNode,
 } from "./charlie-goal-orchestration.js";
+import { effectEvidenceDigest } from "./charlie-goal-refusal.js";
 import {
   createGoalDraft,
   GoalRequestConflictError,
@@ -2187,7 +2188,19 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
         expect(ids).toHaveLength(6);
         for (const id of ids) {
           await expect(
-            reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, id),
+            reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, id, {
+              runId: staged.brokenRunId,
+              evidenceDigest: effectEvidenceDigest({
+                goalId: staged.goalId,
+                runId: staged.brokenRunId,
+                effectId: id,
+                kind: "shell",
+                status: "completed",
+                result: legacyGuardRefusal,
+                reconciliation: "none",
+              }),
+              note: "Owner inspected the guard refusal and confirmed no command ran.",
+            }),
           ).resolves.toMatchObject({ effectId: id, reason: guardReason });
         }
         const audit = await system.charlieGoalEvent.findMany({
@@ -2252,8 +2265,111 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
           request: { to: "owner" },
         });
         await expect(
-          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId),
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, {
+            runId: staged.brokenRunId,
+            evidenceDigest: effectEvidenceDigest({
+              goalId: staged.goalId,
+              runId: staged.brokenRunId,
+              effectId,
+              kind: "fixture_send_message",
+              status: "completed",
+              result: legacyGuardRefusal,
+              reconciliation: "none",
+            }),
+            note: "Owner inspected the refusal evidence before reconciling.",
+          }),
         ).rejects.toThrow("stored operation cannot be corroborated");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("inspects, reconciles and retries a legacy refusal end to end", async () => {
+      const staged = await stagedBlockedGoal("p5-refusal-workflow");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, legacyGuardRefusal);
+        const before = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
+        const shown = before.effects.find((effect) => effect.id === effectId);
+        expect(shown).toMatchObject({
+          status: "completed",
+          outcome: "failure",
+          refusalReason: guardReason,
+          reconciliation: "none",
+        });
+        expect(shown?.evidenceDigest).toMatch(/^[0-9a-f]{64}$/);
+        const note = "Owner inspected the recorded command and guard refusal before reconciling.";
+        const confirmation = {
+          runId: staged.brokenRunId,
+          evidenceDigest: shown!.evidenceDigest,
+          note,
+        };
+
+        // A changed effect invalidates the digest the owner inspected.
+        await system.externalEffect.update({
+          where: { id: effectId },
+          data: { result: { ...legacyGuardRefusal, note: "changed" } },
+        });
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, confirmation),
+        ).rejects.toThrow("inspected evidence changed");
+        await system.externalEffect.update({
+          where: { id: effectId },
+          data: { result: legacyGuardRefusal },
+        });
+
+        // A different signed-in owner cannot use the reconciliation route.
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, other, staged.goalId, effectId, confirmation),
+        ).rejects.toThrow();
+
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, confirmation),
+        ).resolves.toMatchObject({ effectId, reconciled: true, reason: guardReason });
+        const after = await readGoalRunEvidence(prisma, actor, staged.goalId, staged.brokenRunId);
+        const reconciled = after.effects.find((effect) => effect.id === effectId);
+        expect(reconciled).toMatchObject({ reconciliation: "audited", refusalReason: guardReason });
+        expect(reconciled?.evidenceDigest).not.toBe(shown!.evidenceDigest);
+        const audit = await system.charlieGoalEvent.findFirstOrThrow({
+          where: { goalId: staged.goalId, type: "goal.effect.non_execution_reconciled" },
+        });
+        expect(audit.payload).toMatchObject({ effectId, note, reconciledBy: userId });
+        expect(
+          await system.externalEffect.findFirstOrThrow({ where: { id: effectId } }),
+        ).toMatchObject({ result: legacyGuardRefusal, status: "completed" });
+        await expect(
+          retryFailedGoalNode(prisma, actor, staged.goalId, "broken"),
+        ).resolves.toMatchObject({ generation: 2 });
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
+    it("keeps an uncertain refusal fail-closed through inspection and reconciliation", async () => {
+      const staged = await stagedBlockedGoal("p5-refusal-uncertain");
+      try {
+        const effectId = await stageBrokenGuardRefusal(staged, {
+          ...legacyGuardRefusal,
+          uncertain: true,
+          outcome: "uncertain",
+        });
+        const inspected = await readGoalRunEvidence(
+          prisma,
+          actor,
+          staged.goalId,
+          staged.brokenRunId,
+        );
+        const shown = inspected.effects.find((effect) => effect.id === effectId);
+        expect(shown?.outcome).toBe("uncertain");
+        await expect(
+          reconcileGoalEffectNonExecution(prisma, actor, staged.goalId, effectId, {
+            runId: staged.brokenRunId,
+            evidenceDigest: shown!.evidenceDigest,
+            note: "Owner inspected an uncertain refusal and recorded the decision.",
+          }),
+        ).rejects.toThrow("not a proven desktop-protection refusal");
+        await expect(retryFailedGoalNode(prisma, actor, staged.goalId, "broken")).rejects.toThrow(
+          "not durably settled",
+        );
       } finally {
         await cancelCharlieGoal(prisma, actor, staged.goalId);
       }

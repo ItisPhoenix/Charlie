@@ -1,3 +1,4 @@
+import { desktopProtectionGuardMessage } from "@rakazo/core";
 import { describe, expect, it } from "vitest";
 import {
   buildArtifactPreview,
@@ -149,5 +150,31 @@ describe("summarizeEffectResult states", () => {
     expect(small.summary).toContain("journal.txt");
     const long = summarizeEffectResult({ name: `${"a".repeat(200)}`, count: 1 }, "completed");
     expect(long.factsTruncated).toBe(true);
+  });
+
+  it("never shows null, missing or malformed completed outcomes as success", () => {
+    for (const result of [undefined, null, {}, { outcome: "unknown" }, { outcome: 1 }, "plain"]) {
+      expect(summarizeEffectResult(result, "completed").outcome).toBe("failure");
+    }
+    expect(summarizeEffectResult({ outcome: "success" }, "completed").outcome).toBe("success");
+    expect(summarizeEffectResult({ outcome: "success", error: "x" }, "completed").outcome).toBe(
+      "failure",
+    );
+    expect(summarizeEffectResult({ error: "x", uncertain: true }, "completed").outcome).toBe(
+      "uncertain",
+    );
+  });
+
+  it("surfaces only the guard's own refusal reason", () => {
+    const message = desktopProtectionGuardMessage("protected command pkill");
+    const shown = summarizeEffectResult({ error: message, outcome: "failure" }, "completed");
+    expect(shown.outcome).toBe("failure");
+    expect(shown.refusalReason).toBe("protected command pkill");
+    expect(
+      summarizeEffectResult(
+        { error: "This command was not run because the owner said so" },
+        "completed",
+      ).refusalReason,
+    ).toBeNull();
   });
 });

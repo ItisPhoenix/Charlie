@@ -27,7 +27,6 @@ vi.mock("@rakazo/ui-web", () => {
     }: ComponentProps<"input"> & { onCheckedChange?: (checked: boolean) => void }) => (
       <input
         type="checkbox"
-        data-testid="review-confirm-checkbox"
         {...props}
         onChange={(event) => onCheckedChange?.(event.target.checked)}
       />
@@ -132,6 +131,9 @@ const EVIDENCE: GoalRunEvidenceView = {
       summary: "status: completed\nname: journal.txt",
       summaryTruncated: false,
       factsTruncated: false,
+      refusalReason: null,
+      reconciliation: "none",
+      evidenceDigest: "a".repeat(64),
     },
   ],
   artifacts: [
@@ -147,6 +149,27 @@ const EVIDENCE: GoalRunEvidenceView = {
     },
   ],
 };
+
+const REFUSAL_EVIDENCE: GoalRunEvidenceView = {
+  ...EVIDENCE,
+  effects: [
+    {
+      id: "effect-refusal",
+      kind: "shell",
+      status: "completed",
+      outcome: "failure",
+      summary:
+        "This command was not run: desktop-protection guard: protected command pkill. Shell access is still available.",
+      summaryTruncated: false,
+      factsTruncated: false,
+      refusalReason: "protected command pkill",
+      reconciliation: "none",
+      evidenceDigest: "b".repeat(64),
+    },
+  ],
+};
+
+const AUDIT_NOTE = "I checked the recorded command and the guard's refusal before reconciling.";
 
 const PREVIEW = {
   artifactId: "artifact-1",
@@ -234,6 +257,7 @@ async function render(props: Partial<Props>) {
         onBack={() => undefined}
         onSubmitReview={async () => undefined}
         onRetryNode={async () => undefined}
+        onReconcileRefusal={async () => undefined}
         onOpenRunEvidence={async () => EVIDENCE}
         onPreviewArtifact={async () => PREVIEW}
         onViewFullArtifact={async () => FULL_VIEW}
@@ -350,6 +374,74 @@ describe("GoalsView", () => {
 
     await click(submit);
     expect(onSubmitReview).toHaveBeenCalledWith("collect", "run-1", SUMMARY);
+  });
+
+  it("requires inspected evidence and an audit note before reconciling a refusal", async () => {
+    const onReconcileRefusal = vi.fn(async () => undefined);
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n2", key: "broken", status: "failed", runStatus: "failed" })]),
+      onOpenRunEvidence: async () => REFUSAL_EVIDENCE,
+      onReconcileRefusal,
+    });
+
+    await click(findByText("Inspect run evidence"));
+    const open = container.querySelector<HTMLButtonElement>(
+      "[data-testid='node-run-evidence-reconcile-refusal']",
+    )!;
+    expect(open.dataset.effect).toBe("effect-refusal");
+    await click(open);
+
+    expect(container.querySelector("[data-testid='reconcile-evidence']")?.textContent).toContain(
+      "desktop-protection guard",
+    );
+    expect(
+      container.querySelector("[data-testid='reconcile-refusal-reason']")?.textContent,
+    ).toContain("protected command pkill");
+    expect(container.querySelector("[data-testid='reconcile-status']")?.textContent).toContain(
+      "none",
+    );
+    const submit = container.querySelector<HTMLButtonElement>("[data-testid='reconcile-submit']")!;
+    expect(submit.disabled).toBe(true);
+    const checkbox = container.querySelector<HTMLInputElement>(
+      "[data-testid='reconcile-confirm-checkbox']",
+    )!;
+    await act(async () => checkbox.click());
+    expect(submit.disabled).toBe(true);
+
+    const textarea = container.querySelector<HTMLTextAreaElement>(
+      "[data-testid='reconcile-note']",
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textarea,
+        AUDIT_NOTE,
+      );
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(false);
+    await click(submit);
+    expect(onReconcileRefusal).toHaveBeenCalledWith(
+      "run-1",
+      REFUSAL_EVIDENCE.effects[0],
+      AUDIT_NOTE,
+    );
+  });
+
+  it("shows already reconciled refusals without offering another decision", async () => {
+    await render({
+      selectedGoalId: "goal-1",
+      detail: detail([node({ id: "n2", key: "broken", status: "failed", runStatus: "failed" })]),
+      onOpenRunEvidence: async () => ({
+        ...REFUSAL_EVIDENCE,
+        effects: [{ ...REFUSAL_EVIDENCE.effects[0]!, reconciliation: "audited" }],
+      }),
+    });
+    await click(findByText("Inspect run evidence"));
+    expect(container.querySelector("[data-testid='node-run-evidence-reconciled']")).not.toBeNull();
+    expect(
+      container.querySelector("[data-testid='node-run-evidence-reconcile-refusal']"),
+    ).toBeNull();
   });
 
   it("requires explicit confirmation before retrying a failed node", async () => {

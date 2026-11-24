@@ -114,6 +114,9 @@ export type GoalRunEvidenceView = {
     summary: string;
     summaryTruncated: boolean;
     factsTruncated: boolean;
+    refusalReason: string | null;
+    reconciliation: "none" | "audited";
+    evidenceDigest: string;
   }>;
   artifacts: Array<{
     id: string;
@@ -170,6 +173,11 @@ type GoalsViewProps = {
   onBack: () => void;
   onSubmitReview: (nodeKey: string, runId: string, summary: string) => Promise<void>;
   onRetryNode: (nodeKey: string) => Promise<void>;
+  onReconcileRefusal: (
+    runId: string,
+    effect: GoalRunEvidenceView["effects"][number],
+    note: string,
+  ) => Promise<void>;
   onOpenRunEvidence: (runId: string, cursors?: EvidenceCursors) => Promise<GoalRunEvidenceView>;
   onPreviewArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactEvidenceView>;
   onViewFullArtifact: (runId: string, artifactId: string) => Promise<GoalArtifactFullView>;
@@ -195,6 +203,7 @@ function RunEvidencePanel({
   testId,
   onPreviewArtifact,
   onViewFullArtifact,
+  onReconcileRefusal,
   fullArtifacts,
   unresolvedArtifacts,
   fullFailures,
@@ -212,6 +221,7 @@ function RunEvidencePanel({
   testId: string;
   onPreviewArtifact: (artifactId: string) => void;
   onViewFullArtifact: (artifactId: string) => void;
+  onReconcileRefusal: (effect: GoalRunEvidenceView["effects"][number]) => void;
   fullArtifacts: Record<string, string>;
   unresolvedArtifacts: string[];
   fullFailures: Record<string, string>;
@@ -307,9 +317,31 @@ function RunEvidencePanel({
             )),
           )}
           {effects.map((effect) => (
-            <p key={effect.id} data-testid={`${testId}-effect`}>
-              <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
-            </p>
+            <div key={effect.id} className="space-y-1">
+              <p data-testid={`${testId}-effect`}>
+                <Trans>Effect</Trans>: {effect.outcome} ({effect.status}) · {effect.summary}
+              </p>
+              {effect.refusalReason ? (
+                <p data-testid={`${testId}-refusal-reason`}>
+                  <Trans>Refusal reason</Trans>: {effect.refusalReason}
+                </p>
+              ) : null}
+              {effect.reconciliation === "audited" ? (
+                <p data-testid={`${testId}-reconciled`} className="text-muted-foreground">
+                  <Trans>Reconciled by the owner; the original effect is unchanged.</Trans>
+                </p>
+              ) : effect.refusalReason ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid={`${testId}-reconcile-refusal`}
+                  data-effect={effect.id}
+                  onClick={() => onReconcileRefusal(effect)}
+                >
+                  <Trans>Reconcile refusal</Trans>
+                </Button>
+              ) : null}
+            </div>
           ))}
           {artifacts.map((artifact) => (
             <span key={artifact.id} className="flex flex-wrap items-center gap-2">
@@ -429,6 +461,7 @@ export function GoalsView({
   onBack,
   onSubmitReview,
   onRetryNode,
+  onReconcileRefusal,
   onOpenRunEvidence,
   onPreviewArtifact,
   onViewFullArtifact,
@@ -438,6 +471,12 @@ export function GoalsView({
   const [summary, setSummary] = useState("");
   const [inspected, setInspected] = useState(false);
   const [retrying, setRetrying] = useState<GoalNodeView | null>(null);
+  const [reconciling, setReconciling] = useState<{
+    runId: string;
+    effect: GoalRunEvidenceView["effects"][number];
+  } | null>(null);
+  const [reconcileChecked, setReconcileChecked] = useState(false);
+  const [reconcileNote, setReconcileNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<GoalRunEvidenceView | null>(null);
@@ -542,6 +581,9 @@ export function GoalsView({
     setEvidenceRunId(null);
     setEvidenceError(null);
     setOlderPages([]);
+    // A reload replaces the inspected rows; any open confirmation must be
+    // re-bound to the newly displayed evidence.
+    setReconciling(null);
     resetArtifactInspection();
     setEvidenceLoading(true);
     try {
@@ -737,6 +779,50 @@ export function GoalsView({
       toast.success(t`Owner verification saved.`);
     } catch (cause) {
       setActionError(errorText(cause, t`Owner verification could not be saved.`));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openReconcile = (runId: string, effect: GoalRunEvidenceView["effects"][number]) => {
+    setActionError(null);
+    setReconcileChecked(false);
+    setReconcileNote("");
+    setReconciling({ runId, effect });
+  };
+  const closeReconcile = () => {
+    if (busy) return;
+    setReconciling(null);
+  };
+  const inspectedEffect = reconciling
+    ? (evidence?.effects.find((effect) => effect.id === reconciling.effect.id) ??
+      olderPages
+        .flatMap((page) => page.effects)
+        .find((effect) => effect.id === reconciling.effect.id))
+    : undefined;
+  const evidenceStillMatches =
+    Boolean(inspectedEffect) &&
+    inspectedEffect?.evidenceDigest === reconciling?.effect.evidenceDigest;
+  const canReconcile = Boolean(
+    reconciling &&
+      inspectedEffect &&
+      evidenceStillMatches &&
+      reconcileChecked &&
+      reconcileNote.trim().length >= 20 &&
+      reconciling.effect.status === "completed" &&
+      reconciling.effect.refusalReason &&
+      reconciling.effect.reconciliation === "none",
+  );
+  const confirmReconciliation = async () => {
+    if (!reconciling || !canReconcile) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await onReconcileRefusal(reconciling.runId, reconciling.effect, reconcileNote.trim());
+      setReconciling(null);
+      toast.success(t`Refusal reconciliation saved.`);
+    } catch (cause) {
+      setActionError(errorText(cause, t`The refusal could not be reconciled.`));
     } finally {
       setBusy(false);
     }
@@ -951,6 +1037,7 @@ export function GoalsView({
                 onViewFullArtifact={(artifactId) =>
                   void viewFullArtifact(evidence?.runId ?? "", artifactId)
                 }
+                onReconcileRefusal={(effect) => openReconcile(evidence?.runId ?? "", effect)}
                 fullArtifacts={fullArtifacts}
                 unresolvedArtifacts={unresolvedArtifacts}
                 fullFailures={fullFailures}
@@ -1025,6 +1112,7 @@ export function GoalsView({
                 onViewFullArtifact={(artifactId) =>
                   void viewFullArtifact(evidence?.runId ?? "", artifactId)
                 }
+                onReconcileRefusal={(effect) => openReconcile(evidence?.runId ?? "", effect)}
                 fullArtifacts={fullArtifacts}
                 unresolvedArtifacts={unresolvedArtifacts}
                 fullFailures={fullFailures}
@@ -1049,6 +1137,81 @@ export function GoalsView({
             onCancel={closeRetry}
             onConfirm={() => void confirmRetry()}
           />
+        ) : null}
+
+        {reconciling ? (
+          <Dialog open onOpenChange={(open) => (open ? undefined : closeReconcile())}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>
+                  <Trans>Reconcile refusal</Trans>: {reconciling.effect.id}
+                </DialogTitle>
+              </DialogHeader>
+              <p className="text-body-sm text-muted-foreground">
+                <Trans>
+                  Inspect the recorded operation and refusal reason. Reconciliation is audited and
+                  never changes the original effect.
+                </Trans>
+              </p>
+              <pre
+                data-testid="reconcile-evidence"
+                className="max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-label"
+              >
+                {reconciling.effect.summary}
+              </pre>
+              <p data-testid="reconcile-refusal-reason">
+                <Trans>Refusal reason</Trans>: {reconciling.effect.refusalReason}
+              </p>
+              <p data-testid="reconcile-status">
+                <Trans>Reconciliation status</Trans>: {reconciling.effect.reconciliation}
+              </p>
+              {!evidenceStillMatches ? (
+                <p role="alert" className="text-body text-destructive">
+                  <Trans>The inspected evidence changed. Reopen it before confirming.</Trans>
+                </p>
+              ) : null}
+              <label
+                className="flex items-start gap-2 text-body-sm"
+                htmlFor="refusal-evidence-checked"
+              >
+                <Checkbox
+                  id="refusal-evidence-checked"
+                  data-testid="reconcile-confirm-checkbox"
+                  checked={reconcileChecked}
+                  disabled={busy || !evidenceStillMatches}
+                  onCheckedChange={(checked) => setReconcileChecked(checked === true)}
+                />
+                <Trans>I inspected the recorded refusal evidence.</Trans>
+              </label>
+              <Textarea
+                data-testid="reconcile-note"
+                aria-label={t`Audit note`}
+                value={reconcileNote}
+                disabled={busy}
+                minLength={20}
+                maxLength={2000}
+                placeholder={t`Describe what you checked (at least 20 characters)`}
+                onChange={(event) => setReconcileNote(event.target.value)}
+              />
+              {actionError ? (
+                <p role="alert" className="text-body text-destructive">
+                  {actionError}
+                </p>
+              ) : null}
+              <DialogFooter>
+                <Button variant="ghost" disabled={busy} onClick={closeReconcile}>
+                  <Trans>Cancel</Trans>
+                </Button>
+                <Button
+                  data-testid="reconcile-submit"
+                  disabled={busy || !canReconcile}
+                  onClick={() => void confirmReconciliation()}
+                >
+                  <Trans>Confirm reconciliation</Trans>
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         ) : null}
       </div>
     );
@@ -1142,6 +1305,18 @@ export function GoalsPage() {
           onRetryNode={async (nodeKey) => {
             if (!selectedId) return;
             await rpc.charlieGoals.retryNode({ goalId: selectedId, nodeKey });
+            await refresh();
+          }}
+          onReconcileRefusal={async (runId, effect, note) => {
+            if (!selectedId) throw new Error("No goal selected.");
+            await rpc.charlieGoals.reconcileRefusal({
+              goalId: selectedId,
+              runId,
+              effectId: effect.id,
+              evidenceDigest: effect.evidenceDigest,
+              note,
+              confirmed: true,
+            });
             await refresh();
           }}
           onOpenRunEvidence={async (runId, cursors) => {

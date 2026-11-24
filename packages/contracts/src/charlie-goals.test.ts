@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { GoalCreateToolInputSchema, GoalDraftInputSchema } from "./charlie-goals.js";
+import {
+  GoalCreateToolInputSchema,
+  GoalDraftInputSchema,
+  GoalRefusalReconcileInputSchema,
+} from "./charlie-goals.js";
 
 const input = () => ({
   objective: "Inspect and report service reliability",
@@ -16,6 +20,37 @@ const input = () => ({
       },
     },
   ],
+});
+
+describe("legacy refusal reconciliation RPC input", () => {
+  const valid = {
+    goalId: "goal-1",
+    runId: "run-1",
+    effectId: "effect-1",
+    evidenceDigest: "a".repeat(64),
+    note: "I inspected the recorded command and the guard's refusal reason.",
+    confirmed: true as const,
+  };
+
+  it("requires an explicit owner confirmation bound to the evidence digest", () => {
+    expect(GoalRefusalReconcileInputSchema.safeParse(valid).success).toBe(true);
+    expect(GoalRefusalReconcileInputSchema.safeParse({ ...valid, confirmed: false }).success).toBe(
+      false,
+    );
+    expect(
+      GoalRefusalReconcileInputSchema.safeParse({ ...valid, confirmed: undefined }).success,
+    ).toBe(false);
+    expect(
+      GoalRefusalReconcileInputSchema.safeParse({ ...valid, evidenceDigest: "short" }).success,
+    ).toBe(false);
+  });
+
+  it("requires a meaningful audit note and rejects extra fields", () => {
+    expect(GoalRefusalReconcileInputSchema.safeParse({ ...valid, note: "ok" }).success).toBe(false);
+    expect(
+      GoalRefusalReconcileInputSchema.safeParse({ ...valid, bypassProtection: true }).success,
+    ).toBe(false);
+  });
 });
 
 describe("Phase 5 draft-only RPC input", () => {
@@ -62,7 +97,6 @@ describe("Phase 5 draft-only RPC input", () => {
     ).toBe(false);
   });
 });
-
 
 describe("Charlie Goal Fabric tool input", () => {
   const toolInput = () => ({

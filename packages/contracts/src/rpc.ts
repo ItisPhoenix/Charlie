@@ -66,6 +66,8 @@ import {
   GoalDraftInputSchema,
   GoalDraftListSchema,
   GoalDraftSummarySchema,
+  GoalRefusalReconcileInputSchema,
+  GoalRefusalReconcileSchema,
   GoalRunEvidenceInputSchema,
   GoalRunEvidenceSchema,
 } from "./charlie-goals.js";
@@ -1075,6 +1077,8 @@ export const appContract = {
       ),
     /** Owner-only, read-only evidence for one Run before confirming review. */
     runEvidence: oc.input(GoalRunEvidenceInputSchema).output(GoalRunEvidenceSchema),
+    /** Explicit, audited owner reconciliation of a legacy guard refusal. */
+    reconcileRefusal: oc.input(GoalRefusalReconcileInputSchema).output(GoalRefusalReconcileSchema),
     /** Owner-only bounded preview of an artifact tied to that Run. */
     artifactEvidence: oc.input(GoalArtifactEvidenceInputSchema).output(GoalArtifactEvidenceSchema),
     /** Bounded full-artifact inspection; oversized files are refused, not fetched. */

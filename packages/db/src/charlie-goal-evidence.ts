@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
-import type { EffectOutcome } from "@rakazo/core";
-import { effectOutcome } from "@rakazo/core";
+import type { EffectExecution } from "@rakazo/core";
+import { desktopProtectionRefusalReason, effectExecution } from "@rakazo/core";
 import { isOwnerRole } from "./billing.js";
+import {
+  effectEvidenceDigest,
+  NON_EXECUTION_RECONCILED_EVENT,
+  parseReconciliation,
+} from "./charlie-goal-refusal.js";
 import type { Prisma, PrismaClient } from "./client.js";
 import { runAsTenant } from "./row-security.js";
 import { IsolationError } from "./scope.js";
@@ -226,24 +231,27 @@ export function goalEvidenceBlocks(blocks: unknown): EvidenceBlock {
 }
 
 export type EffectPresentation = {
-  outcome: EffectOutcome | "executing" | "denied";
+  outcome: EffectExecution | "executing" | "denied";
   summary: string;
   summaryTruncated: boolean;
   /** A truncation was applied to an individual fact; verification digests record it. */
   factsTruncated: boolean;
+  /** The guard's own reason when this row records a legacy refusal. */
+  refusalReason: string | null;
 };
 
-/** Only allowlisted result scalars are shown; an unfinished Run can never read as success. */
+/**
+ * Only allowlisted result scalars are shown. Presentation uses the same strict
+ * classifier as recovery: missing or malformed outcomes never read as success.
+ */
 export function summarizeEffectResult(result: unknown, status: string): EffectPresentation {
-  const classified = effectOutcome(result);
   let outcome: EffectPresentation["outcome"];
   if (status === "denied") outcome = "denied";
   else if (status === "executing" || status === "approved" || status === "intended")
     outcome = "executing";
   else if (status === "uncertain") outcome = "uncertain";
   else if (status === "failed" || status === "error") outcome = "failure";
-  else if (status !== "completed") outcome = "uncertain";
-  else outcome = classified;
+  else outcome = effectExecution({ status, result });
 
   let detail = "";
   const facts: string[] = [];
@@ -267,11 +275,13 @@ export function summarizeEffectResult(result: unknown, status: string): EffectPr
   const raw = facts.length
     ? `${detail}${detail ? " " : ""}(${facts.join(" · ")})`
     : detail || "No execution detail recorded";
+  const refusalReason = record(result) ? desktopProtectionRefusalReason(result.error) : undefined;
   return {
     outcome,
     summary: raw.slice(0, MAX_SUMMARY),
     summaryTruncated: raw.length > MAX_SUMMARY,
     factsTruncated,
+    refusalReason: refusalReason ? scrubEvidenceText(refusalReason).slice(0, 120) : null,
   };
 }
 
@@ -327,6 +337,7 @@ async function loadGoalEvidenceContext(
 async function loadEvidencePages(
   client: DbClient,
   actor: Scope,
+  goalId: string,
   run: { id: string; threadId: string },
   cursors: { messages?: string; effects?: string; artifacts?: string },
 ) {
@@ -397,6 +408,15 @@ async function loadEvidencePages(
         where: { runId: run.id, spaceId: actor.spaceId, userId: actor.userId },
       }),
     ]);
+  const reconciliationEvents = await client.charlieGoalEvent.findMany({
+    where: { goalId, type: NON_EXECUTION_RECONCILED_EVENT },
+    select: { payload: true },
+  });
+  const reconciledEffectIds = new Set(
+    reconciliationEvents
+      .map((event) => parseReconciliation(event.payload)?.effectId)
+      .filter((id): id is string => Boolean(id)),
+  );
 
   const messages = rawMessages.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
   const effects = rawEffects.slice(0, GOAL_EVIDENCE_PAGE_SIZE).reverse();
@@ -419,12 +439,27 @@ async function loadEvidencePages(
       artifactRefs: evidence.artifactRefs,
     };
   });
-  const effectItems = effects.map((effect) => ({
-    id: effect.id,
-    kind: effect.kind,
-    status: effect.status,
-    ...summarizeEffectResult(effect.result, effect.status),
-  }));
+  const effectItems = effects.map((effect) => {
+    const reconciliation = reconciledEffectIds.has(effect.id)
+      ? ("audited" as const)
+      : ("none" as const);
+    return {
+      id: effect.id,
+      kind: effect.kind,
+      status: effect.status,
+      ...summarizeEffectResult(effect.result, effect.status),
+      reconciliation,
+      evidenceDigest: effectEvidenceDigest({
+        goalId,
+        runId: run.id,
+        effectId: effect.id,
+        kind: effect.kind,
+        status: effect.status,
+        result: effect.result,
+        reconciliation,
+      }),
+    };
+  });
   const artifactItems = artifacts.map((artifact) => {
     const name = boundedText(artifact.name, 300);
     const mimeType = boundedText(artifact.mimeType, 100);
@@ -559,7 +594,7 @@ export async function readGoalRunEvidence(
 ) {
   return runAsTenant(actor, async () => {
     const { goal, run, nonceMatch } = await loadGoalEvidenceContext(prisma, actor, goalId, runId);
-    const pages = await loadEvidencePages(prisma, actor, run, cursors);
+    const pages = await loadEvidencePages(prisma, actor, goalId, run, cursors);
     const generation = nonceMatch ? Number(nonceMatch[4]) : null;
     return {
       goalId: goal.id,
@@ -723,7 +758,7 @@ export async function assertGoalArtifactInspections(
   runId: string,
 ): Promise<{ evidencePagesDigest: string }> {
   const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
-  const pages = await loadEvidencePages(client, actor, run, {});
+  const pages = await loadEvidencePages(client, actor, goalId, run, {});
   const evidencePagesDigest = goalEvidencePagesDigest(pages);
   if (!pages.complete) throw new GoalEvidenceIncompleteError();
   for (const artifact of pages.artifacts) {
@@ -782,7 +817,7 @@ export async function assertGoalEvidenceComplete(
   runId: string,
 ): Promise<void> {
   const { run } = await loadGoalEvidenceContext(client, actor, goalId, runId);
-  const pages = await loadEvidencePages(client, actor, run, {});
+  const pages = await loadEvidencePages(client, actor, goalId, run, {});
   if (!pages.complete) throw new GoalEvidenceIncompleteError();
 }
 

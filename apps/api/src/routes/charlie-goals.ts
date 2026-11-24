@@ -21,6 +21,7 @@ import {
   readGoalArtifactIdentity,
   readGoalDraft,
   readGoalRunEvidence,
+  reconcileGoalEffectNonExecution,
   recordGoalArtifactInspection,
   resumeCharlieGoal,
   retryFailedGoalNode,
@@ -112,6 +113,28 @@ export function charlieGoalRoutes(ctx: RouterContext) {
           effects: input.effectCursor,
           artifacts: input.artifactCursor,
         });
+      }),
+      /** Explicit owner decision for a legacy refusal, bound to the evidence shown. */
+      reconcileRefusal: authed.charlieGoals.reconcileRefusal.handler(async ({ context, input }) => {
+        ensureDispatchEnabled();
+        try {
+          return await reconcileGoalEffectNonExecution(
+            deps.prisma,
+            context.actor,
+            input.goalId,
+            input.effectId,
+            {
+              runId: input.runId,
+              evidenceDigest: input.evidenceDigest,
+              note: input.note,
+            },
+          );
+        } catch (error) {
+          if (error instanceof GoalTransitionError) {
+            throw new ORPCError("CONFLICT", { message: error.message });
+          }
+          throw error;
+        }
       }),
       artifactEvidence: authed.charlieGoals.artifactEvidence.handler(async ({ context, input }) => {
         ensureEnabled();
