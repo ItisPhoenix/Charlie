@@ -671,7 +671,7 @@ async function reconcileOneGoal(
     await append("goal.paused", {
       reason: "terminal_node_blocker",
       blockers: terminalBlockers,
-      note: "Existing in-flight effects still require reconciliation",
+      note: "Failed, cancelled or uncertain nodes require owner recovery",
     });
     return [];
   }

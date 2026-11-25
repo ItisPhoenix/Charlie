@@ -1870,6 +1870,22 @@ runPostgres("Charlie Phase 5 goal drafts (real PostgreSQL)", () => {
       };
     }
 
+    it("records an accurate pause note for terminal node blockers", async () => {
+      const staged = await stagedBlockedGoal("p5-pause-note");
+      try {
+        const pause = await system.charlieGoalEvent.findFirstOrThrow({
+          where: { goalId: staged.goalId, type: "goal.paused" },
+          orderBy: { seq: "desc" },
+        });
+        expect(pause.payload).toMatchObject({ reason: "terminal_node_blocker" });
+        const note = (pause.payload as { note?: unknown }).note;
+        expect(note).toContain("nodes require owner recovery");
+        expect(note).not.toContain("effects");
+      } finally {
+        await cancelCharlieGoal(prisma, actor, staged.goalId);
+      }
+    });
+
     it("verifies an eligible node while the parent is terminal-blocker paused", async () => {
       const staged = await stagedBlockedGoal("p5-paused-review");
       try {
