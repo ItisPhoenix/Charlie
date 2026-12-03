@@ -1,0 +1,33 @@
+# Paths restored from the Charlie base commit during an upstream merge.
+# One path per line, relative to the repository root. Blank lines and # comments are ignored.
+.github/workflows
+.github/upstream-workflows
+UPSTREAM.md
+NOTICE
+README.md
+docs/UPDATES.md
+docs/CHARLIE-ARCHITECTURE.md
+apps/web/src/pages/auth/Auth.tsx
+apps/web/src/pages/shell/sidebar/sidebar-header.tsx
+apps/web/server/pwa-plugin.ts
+packages/auth/src/index.ts
+infra/compose/charlie.env.example
+infra/compose/docker-compose.charlie-host-caddy.yml
+infra/compose/Dockerfile
+scripts/update-charlie-server.sh
+scripts/deploy-charlie-server.sh
+scripts/charlie-upstream
+scripts/install-charlie-upstream-update.sh
+infra/systemd/charlie-upstream-check.service
+infra/systemd/charlie-upstream-check.timer
+infra/systemd/charlie-upstream-apply.service
+apps/web/public/charlie-brand-assets
+apps/web/public/apple-touch-icon.png
+apps/web/public/charlie-mascot.png
+apps/web/public/favicon-16x16.png
+apps/web/public/favicon-32x32.png
+apps/web/public/favicon.ico
+apps/web/public/favicon.png
+apps/web/public/icon-192.png
+apps/web/public/icon-512.png
+apps/web/public/og-image.png

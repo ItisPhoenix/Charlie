@@ -45,9 +45,11 @@ function fixture() {
   ]) {
     let source = readFileSync(path.join(repoRoot, script), "utf8");
     if (script.endsWith("backup-prod.sh")) {
-      // Relocate only the fixed output directory: never write to real host backups.
-      expect(source).toContain('BACKUP_ROOT="/var/backups/rakazo"');
-      source = source.replace('BACKUP_ROOT="/var/backups/rakazo"', `BACKUP_ROOT="${snapshots}"`);
+      // Relocate only the default output directory: never write to real host backups.
+      expect(source).toMatch(
+        /BACKUP_ROOT="(\$\{RAKAZO_BACKUP_ROOT:-\/var\/backups\/rakazo\}|\/var\/backups\/rakazo)"/,
+      );
+      source = source.replace(/^BACKUP_ROOT=.*$/m, `BACKUP_ROOT="${snapshots}"`);
     }
     write(path.join(checkout, script), source);
   }

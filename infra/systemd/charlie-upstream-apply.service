@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply an approved Charlie upstream candidate after owner confirmation
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/charlie/upstream.env
+ExecStart=/usr/local/sbin/charlie-upstream-pipeline apply
+# The deploy script builds from the checkout, so it needs write access there.
+ProtectSystem=full
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true

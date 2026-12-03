@@ -71,7 +71,11 @@ while [[ -n "${COMPOSE_FILES}" ]]; do
   compose_file_args+=(-f "${PROJECT_DIR}/${entry}")
 done
 ((${#compose_file_args[@]})) || { echo "RAKAZO_COMPOSE_FILE must name at least one Compose file" >&2; exit 1; }
-BACKUP_ROOT="/var/backups/rakazo"
+BACKUP_ROOT="${RAKAZO_BACKUP_ROOT:-/var/backups/rakazo}"
+[[ "${BACKUP_ROOT}" == /* && "${BACKUP_ROOT}" != *'$'* ]] || {
+  echo "RAKAZO_BACKUP_ROOT must be an absolute path without references" >&2
+  exit 1
+}
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 SNAPSHOT_DIR="${BACKUP_ROOT}/${STAMP}"
 # Verified snapshots kept on this host.
@@ -172,7 +176,12 @@ done
 # size metadata use the uncompressed source as a conservative first-run estimate.
 # The per-output limit below still bounds actual writes when compressibility changes.
 last="${verified_dirs[0]:-}"
-source_kb="$(du -sk "${appdata}" | awk '{ print $1 }')"
+# Docker's volume root is often root-only on the host; ask the container when we cannot stat it.
+source_kb="$(du -sk "${appdata}" 2>/dev/null | awk '{ print $1 }')" || true
+if [[ ! "${source_kb}" =~ ^[0-9]+$ ]]; then
+  source_kb="$("${compose[@]}" exec -T api sh -c 'du -sk /data' | awk '{ print $1 }')"
+fi
+[[ "${source_kb}" =~ ^[0-9]+$ ]] || { echo "Could not measure the appdata source" >&2; exit 1; }
 need_kb="${source_kb}"
 if [[ -n "${last}" ]]; then
   last_kb="$(du -sk "${last}" | awk '{ print $1 }')"
@@ -237,7 +246,11 @@ dump_database() {
 verify_database() {
   "${compose[@]}" exec -T postgres sh -c 'pg_restore --list >/dev/null && cat >/dev/null'
 }
-archive_appdata() { tar -czf - --numeric-owner -C "${appdata}" .; }
+archive_appdata() {
+  # When the host cannot read Docker's volume root, ask the container that mounts /data.
+  if tar -czf - --numeric-owner -C "${appdata}" . 2>/dev/null; then return 0; fi
+  "${compose[@]}" exec -T api tar -czf - --numeric-owner -C /data .
+}
 verify_appdata() { tar -tzf - >/dev/null && cat >/dev/null; }
 
 # capture NAME PRODUCER VERIFIER: stream PRODUCER into SNAPSHOT_DIR/NAME, sealed when encrypting,
