@@ -69,7 +69,8 @@ record_previous() {
     container="$(compose ps -q "$service" || true)"
     [[ -n "$container" ]] || continue
     image="$(docker inspect --format '{{.Image}}' "$container")"
-    tag="$(docker inspect --format '{{index .Config.RepoTags 0}}' "$container")"
+    tags_json="$(docker image inspect --format '{{json .RepoTags}}' "$image")"
+    tag="$(printf '%s' "$tags_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const tags=JSON.parse(s||"[]");process.stdout.write(tags[0]||"")})')"
     previous+="${service}|${image}|${tag}"$'\n'
     if [[ "$service" == api ]]; then
       previous_revision="$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$container")"

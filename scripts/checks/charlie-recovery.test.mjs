@@ -59,8 +59,8 @@ case "$*" in
   *"logs "*) echo "database system is ready to accept connections"; echo "database system is ready to accept connections" ;;
   *"config --quiet"*) exit 0 ;;
   *"ps -q "*) echo "container-\${@: -1}" ;;
+  *"image inspect --format"*"RepoTags"*) echo '["charlie/app:old"]' ;;
   *"inspect --format"*".Image"*) echo "sha256:old-image" ;;
-  *"inspect --format"*"RepoTags"*) echo "charlie/app:old" ;;
   *"inspect --format"*"revision"*) echo "\${STUB_REVISION:-oldsha}" ;;
   *"exec -T api node -e"*) [[ "\${STUB_FAIL_HEALTH:-0}" != 1 ]] ;;
   *"exec -T postgres"*) echo 3 ;;
