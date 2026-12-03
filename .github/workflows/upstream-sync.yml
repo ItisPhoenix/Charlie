@@ -1,0 +1,112 @@
+name: Charlie upstream release proposal
+on:
+  schedule:
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: charlie-upstream
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      base: ${{ steps.prepare.outputs.base }}
+      candidate: ${{ steps.prepare.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare stable upstream merge
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(curl --fail --silent --show-error https://api.github.com/repos/elie222/rakazo/releases/latest | jq -er 'select(.draft == false and .prerelease == false) | .tag_name')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags https://github.com/elie222/rakazo.git "refs/tags/$tag"
+          base="$(git rev-parse HEAD)"
+          upstream="$(git rev-parse FETCH_HEAD^{commit})"
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            echo "Already contains $tag"
+            exit 0
+          fi
+          git config user.name "Charlie upstream sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-commit "$upstream" || true
+          # Never import upstream automation. Resolve only this deliberate overlay.
+          git restore --source="$base" --staged --worktree -- .github/workflows
+          if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          git commit -m "Merge upstream $tag for owner review"
+          git diff --exit-code "$base" HEAD -- .github/workflows
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git branch charlie-candidate HEAD
+          git bundle create "$RUNNER_TEMP/candidate.bundle" charlie-candidate
+      - uses: ./.github/actions/setup-workspace
+        if: steps.prepare.outputs.candidate != ''
+      - name: Validate candidate
+        if: steps.prepare.outputs.candidate != ''
+        run: |
+          pnpm --filter @rakazo/db generate
+          pnpm intl:extract
+          pnpm intl:compile
+          pnpm checks
+          pnpm -r check
+          pnpm --filter @rakazo/web build
+          pnpm exec vitest run apps/web/src/pages/auth/Auth.test.tsx packages/core/src/deployment/self-update.test.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.prepare.outputs.candidate != ''
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          retention-days: 1
+  propose:
+    needs: validate
+    if: needs.validate.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Publish review branch only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          BASE: ${{ needs.validate.outputs.base }}
+          CANDIDATE: ${{ needs.validate.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git fetch "$RUNNER_TEMP/candidate/candidate.bundle" refs/heads/charlie-candidate
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          git diff --exit-code "$BASE" "$CANDIDATE" -- .github/workflows
+          branch="automation/upstream-$TAG"
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            echo "Review branch already exists; no overwrite."
+            exit 0
+          fi
+          git push origin "$CANDIDATE:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "Review upstream $TAG" --body "Validated source candidate. Owner review required. No production deployment."

@@ -293,7 +293,7 @@ export function createAuth(prisma: PrismaClient, env: AuthEnv) {
     returned: false,
   } as const;
   const auth = betterAuth({
-    appName: "Rakazo",
+    appName: "Charlie",
     logger: env.logger,
     secret: env.secret,
     baseURL: env.baseURL,

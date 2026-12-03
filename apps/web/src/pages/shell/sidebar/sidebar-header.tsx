@@ -86,6 +86,12 @@ export function SidebarHeader({
         {hasWindowChrome ? <WindowChrome className={rail ? "md:hidden" : undefined} /> : null}
         {toggle}
       </div>
+      {!mini ? (
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-2" aria-label="Charlie">
+          <img src="/charlie-mascot.png" alt="" className="size-7 shrink-0 rounded-md object-cover" />
+          <span className="truncate text-sm font-semibold tracking-tight text-foreground">Charlie</span>
+        </div>
+      ) : null}
       {/* Fits beside the macOS window controls at the narrowest sidebar width. */}
       <div className={`relative flex items-center gap-1 ${mini ? "flex-col" : ""}`}>
         {onSearch && !mini ? (

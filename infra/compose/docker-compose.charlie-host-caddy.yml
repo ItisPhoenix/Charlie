@@ -1,0 +1,8 @@
+# Charlie uses the existing host-level Caddy service. Do not start the bundled Caddy container.
+services:
+  caddy:
+    profiles:
+      - charlie-container-caddy-disabled
+  web:
+    ports:
+      - "127.0.0.1:5173:5173"

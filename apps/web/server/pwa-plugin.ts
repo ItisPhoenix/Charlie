@@ -17,9 +17,9 @@ export function webManifest() {
   }));
   return {
     id: "/",
-    name: "Rakazo",
-    short_name: "Rakazo",
-    description: "Your team of always-on agents.",
+    name: "Charlie",
+    short_name: "Charlie",
+    description: "Your persistent intelligence system.",
     start_url: "/",
     scope: "/",
     display: "standalone",
