@@ -30,15 +30,17 @@ supportedArchitectures:
 overrides:
   # Same-major security fixes for native build/release tooling.
   minimatch@>=5 <5.1.9: 5.1.9
+  minimatch@>=7 <11.0.8: 11.0.10
   nanoid@>=3 <3.3.20: 3.3.20
-  tar@>=7 <7.5.22: 7.5.22
+  tar@>=7: 8.0.2
   joi@>=17 <17.13.9: 17.13.9
   brace-expansion@>=1 <1.1.21: 1.1.21
   react: 19.3.1
   react-dom: 19.3.1
   proxy-addr@<2.0.8: 2.0.8
   dompurify@<3.4.17: 3.4.17
-  ws@>=8 <8.21.1: 8.22.0
+  ws@>=7 <8: 7.5.14
+  ws@>=8 <8.23.0: 8.23.1
   "@grpc/grpc-js@<1.14.5": 1.14.7
   "@opentelemetry/core@>=2 <2.8.0": 2.12.0
   # Vitest takes the API as an optional peer, so each API version installs its own vitest build.
@@ -60,11 +62,18 @@ overrides:
   "@xmldom/xmldom@>=0.9 <0.9.12": 0.9.12
   brace-expansion@>=2 <2.1.7: 2.1.7
   compression@<1.8.2: 1.8.2
-  fast-xml-parser@>=5 <5.12.0: 5.12.0
-  glob@>=13 <13.0.7: 13.0.7
+  fast-xml-parser@>=5 <=5.12.0: 5.12.1
+  glob@>=9 <14.0.6: 14.0.6
   js-yaml@>=4 <4.3.2: 4.3.2
   markdown-it@>=14 <14.3.3: 14.3.3
-  node-forge@<1.4.3: 1.4.3
+  node-forge@<1.4.4: 1.4.4
+  ajv@>=7 <8.18.0: 8.18.0
+  diff@>=6 <8.0.3: 8.0.3
+  yaml@>=2 <2.8.3: 2.9.1
+  uuid@<11.1.1: 11.1.1
+  ts-deepmerge@<8.0.0: 8.0.0
+  katex@>=0.11.0 <0.18.2: 0.19.1
+  terser@>=5 <5.51.3: 5.51.4
   nodemailer@<10.4.1: 10.4.1
   effect@<3.22.1: 3.22.4
   cross-spawn@>=7 <7.1.2: 7.1.2
