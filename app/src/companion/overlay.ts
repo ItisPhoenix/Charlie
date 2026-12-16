@@ -14,7 +14,10 @@ type Cursor = { x: number; y: number; inside: boolean };
 type Say = { turn: number; say: string; draw: DrawPayload | null };
 
 const PERF_EVERY_MS = 10_000;
-const MESSAGE_MS = 2600;
+/** An error stays long enough to read. */
+const ERROR_MS = 7000;
+/** Focus that comes back this quickly (a menu key, a focus hop inside WebView2) does not close the chat. */
+const BLUR_GRACE_MS = 150;
 const DONE_MS = 900;
 
 const STYLE = `
@@ -163,7 +166,7 @@ export function startOverlay(): void {
       if (chatOpen() && last) {
         last.reply = last.reply ? `${last.reply} (${String(error)})` : String(error);
         renderChat();
-      } else say(String(error), MESSAGE_MS);
+      } else say(String(error), ERROR_MS);
     }
   };
 
@@ -275,8 +278,18 @@ export function startOverlay(): void {
       void ask("text", text, history);
     }
   });
+  // A released Alt would open the window's system menu and pull the keyboard out of the chat; the chat keeps it.
+  for (const type of ["keydown", "keyup"] as const) {
+    input.addEventListener(type, (e) => {
+      if (e.key === "Alt" || e.key === "F10") e.preventDefault();
+    });
+  }
   input.addEventListener("blur", () => {
-    if (chatOpen()) closeText();
+    setTimeout(() => {
+      if (!chatOpen()) return;
+      if (document.hasFocus()) input.focus();
+      else closeText();
+    }, BLUR_GRACE_MS);
   });
 
   let lastPerf = performance.now();

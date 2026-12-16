@@ -291,6 +291,9 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     .await;
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
     let _ = app.emit_to(&label, "companion://say-end", turn);
+    if let Err(error) = &result {
+        eprintln!("charlie ask: {error}");
+    }
     if result.is_ok() && live() {
         let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         crate::rewind::remember(&app, crate::rewind::Answer { at_ms, overlay: label.clone(), ask: asked, lines: said });

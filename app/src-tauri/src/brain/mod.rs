@@ -271,11 +271,20 @@ pub(crate) fn redact(message: &str) -> String {
     masked.join(" ").chars().take(160).collect()
 }
 
+/// Models the chat endpoint cannot run: realtime voice (Live), speech-out, embeddings and image or video makers.
+fn chat_capable(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    !["live", "native-audio", "tts", "embedding", "imagen", "veo", "image-generation", "aqa"].iter().any(|word| id.contains(word))
+}
+
 /// Streams one turn and calls `on_line` for each complete spoken line as it arrives.
 pub(crate) async fn turn(app: &AppHandle, input: TurnInput, live: impl Fn() -> bool, mut on_line: impl FnMut(Line)) -> Result<(), String> {
     let settings = load_settings(app);
     if settings.base_url.is_empty() || settings.model.is_empty() {
         return Err("Connect a brain in Settings first.".into());
+    }
+    if !chat_capable(&settings.model) {
+        return Err(format!("{} is a realtime or media model. Pick a chat model in Settings → Brain.", settings.model));
     }
     let base = endpoint(&settings.base_url)?;
     let request = http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &input));
@@ -335,6 +344,7 @@ pub async fn brain_models(app: AppHandle, base_url: String, key: Option<String>)
         .flatten()
         .filter_map(|m| m["id"].as_str())
         .map(|id| id.trim_start_matches("models/").to_string())
+        .filter(|id| chat_capable(id))
         .collect();
     models.sort();
     Ok(models)
@@ -405,6 +415,14 @@ mod tests {
     fn a_bad_mark_never_costs_its_sentence() {
         let line = parse_line(r#"{"say":"Here.","draw":[{"kind":"sparkle"},{"kind":"check","x":5,"y":5}]}"#).unwrap();
         assert_eq!(line.draw.len(), 1);
+    }
+
+    #[test]
+    fn live_and_media_models_are_not_offered_for_chat() {
+        assert!(chat_capable("gemini-2.5-flash") && chat_capable("gpt-4o"));
+        for id in ["gemini-4-live", "gemini-2.5-flash-native-audio-preview", "gemini-2.5-flash-preview-tts", "text-embedding-004", "imagen-4.0-generate-001"] {
+            assert!(!chat_capable(id), "{id}");
+        }
     }
 
     #[test]
