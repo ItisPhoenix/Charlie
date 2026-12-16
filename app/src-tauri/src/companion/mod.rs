@@ -1,8 +1,9 @@
 //! Companion overlays: one transparent click-through window per monitor, fed by a single polling thread that is the only caller of `set_ignore_cursor_events`.
 
 pub(crate) mod keys;
+mod mic;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,9 @@ const GEOMETRY_REFRESH: Duration = Duration::from_secs(2);
 static TEXT_OPEN: AtomicBool = AtomicBool::new(false);
 static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
+static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
+/// Bumped by every new gesture and by Esc, so a reply still streaming for an older ask stops.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Overlay {
@@ -164,8 +168,14 @@ fn input_loop(app: AppHandle) {
 /// Gesture events go only to the overlay under the cursor when the gesture began.
 fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
     match event {
-        GestureEvent::TalkStart => remember_foreground(),
+        GestureEvent::TalkStart => {
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+            crate::lock_recovering(&LAST_AUDIO).take();
+            remember_foreground();
+            mic::start();
+        }
         GestureEvent::TextOpen => {
+            GENERATION.fetch_add(1, Ordering::AcqRel);
             remember_foreground();
             TEXT_OPEN.store(true, Ordering::Release);
             if let Some(window) = app.get_webview_window(owner) {
@@ -179,8 +189,15 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
                 });
             }
         }
-        GestureEvent::TalkEnd => restore_foreground(),
+        GestureEvent::TalkEnd => {
+            // Stopped before the event goes out, so the overlay's ask always finds this recording.
+            *crate::lock_recovering(&LAST_AUDIO) = mic::stop();
+            restore_foreground();
+        }
         GestureEvent::Cancel => {
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+            crate::lock_recovering(&LAST_AUDIO).take();
+            mic::cancel();
             TEXT_OPEN.store(false, Ordering::Release);
             restore_foreground();
         }
@@ -188,21 +205,49 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
     let _ = app.emit_to(owner, "companion://gesture", event);
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Ask {
-    pub source: String,
-    pub text: Option<String>,
-    /// The circled region in global physical pixels, when there was one.
-    pub region: Option<(i32, i32, u32, u32)>,
+#[derive(Clone, serde::Serialize)]
+struct Say {
+    turn: u32,
+    say: String,
+    draw: Option<serde_json::Value>,
 }
 
 #[tauri::command]
-pub fn companion_ask(window: tauri::WebviewWindow, source: String, text: Option<String>, region: Option<Region>) -> Result<Ask, String> {
-    let overlay = overlays().into_iter().find(|o| o.label == window.label());
-    let region = region.zip(overlay).map(|(r, o)| o.to_global(&r));
-    let ask = Ask { source, text, region };
-    eprintln!("charlie ask: {ask:?}");
-    Err("No brain is connected yet.".into())
+pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>) -> Result<(), String> {
+    // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
+    let generation = GENERATION.load(Ordering::Acquire);
+    let wav = match source.as_str() {
+        "voice" => {
+            let take = crate::lock_recovering(&LAST_AUDIO).take().ok_or("Nothing was recorded.")?;
+            Some(tauri::async_runtime::spawn_blocking(move || take.wav()).await.map_err(|e| e.to_string())??)
+        }
+        _ => None,
+    };
+    let overlay = overlays().into_iter().find(|o| o.label == window.label()).ok_or("Unknown overlay.")?;
+    let circled = region.and_then(|r| {
+        let (x, y, w, h) = overlay.to_global(&r);
+        crate::draw::draw_ops::physical_rect_to_canvas((x, y, x + w as i32, y + h as i32), (overlay.x, overlay.y, overlay.width, overlay.height))
+    });
+    let jpeg = tauri::async_runtime::spawn_blocking(crate::platform::screen_capture::capture_active_monitor_frame)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| eprintln!("charlie capture: {e}"))
+        .ok()
+        .filter(|(_, mime)| *mime == "image/jpeg")
+        .map(|(bytes, _)| bytes);
+    let input = crate::brain::TurnInput { text, wav, jpeg, circled };
+    let label = window.label().to_string();
+    let mut index = 0;
+    let live = || GENERATION.load(Ordering::Acquire) == generation;
+    let result = crate::brain::turn(&app, input, live, |line| {
+        index += 1;
+        let draw = crate::brain::draw_payload(line.draw, &format!("turn-{turn}-{index}"));
+        let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw });
+    })
+    .await;
+    // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
+    let _ = app.emit_to(&label, "companion://say-end", turn);
+    result
 }
 
 #[tauri::command]

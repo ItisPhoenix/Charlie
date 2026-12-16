@@ -28,6 +28,8 @@ uuid = { version = "=1.29.3", features = ["v4"] }
 getrandom = "0.4"
 sha2 = "=0.11.1"
 flate2 = "1"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "native-tls"] }
+cpal = "=0.18.2"
 windows = { version = "0.58", features = ["Media_Control", "Media_Ocr", "Graphics_Imaging", "Foundation", "Foundation_Collections", "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Imaging", "Storage_Streams", "Win32_System_Performance", "Networking_Connectivity", "ApplicationModel_Appointments", "Win32_UI_Shell_Common"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",

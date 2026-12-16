@@ -2,12 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Comet } from "./comet";
 import { lassoRegion, type Point } from "./lasso";
+import { hush, speak } from "./speech";
+import { AnnotationPainter } from "../annotate/painter";
+import type { DrawPayload } from "../annotate/types";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
+type Say = { turn: number; say: string; draw: DrawPayload | null };
 
 const PERF_EVERY_MS = 10_000;
 const MESSAGE_MS = 2600;
+const DONE_MS = 900;
 
 const STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
@@ -30,6 +35,10 @@ export function startOverlay(): void {
   if (!g) return;
 
   const comet = new Comet();
+  const painter = new AnnotationPainter();
+  let turn = 0;
+  let speaking: Promise<void>[] = [];
+  let replyEnded: (() => void) | null = null;
   let lasso: Point[] = [];
   let drawingLasso = false;
   let talking = false;
@@ -57,17 +66,38 @@ export function startOverlay(): void {
     if (ms) messageTimer = window.setTimeout(() => say(""), ms);
   };
 
+  // A new turn or a cancel bumps `turn`, so lines still streaming for an older one are dropped.
+  const stopTurn = (): void => {
+    turn += 1;
+    speaking = [];
+    hush();
+    painter.clear();
+  };
+
   const ask = async (source: string, text?: string): Promise<void> => {
     const region = source === "voice" ? lassoRegion(lasso) : null;
+    stopTurn();
+    const id = turn;
     comet.setState("think", performance.now());
-    try {
-      await invoke("companion_ask", { source, text: text ?? null, region });
-    } catch (error) {
-      say(String(error), MESSAGE_MS);
-    }
-    comet.setState("idle", performance.now());
     lasso = [];
     dirty = true;
+    // Lines and the command's answer travel separately, so settling waits for the explicit end-of-reply event.
+    const ended = new Promise<void>((resolve) => {
+      replyEnded = resolve;
+    });
+    try {
+      await invoke("companion_ask", { turn: id, source, text: text ?? null, region });
+      await ended;
+      await Promise.all(speaking);
+      if (id !== turn) return;
+      say("");
+      comet.setState("done", performance.now());
+      setTimeout(() => id === turn && comet.setState("idle", performance.now()), DONE_MS);
+    } catch (error) {
+      if (id !== turn) return;
+      comet.setState("idle", performance.now());
+      say(String(error), MESSAGE_MS);
+    }
   };
 
   const closeText = (): void => {
@@ -85,9 +115,26 @@ export function startOverlay(): void {
     dirty = true;
   });
 
+  void self.listen<Say>("companion://say", ({ payload }) => {
+    if (payload.turn !== turn) return;
+    const started = speak(payload.say, () => {
+      if (payload.turn !== turn) return;
+      comet.setState("idle", performance.now());
+      say(payload.say);
+      if (payload.draw) painter.enqueue(payload.draw);
+      dirty = true;
+    });
+    speaking.push(started);
+  });
+
+  void self.listen<number>("companion://say-end", ({ payload }) => {
+    if (payload === turn) replyEnded?.();
+  });
+
   void self.listen<Gesture>("companion://gesture", ({ payload }) => {
     const now = performance.now();
     if (payload === "talk-start") {
+      stopTurn();
       talking = true;
       lasso = [];
       comet.setState("listen", now);
@@ -98,6 +145,7 @@ export function startOverlay(): void {
       say("");
       void ask("voice");
     } else if (payload === "cancel") {
+      stopTurn();
       talking = false;
       drawingLasso = false;
       lasso = [];
@@ -146,11 +194,12 @@ export function startOverlay(): void {
   let lastPerf = performance.now();
   const frame = (now: number): void => {
     requestAnimationFrame(frame);
-    if (!dirty && !comet.animating(now)) return;
+    if (!dirty && !comet.animating(now) && painter.activeCount() === 0) return;
     const start = performance.now();
     dirty = false;
     comet.update(now);
     g.clearRect(0, 0, innerWidth, innerHeight);
+    painter.render(g, innerWidth, innerHeight, now);
     drawLasso(g, lasso);
     comet.draw(g, now);
     if (bubble.classList.contains("show")) {
