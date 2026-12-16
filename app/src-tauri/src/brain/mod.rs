@@ -1,4 +1,4 @@
-//! OpenAI-compatible brain: one streamed chat call per ask, carrying the screenshot, the user's audio or text, and a line-per-JSON reply grammar.
+//! The Classic brain: an OpenAI-compatible endpoint or a signed-in CLI (`cli`), one streamed reply per round, carrying the screenshot, the user's audio or text, and a line-per-JSON reply grammar.
 
 use std::path::PathBuf;
 
@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::draw::draw_ops::{self, RawDrawOp};
+
+pub(crate) mod cli;
+pub use cli::Provider;
 
 const PROMPT: &str = include_str!("prompt.md");
 const KEY_FILE: &str = "brain.key";
@@ -30,6 +33,11 @@ pub struct BrainSettings {
     /// The Gemini Live model Realtime uses.
     #[serde(default)]
     pub live_model: String,
+    #[serde(default)]
+    pub provider: Provider,
+    /// The model a CLI brain uses; empty keeps the CLI's own default.
+    #[serde(default)]
+    pub cli_model: String,
 }
 
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
@@ -326,18 +334,21 @@ where
     S: Fn(crate::act::Status) + Clone + Send + 'static,
 {
     let settings = load_settings(app);
-    if settings.base_url.is_empty() || settings.model.is_empty() {
+    let compatible = settings.provider == Provider::Compatible;
+    if compatible && (settings.base_url.is_empty() || settings.model.is_empty()) {
         return Err("Connect a brain in Settings first.".into());
     }
-    if !chat_capable(&settings.model) {
+    if compatible && !chat_capable(&settings.model) {
         return Err(format!("{} is a realtime or media model. Pick a chat model in Settings → Brain.", settings.model));
     }
-    let base = endpoint(&settings.base_url)?;
+    if !compatible && input.wav.is_some() {
+        return Err("ChatGPT and Claude can't hear yet. Type with Ctrl+Alt+Space, or use Realtime.".into());
+    }
+    let base = if compatible { endpoint(&settings.base_url)? } else { String::new() };
+    let data = if compatible { PathBuf::new() } else { data_dir(app)? };
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input), 0, false);
     for round in 1..=ACT_ROUNDS {
-        let sent = with_key(http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &messages)), key.clone()).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
-        let mut response = checked(sent).await?;
-        let (mut sse, mut lines, mut reply, mut steps) = (Sse::default(), Lines::default(), String::new(), Vec::new());
+        let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
         let mut take = |mut line: Line| {
             steps.append(&mut line.act);
             if !line.say.is_empty() || !line.draw.is_empty() {
@@ -345,14 +356,25 @@ where
                 on_line(line);
             }
         };
-        while let Some(chunk) = response.chunk().await.map_err(|e| format!("The brain stream broke: {e}"))? {
+        let mut feed = |text: &str| {
+            reply.push_str(text);
+            lines.push(text).into_iter().for_each(&mut take);
+        };
+        if compatible {
+            let sent = with_key(http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &messages)), key.clone()).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
+            let (mut response, mut sse) = (checked(sent).await?, Sse::default());
+            while let Some(chunk) = response.chunk().await.map_err(|e| format!("The brain stream broke: {e}"))? {
+                if !live() {
+                    // Dropping the response closes the connection, so a cancelled reply stops costing tokens.
+                    return Ok(());
+                }
+                feed(&sse.push(&chunk));
+            }
+        } else {
+            cli::reply(settings.provider, &settings.cli_model, &data, &messages, &live, &mut feed).await?;
             if !live() {
-                // Dropping the response closes the connection, so a cancelled reply stops costing tokens.
                 return Ok(());
             }
-            let text = sse.push(&chunk);
-            reply.push_str(&text);
-            lines.push(&text).into_iter().for_each(&mut take);
         }
         lines.finish().into_iter().for_each(&mut take);
         // The last round only speaks: it was told it is out of rounds.
@@ -391,9 +413,11 @@ pub fn brain_settings(app: AppHandle) -> BrainView {
 }
 
 #[tauri::command]
-pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, mode: Mode, live_model: String) -> Result<(), String> {
-    // The key is written only when a new one is given and is never read back to the page.
-    let settings = BrainSettings { base_url: endpoint(&base_url)?, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string() };
+#[allow(clippy::too_many_arguments)]
+pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String) -> Result<(), String> {
+    // The key is written only when a new one is given and is never read back to the page; a CLI brain needs no endpoint.
+    let base_url = if base_url.trim().is_empty() && provider != Provider::Compatible { String::new() } else { endpoint(&base_url)? };
+    let settings = BrainSettings { base_url, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string(), provider, cli_model: cli_model.trim().to_string() };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
 }
 

@@ -73,6 +73,7 @@ pub fn run() {
             brain::brain_settings,
             brain::brain_save,
             brain::brain_models,
+            brain::cli::brain_cli_models,
             notch::notch_resize,
             notch::notch_focus,
             live::live_models,

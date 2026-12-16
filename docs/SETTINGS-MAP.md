@@ -8,6 +8,8 @@ Every user-facing setting, where it is shown, and where it is stored. Settings o
 | Brain model | Settings → Brain | `brain.json` (`model`) | Picked from the endpoint's `/models` list. |
 | Brain API key | Settings → Brain | `brain.key` | DPAPI-protected, file ACL restricted to the user; written only when a new key is entered and never sent back to the page. |
 | Mode | Settings → Brain | `brain.json` (`mode`: `classic` or `realtime`) | Classic sends the question to the brain endpoint and speaks its text with the Windows voices; Realtime asks Gemini Live and plays its own voice. Realtime needs the Gemini provider and its key. |
+| Brain | Settings → Brain | `brain.json` (`provider`: `compatible`, `codex` or `claude`) | Which brain Classic asks: the endpoint below, ChatGPT through the installed Codex CLI, or Claude through the installed Claude Code, each with its own sign-in. The CLIs run with their tools off and cannot hear audio yet, so voice questions need the endpoint or Realtime. |
+| CLI model | Settings → Brain (ChatGPT or Claude) | `brain.json` (`cli_model`) | Codex: the image-capable models in its own model cache; Claude: `opus`, `sonnet`, `haiku`; empty keeps the CLI's default. |
 | Live model | Settings → Brain (Realtime) | `brain.json` (`live_model`) | Picked from the Gemini models that support Live, without transcription, translation and robotics models. |
 | Comet trail | Settings → Cursor | `ui.json` (`trail`) | On by default. Broadcast to every window as `ui://prefs` when changed. |
 | Captions while speaking | Settings → Cursor | `ui.json` (`captions`: `cursor` or `notch`) | `cursor` shows each sentence beside the comet; `notch` scrolls it through the notch pill, which widens to 360 px while speaking. |

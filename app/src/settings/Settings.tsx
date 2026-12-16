@@ -1,10 +1,16 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { DEFAULT_PREFS, type UiPrefs } from "../notch/model";
 import "./settings.css";
 
 type Mode = "classic" | "realtime";
-type BrainView = { base_url: string; model: string; has_key: boolean; mode: Mode; live_model: string };
+type Provider = "compatible" | "codex" | "claude";
+type BrainView = { base_url: string; model: string; has_key: boolean; mode: Mode; live_model: string; provider: Provider; cli_model: string };
+const BRAINS: { id: Provider; name: string }[] = [
+  { id: "compatible", name: "Endpoint" },
+  { id: "codex", name: "ChatGPT" },
+  { id: "claude", name: "Claude" },
+];
 type Page = "brain" | "cursor" | "island" | "keys" | "about";
 
 const DOCK_MAX = 8;
@@ -57,6 +63,28 @@ function Brain() {
   const [mode, setMode] = useState<Mode>("classic");
   const [liveModel, setLiveModel] = useState("");
   const [liveModels, setLiveModels] = useState<string[]>([]);
+  const [provider, setProvider] = useState<Provider>("compatible");
+  const [cliModel, setCliModel] = useState("");
+  const [cliModels, setCliModels] = useState<string[]>([]);
+  const asked = useRef<Provider>("compatible");
+
+  const loadCliModels = async (next: Provider): Promise<void> => {
+    asked.current = next;
+    setStatus("Loading models…");
+    try {
+      const list = await invoke<string[]>("brain_cli_models", { provider: next });
+      // A slower answer for a brain the user has since switched away from is dropped.
+      if (asked.current !== next) return;
+      setCliModels(list);
+      setCliModel((current) => (list.includes(current) ? current : (list[0] ?? "")));
+      setStatus("");
+    } catch (error) {
+      if (asked.current !== next) return;
+      setCliModels([""]);
+      setCliModel("");
+      setStatus(String(error));
+    }
+  };
 
   useEffect(() => {
     void invoke<BrainView>("brain_settings").then((view) => {
@@ -64,6 +92,10 @@ function Brain() {
       setModel(view.model);
       setMode(view.mode);
       setLiveModel(view.live_model);
+      setProvider(view.provider);
+      setCliModel(view.cli_model);
+      setCliModels([view.cli_model]);
+      if (view.provider !== "compatible") void loadCliModels(view.provider);
       if (view.live_model) setLiveModels([view.live_model]);
       setHasKey(view.has_key);
       if (view.model) setModels([view.model]);
@@ -96,9 +128,17 @@ function Brain() {
     }
   };
 
+  const pickBrain = (next: Provider): void => {
+    setProvider(next);
+    if (next !== "compatible") void loadCliModels(next);
+  };
+
+  const cli = provider !== "compatible";
+  const needsEndpoint = !cli || mode === "realtime";
+
   const save = async (): Promise<void> => {
     try {
-      await invoke("brain_save", { baseUrl: url, model, key: key || null, mode, liveModel });
+      await invoke("brain_save", { baseUrl: url, model, key: key || null, mode, liveModel, provider, cliModel });
       if (key) setHasKey(true);
       setKey("");
       setStatus("Saved.");
@@ -117,7 +157,33 @@ function Brain() {
             <option value="realtime">Realtime</option>
           </select>
         </Row>
+        {mode === "classic" && (
+        <Row label="Brain" hint={cli ? "Uses its own sign-in on this PC" : undefined}>
+          <div className="segmented" role="radiogroup" aria-label="Brain">
+            {BRAINS.map((brain) => (
+              <button key={brain.id} type="button" role="radio" aria-checked={provider === brain.id} className={provider === brain.id ? "on" : ""} onClick={() => pickBrain(brain.id)}>
+                {brain.name}
+              </button>
+            ))}
+          </div>
+        </Row>
+        )}
+        {mode === "classic" && cli && (
+          <Row label="Model">
+            <select className="input" value={cliModel} onChange={(e) => setCliModel(e.target.value)}>
+              {cliModels.map((m) => (
+                <option key={m} value={m}>
+                  {m || "Default"}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn icon" aria-label="Refresh models" onClick={() => void loadCliModels(provider)}>
+              ↻
+            </button>
+          </Row>
+        )}
       </div>
+      {needsEndpoint && (
       <div className="group">
         <Row label="Provider">
           <select className="input" value={preset} onChange={(e) => setUrl(PRESETS.find((p) => p.name === e.target.value)?.url ?? "")}>
@@ -140,6 +206,7 @@ function Brain() {
           </button>
         </Row>
       </div>
+      )}
       {mode === "realtime" && (
         <div className="group">
           <Row label="Live model" hint="Uses the Gemini key above">
@@ -154,7 +221,7 @@ function Brain() {
           </Row>
         </div>
       )}
-      {preset === CUSTOM && (
+      {needsEndpoint && preset === CUSTOM && (
         <div className="group">
           <Row label="Endpoint">
             <input className="input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://host/v1" spellCheck={false} />
@@ -165,7 +232,7 @@ function Brain() {
         <span className="status" role="status">
           {status}
         </span>
-        <button type="button" className="btn primary" onClick={() => void save()} disabled={!url || (mode === "realtime" ? !liveModel : !model)}>
+        <button type="button" className="btn primary" onClick={() => void save()} disabled={mode === "realtime" ? !url || !liveModel : !cli && (!url || !model)}>
           Save
         </button>
       </div>
