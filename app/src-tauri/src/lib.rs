@@ -8,6 +8,7 @@ use tauri::AppHandle;
 pub mod draw;
 mod brain;
 mod companion;
+mod live;
 mod notch;
 mod rewind;
 #[allow(dead_code)] mod system;
@@ -70,6 +71,7 @@ pub fn run() {
             brain::brain_models,
             notch::notch_resize,
             notch::notch_focus,
+            live::live_models,
             rewind::rewind_list,
             rewind::rewind_show,
             rewind::rewind_reopen,

@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { DEFAULT_PREFS, type UiPrefs } from "../notch/model";
 import "./settings.css";
 
-type BrainView = { base_url: string; model: string; has_key: boolean };
+type Mode = "classic" | "realtime";
+type BrainView = { base_url: string; model: string; has_key: boolean; mode: Mode; live_model: string };
 type Page = "brain" | "cursor" | "island" | "keys" | "about";
 
 const DOCK_MAX = 8;
@@ -53,11 +54,17 @@ function Brain() {
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [status, setStatus] = useState("");
+  const [mode, setMode] = useState<Mode>("classic");
+  const [liveModel, setLiveModel] = useState("");
+  const [liveModels, setLiveModels] = useState<string[]>([]);
 
   useEffect(() => {
     void invoke<BrainView>("brain_settings").then((view) => {
       setUrl(view.base_url);
       setModel(view.model);
+      setMode(view.mode);
+      setLiveModel(view.live_model);
+      if (view.live_model) setLiveModels([view.live_model]);
       setHasKey(view.has_key);
       if (view.model) setModels([view.model]);
     });
@@ -77,9 +84,21 @@ function Brain() {
     }
   };
 
+  const loadLiveModels = async (): Promise<void> => {
+    setStatus("Loading models…");
+    try {
+      const list = await invoke<string[]>("live_models");
+      setLiveModels(list);
+      if (!list.includes(liveModel)) setLiveModel(list[0] ?? "");
+      setStatus(list.length ? "" : "This key lists no Live models.");
+    } catch (error) {
+      setStatus(String(error));
+    }
+  };
+
   const save = async (): Promise<void> => {
     try {
-      await invoke("brain_save", { baseUrl: url, model, key: key || null });
+      await invoke("brain_save", { baseUrl: url, model, key: key || null, mode, liveModel });
       if (key) setHasKey(true);
       setKey("");
       setStatus("Saved.");
@@ -91,6 +110,14 @@ function Brain() {
   return (
     <>
       <h2>Brain</h2>
+      <div className="group">
+        <Row label="Mode" hint={mode === "realtime" ? "Gemini Live, in its own voice" : "Text replies, Windows voices"}>
+          <select className="input" value={mode} onChange={(e) => setMode(e.target.value === "realtime" ? "realtime" : "classic")}>
+            <option value="classic">Classic</option>
+            <option value="realtime">Realtime</option>
+          </select>
+        </Row>
+      </div>
       <div className="group">
         <Row label="Provider">
           <select className="input" value={preset} onChange={(e) => setUrl(PRESETS.find((p) => p.name === e.target.value)?.url ?? "")}>
@@ -113,6 +140,20 @@ function Brain() {
           </button>
         </Row>
       </div>
+      {mode === "realtime" && (
+        <div className="group">
+          <Row label="Live model" hint="Uses the Gemini key above">
+            <select className="input" value={liveModel} onChange={(e) => setLiveModel(e.target.value)}>
+              {liveModels.map((m) => (
+                <option key={m}>{m}</option>
+              ))}
+            </select>
+            <button type="button" className="btn icon" aria-label="Refresh Live models" onClick={() => void loadLiveModels()}>
+              ↻
+            </button>
+          </Row>
+        </div>
+      )}
       {preset === CUSTOM && (
         <div className="group">
           <Row label="Endpoint">
@@ -124,7 +165,7 @@ function Brain() {
         <span className="status" role="status">
           {status}
         </span>
-        <button type="button" className="btn primary" onClick={() => void save()} disabled={!url || !model}>
+        <button type="button" className="btn primary" onClick={() => void save()} disabled={!url || (mode === "realtime" ? !liveModel : !model)}>
           Save
         </button>
       </div>

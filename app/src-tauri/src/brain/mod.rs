@@ -13,11 +13,26 @@ const PROMPT: &str = include_str!("prompt.md");
 const KEY_FILE: &str = "brain.key";
 const SETTINGS_FILE: &str = "brain.json";
 
+/// Classic speaks the brain's text with the Windows voices; Realtime holds a Gemini Live session and speaks in Gemini's own voice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Classic,
+    Realtime,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrainSettings {
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub mode: Mode,
+    /// The Gemini Live model Realtime uses.
+    #[serde(default)]
+    pub live_model: String,
 }
+
+const GOOGLE: &str = "https://generativelanguage.googleapis.com";
 
 /// Most earlier exchanges a chat sends back, and the most characters kept from each side.
 const HISTORY_TURNS: usize = 10;
@@ -84,6 +99,12 @@ fn is_private_http_host(host: &str) -> bool {
     }
 }
 
+/// The latest exchanges a chat sends back, each side clipped, so a long chat never grows a request without bound.
+pub(crate) fn recent(history: &[Exchange]) -> Vec<(String, String)> {
+    let clip = |text: &str| text.chars().take(HISTORY_CHARS).collect::<String>();
+    history[history.len().saturating_sub(HISTORY_TURNS)..].iter().map(|e| (clip(&e.ask), clip(&e.reply))).collect()
+}
+
 pub(crate) fn request_body(model: &str, input: &TurnInput) -> Value {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut ask = match (&input.text, &input.wav) {
@@ -101,11 +122,10 @@ pub(crate) fn request_body(model: &str, input: &TurnInput) -> Value {
     if let Some(wav) = &input.wav {
         content.push(json!({ "type": "input_audio", "input_audio": { "data": b64(wav), "format": "wav" } }));
     }
-    let clip = |text: &str| text.chars().take(HISTORY_CHARS).collect::<String>();
     let mut messages = vec![json!({ "role": "system", "content": PROMPT })];
-    for earlier in &input.history[input.history.len().saturating_sub(HISTORY_TURNS)..] {
-        messages.push(json!({ "role": "user", "content": clip(&earlier.ask) }));
-        messages.push(json!({ "role": "assistant", "content": clip(&earlier.reply) }));
+    for (ask, reply) in recent(&input.history) {
+        messages.push(json!({ "role": "user", "content": ask }));
+        messages.push(json!({ "role": "assistant", "content": reply }));
     }
     messages.push(json!({ "role": "user", "content": content }));
     json!({ "model": model, "stream": true, "messages": messages })
@@ -199,6 +219,17 @@ pub(crate) fn load_settings(app: &AppHandle) -> BrainSettings {
         .and_then(|dir| std::fs::read(dir.join(SETTINGS_FILE)).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// The saved key, only when it was saved for Google's endpoint, so a key meant for another host never reaches Gemini Live.
+pub(crate) fn google_key(app: &AppHandle) -> Option<String> {
+    (origin(&load_settings(app).base_url).as_deref() == Some(GOOGLE)).then(|| load_key(app)).flatten()
+}
+
+/// GET with one header, through the shared client and its error handling.
+pub(crate) async fn get_json(url: &str, (name, value): (&str, String)) -> Result<Value, String> {
+    let sent = http().get(url).header(name, value.trim()).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    checked(sent).await?.json().await.map_err(|e| e.to_string())
 }
 
 fn load_key(app: &AppHandle) -> Option<String> {
@@ -324,9 +355,9 @@ pub fn brain_settings(app: AppHandle) -> BrainView {
 }
 
 #[tauri::command]
-pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>) -> Result<(), String> {
+pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, mode: Mode, live_model: String) -> Result<(), String> {
     // The key is written only when a new one is given and is never read back to the page.
-    let settings = BrainSettings { base_url: endpoint(&base_url)?, model: model.trim().to_string() };
+    let settings = BrainSettings { base_url: endpoint(&base_url)?, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string() };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
 }
 

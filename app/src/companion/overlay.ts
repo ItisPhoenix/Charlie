@@ -11,7 +11,8 @@ import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
-type Say = { turn: number; say: string; draw: DrawPayload | null };
+/** One sentence and its marks; `voiced` lines were already heard in Gemini Live's own voice. Live sends marks alone with an empty `say`. */
+type Say = { turn: number; say: string; draw: DrawPayload | null; voiced: boolean };
 
 const PERF_EVERY_MS = 10_000;
 /** An error stays long enough to read. */
@@ -186,19 +187,21 @@ export function startOverlay(): void {
 
   void self.listen<Say>("companion://say", ({ payload }) => {
     if (payload.turn !== turn) return;
-    const started = speak(payload.say, () => {
+    const show = (): void => {
       if (payload.turn !== turn) return;
       comet.setState("idle", performance.now());
+      if (payload.draw) painter.enqueue(payload.draw);
+      dirty = true;
+      if (!payload.say) return;
       notch({ kind: "speak", caption: payload.say });
       const last = chat.at(-1);
       if (chatOpen() && last) {
         last.reply = last.reply ? `${last.reply} ${payload.say}` : payload.say;
         renderChat();
       } else if (prefs.captions === "cursor") say(payload.say);
-      if (payload.draw) painter.enqueue(payload.draw);
-      dirty = true;
-    });
-    speaking.push(started);
+    };
+    if (payload.voiced || !payload.say) show();
+    else speaking.push(speak(payload.say, show));
   });
 
   // Rewind's marks: an answer's marks redrawn where they were, or none to clear them.

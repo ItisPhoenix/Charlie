@@ -2,6 +2,8 @@
 
 pub(crate) mod keys;
 mod mic;
+#[cfg(test)]
+pub(crate) use mic::wav as mic_wav;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -250,6 +252,8 @@ struct Say {
     turn: u32,
     say: String,
     draw: Option<serde_json::Value>,
+    /// Already heard in Gemini Live's own voice, so the overlay shows it without speaking it again.
+    voiced: bool,
 }
 
 #[tauri::command]
@@ -282,13 +286,15 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let label = window.label().to_string();
     let mut index = 0;
     let live = || GENERATION.load(Ordering::Acquire) == generation;
-    let result = crate::brain::turn(&app, input, live, |line| {
+    let settings = crate::brain::load_settings(&app);
+    let voiced = settings.mode == crate::brain::Mode::Realtime;
+    let on_line = |line: crate::brain::Line| {
         index += 1;
         said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
         let draw = crate::brain::draw_payload(line.draw, &format!("turn-{turn}-{index}"));
-        let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw });
-    })
-    .await;
+        let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw, voiced });
+    };
+    let result = if voiced { crate::live::turn(&app, &settings.live_model, input, live, on_line).await } else { crate::brain::turn(&app, input, live, on_line).await };
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
     let _ = app.emit_to(&label, "companion://say-end", turn);
     if let Err(error) = &result {

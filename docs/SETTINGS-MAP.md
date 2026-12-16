@@ -7,6 +7,8 @@ Every user-facing setting, where it is shown, and where it is stored. Settings o
 | Brain endpoint | Settings → Brain | `brain.json` (`base_url`) | OpenAI-compatible base URL. HTTPS anywhere; plain HTTP only on this PC or the local network. Presets: Gemini, OpenRouter, Ollama, LM Studio. |
 | Brain model | Settings → Brain | `brain.json` (`model`) | Picked from the endpoint's `/models` list. |
 | Brain API key | Settings → Brain | `brain.key` | DPAPI-protected, file ACL restricted to the user; written only when a new key is entered and never sent back to the page. |
+| Mode | Settings → Brain | `brain.json` (`mode`: `classic` or `realtime`) | Classic sends the question to the brain endpoint and speaks its text with the Windows voices; Realtime asks Gemini Live and plays its own voice. Realtime needs the Gemini provider and its key. |
+| Live model | Settings → Brain (Realtime) | `brain.json` (`live_model`) | Picked from the Gemini models that support Live, without transcription, translation and robotics models. |
 | Comet trail | Settings → Cursor | `ui.json` (`trail`) | On by default. Broadcast to every window as `ui://prefs` when changed. |
 | Captions while speaking | Settings → Cursor | `ui.json` (`captions`: `cursor` or `notch`) | `cursor` shows each sentence beside the comet; `notch` scrolls it through the notch pill, which widens to 360 px while speaking. |
 | Chat | Settings → Cursor | `ui.json` (`chat`: `cursor` or `notch`) | Where Ctrl+Alt+Space opens the chat card: beside the comet or centred at the top of the screen it opens on. |
