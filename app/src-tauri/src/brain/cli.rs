@@ -73,6 +73,80 @@ pub fn brain_cli_models(provider: Provider) -> Result<Vec<String>, String> {
     }
 }
 
+/// Whether a CLI brain is installed and signed in, and as whom, for Settings.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Account {
+    pub installed: bool,
+    pub signed_in: bool,
+    /// The plan and email when the CLI says, else how it is signed in.
+    pub who: String,
+}
+
+/// Pure: an account from what `claude auth status --json` prints.
+pub(crate) fn claude_account(json: &str) -> Account {
+    let status: Value = serde_json::from_str(json).unwrap_or_default();
+    let plan = status["subscriptionType"].as_str().map(|p| format!("Claude {}{}", p[..1].to_uppercase(), &p[1..]));
+    let who = [plan, status["email"].as_str().map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    Account { installed: true, signed_in: status["loggedIn"] == true, who }
+}
+
+/// Pure: an account from `codex login status`, which prints one line and exits 0 only when signed in.
+pub(crate) fn codex_account(ok: bool, said: &str) -> Account {
+    let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let who = line.strip_prefix("Logged in using ").map_or_else(String::new, |how| format!("Signed in with {how}"));
+    Account { installed: true, signed_in: ok && line.starts_with("Logged in"), who }
+}
+
+/// Runs a CLI's own account command, hidden, and returns whether it succeeded and everything it printed.
+fn account_command(provider: Provider, args: &[&str]) -> Result<(bool, String), String> {
+    let exe = find(provider).ok_or_else(|| missing(provider))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("Could not start the brain: {e}"))?;
+    Ok((out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+}
+
+#[tauri::command]
+pub async fn brain_cli_account(provider: Provider) -> Account {
+    tauri::async_runtime::spawn_blocking(move || {
+        if find(provider).is_none() {
+            return Account::default();
+        }
+        match provider {
+            Provider::Claude => account_command(provider, &["auth", "status", "--json"]).map(|(_, said)| claude_account(&said)),
+            _ => account_command(provider, &["login", "status"]).map(|(ok, said)| codex_account(ok, &said)),
+        }
+        .unwrap_or(Account { installed: true, ..Account::default() })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Opens the CLI's own sign-in in the browser and waits until the user finishes it there (or gives up after 10 minutes).
+#[tauri::command]
+pub async fn brain_cli_sign_in(provider: Provider) -> Result<Account, String> {
+    let args: &[&str] = if provider == Provider::Claude { &["auth", "login", "--claudeai"] } else { &["login"] };
+    let finished = tokio::time::timeout(Duration::from_secs(600), tauri::async_runtime::spawn_blocking(move || account_command(provider, args))).await;
+    match finished {
+        Ok(Ok(Ok((true, _)))) => Ok(brain_cli_account(provider).await),
+        Ok(Ok(Ok((false, said)))) => Err(super::redact(said.trim().lines().last().unwrap_or("Sign-in did not finish."))),
+        Ok(Ok(Err(error))) => Err(error),
+        _ => Err("Sign-in did not finish.".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn brain_cli_sign_out(provider: Provider) -> Result<Account, String> {
+    let args: &[&str] = if provider == Provider::Claude { &["auth", "logout"] } else { &["logout"] };
+    tauri::async_runtime::spawn_blocking(move || account_command(provider, args)).await.map_err(|e| e.to_string())??;
+    Ok(brain_cli_account(provider).await)
+}
+
 fn missing(provider: Provider) -> String {
     match provider {
         Provider::Codex => "Install the Codex CLI and sign in with ChatGPT first.".into(),
@@ -359,6 +433,15 @@ mod tests {
         assert_eq!(text_of(Provider::Codex, &line(json!({ "type": "error", "message": "reconnecting" }))), Event::Warn("reconnecting".into()));
         assert!(matches!(text_of(Provider::Codex, &line(json!({ "type": "turn.failed", "error": { "message": "auth" } }))), Event::Fail(_)));
         assert_eq!(text_of(Provider::Codex, "not json"), Event::Nothing);
+    }
+
+    #[test]
+    fn accounts_read_from_each_cli() {
+        let claude = claude_account(r#"{"loggedIn": true, "email": "a@b.c", "subscriptionType": "pro"}"#);
+        assert_eq!(claude, Account { installed: true, signed_in: true, who: "Claude Pro · a@b.c".into() });
+        assert!(!claude_account(r#"{"loggedIn": false}"#).signed_in);
+        assert_eq!(codex_account(true, "Logged in using ChatGPT\n").who, "Signed in with ChatGPT");
+        assert!(!codex_account(false, "Not logged in").signed_in);
     }
 
     #[test]
