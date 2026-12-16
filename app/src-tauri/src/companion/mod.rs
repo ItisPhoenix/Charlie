@@ -1,0 +1,322 @@
+//! Companion overlays: one transparent click-through window per monitor, fed by a single polling thread that is the only caller of `set_ignore_cursor_events`.
+
+pub(crate) mod keys;
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+
+use keys::{Gesture, GestureEvent};
+
+/// Cursor and key poll period; about 120 Hz so the comet follows without visible lag.
+const POLL: Duration = Duration::from_millis(8);
+/// Overlay geometry is re-read this often to pick up display changes and DPI moves.
+const GEOMETRY_REFRESH: Duration = Duration::from_secs(2);
+
+static TEXT_OPEN: AtomicBool = AtomicBool::new(false);
+static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Overlay {
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+impl Overlay {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width as i32 && y < self.y + self.height as i32
+    }
+
+    /// Global physical pixels to this window's CSS pixels.
+    fn to_local(&self, x: i32, y: i32) -> (f64, f64) {
+        ((x - self.x) as f64 / self.scale, (y - self.y) as f64 / self.scale)
+    }
+
+    /// This window's CSS-pixel rectangle to global physical pixels.
+    fn to_global(&self, r: &Region) -> (i32, i32, u32, u32) {
+        let x = self.x + (r.x * self.scale).round() as i32;
+        let y = self.y + (r.y * self.scale).round() as i32;
+        (x, y, (r.width * self.scale).round().max(1.0) as u32, (r.height * self.scale).round().max(1.0) as u32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Creates one overlay per monitor and starts the input thread.
+pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    for (index, monitor) in app.available_monitors()?.iter().enumerate() {
+        let label = format!("overlay-{index}");
+        let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+            .title("Charlie")
+            .transparent(true)
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .focused(false)
+            .visible(false)
+            .build()?;
+        window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
+        window.set_size(PhysicalSize::new(monitor.size().width, monitor.size().height))?;
+    }
+    refresh_overlays(app);
+    let app = app.clone();
+    std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(app))?;
+    Ok(())
+}
+
+fn refresh_overlays(app: &AppHandle) {
+    let overlays = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("overlay-"))
+        .filter_map(|(label, window)| {
+            let position = window.outer_position().ok()?;
+            let size = window.outer_size().ok()?;
+            let scale = window.scale_factor().ok()?;
+            Some(Overlay { label, x: position.x, y: position.y, width: size.width, height: size.height, scale })
+        })
+        .collect();
+    *crate::lock_recovering(&OVERLAYS) = overlays;
+}
+
+fn overlays() -> Vec<Overlay> {
+    crate::lock_recovering(&OVERLAYS).clone()
+}
+
+/// Capture the mouse only for the circle drag; the text box keeps keyboard focus while clicks still reach the app underneath.
+fn wants_capture(gesture: Gesture) -> bool {
+    matches!(gesture, Gesture::Talking)
+}
+
+/// Pure single-owner step: returns the new state to apply, or None when nothing changes; None applied means never applied yet.
+fn next_capturing(applied: Option<bool>, desired: bool) -> Option<bool> {
+    (Some(desired) != applied).then_some(desired)
+}
+
+fn input_loop(app: AppHandle) {
+    let start = Instant::now();
+    let mut gesture = Gesture::Idle;
+    let mut captured = None;
+    let mut owner: Option<String> = None;
+    let mut last_cursor = None;
+    let mut last_refresh = Instant::now();
+    loop {
+        if last_refresh.elapsed() >= GEOMETRY_REFRESH {
+            refresh_overlays(&app);
+            last_refresh = Instant::now();
+        }
+        let overlays = overlays();
+        let cursor = cursor_position();
+        if let Some((x, y)) = cursor.filter(|_| cursor != last_cursor) {
+            last_cursor = cursor;
+            for overlay in &overlays {
+                let (lx, ly) = overlay.to_local(x, y);
+                let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": overlay.contains(x, y) }));
+            }
+        }
+
+        let keys = keys::read(TEXT_OPEN.load(Ordering::Acquire));
+        let (next, event) = keys::step(gesture, keys, start.elapsed().as_millis() as u64);
+        gesture = next;
+        if let Some(event) = event {
+            if matches!(event, GestureEvent::TalkStart | GestureEvent::TextOpen) {
+                let (x, y) = cursor.unwrap_or_default();
+                owner = overlays.iter().find(|o| o.contains(x, y)).map(|o| o.label.clone());
+            }
+            if let Some(label) = &owner {
+                on_gesture(&app, label, event);
+            }
+            if matches!(event, GestureEvent::TalkEnd | GestureEvent::Cancel) {
+                owner = None;
+            }
+        }
+
+        if let Some(capture) = next_capturing(captured, wants_capture(gesture)) {
+            for overlay in &overlays {
+                if let Some(window) = app.get_webview_window(&overlay.label) {
+                    let _ = window.set_ignore_cursor_events(!capture);
+                    if captured.is_none() {
+                        let _ = show_without_focus(&window);
+                    }
+                }
+            }
+            captured = Some(capture);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Gesture events go only to the overlay under the cursor when the gesture began.
+fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
+    match event {
+        GestureEvent::TalkStart => remember_foreground(),
+        GestureEvent::TextOpen => {
+            remember_foreground();
+            TEXT_OPEN.store(true, Ordering::Release);
+            if let Some(window) = app.get_webview_window(owner) {
+                let (app, owner) = (app.clone(), owner.to_string());
+                // The activation ladder can take seconds, so it never runs on the polling thread.
+                std::thread::spawn(move || {
+                    if !take_focus(&window) {
+                        TEXT_OPEN.store(false, Ordering::Release);
+                        let _ = app.emit_to(&owner, "companion://gesture", GestureEvent::Cancel);
+                    }
+                });
+            }
+        }
+        GestureEvent::TalkEnd => restore_foreground(),
+        GestureEvent::Cancel => {
+            TEXT_OPEN.store(false, Ordering::Release);
+            restore_foreground();
+        }
+    }
+    let _ = app.emit_to(owner, "companion://gesture", event);
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Ask {
+    pub source: String,
+    pub text: Option<String>,
+    /// The circled region in global physical pixels, when there was one.
+    pub region: Option<(i32, i32, u32, u32)>,
+}
+
+#[tauri::command]
+pub fn companion_ask(window: tauri::WebviewWindow, source: String, text: Option<String>, region: Option<Region>) -> Result<Ask, String> {
+    let overlay = overlays().into_iter().find(|o| o.label == window.label());
+    let region = region.zip(overlay).map(|(r, o)| o.to_global(&r));
+    let ask = Ask { source, text, region };
+    eprintln!("charlie ask: {ask:?}");
+    Err("No brain is connected yet.".into())
+}
+
+#[tauri::command]
+pub fn companion_text_closed(window: tauri::WebviewWindow) {
+    if !window.label().starts_with("overlay-") {
+        return;
+    }
+    TEXT_OPEN.store(false, Ordering::Release);
+    restore_foreground();
+}
+
+#[tauri::command]
+pub fn companion_perf(window: tauri::WebviewWindow, frames: u32, p50_ms: f64, p95_ms: f64, max_ms: f64) {
+    // Logged so frame budgets are measured on a real machine, not claimed.
+    eprintln!("charlie perf {}: {frames} frames, draw p50 {p50_ms:.2} ms, p95 {p95_ms:.2} ms, max {max_ms:.2} ms", window.label());
+}
+
+#[cfg(windows)]
+fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    // window.show() activates the window, which would steal focus from the user's app at launch.
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+    unsafe { ShowWindow(window.hwnd()?.0 as _, SW_SHOWNOACTIVATE) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.show()
+}
+
+#[cfg(windows)]
+fn take_focus(window: &tauri::WebviewWindow) -> bool {
+    window.hwnd().is_ok_and(|hwnd| crate::platform::foreground::force_foreground(hwnd.0 as isize))
+}
+
+#[cfg(not(windows))]
+fn take_focus(window: &tauri::WebviewWindow) -> bool {
+    window.set_focus().is_ok()
+}
+
+#[cfg(windows)]
+fn cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+fn remember_foreground() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let window = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    if !window.is_null() && pid != std::process::id() {
+        SAVED_FOREGROUND.store(window as isize, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn restore_foreground() {
+    // Hands focus back to the app the user was in, only if one of our overlays took it.
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow};
+    let saved = SAVED_FOREGROUND.swap(0, Ordering::AcqRel);
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    if saved != 0 && pid == std::process::id() && unsafe { IsWindow(saved as _) } != 0 && unsafe { SetForegroundWindow(saved as _) } == 0 {
+        std::thread::spawn(move || crate::platform::foreground::force_foreground(saved));
+    }
+}
+
+#[cfg(not(windows))]
+fn remember_foreground() {}
+
+#[cfg(not(windows))]
+fn restore_foreground() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlay() -> Overlay {
+        Overlay { label: "overlay-1".into(), x: 1920, y: -200, width: 2560, height: 1440, scale: 1.5 }
+    }
+
+    #[test]
+    fn cursor_maps_into_each_monitors_css_pixels() {
+        let o = overlay();
+        assert_eq!(o.to_local(1920 + 300, -200 + 150), (200.0, 100.0));
+        assert!(o.contains(1920, -200) && !o.contains(1919, 0) && !o.contains(1920 + 2560, 0));
+    }
+
+    #[test]
+    fn circled_region_maps_back_to_global_physical_pixels() {
+        let r = Region { x: 100.0, y: 40.0, width: 200.0, height: 0.1 };
+        assert_eq!(overlay().to_global(&r), (2070, -140, 300, 1));
+    }
+
+    #[test]
+    fn only_the_circle_drag_captures_the_mouse() {
+        assert!(wants_capture(Gesture::Talking));
+        assert!(!wants_capture(Gesture::Text) && !wants_capture(Gesture::Idle) && !wants_capture(Gesture::Suppressed) && !wants_capture(Gesture::Pending { since_ms: 0 }));
+    }
+
+    #[test]
+    fn capture_is_applied_only_on_change() {
+        assert_eq!(next_capturing(None, false), Some(false));
+        assert_eq!(next_capturing(Some(false), false), None);
+        assert_eq!(next_capturing(Some(false), true), Some(true));
+        assert_eq!(next_capturing(Some(true), false), Some(false));
+    }
+}

@@ -1,19 +1,17 @@
 import { describe, expect, it } from "vitest";
 import conf from "../src-tauri/tauri.conf.json";
-
+import capability from "../src-tauri/capabilities/default.json";
 
 describe("window scaffold", () => {
-  it("declares exactly the four product windows", () => {
-    expect(conf.app.windows.map((w) => w.label)).toEqual([
-      "overlay",
-      "island",
-      "settings",
-      "onboarding",
-    ]);
+  it("declares the static windows; overlays are created per monitor at runtime", () => {
+    expect(conf.app.windows.map((w) => w.label)).toEqual(["island", "settings", "onboarding"]);
   });
 
-  it("keeps the overlay transparent, topmost and out of the taskbar", () => {
-    const overlay = conf.app.windows[0];
-    expect(overlay).toMatchObject({ transparent: true, alwaysOnTop: true, skipTaskbar: true, focus: false });
+  it("never lets a hidden window take focus from the user's app at launch", () => {
+    expect(conf.app.windows.every((w) => w.focus === false)).toBe(true);
+  });
+
+  it("grants the capability to every per-monitor overlay", () => {
+    expect(capability.windows).toContain("overlay-*");
   });
 });

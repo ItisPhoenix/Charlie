@@ -61,21 +61,21 @@ app/ package.json (pnpm@12.18.0) vite + 4 entries: overlay, island, settings, on
 - Dictation pipeline (STT → brain cleanup → UIA insert with clipboard restore).
 - Downloads manager (one-click, license prompt, SHA pins, progress, auto-wire).
 
-## Order of work (one 0.1 release; demo at each step)
-1. Scaffold repo, rules, skills, hooks, CI scripts; empty Tauri app with the 4 windows; rename script.
-2. Port platform layer + tests (capture, UIA, input, monitors, overlay click-through, keystore).
-3. Comet companion over all monitors + hotkeys (PTT, circle, text) — **HTML mockups to the owner first**.
-4. Classic mode end to end: OpenAI-compatible brain → say/draw/act stream → painter + releaser → TTS.
-5. Acting: executor + verify + status pill + take-back + hard-stop hand-back; port the fast lane/Laya/OmniParser.
-6. Realtime mode: port Gemini Live, model list, tools (draw/act/delegate), hand-off to Brain.
-7. ChatGPT + Claude CLI providers.
-8. Local voice + wake word "Charlie" + dictation + downloads manager (wake models offered as a one-click SHA-pinned download, like the other models).
-9. Memory (local) + Hindsight sync; Hermes guided connect + delegation.
-10. Island + system control + continuous watching + lessons/tutorials + 3D figures + scroll follow.
-11. Settings + onboarding polish, light/dark, NSIS + updater, docs current, full verification.
+## Order of work (one 0.1 release; a demo after each item)
+- Scaffold repo, rules, skills, hooks, CI scripts; empty Tauri app with the 4 windows; rename script.
+- Port platform layer + tests (capture, UIA, input, monitors, overlay click-through, keystore).
+- Comet companion over all monitors + hotkeys (PTT, circle, text) — **HTML mockups to the owner first**.
+- Classic mode end to end: OpenAI-compatible brain → say/draw/act stream → painter + releaser → TTS.
+- Acting: executor + verify + status pill + take-back + hard-stop hand-back; port the fast lane/Laya/OmniParser.
+- Realtime mode: port Gemini Live, model list, tools (draw/act/delegate), hand-off to Brain.
+- ChatGPT + Claude CLI providers.
+- Local voice + wake word "Charlie" + dictation + downloads manager (wake models offered as a one-click SHA-pinned download, like the other models).
+- Memory (local) + Hindsight sync; Hermes guided connect + delegation.
+- Island + system control + continuous watching + lessons/tutorials + 3D figures + scroll follow.
+- Settings + onboarding polish, light/dark, NSIS + updater, docs current, full verification.
 
 ## Verification
-- Gates every step: `pnpm run build`, `pnpm test`, `pnpm run lint`, `cargo test --offline --locked --lib`, skills checker.
+- Gates after every change: `pnpm run build`, `pnpm test`, `pnpm run lint`, `cargo test --offline --locked --lib`, skills checker.
 - Measured budgets (logged, not claimed): companion/paint ≤ 16 ms frame, paint ≤ 4 ms; hotkey → listening ≤ 50 ms; capture ≤ 80 ms prewarmed; local action dispatch ≤ 100 ms; fast-lane decision ≈ 100 ms; Gemini Live first audio reported as measured.
 - Real-app smoke on this PC: run `pnpm run tauri:dev`; ask about the screen in Explorer/Brave/Word; circle-to-ask; "click Save" via fast lane; mouse-move take-back; send runs with no card; password field and elevated window handed back; 2-monitor drawing; offline Classic with Ollama; Hindsight first-connect sync; Hermes test.
 - No commit until the owner confirms behaviour; no push until asked.
@@ -84,6 +84,11 @@ app/ package.json (pnpm@12.18.0) vite + 4 entries: overlay, island, settings, on
 - Reverse Hermes MCP, macOS/Linux implementations: later versions.
 
 ## Status
-- Step 1 done: repo, rulebook, skills, four-window Tauri scaffold, rename script.
-- Step 2 done (platform layer): `src/platform/{monitors, capture_dxgi, screen_capture, ocr, input_watch, keystore}` and `src/draw/draw_ops` ported with their 53 tests (51 unit + 2 live probes, all passing on Windows). Changes from Charlie Buddy: the active monitor is the one under the mouse cursor (no selected-monitor setting), the input-activity clock lives in `input_watch`, and `front_window`/`front_monitor_rect` live in `monitors`.
-- Deferred by dependency: the overlay cursor thread (`cursor.rs`, single owner of click-through) moves with step 3; UIA control (`desktop.rs`) and SendInput primitives move with step 5.
+Built:
+- Repo, rulebook, skills, session hooks, four-window Tauri scaffold.
+- Platform layer: `src/platform/{monitors, capture_dxgi, screen_capture, ocr, input_watch, keystore, foreground}` and `src/draw/draw_ops`, ported with their tests (51 unit + 2 live probes, passing on Windows). Changes from Charlie Buddy: the active monitor is the one under the mouse cursor (no selected-monitor setting), the input-activity clock lives in `input_watch`, `front_window`/`front_monitor_rect` live in `monitors`.
+- Companion: `src-tauri/src/companion/` creates one overlay window per monitor at startup (labels `overlay-<n>`, shown without activation so launch never steals focus) and runs one `charlie-input` thread at ~120 Hz. It polls the cursor and keys (`GetAsyncKeyState`, no hooks), emits `companion://cursor` (per-overlay CSS pixels) and `companion://gesture` (`talk-start`, `talk-end`, `text-open`, `cancel`, sent only to the overlay under the cursor when the gesture began), and is the only caller of `set_ignore_cursor_events`, including the initial state: overlays capture the mouse only while talking (circle drag). The text box holds keyboard focus while staying click-through, so a click elsewhere reaches the app and closes the box. Gestures: bare Ctrl+Alt held 150 ms talks, Ctrl+Alt+Space opens the text box (focus via `platform/foreground`, handed back on close), Esc cancels and always leaves the text box, Ctrl+Alt+<other key> and AltGr (LCtrl+RAlt) are left to other apps. Focus moves run off the polling thread. The frontend (`src/companion/`) draws cursor E with the random palette, the circle lasso and the caption bubble; `companion_ask` maps a circled region to global physical pixels. Hidden static windows never take focus at creation.
+
+Measured on this PC (one monitor): overlay draw p50 0.1 ms, p95 0.1 ms, max 0.3 ms at ~74 fps while the cursor moves; idle frames are skipped. Verified live: click-through ex-style, a 600 ms hold sends one ask, a 60 ms tap sends none, the text box takes focus and Esc returns it. Not yet verified: two monitors / mixed DPI, a hand-drawn circle. Hotkey → listening is 150 ms by design (the hold that tells talking from other Ctrl+Alt shortcuts); the ≤50 ms budget applies from that point, and the mic can pre-open at press and drop on a tap.
+
+Not yet built: UIA control (`desktop.rs`) and SendInput primitives arrive with acting.

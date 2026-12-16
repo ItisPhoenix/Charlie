@@ -12,20 +12,6 @@
   "app": {
     "windows": [
       {
-        "label": "overlay",
-        "title": "Charlie",
-        "url": "index.html",
-        "transparent": true,
-        "decorations": false,
-        "resizable": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "focus": false,
-        "shadow": false,
-        "visible": false,
-        "backgroundColor": [0, 0, 0, 0]
-      },
-      {
         "label": "island",
         "title": "Charlie island",
         "url": "island.html",
@@ -39,7 +25,12 @@
         "focus": false,
         "shadow": false,
         "visible": false,
-        "backgroundColor": [0, 0, 0, 0]
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ]
       },
       {
         "label": "settings",
@@ -53,7 +44,13 @@
         "transparent": true,
         "center": true,
         "visible": false,
-        "backgroundColor": [0, 0, 0, 0]
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focus": false
       },
       {
         "label": "onboarding",
@@ -63,7 +60,8 @@
         "height": 640,
         "resizable": false,
         "center": true,
-        "visible": false
+        "visible": false,
+        "focus": false
       }
     ],
     "security": {
@@ -74,10 +72,22 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "publisher": "Charlie",
     "shortDescription": "Charlie cursor companion",
-    "windows": { "nsis": { "installMode": "currentUser", "displayLanguageSelector": false } }
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
   }
 }

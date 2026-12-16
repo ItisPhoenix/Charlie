@@ -1,0 +1,172 @@
+//! Talk/text gesture state machine over polled keys: hold Ctrl+Alt to talk, Ctrl+Alt+Space for text, Esc cancels; nothing is hooked or swallowed.
+
+/// Milliseconds the bare Ctrl+Alt chord must be held before talking starts.
+pub(crate) const TALK_HOLD_MS: u64 = 150;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Keys {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub space: bool,
+    pub esc: bool,
+    /// Any other non-mouse key is down.
+    pub other: bool,
+    /// The overlay still shows the text bubble.
+    pub text_open: bool,
+}
+
+impl Keys {
+    fn chord(&self) -> bool {
+        self.ctrl && self.alt && !self.shift && !self.win
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    Idle,
+    Pending { since_ms: u64 },
+    Talking,
+    Text,
+    /// Ignore everything until Ctrl and Alt are both released.
+    Suppressed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GestureEvent {
+    TalkStart,
+    TalkEnd,
+    TextOpen,
+    Cancel,
+}
+
+/// Ctrl+Alt+<other key> belongs to another app's shortcut, so it never starts talking.
+pub(crate) fn step(gesture: Gesture, keys: Keys, now_ms: u64) -> (Gesture, Option<GestureEvent>) {
+    use Gesture::*;
+    use GestureEvent::*;
+    match gesture {
+        Idle | Pending { .. } if keys.chord() && keys.space => (Text, Some(TextOpen)),
+        Idle | Pending { .. } if keys.chord() && keys.other => (Suppressed, None),
+        Idle if keys.chord() => (Pending { since_ms: now_ms }, None),
+        Idle => (Idle, None),
+        Pending { .. } if !keys.chord() => (Idle, None),
+        Pending { since_ms } if now_ms.saturating_sub(since_ms) >= TALK_HOLD_MS => (Talking, Some(TalkStart)),
+        Pending { .. } => (gesture, None),
+        Talking if keys.esc || keys.other => (Suppressed, Some(Cancel)),
+        Talking if keys.chord() && keys.space => (Text, Some(TextOpen)),
+        Talking if !keys.chord() => (Idle, Some(TalkEnd)),
+        Talking => (Talking, None),
+        Text if keys.esc => (Suppressed, Some(Cancel)),
+        Text if keys.text_open => (Text, None),
+        Text | Suppressed if keys.ctrl || keys.alt => (Suppressed, None),
+        Text | Suppressed => (Idle, None),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn read(text_open: bool) -> Keys {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    // AltGr arrives as LCtrl+RAlt; that exact pair is typing, not the chord (ponytail: also drops a deliberate LCtrl+RAlt, check the layout if anyone asks).
+    let altgr = down(0xA2) && down(0xA5) && !down(0xA3) && !down(0xA4);
+    let ctrl = !altgr && (down(0xA2) || down(0xA3));
+    let alt = !altgr && (down(0xA4) || down(0xA5));
+    let mut keys = Keys {
+        ctrl,
+        alt,
+        shift: down(0xA0) || down(0xA1),
+        win: down(0x5B) || down(0x5C),
+        space: down(0x20),
+        esc: down(0x1B),
+        other: false,
+        text_open,
+    };
+    // Scanning every key only while the chord is held keeps idle polling to a handful of reads.
+    if ctrl && alt {
+        keys.other = (0x08..=0xFE).filter(|vk| !is_ignored_vk(*vk)).any(down);
+    }
+    keys
+}
+
+#[cfg(not(windows))]
+pub(crate) fn read(text_open: bool) -> Keys {
+    Keys { text_open, ..Keys::default() }
+}
+
+/// Mouse buttons, modifiers, Caps Lock, Space and Esc are part of the gesture, not "other" keys.
+fn is_ignored_vk(vk: i32) -> bool {
+    matches!(vk, 0x01..=0x06 | 0x10..=0x12 | 0x14 | 0x1B | 0x20 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Gesture::*;
+    use GestureEvent::*;
+
+    const CHORD: Keys = Keys { ctrl: true, alt: true, shift: false, win: false, space: false, esc: false, other: false, text_open: false };
+    const NONE: Keys = Keys { ctrl: false, alt: false, shift: false, win: false, space: false, esc: false, other: false, text_open: false };
+
+    fn run(frames: &[(Keys, u64)]) -> Vec<GestureEvent> {
+        let mut gesture = Idle;
+        let mut events = Vec::new();
+        for (keys, at) in frames {
+            let (next, event) = step(gesture, *keys, *at);
+            gesture = next;
+            events.extend(event);
+        }
+        events
+    }
+
+    #[test]
+    fn holding_the_chord_talks_and_release_ends() {
+        assert_eq!(run(&[(CHORD, 0), (CHORD, 100), (CHORD, 160), (NONE, 900)]), vec![TalkStart, TalkEnd]);
+    }
+
+    #[test]
+    fn a_quick_tap_never_talks() {
+        assert!(run(&[(CHORD, 0), (CHORD, 80), (NONE, 120)]).is_empty());
+    }
+
+    #[test]
+    fn another_apps_ctrl_alt_shortcut_never_talks() {
+        let t = Keys { other: true, ..CHORD };
+        assert!(run(&[(CHORD, 0), (t, 50), (t, 400), (CHORD, 600), (NONE, 700)]).is_empty());
+    }
+
+    #[test]
+    fn shift_or_win_with_the_chord_is_not_the_chord() {
+        assert!(run(&[(Keys { shift: true, ..CHORD }, 0), (Keys { shift: true, ..CHORD }, 400)]).is_empty());
+        assert!(run(&[(Keys { win: true, ..CHORD }, 0), (Keys { win: true, ..CHORD }, 400)]).is_empty());
+    }
+
+    #[test]
+    fn space_opens_the_text_bubble_until_it_closes() {
+        let space = Keys { space: true, text_open: true, ..CHORD };
+        let open = Keys { text_open: true, ..NONE };
+        let events = run(&[(CHORD, 0), (space, 40), (open, 300), (open, 2000), (NONE, 2100), (CHORD, 2200), (CHORD, 2400)]);
+        assert_eq!(events, vec![TextOpen, TalkStart]);
+    }
+
+    #[test]
+    fn escape_cancels_talking_and_waits_for_release() {
+        let esc = Keys { esc: true, ..CHORD };
+        assert_eq!(run(&[(CHORD, 0), (CHORD, 200), (esc, 300), (CHORD, 400), (CHORD, 900), (NONE, 1000)]), vec![TalkStart, Cancel]);
+    }
+
+    #[test]
+    fn escape_always_leaves_the_text_box_even_if_it_never_opened() {
+        let space = Keys { space: true, text_open: true, ..CHORD };
+        let stuck = Keys { text_open: true, ..NONE };
+        let esc = Keys { esc: true, text_open: true, ..NONE };
+        assert_eq!(run(&[(space, 0), (stuck, 5000), (esc, 5100), (NONE, 5200)]), vec![TextOpen, Cancel]);
+    }
+
+    #[test]
+    fn mouse_buttons_are_part_of_the_circle_gesture() {
+        assert!(is_ignored_vk(0x01) && is_ignored_vk(0x02));
+        assert!(!is_ignored_vk(0x54));
+    }
+}

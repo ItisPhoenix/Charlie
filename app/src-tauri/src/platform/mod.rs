@@ -1,4 +1,6 @@
 pub mod capture_dxgi;
+#[cfg(windows)]
+pub mod foreground;
 pub mod input_watch;
 pub mod keystore;
 pub mod monitors;

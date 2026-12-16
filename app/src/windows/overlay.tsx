@@ -1,3 +1,3 @@
-import { mount } from "./mount";
+import { startOverlay } from "../companion/overlay";
 
-mount(<main data-window="overlay" />);
+startOverlay();

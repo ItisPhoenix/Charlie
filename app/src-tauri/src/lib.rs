@@ -6,6 +6,7 @@ use tauri::{AppHandle, Manager};
 // ponytail: allow until later steps wire the callers; remove once each module has a live caller.
 #[allow(dead_code)]
 pub mod draw;
+mod companion;
 #[allow(dead_code)]
 pub mod platform;
 
@@ -48,8 +49,14 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            companion::start(app.handle())?;
             Ok(())
         })
+        .invoke_handler(tauri::generate_handler![
+            companion::companion_ask,
+            companion::companion_text_closed,
+            companion::companion_perf
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Charlie");
 }

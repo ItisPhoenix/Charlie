@@ -1,0 +1,60 @@
+// Soft colour pairs the comet drifts between; amber is reserved for "your turn" hand-backs.
+export const PALETTE: ReadonlyArray<readonly [string, string]> = [
+  ["#a78bfa", "#22d3ee"],
+  ["#818cf8", "#f0abfc"],
+  ["#60a5fa", "#5eead4"],
+  ["#c084fc", "#fda4af"],
+  ["#38bdf8", "#a5b4fc"],
+  ["#2dd4bf", "#93c5fd"],
+  ["#f472b6", "#c4b5fd"],
+  ["#7dd3fc", "#bef264"],
+];
+export const HAND: readonly [string, string] = ["#fbbf24", "#fde68a"];
+export const BLEND_MS = 450;
+
+type Rgb = [number, number, number];
+
+export function hexToRgb(hex: string): Rgb {
+  return [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)) as Rgb;
+}
+
+/** A random palette index that is never the current one. */
+export function nextIndex(current: number, random: () => number = Math.random): number {
+  const offset = 1 + Math.floor(random() * (PALETTE.length - 1));
+  return (current + offset) % PALETTE.length;
+}
+
+/** Smoothly blends between colour pairs; `shift` starts a new blend from wherever the last one is. */
+export class Blend {
+  private from: Rgb[];
+  private to: Rgb[];
+  private since = 0;
+  index = 0;
+
+  constructor() {
+    this.from = PALETTE[0].map(hexToRgb);
+    this.to = this.from;
+  }
+
+  shift(now: number, pair?: readonly [string, string]): void {
+    this.from = this.mix(now);
+    if (!pair) this.index = nextIndex(this.index);
+    this.to = (pair ?? PALETTE[this.index]).map(hexToRgb);
+    this.since = now;
+  }
+
+  blending(now: number): boolean {
+    return now - this.since < BLEND_MS;
+  }
+
+  colors(now: number): [string, string] {
+    const [a, b] = this.mix(now).map((c) => `rgb(${c.map(Math.round).join(",")})`);
+    return [a, b];
+  }
+
+  private mix(now: number): Rgb[] {
+    const k = Math.min(1, Math.max(0, (now - this.since) / BLEND_MS));
+    const e = k * k * (3 - 2 * k);
+    return this.from.map((c, i) => c.map((v, j) => v + (this.to[i][j] - v) * e) as Rgb);
+  }
+}
