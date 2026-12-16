@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Charlie comet mockups</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; color: #e8e8f0; overflow: hidden; }
+  body { background: radial-gradient(1200px 700px at 30% 20%, #1e2540, #0b0d16 70%); cursor: default; }
+  div#bar { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; padding: 6px; border-radius: 999px; background: rgba(20,22,34,.72); backdrop-filter: blur(18px); border: 1px solid rgba(255,255,255,.08); z-index: 5; }
+  div#bar button { border: 0; padding: 7px 14px; border-radius: 999px; background: transparent; color: #c9c9d6; font: inherit; cursor: pointer; }
+  div#bar button.on { background: rgba(255,255,255,.12); color: #fff; }
+  div#bar .sep { width: 1px; background: rgba(255,255,255,.1); margin: 4px 2px; }
+  div#hint { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); color: #8c8ca3; font-size: 12px; z-index: 5; }
+  .win { position: absolute; left: 12%; top: 18%; width: 62%; height: 62%; border-radius: 12px; background: #f5f6f8; color: #20232b; box-shadow: 0 30px 80px rgba(0,0,0,.5); overflow: hidden; }
+  .win header { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: #e9ebef; font-size: 13px; color: #555; }
+  .win header i { width: 11px; height: 11px; border-radius: 50%; background: #d4d6dc; display: inline-block; }
+  .tools { display: flex; gap: 8px; padding: 12px 14px; border-bottom: 1px solid #e3e5ea; }
+  .tools span { padding: 6px 12px; border-radius: 6px; background: #fff; border: 1px solid #dcdfe5; font-size: 13px; }
+  .doc { padding: 22px 28px; }
+  .doc h3 { margin: 0 0 10px; font-weight: 600; }
+  .doc p { margin: 0 0 10px; color: #4a4f5c; max-width: 560px; }
+  canvas { position: fixed; inset: 0; pointer-events: none; z-index: 3; }
+  div#bubble { position: fixed; z-index: 4; pointer-events: none; padding: 8px 12px; border-radius: 12px; max-width: 260px; font-size: 13px; color: #f4f4fb; background: rgba(22,24,38,.78); backdrop-filter: blur(16px); border: 1px solid rgba(255,255,255,.1); opacity: 0; transform: translateY(4px); transition: opacity .2s, transform .2s; }
+  div#bubble.show { opacity: 1; transform: none; }
+  div#pill { position: fixed; z-index: 4; pointer-events: none; padding: 4px 10px; border-radius: 999px; font-size: 11px; color: #dcdcf0; background: rgba(22,24,38,.72); border: 1px solid rgba(255,255,255,.08); opacity: 0; transition: opacity .2s; }
+  div#pill.show { opacity: 1; }
+  div#edge { position: fixed; inset: 0; pointer-events: none; z-index: 2; border-radius: 10px; opacity: 0; transition: opacity .35s, box-shadow .35s; box-shadow: inset 0 0 0 2px rgba(96,165,250,.9), inset 0 0 38px 6px rgba(96,165,250,.35); }
+  div#edge.on { opacity: 1; animation: breathe 2.4s ease-in-out infinite; }
+  div#edge.amber { box-shadow: inset 0 0 0 2px rgba(251,191,36,.95), inset 0 0 38px 6px rgba(251,191,36,.35); }
+  @keyframes breathe { 50% { opacity: .55; } }
+  .field { display: inline-block; margin-top: 8px; padding: 7px 10px; width: 220px; border-radius: 6px; border: 1px solid #cfd3da; background: #fff; color: #9aa0ab; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button data-v="combo" class="on">E · A + D shape</button>
+  <button data-v="hybrid">D · Clicky + Skydive</button>
+  <button data-v="arrow">A · Comet arrow</button>
+  <button data-v="spark">B · Comet spark</button>
+  <button data-v="glass">C · Glass pointer</button>
+  <span class="sep"></span>
+  <button data-a="listen">Listening</button>
+  <button data-a="think">Thinking</button>
+  <button data-a="point">Point at Save</button>
+  <button data-a="act">Do a task</button>
+  <button data-a="hand">Needs you</button>
+</div>
+<div class="win">
+  <header><i></i><i></i><i></i>&nbsp; Quarterly report.docx</header>
+  <div class="tools"><span id="t-save">Save</span><span id="t-share">Share</span><span id="t-export">Export PDF</span><span>Comments</span></div>
+  <div class="doc">
+    <h3>Q4 summary</h3>
+    <p>Revenue grew across every region, led by APAC. Churn fell for the third quarter in a row.</p>
+    <span class="field" id="t-pass">Password</span>
+    <p id="para" style="margin-top:14px">Next steps: finalise the hiring plan and send the draft to the leadership group by Friday.</p>
+  </div>
+</div>
+<div id="edge"></div>
+<canvas id="c"></canvas>
+<div id="bubble"></div>
+<div id="pill"></div>
+<div id="hint">Move your mouse. The companion rides beside it. Try the buttons above.</div>
+<script>
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const bubble = document.getElementById("bubble"), pill = document.getElementById("pill");
+let W, H, dpr;
+function size() { dpr = devicePixelRatio || 1; W = innerWidth; H = innerHeight; cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + "px"; cv.style.height = H + "px"; g.setTransform(dpr, 0, 0, dpr, 0, 0); }
+size(); addEventListener("resize", size);
+
+const mouse = { x: W / 2, y: H / 2 };
+addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+const pos = { x: W / 2, y: H / 2, vx: 0, vy: 0, ang: -0.75 };
+const edge = document.getElementById("edge");
+let variant = "combo", state = "idle", stateT = 0, flight = null, trail = [], inks = [], sparks = [];
+
+const COLORS = { idle: ["#a78bfa", "#22d3ee"], listen: ["#60a5fa", "#22d3ee"], think: ["#c084fc", "#f472b6"], act: ["#a78bfa", "#22d3ee"], done: ["#34d399", "#a7f3d0"], hand: ["#fbbf24", "#fde68a"] };
+
+const PALETTE = [["#a78bfa", "#22d3ee"], ["#818cf8", "#f0abfc"], ["#60a5fa", "#5eead4"], ["#c084fc", "#fda4af"], ["#38bdf8", "#a5b4fc"], ["#2dd4bf", "#93c5fd"], ["#f472b6", "#c4b5fd"], ["#7dd3fc", "#bef264"]];
+const HAND = ["#fbbf24", "#fde68a"];
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+let pick = 0, from = PALETTE[0].map(hex), to = from, blendT = 0;
+function shiftColor(next) {
+  const now = performance.now(), k = Math.min(1, (now - blendT) / 450);
+  from = from.map((c, i) => c.map((v, j) => v + (to[i][j] - v) * k));
+  if (!next) { let n; do n = Math.floor(Math.random() * PALETTE.length); while (n === pick); pick = n; next = PALETTE[n]; }
+  to = next.map(hex); blendT = now;
+}
+function liveColors(now) {
+  const k = Math.min(1, (now - blendT) / 450), e = k * k * (3 - 2 * k);
+  return from.map((c, i) => "rgb(" + c.map((v, j) => Math.round(v + (to[i][j] - v) * e)).join(",") + ")");
+}
+function setState(s) { state = s; stateT = performance.now(); if (variant === "combo") shiftColor(s === "hand" ? HAND : null); }
+function say(text) { bubble.textContent = text; bubble.classList.add("show"); }
+function hush() { bubble.classList.remove("show"); }
+function agentMode(on, amber) { if (variant !== "hybrid") on = false; edge.classList.toggle("on", on); edge.classList.toggle("amber", Boolean(amber)); }
+function status(text) { if (text && variant === "combo" && state !== "hand") shiftColor(); pill.textContent = text; pill.classList.toggle("show", Boolean(text)); }
+const rectOf = id => document.getElementById(id).getBoundingClientRect();
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+function flyTo(x, y, ms) {
+  return new Promise(done => {
+    const sx = pos.x, sy = pos.y, dx = x - sx, dy = y - sy;
+    flight = { sx, sy, cx: sx + dx * 0.5 - dy * 0.25, cy: sy + dy * 0.5 + dx * 0.25, x, y, t: performance.now(), ms, done };
+  });
+}
+function circle(r) { inks.push({ kind: "ring", x: r.left + r.width / 2, y: r.top + r.height / 2, rx: r.width / 2 + 14, ry: r.height / 2 + 10, t: performance.now(), dur: 520 }); }
+function underline(r) { inks.push({ kind: "line", x: r.left, y: r.bottom + 4, w: Math.min(r.width, 520), t: performance.now(), dur: 700 }); }
+
+let busy = false;
+async function run(a) {
+  if (busy) return;
+  busy = true; inks = [];
+  if (a === "listen") { setState("listen"); say("Listening…"); await wait(1800); hush(); setState("idle"); }
+  if (a === "think") { setState("think"); say("Looking at your screen…"); await wait(1800); hush(); setState("idle"); }
+  if (a === "point") {
+    setState("think"); await wait(450);
+    const r = rectOf("t-save"); setState("act");
+    await flyTo(r.left + r.width / 2 + 6, r.bottom + 6, 650);
+    circle(r); say("This one. Save keeps your changes. Ctrl+S does the same.");
+    await wait(2600); hush(); setState("done"); await wait(700); setState("idle");
+  }
+  if (a === "act") {
+    setState("act"); agentMode(true); status("Exporting PDF · 1 of 3");
+    let r = rectOf("t-export"); await flyTo(r.left + r.width / 2, r.bottom + 4, 600); circle(r); await wait(700);
+    status("Highlighting next steps · 2 of 3");
+    r = rectOf("para"); await flyTo(r.left + 40, r.bottom + 4, 600); underline(r); await wait(900);
+    status("Sharing with leadership · 3 of 3");
+    r = rectOf("t-share"); await flyTo(r.left + r.width / 2, r.bottom + 4, 600); circle(r); await wait(800);
+    status(""); agentMode(false); setState("done"); say("Done. PDF exported and shared."); await wait(1600); hush(); setState("idle");
+  }
+  if (a === "hand") {
+    setState("act"); agentMode(true); status("Signing in · 1 of 2");
+    const r = rectOf("t-pass"); await flyTo(r.left + r.width / 2, r.bottom + 4, 600); circle(r);
+    agentMode(true, true); setState("hand"); status("Your turn"); say("Your turn. Type your password, I'll carry on after.");
+    await wait(2800); hush(); status(""); agentMode(false); setState("idle");
+  }
+  flight = null; busy = false;
+}
+
+document.querySelectorAll("#bar button").forEach(b => b.addEventListener("click", e => {
+  e.stopPropagation();
+  if (b.dataset.v) { variant = b.dataset.v; document.querySelectorAll("[data-v]").forEach(x => x.classList.toggle("on", x === b)); }
+  else run(b.dataset.a);
+}));
+
+function bez(f, k) { const u = 1 - k; return { x: u * u * f.sx + 2 * u * k * f.cx + k * k * f.x, y: u * u * f.sy + 2 * u * k * f.cy + k * k * f.y }; }
+const ease = k => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+
+function step(now) {
+  const dt = Math.min(32, now - (step.last || now)) / 16.67; step.last = now;
+  let flying = false;
+  if (flight) {
+    const k = Math.min(1, (now - flight.t) / flight.ms), p = bez(flight, ease(k));
+    flying = k < 1; pos.vx = p.x - pos.x; pos.vy = p.y - pos.y; pos.x = p.x; pos.y = p.y;
+    if (k >= 1 && flight.done) { const d = flight.done; flight.done = null; pos.vx = pos.vy = 0; d(); }
+  } else {
+    pos.vx += (mouse.x + 22 - pos.x) * 0.16 * dt; pos.vy += (mouse.y + 24 - pos.y) * 0.16 * dt;
+    pos.vx *= Math.pow(0.62, dt); pos.vy *= Math.pow(0.62, dt);
+    pos.x += pos.vx * dt; pos.y += pos.vy * dt;
+  }
+  const moving = flying || Math.hypot(pos.vx, pos.vy) > 2.5;
+  if (moving) { trail.push({ x: pos.x, y: pos.y, t: now }); pos.ang = Math.atan2(pos.vy, pos.vx); }
+  else pos.ang += (-0.75 - pos.ang) * 0.08;
+  trail = trail.filter(p => now - p.t < 380);
+  bubble.style.left = Math.min(pos.x + 26, W - 280) + "px"; bubble.style.top = (pos.y + 26) + "px";
+  pill.style.left = (pos.x + 26) + "px"; pill.style.top = (pos.y - 30) + "px";
+  draw(now);
+  requestAnimationFrame(step);
+}
+
+function glow(c, blur) { g.shadowColor = c; g.shadowBlur = blur; }
+
+function drawTrail(now, c1, c2, width) {
+  g.lineCap = "round";
+  for (let i = 1; i < trail.length; i++) {
+    const a = trail[i - 1], b = trail[i], life = 1 - (now - b.t) / 380;
+    g.strokeStyle = i % 2 ? c1 : c2; g.globalAlpha = life * 0.55; g.lineWidth = width * life;
+    g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+function drawInks(now) {
+  for (const m of inks) {
+    const k = Math.min(1, (now - m.t) / m.dur);
+    g.strokeStyle = "#8b5cf6"; g.lineWidth = 3.2; g.lineCap = "round"; glow("rgba(139,92,246,.55)", 10);
+    g.beginPath();
+    if (m.kind === "ring") {
+      const steps = 60, end = Math.floor(steps * 1.08 * k);
+      for (let i = 0; i <= end; i++) { const a = -2.4 + (i / steps) * Math.PI * 2, wob = 1 + Math.sin(i * 0.7) * 0.03; const x = m.x + Math.cos(a) * m.rx * wob, y = m.y + Math.sin(a) * m.ry * wob; if (i) g.lineTo(x, y); else g.moveTo(x, y); }
+    } else { g.moveTo(m.x, m.y); for (let i = 0; i <= 40 * k; i++) g.lineTo(m.x + (m.w * i) / 40, m.y + Math.sin(i * 0.9) * 1.2); }
+    g.stroke(); g.shadowBlur = 0;
+  }
+}
+
+function arrowPath() {
+  g.beginPath(); g.moveTo(0, 0); g.lineTo(5.2, 15); g.quadraticCurveTo(6.6, 10.2, 7.4, 9.6); g.lineTo(13.6, 9.4); g.closePath();
+}
+
+function roundedCursor() {
+  const p = [[0, 0], [0, 15.5], [4.3, 11.6], [11.2, 11]], r = 2.2;
+  g.beginPath(); g.moveTo((p[0][0] + p[1][0]) / 2, (p[0][1] + p[1][1]) / 2);
+  for (let i = 1; i <= p.length; i++) { const a = p[i % p.length], b = p[(i + 1) % p.length]; g.arcTo(a[0], a[1], b[0], b[1], r); }
+  g.closePath();
+}
+
+function draw(now) {
+  g.clearRect(0, 0, W, H);
+  drawInks(now);
+  const [c1, c2] = COLORS[state], el = (now - stateT) / 1000, x = pos.x, y = pos.y;
+  const pulse = state === "listen" ? 1 + Math.sin(el * 8) * 0.12 : 1;
+  if (variant === "combo") {
+    const [c1, c2] = liveColors(now);
+    drawTrail(now, c1, c2, 6);
+    g.save(); g.translate(x, y); g.rotate(pos.ang + 0.75);
+    if (state === "listen") { const k = (el * 1.3) % 1; g.strokeStyle = c2; g.globalAlpha = 0.45 * (1 - k); g.lineWidth = 2; g.beginPath(); g.arc(4, 7, 10 + k * 14, 0, 7); g.stroke(); g.globalAlpha = 1; }
+    g.rotate(-0.12);
+    const grd = g.createLinearGradient(0, 0, 11, 15); grd.addColorStop(0, c1); grd.addColorStop(1, c2);
+    g.scale(1.4 * pulse, 1.4 * pulse); glow(c1, 18); g.fillStyle = grd; roundedCursor(); g.fill();
+    g.shadowBlur = 0; g.strokeStyle = "rgba(255,255,255,.85)"; g.lineWidth = 1; g.lineJoin = "round"; g.stroke();
+    if (state === "think") { const k = (el * 1.6) % 1; g.fillStyle = "#fff"; g.globalAlpha = Math.sin(k * Math.PI); g.beginPath(); g.arc(1.5 + k * 5, 4 + k * 6, 1.4, 0, 7); g.fill(); g.globalAlpha = 1; }
+    if (state === "done") { g.strokeStyle = "#fff"; g.lineWidth = 1.4; g.beginPath(); g.moveTo(2, 8); g.lineTo(4, 10.2); g.lineTo(7.5, 6.2); g.stroke(); }
+    g.restore();
+  } else if (variant === "hybrid") {
+    drawTrail(now, c1, c2, 5);
+    g.save(); g.translate(x, y); g.rotate(flight ? pos.ang + 0.9 : 0);
+    if (state === "listen") { const k = (el * 1.3) % 1; g.strokeStyle = c2; g.globalAlpha = 0.5 * (1 - k); g.lineWidth = 2; g.beginPath(); g.arc(4, 7, 9 + k * 14, 0, 7); g.stroke(); g.globalAlpha = 1; }
+    if (state === "think") { g.strokeStyle = c1; g.lineWidth = 2; g.lineCap = "round"; g.beginPath(); g.arc(4, 7, 13, el * 6, el * 6 + 2.2); g.stroke(); }
+    g.rotate(-0.12); g.scale(1.45 * pulse, 1.45 * pulse); glow("rgba(0,0,0,.35)", 6); g.fillStyle = c1; roundedCursor(); g.fill();
+    g.shadowBlur = 0; g.strokeStyle = "#fff"; g.lineWidth = 1.3; g.lineJoin = "round"; g.stroke();
+    if (state === "done") { g.strokeStyle = "#fff"; g.lineWidth = 1.6; g.beginPath(); g.moveTo(3, 8); g.lineTo(5, 10.5); g.lineTo(9, 6); g.stroke(); }
+    g.restore();
+    if (edge.classList.contains("on")) { g.fillStyle = "rgba(22,24,38,.85)"; g.font = "600 10px Segoe UI, sans-serif"; const label = state === "hand" ? "you" : "agent"; const w = g.measureText(label).width + 10; g.beginPath(); g.roundRect(x + 14, y + 14, w, 15, 7); g.fill(); g.fillStyle = c1; g.fillText(label, x + 19, y + 25); }
+  } else if (variant === "arrow") {
+    drawTrail(now, c1, c2, 6);
+    g.save(); g.translate(x, y); g.rotate(pos.ang + 0.75);
+    if (state === "listen") { const k = (el * 1.3) % 1; g.strokeStyle = c2; g.globalAlpha = 0.45 * (1 - k); g.lineWidth = 2; g.beginPath(); g.arc(4, 7, 10 + k * 14, 0, 7); g.stroke(); g.globalAlpha = 1; }
+    const grd = g.createLinearGradient(0, 0, 12, 14); grd.addColorStop(0, c1); grd.addColorStop(1, c2);
+    g.scale(1.25 * pulse, 1.25 * pulse); glow(c1, 18); g.fillStyle = grd; arrowPath(); g.fill();
+    g.shadowBlur = 0; g.strokeStyle = "rgba(255,255,255,.85)"; g.lineWidth = 1; g.stroke();
+    if (state === "think") { const k = (el * 1.6) % 1; g.fillStyle = "#fff"; g.globalAlpha = Math.sin(k * Math.PI); g.beginPath(); g.arc(2 + k * 8, 3 + k * 8, 1.6, 0, 7); g.fill(); g.globalAlpha = 1; }
+    if (state === "done") { g.strokeStyle = "#fff"; g.lineWidth = 1.6; g.beginPath(); g.moveTo(3, 8); g.lineTo(5, 10.5); g.lineTo(9, 6); g.stroke(); }
+    g.restore();
+  } else if (variant === "spark") {
+    drawTrail(now, c1, c2, 9);
+    const r = 6.5 * pulse + (state === "think" ? Math.sin(el * 10) * 0.8 : 0);
+    if (state === "listen") { for (let i = 0; i < 3; i++) { const k = (el * 0.9 + i / 3) % 1; g.strokeStyle = c2; g.globalAlpha = 0.5 * (1 - k); g.lineWidth = 1.5; g.beginPath(); g.arc(x, y, r + k * 22, 0, 7); g.stroke(); } g.globalAlpha = 1; }
+    const grd = g.createRadialGradient(x - 2, y - 2, 0, x, y, r * 2.4); grd.addColorStop(0, "#fff"); grd.addColorStop(0.35, c1); grd.addColorStop(1, "rgba(0,0,0,0)");
+    glow(c1, 24); g.fillStyle = grd; g.beginPath(); g.arc(x, y, r * 2.4, 0, 7); g.fill(); g.shadowBlur = 0;
+    if (state === "think") { for (let i = 0; i < 3; i++) { const a = el * 4 + i * 2.09; g.fillStyle = c2; g.beginPath(); g.arc(x + Math.cos(a) * 14, y + Math.sin(a) * 14, 1.8, 0, 7); g.fill(); } }
+    if (Math.random() < 0.3 && (flight || Math.hypot(pos.vx, pos.vy) > 3)) sparks.push({ x, y, vx: (Math.random() - 0.5) * 1.4, vy: (Math.random() - 0.5) * 1.4, t: now });
+    sparks = sparks.filter(s => now - s.t < 500);
+    for (const s of sparks) { const l = 1 - (now - s.t) / 500; s.x += s.vx; s.y += s.vy; g.globalAlpha = l; g.fillStyle = c2; g.beginPath(); g.arc(s.x, s.y, 1.4 * l + 0.3, 0, 7); g.fill(); }
+    g.globalAlpha = 1;
+  } else {
+    drawTrail(now, "rgba(255,255,255,.7)", c1, 3);
+    g.save(); g.translate(x, y); g.rotate(pos.ang + 0.75); g.scale(1.35 * pulse, 1.35 * pulse);
+    g.fillStyle = "rgba(255,255,255,.16)"; glow("rgba(0,0,0,.45)", 10); arrowPath(); g.fill(); g.shadowBlur = 0;
+    g.strokeStyle = "rgba(255,255,255,.95)"; g.lineWidth = 1.1; g.stroke();
+    g.fillStyle = c1; g.beginPath(); g.arc(4.6, 8.2, state === "think" ? 1.6 + Math.sin(el * 9) * 0.6 : 1.8, 0, 7); g.fill();
+    g.restore();
+  }
+}
+requestAnimationFrame(step);
+</script>
+</body>
+</html>

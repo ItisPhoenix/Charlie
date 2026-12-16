@@ -1,0 +1,2 @@
+# include_str! keeps bytes as-is; the Live system prompt must stay LF on Windows checkouts.
+app/src-tauri/src/live/system_prompt.md text eol=lf

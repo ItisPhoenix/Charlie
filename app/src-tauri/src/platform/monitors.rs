@@ -1,0 +1,203 @@
+//! Monitor geometry, DPI and work-area helpers.
+//!
+//! Tauri exposes monitor positions, sizes and scale factors. The usable work area
+//! (excluding the taskbar) is read from Win32 so the floating character is always
+//! clamped to a rectangle the user can actually reach, including monitors with
+//! negative virtual-desktop coordinates.
+
+use tauri::{AppHandle, Manager, Monitor};
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub scale_factor: f64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_width: u32,
+    pub work_height: u32,
+    pub primary: bool,
+}
+
+pub fn monitor_id(monitor: &Monitor) -> String {
+    monitor
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "{}x{}+{}+{}",
+                monitor.size().width,
+                monitor.size().height,
+                monitor.position().x,
+                monitor.position().y
+            )
+        })
+}
+
+fn work_area(monitor: &Monitor) -> (i32, i32, u32, u32) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let point = POINT {
+        x: monitor.position().x + (monitor.size().width as i32 / 2),
+        y: monitor.position().y + (monitor.size().height as i32 / 2),
+    };
+    unsafe {
+        let handle = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if handle.is_null() {
+            return (
+                monitor.position().x,
+                monitor.position().y,
+                monitor.size().width,
+                monitor.size().height,
+            );
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(handle, &mut info) == 0 {
+            return (
+                monitor.position().x,
+                monitor.position().y,
+                monitor.size().width,
+                monitor.size().height,
+            );
+        }
+        let rect = info.rcWork;
+        (
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1) as u32,
+            (rect.bottom - rect.top).max(1) as u32,
+        )
+    }
+}
+
+pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
+    let window = match app.get_webview_window("overlay") {
+        Some(window) => window,
+        None => return Vec::new(),
+    };
+    let primary = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| monitor_id(&monitor));
+    let mut monitors = Vec::new();
+    if let Ok(list) = window.available_monitors() {
+        for monitor in list {
+            let id = monitor_id(&monitor);
+            let (work_x, work_y, work_width, work_height) = work_area(&monitor);
+            monitors.push(MonitorInfo {
+                primary: primary.as_deref() == Some(id.as_str()),
+                id,
+                name: monitor
+                    .name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_else(|| "Display".to_string()),
+                scale_factor: monitor.scale_factor(),
+                x: monitor.position().x,
+                y: monitor.position().y,
+                width: monitor.size().width,
+                height: monitor.size().height,
+                work_x,
+                work_y,
+                work_width,
+                work_height,
+            });
+        }
+    }
+    monitors
+}
+
+pub fn resolve_monitor(app: &AppHandle, id: &Option<String>) -> Option<MonitorInfo> {
+    let monitors = list_monitors(app);
+    if let Some(target) = id {
+        if let Some(found) = monitors.iter().find(|monitor| &monitor.id == target) {
+            return Some(found.clone());
+        }
+    }
+    monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .cloned()
+        .or_else(|| monitors.first().cloned())
+}
+
+/// Physical bounds of the monitor under the mouse cursor (where the companion is), falling back to the foreground window's monitor.
+pub(crate) fn active_monitor_rect() -> Option<(i32, i32, u32, u32)> {
+    cursor_monitor_rect().or_else(front_monitor_rect)
+}
+
+#[cfg(windows)]
+fn monitor_rect(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let rect = info.rcMonitor;
+    Some((rect.left, rect.top, (rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
+}
+
+#[cfg(windows)]
+pub(crate) fn cursor_monitor_rect() -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return None;
+    }
+    monitor_rect(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+#[cfg(windows)]
+pub(crate) fn front_monitor_rect() -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    monitor_rect(unsafe { MonitorFromWindow(front_window()?, MONITOR_DEFAULTTOPRIMARY) })
+}
+
+/// The user's front window: the foreground one, or the next real window below when our own window has focus.
+#[cfg(windows)]
+pub(crate) fn front_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, WS_EX_TOOLWINDOW,
+    };
+    let usable = |hwnd: windows_sys::Win32::Foundation::HWND| unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid != std::process::id()
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && GetWindowTextLengthW(hwnd) > 0
+            && GetWindow(hwnd, GW_OWNER).is_null()
+            && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) == 0
+    };
+    let mut hwnd = unsafe { GetForegroundWindow() };
+    for _ in 0..64 {
+        if hwnd.is_null() || usable(hwnd) {
+            break;
+        }
+        hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+    }
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn cursor_monitor_rect() -> Option<(i32, i32, u32, u32)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn front_monitor_rect() -> Option<(i32, i32, u32, u32)> {
+    None
+}
