@@ -5,7 +5,6 @@
   "windows": [
     "overlay-*",
     "island",
-    "settings",
     "onboarding"
   ],
   "permissions": [

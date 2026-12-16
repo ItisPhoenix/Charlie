@@ -6,3 +6,5 @@ pub mod keystore;
 pub mod monitors;
 pub mod ocr;
 pub mod screen_capture;
+#[cfg(windows)]
+pub mod topmost;

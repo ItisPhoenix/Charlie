@@ -175,7 +175,7 @@ pub(crate) fn draw_payload(ops: Vec<RawDrawOp>, group: &str) -> Option<Value> {
     (!ops.is_empty()).then(|| draw_ops::build_draw_payload(&ops, group))
 }
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)

@@ -1,39 +1,41 @@
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use std::sync::OnceLock;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-// ponytail: allow until later steps wire the callers; remove once each module has a live caller.
+// ponytail: allow until acting wires the callers (window control, drawing); remove once each module has a live caller.
 #[allow(dead_code)]
 pub mod draw;
 mod brain;
 mod companion;
+mod notch;
+#[allow(dead_code)] mod system;
 #[allow(dead_code)]
 pub mod platform;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// The running app, once setup has installed it; `None` in unit tests.
-#[allow(dead_code)]
 pub(crate) fn app_handle() -> Option<&'static AppHandle> {
     APP.get()
 }
 
-#[allow(dead_code)]
 pub(crate) fn lock_recovering<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn show(app: &AppHandle, label: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Commands that only the notch may call; other windows are refused.
+pub(crate) fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&window.label()) {
+        Ok(())
+    } else {
+        Err("Not available here.".to_owned())
     }
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "settings")))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| notch::open_settings(app)))
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
@@ -42,7 +44,7 @@ pub fn run() {
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "settings" => show(app, "settings"),
+                    "settings" => notch::open_settings(app),
                     "quit" => app.exit(0),
                     _ => {}
                 });
@@ -51,6 +53,11 @@ pub fn run() {
             }
             tray.build(app)?;
             companion::start(app.handle())?;
+            notch::start(app.handle());
+            #[cfg(windows)]
+            companion::keep_on_top(app.handle());
+            system::system_watch::spawn_watch(app.handle().clone());
+            system::clipboard_history::spawn_watch();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -59,7 +66,28 @@ pub fn run() {
             companion::companion_perf,
             brain::brain_settings,
             brain::brain_save,
-            brain::brain_models
+            brain::brain_models,
+            notch::notch_resize,
+            notch::notch_focus,
+            notch::ui_prefs,
+            notch::ui_prefs_save,
+            system::media_thumbnail,
+            system::media_state,
+            system::media_control,
+            system::media_seek,
+            system::volume_level,
+            system::dock::dock_get,
+            system::dock::dock_set,
+            system::dock::dock_apps,
+            system::dock::dock_icons,
+            system::dock::dock_launch,
+            system::tasks::task_snapshot,
+            system::clipboard_history::clipboard_history,
+            system::clipboard_history::clipboard_restore,
+            system::shelf::shelf_open,
+            system::shelf::shelf_reveal,
+            system::shelf::shelf_copy_path,
+            system::shelf::shelf_drag_out
         ])
         .run(tauri::generate_context!())
         .expect("error while running Charlie");

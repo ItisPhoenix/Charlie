@@ -15,7 +15,6 @@ const TEXT_EXTS = new Set([".ts", ".tsx", ".css", ".html", ".json", ".mjs", ".js
 const ROOT_DIRS = ["src", "src-tauri/src", "public", "scripts"];
 const ROOT_FILES = [
   "index.html",
-  "settings.html",
   "island.html",
   "onboarding.html",
   "package.json",

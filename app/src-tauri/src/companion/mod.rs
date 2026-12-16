@@ -75,12 +75,27 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             .visible(false)
             .build()?;
         window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
-        window.set_size(PhysicalSize::new(monitor.size().width, monitor.size().height))?;
+        window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
     }
     refresh_overlays(app);
     let app = app.clone();
     std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(app))?;
     Ok(())
+}
+
+/// One pixel short of the monitor: a topmost window covering it exactly makes Windows think a full-screen app runs, which holds back tray flyouts, Win+K and notifications.
+fn overlay_size(width: u32, height: u32) -> PhysicalSize<u32> {
+    PhysicalSize::new(width, height.saturating_sub(1).max(1))
+}
+
+/// The overlays and the notch, bottom first, for the topmost owner.
+#[cfg(windows)]
+pub(crate) fn keep_on_top(app: &AppHandle) {
+    let mut windows: Vec<isize> = app.get_webview_window("island").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).into_iter().collect();
+    windows.extend(app.webview_windows().into_iter().filter(|(label, _)| label.starts_with("overlay-")).filter_map(|(_, w)| w.hwnd().ok().map(|h| h.0 as isize)));
+    crate::platform::topmost::bind(windows);
+    crate::platform::topmost::reassert();
+    crate::platform::topmost::spawn_watch();
 }
 
 fn refresh_overlays(app: &AppHandle) {
@@ -266,7 +281,7 @@ pub fn companion_perf(window: tauri::WebviewWindow, frames: u32, p50_ms: f64, p9
 }
 
 #[cfg(windows)]
-fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     // window.show() activates the window, which would steal focus from the user's app at launch.
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
     unsafe { ShowWindow(window.hwnd()?.0 as _, SW_SHOWNOACTIVATE) };
@@ -274,7 +289,7 @@ fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn show_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     window.show()
 }
 
@@ -355,6 +370,12 @@ mod tests {
     fn only_the_circle_drag_captures_the_mouse() {
         assert!(wants_capture(Gesture::Talking));
         assert!(!wants_capture(Gesture::Text) && !wants_capture(Gesture::Idle) && !wants_capture(Gesture::Suppressed) && !wants_capture(Gesture::Pending { since_ms: 0 }));
+    }
+
+    #[test]
+    fn overlays_stop_one_pixel_short_so_windows_never_sees_a_full_screen_app() {
+        assert_eq!(overlay_size(1920, 1080), PhysicalSize::new(1920, 1079));
+        assert_eq!(overlay_size(800, 1), PhysicalSize::new(800, 1));
     }
 
     #[test]

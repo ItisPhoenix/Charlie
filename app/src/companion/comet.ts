@@ -24,6 +24,8 @@ export class Comet {
   private target = { x: 0, y: 0 };
   private visible = false;
   private trail: TrailPoint[] = [];
+  /** The Settings choice to draw the soft tail behind the comet. */
+  showTrail = true;
   private state: CometState = "idle";
   private stateSince = 0;
   private last = 0;
@@ -57,7 +59,7 @@ export class Comet {
     [this.x, this.vx] = springStep(this.x, this.vx, this.target.x, dt);
     [this.y, this.vy] = springStep(this.y, this.vy, this.target.y, dt);
     if (Math.hypot(this.vx, this.vy) > 2.5) {
-      this.trail.push({ x: this.x, y: this.y, t: now });
+      if (this.showTrail) this.trail.push({ x: this.x, y: this.y, t: now });
       this.angle = Math.atan2(this.vy, this.vx);
     } else {
       this.angle += (REST_ANGLE - this.angle) * 0.08;

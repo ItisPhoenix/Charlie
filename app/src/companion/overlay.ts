@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Comet } from "./comet";
 import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
 import { AnnotationPainter } from "../annotate/painter";
 import type { DrawPayload } from "../annotate/types";
+import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
@@ -46,6 +48,17 @@ export function startOverlay(): void {
   let messageTimer = 0;
   let dirty = true;
   let frameTimes: number[] = [];
+  let prefs: UiPrefs = DEFAULT_PREFS;
+  // The window's own listen: the global one would also receive events emitted to the other monitors' overlays.
+  const self = getCurrentWebviewWindow();
+
+  const notch = (state: NotchState): void => void emitTo("island", "notch://state", { ...state, from: self.label });
+  const applyPrefs = (next: UiPrefs): void => {
+    prefs = next;
+    comet.showTrail = next.trail;
+  };
+  void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
+  void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
 
   const resize = (): void => {
     const dpr = window.devicePixelRatio || 1;
@@ -79,6 +92,7 @@ export function startOverlay(): void {
     stopTurn();
     const id = turn;
     comet.setState("think", performance.now());
+    notch({ kind: "think" });
     lasso = [];
     dirty = true;
     // Lines and the command's answer travel separately, so settling waits for the explicit end-of-reply event.
@@ -91,11 +105,13 @@ export function startOverlay(): void {
       await Promise.all(speaking);
       if (id !== turn) return;
       say("");
+      notch({ kind: "idle" });
       comet.setState("done", performance.now());
       setTimeout(() => id === turn && comet.setState("idle", performance.now()), DONE_MS);
     } catch (error) {
       if (id !== turn) return;
       comet.setState("idle", performance.now());
+      notch({ kind: "idle" });
       say(String(error), MESSAGE_MS);
     }
   };
@@ -106,8 +122,6 @@ export function startOverlay(): void {
     void invoke("companion_text_closed");
   };
 
-  // The window's own listen: the global one would also receive events emitted to the other monitors' overlays.
-  const self = getCurrentWebviewWindow();
   void self.listen<Cursor>("companion://cursor", ({ payload }) => {
     if (!payload.inside && !inside) return;
     inside = payload.inside;
@@ -120,7 +134,8 @@ export function startOverlay(): void {
     const started = speak(payload.say, () => {
       if (payload.turn !== turn) return;
       comet.setState("idle", performance.now());
-      say(payload.say);
+      notch({ kind: "speak", caption: payload.say });
+      if (prefs.captions === "cursor") say(payload.say);
       if (payload.draw) painter.enqueue(payload.draw);
       dirty = true;
     });
@@ -138,7 +153,7 @@ export function startOverlay(): void {
       talking = true;
       lasso = [];
       comet.setState("listen", now);
-      say("Listening…");
+      notch({ kind: "listen" });
     } else if (payload === "talk-end") {
       talking = false;
       drawingLasso = false;
@@ -152,6 +167,7 @@ export function startOverlay(): void {
       input.classList.remove("show");
       input.value = "";
       comet.setState("idle", now);
+      notch({ kind: "idle" });
       say("");
     } else {
       talking = false;

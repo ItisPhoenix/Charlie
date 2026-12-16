@@ -1,9 +1,12 @@
 # Settings map
 
-Every user-facing setting, where it is shown, and where it is stored. Stored files live in the app data folder (`%APPDATA%\dev.charlie.app`).
+Every user-facing setting, where it is shown, and where it is stored. Settings opens inside the notch: click the notch pill, use the tray's Settings, or launch Charlie again. Stored files live in the app data folder (`%APPDATA%\dev.charlie.app`).
 
 | Setting | Shown in | Stored in | Notes |
 |---|---|---|---|
 | Brain endpoint | Settings → Brain | `brain.json` (`base_url`) | OpenAI-compatible base URL. HTTPS anywhere; plain HTTP only on this PC or the local network. Presets: Gemini, OpenRouter, Ollama, LM Studio. |
 | Brain model | Settings → Brain | `brain.json` (`model`) | Picked from the endpoint's `/models` list. |
 | Brain API key | Settings → Brain | `brain.key` | DPAPI-protected, file ACL restricted to the user; written only when a new key is entered and never sent back to the page. |
+| Comet trail | Settings → Cursor | `ui.json` (`trail`) | On by default. Broadcast to every window as `ui://prefs` when changed. |
+| Captions while speaking | Settings → Cursor | `ui.json` (`captions`: `cursor` or `notch`) | `cursor` shows each sentence beside the comet; `notch` scrolls it through the notch pill, which widens to 360 px while speaking. |
+| Dock apps | Settings → Island | `dock-apps.json` | Up to eight of the apps installed on this PC; the island launches only pinned apps. |

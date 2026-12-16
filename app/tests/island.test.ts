@@ -1,0 +1,515 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Island, type IslandInput } from "../src/island/island";
+import { addSample, addToShelf, dropAnnouncement, emptyHistory, enabledTabs, fileName, pickMode, playbackPosition, popupFor, sizeFor, type SizeInput } from "../src/island/model";
+import { dash, react } from "../src/island/fx";
+import type * as Fx from "../src/island/fx";
+import { heat, idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
+
+// jsdom has no matchMedia, which the vendored Sakuga core reads on load.
+vi.hoisted(() => {
+  window.matchMedia ??= (media: string) => ({ matches: false, media, onchange: null, addEventListener: () => undefined, removeEventListener: () => undefined, addListener: () => undefined, removeListener: () => undefined, dispatchEvent: () => false });
+});
+// jsdom has no 2D canvas, so the Sakuga effects become no-ops the tests can still observe.
+vi.mock("../src/island/fx", async (importOriginal: () => Promise<typeof Fx>) => ({ ...(await importOriginal()), react: vi.fn(), dash: vi.fn() }));
+
+const quiet = { foreground: "normal", decisionPending: false, scene: false, popup: false, hover: false, visible: true, live: false } as const;
+const noMedia = { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null };
+
+describe("island mode", () => {
+  it("rests as the idle pill", () => {
+    expect(pickMode(quiet)).toBe("idle");
+  });
+
+  it("hides in fullscreen unless a decision waits", () => {
+    expect(pickMode({ ...quiet, foreground: "fullscreen" })).toBe("hidden");
+    expect(pickMode({ ...quiet, foreground: "fullscreen", decisionPending: true })).toBe("idle");
+  });
+
+  it("stays a pill over a maximised window", () => {
+    expect(pickMode({ ...quiet, foreground: "maximized" })).toBe("idle");
+    expect(pickMode({ ...quiet, foreground: "maximized", hover: true })).toBe("open");
+  });
+
+  it("puts scenes above hover above popups", () => {
+    expect(pickMode({ ...quiet, popup: true, hover: true })).toBe("open");
+    expect(pickMode({ ...quiet, popup: true, hover: true, scene: true })).toBe("scene");
+  });
+
+  it("shows playing music when nothing else owns it", () => {
+    expect(pickMode({ ...quiet, live: true })).toBe("live");
+    expect(pickMode({ ...quiet, live: true, popup: true })).toBe("popup");
+    expect(pickMode({ ...quiet, live: true, hover: true })).toBe("open");
+  });
+
+  it("is hidden when the behaviour setting says so, except for a scene", () => {
+    expect(pickMode({ ...quiet, visible: false })).toBe("hidden");
+    expect(pickMode({ ...quiet, visible: false, scene: true })).toBe("scene");
+  });
+});
+
+describe("island size", () => {
+  const at: SizeInput = { tab: "now", viewportWidth: 1920, scene: null, idle: "clock", level: false };
+
+  it("rests as a slim pill in each closed style", () => {
+    expect(sizeFor("idle", at)).toEqual({ width: 168, height: 32 });
+    expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 84, height: 20 });
+    expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 110, height: 6 });
+    expect(sizeFor("live", at)).toEqual({ width: 196, height: 32 });
+  });
+
+  it("makes level popups smaller than text popups", () => {
+    expect(sizeFor("popup", { ...at, level: true })).toEqual({ width: 220, height: 36 });
+    expect(sizeFor("popup", at)).toEqual({ width: 300, height: 48 });
+  });
+
+  it("opens 460 wide, taller for lists, and never wider than the screen", () => {
+    expect(sizeFor("open", at)).toEqual({ width: 460, height: 196 });
+    expect(sizeFor("open", { ...at, tab: "tasks" }).height).toBeGreaterThan(sizeFor("open", at).height);
+    expect(sizeFor("open", { ...at, viewportWidth: 400 }).width).toBe(384);
+  });
+
+  it("takes a scene's own size", () => {
+    expect(sizeFor("scene", { ...at, scene: { width: 480, height: 54 } })).toEqual({ width: 480, height: 54 });
+  });
+});
+
+describe("island tabs", () => {
+  it("always keeps Now and the enabled ones, in strip order", () => {
+    expect(enabledTabs(["tasks", "dock"])).toEqual(["now", "dock", "tasks"]);
+    expect(enabledTabs([])).toEqual(["now"]);
+  });
+});
+
+describe("island data", () => {
+  it("builds one popup per kind and drops unusable values", () => {
+    expect(popupFor("volume", { percent: 40, muted: false })).toEqual({ label: "Volume", value: "40%", progress: 0.4 });
+    expect(popupFor("volume", { percent: 40, muted: true })?.value).toBe("Muted");
+    expect(popupFor("brightness", 50)?.progress).toBe(0.5);
+    expect(popupFor("audio-device", "Headphones")?.label).toBe("Headphones");
+    expect(popupFor("caps-lock", true)?.value).toBe("On");
+    expect(popupFor("mic", "ptt")?.value).toBe("Push to talk");
+    expect(popupFor("volume", null)).toBeNull();
+    expect(popupFor("mic", "nonsense")).toBeNull();
+    expect(popupFor("battery", { percent: 9.6, charging: false })).toEqual({ label: "Battery", value: "10%", progress: 0.096 });
+    expect(popupFor("battery", { percent: 50, charging: true })?.label).toBe("Charging");
+    expect(popupFor("wifi", { connected: true, name: "Home" })?.value).toBe("Home");
+    expect(popupFor("wifi", { connected: false, name: null })?.value).toBe("Disconnected");
+    expect(meetingLine({ title: "Standup", startMs: 10 * 60_000, endMs: 40 * 60_000 }, 2 * 60_000)).toBe("Standup · 8 min");
+    expect(meetingLine({ title: "Standup", startMs: 0, endMs: 60_000 }, 30_000)).toBe("Standup · now");
+    expect(meetingLine({ title: "Later", startMs: 60 * 60_000, endMs: 90 * 60_000 }, 0)).toBeNull();
+    const idle = idleView(new Date(2026, 0, 1, 9), "#fff", "clock", { timer: "4:59", mic: true });
+    expect(idle).toContain("4:59");
+    expect(idle).toContain('data-act="mic-mute"');
+    expect(popupView(popupFor("battery", { percent: 5, charging: false })!)).toContain("#ff5a5f");
+    expect(popupFor("other", 1)).toBeNull();
+  });
+
+  it("keeps the shelf newest first, without repeats, up to 10", () => {
+    expect(addToShelf(["a", "b"], ["c", "a"])).toEqual(["c", "a", "b"]);
+    expect(addToShelf([], Array.from({ length: 14 }, (_, i) => `f${i}`))).toHaveLength(10);
+  });
+
+  it("tells Charlie file names only, never paths", () => {
+    expect(fileName(String.raw`C:\Users\me\Docs\plan.pdf`)).toBe("plan.pdf");
+    const line = dropAnnouncement([String.raw`C:\secret\a.pdf`, "b.txt", "c", "d", "e"]);
+    expect(line).toContain("a.pdf");
+    expect(line).not.toContain("secret");
+    expect(line).toContain("and 2 more");
+  });
+
+  it("extrapolates playback from the last reading while playing", () => {
+    expect(playbackPosition(10_000, 200_000, true, 1000, 3000)).toBe(12_000);
+    expect(playbackPosition(10_000, 200_000, false, 1000, 3000)).toBe(10_000);
+    expect(playbackPosition(199_000, 200_000, true, 0, 9000)).toBe(200_000);
+    expect(playbackPosition(null, null, true, 0, 0)).toBeNull();
+  });
+});
+
+describe("island views", () => {
+  const base: OpenInput = { tab: "now", tabs: ["now", "dock", "shelf", "tasks"], media: noMedia, cover: null, dock: [], icons: {}, shelf: [], clips: [], tasks: null, history: emptyHistory(), volume: null, seek: null, now: new Date(2026, 11, 13, 14, 5) };
+
+  it("shows time, date and a dot at rest", () => {
+    const html = idleView(new Date(2026, 11, 13, 14, 5), "#8b93a1", "clock");
+    expect(html).toContain("isl-idle");
+    expect(html).toContain("#8b93a1");
+    expect(idleView(new Date(), "#8b93a1", "pill")).not.toContain("<b>");
+    expect(idleView(new Date(), "#8b93a1", "line")).toBe("");
+  });
+
+  it("draws the volume icon by level and the lock and headphones by meaning", () => {
+    const waves = (html: string) => (html.match(/<path/g) ?? []).length - 1;
+    expect(waves(popupView({ label: "Volume", value: "20%", progress: 0.2 }))).toBe(1);
+    expect(waves(popupView({ label: "Volume", value: "90%", progress: 0.9 }))).toBe(3);
+    expect(popupView({ label: "Volume", value: "Muted", progress: 0 })).toContain("m16 9.5 5 5");
+    expect(popupView({ label: "Caps Lock", value: "On", progress: null })).toContain("isl-lock on");
+    expect(popupView({ label: "Caps Lock", value: "Off", progress: null })).not.toContain("isl-lock on");
+    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("rect x=\"3\" y=\"14\"");
+  });
+
+  it("marks busy load and counts numbers from the last reading", () => {
+    expect([heat(40), heat(60), heat(90)]).toEqual(["", " warm", " hot"]);
+    const tasks = { cpu: 90, ramUsedMb: 1024, ramTotalMb: 2048, diskBps: 0, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] };
+    const history = addSample(addSample(emptyHistory(), { ...tasks, cpu: 10 }), tasks);
+    const html = openView({ ...base, tab: "tasks", tasks, history });
+    expect(html).toContain("isl-perf cpu hot");
+    expect(html).toContain('data-count="90" data-from="10"');
+    expect(html).toContain("isl-scroll");
+  });
+
+  it("puts the volume bar in the player once the level is known", () => {
+    const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
+    expect(openView({ ...base, media: playing })).not.toContain("isl-vol");
+    expect(openView({ ...base, media: playing, volume: { percent: 30, muted: false } })).toContain('data-slider="volume"');
+    expect(openView({ ...base, media: playing, seek: 0.5 })).toContain("width:50.00%");
+  });
+
+  it("shows the playing title with bars, escaped", () => {
+    const html = liveView({ ...noMedia, available: true, title: "<x>", playing: true }, null);
+    expect(html).toContain("isl-bars");
+    expect(html).not.toContain("<x>");
+  });
+
+  it("escapes text from outside", () => {
+    expect(openView({ ...base, tab: "dock", dock: ["<img onerror=x>"] })).not.toContain("<img");
+    expect(popupView({ label: "<b>", value: "1", progress: 0.5 })).not.toContain("<b>&");
+  });
+
+  it("lights the active tab and offers all four", () => {
+    const html = openView({ ...base, tab: "shelf" });
+    expect(html.match(/data-act="tab:/g)).toHaveLength(4);
+    expect(html).toMatch(/isl-tab on" data-act="tab:shelf"/);
+    expect(openView({ ...base, tabs: ["now", "tasks"] }).match(/data-act="tab:/g)).toHaveLength(2);
+  });
+
+  it("shows media controls only when something plays", () => {
+    expect(openView(base)).not.toContain("media-play");
+    const html = openView({ ...base, media: { ...noMedia, available: true, title: "Song", artist: "Band", playing: false, positionMs: 1000, durationMs: 60_000 } });
+    expect(html).toContain("media-play");
+    expect(html).toContain("Song");
+  });
+
+  it("shows CPU, GPU, memory, disk and network graphs and the top apps", () => {
+    const tasks = { cpu: 12, ramUsedMb: 8192, ramTotalMb: 16384, diskBps: 2048, netDownBps: 3 * 1024 * 1024, netUpBps: 0, processes: 210, uptimeS: 60, gpu: 47, top: [{ name: "chrome", cpu: 9, ramMb: 2048, icon: null }] };
+    const history = addSample(addSample(emptyHistory(), tasks), tasks);
+    const html = openView({ ...base, tab: "tasks", tasks, history });
+    expect(html.match(/class="isl-graph"/g)).toHaveLength(5);
+    expect(html).toContain("isl-perf gpu");
+    expect(html).toContain("<em>chrome</em><small>2.0 GB</small><b>9%</b>");
+    expect(html).toContain("50%");
+    expect(html).toContain("3.0 MB/s");
+    expect(html).not.toContain("task-end");
+  });
+
+  it("uses the app's own icon and the track's own cover when Windows gives them", () => {
+    const icon = "data:image/png;base64,AAAA";
+    expect(openView({ ...base, tab: "dock", dock: ["Notepad", "Calc"], icons: { Notepad: icon } })).toContain(`src="${icon}"`);
+    const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
+    const html = openView({ ...base, media: playing, cover: icon });
+    expect(html).toContain("isl-glow");
+    expect(html).toContain("isl-seek wave");
+    expect(openView({ ...base, media: { ...playing, playing: false } })).not.toContain("wave");
+  });
+});
+
+describe("Island", () => {
+  const input = (patch: Partial<IslandInput> = {}): IslandInput => ({
+    viewportWidth: 1920,
+    foreground: "normal",
+    decisionPending: false,
+    busy: false,
+    visible: true,
+    dotColor: "#8b93a1",
+    media: noMedia,
+    scene: null,
+    idle: "clock",
+    tabs: ["now", "dock", "shelf", "clip", "tasks"],
+    surface: "solid",
+    hideInFullscreen: true,
+    openDelayMs: 250,
+    closeDelayMs: 350,
+    popupMs: 1800,
+    popups: ["volume", "brightness", "audio-device", "caps-lock", "mic"],
+    ...patch,
+  });
+
+  function make() {
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    const bridge = {
+      dockGet: vi.fn(() => Promise.resolve(["Notepad"])),
+      dockLaunch: vi.fn(() => Promise.resolve()),
+      dockIcons: vi.fn(() => Promise.resolve([null])),
+      mediaThumbnail: vi.fn((): Promise<string | null> => Promise.resolve(null)),
+      mediaSeek: vi.fn(() => Promise.resolve()),
+      volumeLevel: vi.fn((percent: number | null) => Promise.resolve({ percent: percent ?? 40, muted: false })),
+      taskSnapshot: vi.fn(() => Promise.resolve({ cpu: 1, ramUsedMb: 1, ramTotalMb: 2, diskBps: 0, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] })),
+      clipboardHistory: vi.fn(() => Promise.resolve([{ id: 7, kind: "text" as const, text: "hello   world", preview: null, atMs: Date.now() }])),
+      clipboardRestore: vi.fn(() => Promise.resolve()),
+      onClipboardChange: vi.fn(() => () => undefined),
+      shelfOpen: vi.fn(() => Promise.resolve()),
+      shelfReveal: vi.fn(() => Promise.resolve()),
+      shelfCopyPath: vi.fn(() => Promise.resolve()),
+      shelfDragOut: vi.fn(() => Promise.resolve()),
+      calendarNext: vi.fn(() => Promise.resolve(null)),
+      micMute: vi.fn(() => Promise.resolve()),
+    };
+    const host = { bridge, onAction: vi.fn(), onChange: vi.fn() };
+    const island = new Island(parent, host);
+    island.update(input());
+    return { island, host, bridge, el: parent.querySelector<HTMLElement>(".island")! };
+  }
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = "";
+  });
+
+  it("rests flat and centred", () => {
+    const { island, el } = make();
+    expect(el.dataset.mode).toBe("idle");
+    expect(island.rect()).toEqual({ x: 876, width: 168, height: 32 });
+    island.update(input({ idle: "line" }));
+    expect(island.rect()).toEqual({ x: 905, width: 110, height: 12 });
+  });
+
+  it("opens 250 ms after the pointer enters and closes 350 ms after it leaves", () => {
+    const { island, el } = make();
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(249);
+    island.update(input());
+    expect(el.dataset.mode).toBe("idle");
+    vi.advanceTimersByTime(2);
+    island.update(input());
+    expect(el.dataset.mode).toBe("open");
+    island.pointer(100, 500);
+    vi.advanceTimersByTime(349);
+    island.update(input());
+    expect(el.dataset.mode).toBe("open");
+    vi.advanceTimersByTime(2);
+    island.update(input());
+    expect(el.dataset.mode).toBe("idle");
+  });
+
+  it("does not open under a resting pointer until it leaves and comes back", () => {
+    const { island, el } = make();
+    island.pointer(960, 50);
+    island.notify({ kind: "caps-lock", value: true });
+    island.update(input());
+    island.pointer(960, 50);
+    vi.advanceTimersByTime(500);
+    island.update(input());
+    expect(el.dataset.mode).toBe("popup");
+    island.pointer(100, 500);
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(251);
+    island.update(input());
+    expect(el.dataset.mode).toBe("open");
+  });
+
+  it("does not open while a scene owns it", () => {
+    const { island, el } = make();
+    island.update(input({ scene: { key: "k", html: "<div>caption</div>", width: 480, height: 54 } }));
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(1000);
+    island.update(input({ scene: { key: "k", html: "<div>caption</div>", width: 480, height: 54 } }));
+    expect(el.dataset.mode).toBe("scene");
+  });
+
+  it("shows a popup for 1800 ms, never over a busy island", () => {
+    const { island, el } = make();
+    island.notify({ kind: "volume", value: { percent: 30, muted: false } });
+    island.update(input());
+    expect(el.dataset.mode).toBe("popup");
+    vi.advanceTimersByTime(1801);
+    island.update(input());
+    expect(el.dataset.mode).toBe("idle");
+    island.update(input({ busy: true }));
+    island.notify({ kind: "volume", value: { percent: 30, muted: false } });
+    island.update(input({ busy: true }));
+    expect(el.dataset.mode).toBe("idle");
+  });
+
+  it("shows only the popups switched on, for the set time", () => {
+    const { island, el } = make();
+    island.update(input({ popups: ["caps-lock"], popupMs: 3000 }));
+    island.notify({ kind: "volume", value: { percent: 30, muted: false } });
+    island.update(input({ popups: ["caps-lock"], popupMs: 3000 }));
+    expect(el.dataset.mode).toBe("idle");
+    island.notify({ kind: "caps-lock", value: true });
+    vi.advanceTimersByTime(2500);
+    island.update(input({ popups: ["caps-lock"], popupMs: 3000 }));
+    expect(el.dataset.mode).toBe("popup");
+  });
+
+  it("stays over a fullscreen app when hiding is switched off", () => {
+    const { island, el } = make();
+    island.update(input({ foreground: "fullscreen" }));
+    expect(el.dataset.mode).toBe("hidden");
+    island.update(input({ foreground: "fullscreen", hideInFullscreen: false }));
+    expect(el.dataset.mode).toBe("idle");
+  });
+
+  it("keeps the closed island on the top edge and floats the open cards", () => {
+    const { island, el } = make();
+    island.update(input());
+    expect([el.dataset.shape, island.rect()?.height]).toEqual(["hanging", 32]);
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.update(input());
+    expect(el.dataset.mode).toBe("open");
+    expect(el.dataset.shape).toBe("floating");
+    expect(island.rect()?.height).toBe(8 + 196);
+  });
+
+  it("updates a changed track in the music pill without opening the island", () => {
+    const { island, el } = make();
+    const playing = { ...noMedia, available: true, title: "Song", artist: "Band", playing: true, positionMs: 0, durationMs: 1000, fetchedAtMs: 1 };
+    island.update(input({ media: playing }));
+    expect(el.dataset.mode).toBe("live");
+    expect(el.textContent).toContain("Song");
+    island.update(input({ media: { ...playing, title: "Next", fetchedAtMs: 2 } }));
+    island.update(input({ media: { ...playing, title: "Next", fetchedAtMs: 2 } }));
+    expect(el.dataset.mode).toBe("live");
+    expect(el.textContent).toContain("Next");
+  });
+
+  it("runs its own buttons and passes the rest to the host", async () => {
+    const { island, host, bridge, el } = make();
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.update(input());
+    const click = (action: string) => {
+      const button = el.querySelector<HTMLElement>(`[data-act="${action}"]`)!;
+      document.elementsFromPoint = () => [button];
+      return island.click(0, 0);
+    };
+    expect(click("tab:dock")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input());
+    expect(bridge.dockGet).toHaveBeenCalled();
+    expect(dash).toHaveBeenCalledOnce();
+    expect(click("dock-launch:Notepad")).toBe(true);
+    expect(bridge.dockLaunch).toHaveBeenCalledWith("Notepad");
+    expect(react).toHaveBeenLastCalledWith("launch", expect.anything(), el);
+    el.insertAdjacentHTML("beforeend", '<button data-ap-action="decision-approve"></button>');
+    document.elementsFromPoint = () => [el.querySelector<HTMLElement>('[data-ap-action="decision-approve"]')!];
+    expect(island.click(0, 0)).toBe(true);
+    expect(host.onAction).toHaveBeenCalledWith("decision-approve");
+  });
+
+  it("opens, reveals, copies and drags out shelf files, and restores clipboard copies", async () => {
+    const { island, bridge, el } = make();
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.drop([String.raw`C:\a\report.pdf`]);
+    island.update(input());
+    const press = (action: string, x = 0, y = 0) => {
+      document.elementsFromPoint = () => [el.querySelector<HTMLElement>(`[data-act="${action}"]`)!];
+      return island.click(x, y);
+    };
+    expect(press("shelf-open:0")).toBe(true);
+    island.release();
+    expect(bridge.shelfOpen).toHaveBeenCalledWith(String.raw`C:\a\report.pdf`);
+    press("shelf-open:0", 950, 10);
+    island.pointer(970, 10);
+    island.release();
+    expect(bridge.shelfDragOut).toHaveBeenCalledWith([String.raw`C:\a\report.pdf`]);
+    expect(bridge.shelfOpen).toHaveBeenCalledOnce();
+    press("shelf-reveal:0");
+    press("shelf-copy:0");
+    expect(bridge.shelfReveal).toHaveBeenCalledWith(String.raw`C:\a\report.pdf`);
+    expect(bridge.shelfCopyPath).toHaveBeenCalledWith(String.raw`C:\a\report.pdf`);
+    expect(press("tab:clip")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input());
+    expect(el.textContent).toContain("hello world");
+    press("clip:7");
+    expect(bridge.clipboardRestore).toHaveBeenCalledWith(7);
+  });
+
+  it("steps the volume with the wheel on the closed island and shows it at once", async () => {
+    const { island, bridge, el } = make();
+    island.notify({ kind: "volume", value: { percent: 50, muted: false } });
+    vi.advanceTimersByTime(2000);
+    expect(island.wheel(-100, 960, 10)).toBe(true);
+    island.update(input());
+    expect(el.dataset.mode).toBe("popup");
+    expect(el.textContent).toContain("52%");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.volumeLevel).toHaveBeenCalledWith(52);
+    expect(island.wheel(-100, 10, 500)).toBe(false);
+  });
+
+  it("scrolls the dock list under the wheel instead of changing the volume", async () => {
+    const { island, bridge, el } = make();
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.update(input());
+    (island as unknown as { act(a: string): void }).act("tab:dock");
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input());
+    const deck = el.querySelector<HTMLElement>(".isl-deck")!;
+    document.elementsFromPoint = () => [deck];
+    expect(island.wheel(120, 960, 100)).toBe(true);
+    expect(deck.scrollTop).toBe(120);
+    expect(bridge.volumeLevel).not.toHaveBeenCalledWith(expect.any(Number));
+  });
+
+  it("asks again for a cover that comes after the title", async () => {
+    const { island, bridge } = make();
+    const covers = [null, null, "data:image/png;base64,QQ=="];
+    bridge.mediaThumbnail.mockImplementation(() => Promise.resolve(covers.shift() ?? null));
+    island.update(input({ media: { ...noMedia, available: true, title: "Video", playing: true, fetchedAtMs: 1 } }));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(bridge.mediaThumbnail).toHaveBeenCalledTimes(3);
+    expect((island as unknown as { cover: string | null }).cover).toBe("data:image/png;base64,QQ==");
+  });
+
+  it("seeks where the bar is released", () => {
+    const { island, bridge, el } = make();
+    const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 0, durationMs: 100_000, fetchedAtMs: 0 };
+    island.update(input({ media: playing }));
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.update(input({ media: playing }));
+    const bar = el.querySelector<HTMLElement>('[data-slider="seek"]')!;
+    bar.getBoundingClientRect = () => ({ left: 800, width: 400 }) as DOMRect;
+    document.elementsFromPoint = () => [bar];
+    expect(island.click(900, 100)).toBe(true);
+    island.pointer(1100, 100);
+    island.release();
+    expect(bridge.mediaSeek).toHaveBeenCalledWith(75_000);
+  });
+
+  it("opens on the shelf while files are dragged over it", () => {
+    const { island, el } = make();
+    island.dragOver(true);
+    island.update(input());
+    expect(el.dataset.mode).toBe("open");
+    expect(el.querySelector(".isl-tab.on")?.getAttribute("data-act")).toBe("tab:shelf");
+    island.drop(["C:/a.txt"]);
+    island.update(input());
+    expect(el.textContent).toContain("a.txt");
+  });
+
+  it("polls the meters only while the Tasks tab is open and keeps their history", async () => {
+    const { island, bridge, el } = make();
+    island.pointer(960, 10);
+    vi.advanceTimersByTime(300);
+    island.update(input());
+    const button = el.querySelector<HTMLElement>('[data-act="tab:tasks"]')!;
+    document.elementsFromPoint = () => [button];
+    island.click(0, 0);
+    island.update(input());
+    await vi.advanceTimersByTimeAsync(4100);
+    expect(bridge.taskSnapshot).toHaveBeenCalledTimes(3);
+    island.update(input());
+    expect(el.querySelectorAll(".isl-perf")).toHaveLength(6);
+    island.pointer(-1, -1);
+    vi.advanceTimersByTime(1000);
+    island.update(input());
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(bridge.taskSnapshot).toHaveBeenCalledTimes(3);
+  });
+});

@@ -1,3 +1,3 @@
-import { mount } from "./mount";
+import { startNotch } from "../notch/notch";
 
-mount(<main data-window="island" />);
+startNotch();

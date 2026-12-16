@@ -18,7 +18,6 @@ export default defineConfig({
       input: {
         overlay: entry("index.html"),
         island: entry("island.html"),
-        settings: entry("settings.html"),
         onboarding: entry("onboarding.html"),
       },
     },
