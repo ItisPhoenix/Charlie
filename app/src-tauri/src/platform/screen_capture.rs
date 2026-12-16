@@ -1406,6 +1406,11 @@ fn capture_active_monitor_frame_inner() -> Result<(Vec<u8>, &'static str), Strin
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let monitor = window_monitor_rect(unsafe { GetForegroundWindow() })
         .or_else(crate::platform::monitors::active_monitor_rect);
+    capture_monitor_frame_inner(monitor)
+}
+
+#[cfg(windows)]
+fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>, &'static str), String> {
     if let Ok(frame) = crate::platform::capture_dxgi::capture_monitor_bgra(monitor) {
         let mut dims = (FRAME_MAX_WIDTH, FRAME_MAX_HEIGHT);
         loop {
@@ -1447,6 +1452,17 @@ pub(crate) fn capture_active_monitor_frame() -> Result<(Vec<u8>, &'static str), 
 
 #[cfg(not(windows))]
 pub(crate) fn capture_active_monitor_frame() -> Result<(Vec<u8>, &'static str), String> {
+    Err("screen capture is unavailable on this platform".into())
+}
+
+/// One monitor (physical x, y, width, height) as `(bytes, mime)`, the same way as the active one.
+#[cfg(windows)]
+pub(crate) fn capture_monitor_frame(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
+    with_overlay_protected(|| capture_monitor_frame_inner(Some(monitor)))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn capture_monitor_frame(_monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
     Err("screen capture is unavailable on this platform".into())
 }
 

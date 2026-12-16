@@ -38,3 +38,9 @@ describe("rewind", () => {
     expect(rewindStep(0, -40, 3)).toBe(0);
   });
 });
+
+describe("acting", () => {
+  it("widens the pill for what Charlie is doing", () => {
+    expect(pillWidth({ kind: "act", caption: "Click Save" }, "cursor")).toBe(300);
+  });
+});

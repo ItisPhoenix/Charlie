@@ -3,8 +3,8 @@ export type Place = "cursor" | "notch";
 export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean };
 export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true };
 
-/** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks and speaks. */
-export type NotchState = { kind: "idle" } | { kind: "listen" } | { kind: "think" } | { kind: "speak"; caption: string };
+/** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
+export type NotchState = { kind: "idle" } | { kind: "listen" } | { kind: "think" } | { kind: "speak" | "act" | "hand"; caption: string };
 /** A state as an overlay sends it, with the overlay's label so a late "idle" from a monitor that lost the turn is ignored. */
 export type NotchMessage = NotchState & { from: string };
 export type Size = { width: number; height: number };
@@ -24,8 +24,13 @@ export const PILL_HEIGHT = 34;
 
 /** The pill's width: a little wider only while a sentence scrolls through it. */
 export function pillWidth(state: NotchState, captions: Place): number {
+  if (state.kind === "act") return 300;
   return state.kind === "speak" && captions === "notch" && state.caption ? 360 : 200;
 }
+
+/** The hand-back: the one time the notch grows on its own, until the user has had time to read it. */
+export const HAND_SIZE = { width: 400, height: 76 };
+export const HAND_MS = 6000;
 
 /** How long one sentence takes to glide through the pill, roughly at speaking pace. */
 export function tickerMs(text: string): number {

@@ -6,6 +6,7 @@ use tauri::AppHandle;
 // ponytail: allow until acting wires the callers (window control, drawing); remove once each module has a live caller.
 #[allow(dead_code)]
 pub mod draw;
+mod act;
 mod brain;
 mod companion;
 mod live;
@@ -54,6 +55,9 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            if let Ok(dir) = brain::data_dir(app.handle()) {
+                act::set_notes_dir(dir);
+            }
             companion::start(app.handle())?;
             notch::start(app.handle());
             #[cfg(windows)]

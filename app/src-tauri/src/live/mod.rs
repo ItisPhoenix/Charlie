@@ -61,6 +61,19 @@ fn setup(model: &str) -> Value {
         },
         "required": ["kind", "x", "y"],
     });
+    let text = json!({ "type": "STRING" });
+    let step = json!({
+        "type": "OBJECT",
+        "properties": {
+            "action": { "type": "STRING", "enum": ["look", "photo", "open", "focus", "click", "double_click", "right_click", "type", "key", "scroll", "drag", "wait", "learn"] },
+            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "amount": { "type": "INTEGER" },
+            "name": text, "role": text, "text": text, "app": text, "window": text,
+            "direction": { "type": "STRING", "enum": ["up", "down", "left", "right"] },
+            "keys": { "type": "ARRAY", "items": text },
+            "x": number, "y": number, "to_x": number, "to_y": number,
+        },
+        "required": ["action"],
+    });
     json!({ "setup": {
         "model": format!("models/{model}"),
         "generationConfig": { "responseModalities": ["AUDIO"] },
@@ -69,6 +82,10 @@ fn setup(model: &str) -> Value {
             "name": "draw",
             "description": "Shows marks on the user's screen while you talk about them.",
             "parameters": { "type": "OBJECT", "properties": { "marks": { "type": "ARRAY", "items": mark } }, "required": ["marks"] },
+        }, {
+            "name": "act",
+            "description": "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the front window's controls afterwards.",
+            "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
         }] }],
         "outputAudioTranscription": {},
         "realtimeInputConfig": { "automaticActivityDetection": { "disabled": true } },
@@ -111,12 +128,16 @@ fn question(input: &TurnInput) -> Vec<Value> {
 }
 
 /// Asks Live one question: its voice plays on the speaker as it streams, each finished sentence and each set of marks goes to `on_line`, and the call returns once the reply has been heard.
-pub(crate) async fn turn(app: &AppHandle, model: &str, input: TurnInput, live: impl Fn() -> bool, on_line: impl FnMut(Line)) -> Result<(), String> {
+pub(crate) async fn turn<L, S>(app: &AppHandle, model: &str, input: TurnInput, live: L, hands: crate::act::Hands<S>, on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + Sync + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
+{
     let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
     if model.is_empty() {
         return Err("Pick a Live model in Settings → Brain.".into());
     }
-    ask(&key, model, input, live, on_line).await
+    ask(&key, model, input, live, Some(hands), on_line).await
 }
 
 /// A line held until the voice reaches the point it belongs to, counted in queued samples.
@@ -131,7 +152,12 @@ fn release(held: &mut Held, played: u64, on_line: &mut impl FnMut(Line)) {
     }
 }
 
-async fn ask(key: &str, model: &str, input: TurnInput, live: impl Fn() -> bool, mut on_line: impl FnMut(Line)) -> Result<(), String> {
+
+async fn ask<L, S>(key: &str, model: &str, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, mut on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + Sync + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
+{
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     // The key travels in a header, never in the URL.
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
@@ -188,10 +214,22 @@ async fn ask(key: &str, model: &str, input: TurnInput, live: impl Fn() -> bool, 
         if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
             let mut responses = Vec::new();
             for call in calls {
-                if call["name"] == "draw" {
-                    held.push_back((pushed, Line { say: String::new(), draw: marks(&call["args"]) }));
-                }
-                responses.push(json!({ "id": call["id"], "name": call["name"], "response": { "result": "shown" } }));
+                let result = match (call["name"].as_str(), &hands) {
+                    (Some("draw"), _) => {
+                        held.push_back((pushed, Line { say: String::new(), draw: marks(&call["args"]), act: Vec::new() }));
+                        "shown".to_string()
+                    }
+                    (Some("act"), Some(hands)) => {
+                        let (report, photo) = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
+                        if let Some(jpeg) = photo {
+                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                            ws.send(send(json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } }))).await.map_err(|e| e.to_string())?;
+                        }
+                        report
+                    }
+                    _ => "That tool is not available here.".to_string(),
+                };
+                responses.push(json!({ "id": call["id"], "name": call["name"], "response": { "result": result } }));
             }
             ws.send(send(json!({ "toolResponse": { "functionResponses": responses } }))).await.map_err(|e| e.to_string())?;
             after_tool = true;
@@ -213,7 +251,7 @@ async fn ask(key: &str, model: &str, input: TurnInput, live: impl Fn() -> bool, 
             }
             transcript.push_str(text);
             for say in take_sentences(&mut transcript) {
-                held.push_back((sentence_at, Line { say, draw: Vec::new() }));
+                held.push_back((sentence_at, Line { say, draw: Vec::new(), act: Vec::new() }));
                 sentence_at = pushed;
             }
         }
@@ -232,7 +270,7 @@ async fn ask(key: &str, model: &str, input: TurnInput, live: impl Fn() -> bool, 
     let _ = ws.close(None).await;
     let rest = transcript.trim().to_string();
     if !rest.is_empty() {
-        held.push_back((sentence_at, Line { say: rest, draw: Vec::new() }));
+        held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new() }));
     }
     // The reply has arrived; the call ends once it has been heard, or once a speaker that stopped pulling audio has had time to.
     let left = crate::lock_recovering(&speaker.queue).len();
@@ -309,7 +347,8 @@ mod tests {
         assert!(jpeg.is_some(), "screen capture");
         let input = TurnInput { history: Vec::new(), text, wav, jpeg, circled: None };
         let mut lines = Vec::new();
-        runtime.block_on(ask(&key, &model, input, || true, |line| lines.push(line))).unwrap();
+        let no_hands: Option<crate::act::Hands<fn(crate::act::Status)>> = None;
+        runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
         for line in &lines {
             println!("say={:?} marks={}", line.say, line.draw.len());
         }
@@ -324,7 +363,7 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let mut held: Held = [(0, Line { say: "a".into(), draw: Vec::new() }), (100, Line { say: "b".into(), draw: Vec::new() })].into();
+        let mut held: Held = [(0, Line { say: "a".into(), draw: Vec::new(), act: Vec::new() }), (100, Line { say: "b".into(), draw: Vec::new(), act: Vec::new() })].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
         assert_eq!(out, ["a"]);

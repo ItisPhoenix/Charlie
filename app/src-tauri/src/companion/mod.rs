@@ -19,6 +19,21 @@ const POLL: Duration = Duration::from_millis(8);
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(2);
 
 static TEXT_OPEN: AtomicBool = AtomicBool::new(false);
+/// The generation of the question that has acted on the PC (0: none); Esc stops it until that question ends.
+static ACTING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn acting(generation: u64) {
+    ACTING.store(generation, Ordering::Release);
+}
+
+/// Clears `ACTING` when its question ends, however it ends, unless a newer question has taken it.
+struct ActingEnds(u64);
+
+impl Drop for ActingEnds {
+    fn drop(&mut self) {
+        let _ = ACTING.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
 static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
 static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
@@ -138,6 +153,7 @@ fn input_loop(app: AppHandle) {
     let mut owner: Option<String> = None;
     let mut last_cursor = None;
     let mut last_refresh = Instant::now();
+    let mut esc_was = false;
     loop {
         if last_refresh.elapsed() >= GEOMETRY_REFRESH {
             refresh_overlays(&app);
@@ -154,6 +170,12 @@ fn input_loop(app: AppHandle) {
         }
 
         let keys = keys::read(TEXT_OPEN.load(Ordering::Acquire));
+        // Esc stops Charlie's hands at once; the key still reaches the app, as every key does.
+        let acting = ACTING.load(Ordering::Acquire);
+        if keys.esc && !esc_was && acting != 0 && acting == GENERATION.load(Ordering::Acquire) && !crate::act::sent_keys_lately() {
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        esc_was = keys.esc;
         let (next, event) = keys::step(gesture, keys, start.elapsed().as_millis() as u64);
         gesture = next;
         if let Some(label) = crate::lock_recovering(&REOPENED).take() {
@@ -261,6 +283,7 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
     // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let _acting = ActingEnds(generation);
     let wav = match source.as_str() {
         "voice" => {
             let take = crate::lock_recovering(&LAST_AUDIO).take().ok_or("Nothing was recorded.")?;
@@ -273,7 +296,9 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
         let (x, y, w, h) = overlay.to_global(&r);
         crate::draw::draw_ops::physical_rect_to_canvas((x, y, x + w as i32, y + h as i32), (overlay.x, overlay.y, overlay.width, overlay.height))
     });
-    let jpeg = tauri::async_runtime::spawn_blocking(crate::platform::screen_capture::capture_active_monitor_frame)
+    // The overlay is one pixel short of its monitor; the screenshot is the whole monitor.
+    let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
+    let jpeg = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_monitor_frame(monitor))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| eprintln!("charlie capture: {e}"))
@@ -285,7 +310,7 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let mut said = Vec::new();
     let label = window.label().to_string();
     let mut index = 0;
-    let live = || GENERATION.load(Ordering::Acquire) == generation;
+    let live = move || GENERATION.load(Ordering::Acquire) == generation;
     let settings = crate::brain::load_settings(&app);
     let voiced = settings.mode == crate::brain::Mode::Realtime;
     let on_line = |line: crate::brain::Line| {
@@ -294,7 +319,16 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
         let draw = crate::brain::draw_payload(line.draw, &format!("turn-{turn}-{index}"));
         let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw, voiced });
     };
-    let result = if voiced { crate::live::turn(&app, &settings.live_model, input, live, on_line).await } else { crate::brain::turn(&app, input, live, on_line).await };
+    let (notch_app, from) = (app.clone(), label.clone());
+        let status = move |status: crate::act::Status| {
+            let (kind, caption) = match status {
+                crate::act::Status::Doing(what) => ("act", what),
+                crate::act::Status::HandBack(why) => ("hand", why),
+            };
+            let _ = notch_app.emit_to("island", "notch://state", serde_json::json!({ "kind": kind, "caption": caption, "from": from }));
+        };
+    let hands = crate::act::Hands { monitor, generation, status };
+    let result = if voiced { crate::live::turn(&app, &settings.live_model, input, live, hands, on_line).await } else { crate::brain::turn(&app, input, live, hands, on_line).await };
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
     let _ = app.emit_to(&label, "companion://say-end", turn);
     if let Err(error) = &result {

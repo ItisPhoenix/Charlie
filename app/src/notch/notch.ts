@@ -9,7 +9,7 @@ import { islandBridge, type MediaWidgetState, type SystemChange } from "../islan
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, pillWidth, rewindStep, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, HAND_MS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, pillWidth, rewindStep, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -49,6 +49,9 @@ export function startNotch(): void {
   let rewindTimer = 0;
   /** Presses that arrived while Rewind's list was loading; null when it is not loading. */
   let pressesWhileLoading: number | null = null;
+  /** While a hand-back shows, a later idle waits for it instead of hiding it. */
+  let handUntil = 0;
+  let handTimer = 0;
 
   const sizeWindow = (next: Size): void => {
     windowSize = next;
@@ -149,6 +152,15 @@ export function startNotch(): void {
     if (state.kind === "idle") pill.innerHTML = "";
     else if (state.kind === "listen") pill.innerHTML = `<span class="grow">Listening</span>${BARS}`;
     else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
+    else if (state.kind === "act") {
+      const doing = Object.assign(document.createElement("span"), { className: "grow ask", textContent: state.caption });
+      pill.replaceChildren(Object.assign(document.createElement("i"), { className: "dot busy" }), doing);
+    } else if (state.kind === "hand") {
+      const eyebrow = Object.assign(document.createElement("span"), { className: "eyebrow", textContent: "Your turn" });
+      const text = Object.assign(document.createElement("span"), { className: "text", textContent: state.caption });
+      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "handback" }));
+      pill.firstElementChild?.append(eyebrow, text);
+    }
     else if (prefs.captions === "notch" && state.caption) {
       const ticker = Object.assign(document.createElement("span"), { className: "ticker" });
       const line = Object.assign(document.createElement("span"), { textContent: state.caption });
@@ -157,7 +169,9 @@ export function startNotch(): void {
       pill.innerHTML = BARS;
       pill.append(ticker);
     } else pill.innerHTML = `<span class="grow">Speaking</span>${BARS}`;
-    if (!settings) resize(pillWidth(state, prefs.captions), PILL_HEIGHT);
+    shape.classList.toggle("hand", state.kind === "hand");
+    const hand = state.kind === "hand";
+    if (!settings) resize(hand ? HAND_SIZE.width : pillWidth(state, prefs.captions), hand ? HAND_SIZE.height : PILL_HEIGHT);
     shape.hidden = !pillShown();
     schedule();
   };
@@ -202,6 +216,13 @@ export function startNotch(): void {
   };
 
   const openSettings = (): void => {
+    if (state.kind === "hand") {
+      // A click on the hand-back dismisses it.
+      handUntil = 0;
+      state = { kind: "idle" };
+      renderPill();
+      return;
+    }
     if (rewind) {
       // A click on a rewound answer reopens it as a chat at the cursor, with its marks left in place.
       const entry = rewind.entries[rewind.index];
@@ -241,6 +262,18 @@ export function startNotch(): void {
     owner = next.owner;
     if (!next.accept) return;
     const { from: _from, ...rest } = payload;
+    if (rest.kind === "hand") {
+      handUntil = Date.now() + HAND_MS;
+      clearTimeout(handTimer);
+      handTimer = window.setTimeout(() => {
+        handUntil = 0;
+        if (state.kind === "hand") {
+          state = { kind: "idle" };
+          renderPill();
+        }
+      }, HAND_MS);
+    } else if ((rest.kind === "idle" || rest.kind === "speak") && Date.now() < handUntil) return;
+    else handUntil = 0;
     state = rest;
     // A new question ends Rewind; the asking overlay clears its own marks and the rest are cleared here.
     if (state.kind !== "idle") endRewind(true);

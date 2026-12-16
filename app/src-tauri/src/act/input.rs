@@ -1,0 +1,833 @@
+//! Real mouse and keyboard input through SendInput, ported from Charlie Buddy's executor; every mouse click first checks that the user has not taken the mouse back.
+
+/// One character every 20 ms (about 600 words per minute): fast bursts make editors such as the WinUI Notepad drop and repeat characters.
+pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(20);
+/// Slower pace for retyping text that did not come out exactly.
+pub(crate) const SLOW_TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(45);
+
+/// Virtual key and Shift for one character from a `VkKeyScanExW` result (pure); None when the layout has no plain or Shift key for it (Ctrl/Alt chords, AltGr, dead keys), so the caller sends it as unicode.
+fn key_for_scan(scan: i16) -> Option<(u16, bool)> {
+    if scan == -1 {
+        return None;
+    }
+    let vk = (scan as u16) & 0xFF;
+    let state = ((scan as u16) >> 8) & 0xFF;
+    if state & !1 != 0 {
+        return None;
+    }
+    Some((vk, state & 1 == 1))
+}
+
+/// Type one character at a time, pausing `pace` between them (caller verified the target is foreground: SendInput is global input; Err carries the units inserted before a failure, never retried as if unsent). Characters on the foreground window's keyboard layout go as real key presses (Shift held when needed): the WinUI Notepad drops unicode key packets even when paced. Anything else (emoji, accents off the layout) goes as unicode. Charlie's cursor follows the caret.
+#[cfg(windows)]
+pub(crate) fn send_text_paced(text: &str, pace: std::time::Duration, real_keys: bool, stop: &dyn Fn() -> bool) -> Result<usize, usize> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut())) };
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, layout) } as u16,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let mut typed = 0usize;
+    for (index, character) in text.chars().filter(|c| *c != '\r').enumerate() {
+        if index > 0 {
+            std::thread::sleep(pace);
+        }
+        if stop() {
+            return Err(typed);
+        }
+        if index % 15 == 0 {
+        }
+        let planned = match character {
+            _ if !real_keys => None,
+            '\n' => Some((0x0D, false)),
+            '\t' => Some((0x09, false)),
+            c if c.len_utf16() == 1 => key_for_scan(unsafe { VkKeyScanExW(c as u16, layout) }),
+            _ => None,
+        };
+        let mut inputs = Vec::with_capacity(4);
+        if let Some((vk, shift)) = planned {
+            if shift { inputs.push(key(0x10, false)); }
+            inputs.push(key(vk, false));
+            inputs.push(key(vk, true));
+            if shift { inputs.push(key(0x10, true)); }
+        } else {
+            let mut units = [0u16; 2];
+            for unit in character.encode_utf16(&mut units).iter() {
+                for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                    inputs.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: *unit, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+                    });
+                }
+            }
+        }
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } as usize;
+        if sent != inputs.len() {
+            return Err(typed);
+        }
+        typed += character.len_utf16();
+    }
+    Ok(typed)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn send_text_paced(_text: &str, _pace: std::time::Duration, _real_keys: bool, _stop: &dyn Fn() -> bool) -> Result<usize, usize> {
+    Err(0)
+}
+
+/// Modifier name to virtual-key code (pure). Names follow the Live
+/// key-action vocabulary plus the driver's own aliases.
+fn modifier_vk(name: &str) -> Option<u16> {
+    match name.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some(0x11),
+        "shift" => Some(0x10),
+        "alt" => Some(0x12),
+        "win" | "windows" => Some(0x5B),
+        _ => None,
+    }
+}
+
+/// Non-modifier key name to virtual-key code (pure).
+fn key_vk(name: &str) -> Option<u16> {
+    let lowered = name.to_ascii_lowercase();
+    let named = match lowered.as_str() {
+        "enter" | "return" => Some(0x0D),
+        "escape" => Some(0x1B),
+        "tab" => Some(0x09),
+        "space" => Some(0x20),
+        "backspace" => Some(0x08),
+        "delete" => Some(0x2E),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" => Some(0x21),
+        "pagedown" => Some(0x22),
+        "arrowup" | "up" => Some(0x26),
+        "arrowdown" | "down" => Some(0x28),
+        "arrowleft" | "left" => Some(0x25),
+        "arrowright" | "right" => Some(0x27),
+        "printscreen" => Some(0x2C),
+        _ => None,
+    };
+    if let Some(vk) = named {
+        return Some(vk);
+    }
+    if let Some(n) = lowered.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
+        if (1..=12).contains(&n) && lowered == format!("f{n}") {
+            return Some(0x6F + n);
+        }
+    }
+    let mut chars = lowered.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase() as u16),
+        (Some(c), None) if c.is_ascii_digit() => Some(c as u16),
+        // ponytail: US-layout OEM codes; other layouts may map these keys differently.
+        (Some(c), None) => match c {
+            ';' => Some(0xBA),
+            '=' => Some(0xBB),
+            ',' => Some(0xBC),
+            '-' => Some(0xBD),
+            '.' => Some(0xBE),
+            '/' => Some(0xBF),
+            '`' => Some(0xC0),
+            '[' => Some(0xDB),
+            '\\' => Some(0xDC),
+            ']' => Some(0xDD),
+            '\'' => Some(0xDE),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Chord keys (`["ctrl", "shift", "t"]`) to ordered VK codes (pure):
+/// one or more distinct modifiers first, exactly one non-modifier last.
+/// Anything else returns `None` and the caller falls back to the driver.
+fn chord_vks(keys: &[String]) -> Option<Vec<u16>> {
+    if keys.len() < 2 {
+        return None;
+    }
+    let (modifiers, last) = keys.split_at(keys.len() - 1);
+    let mut vks: Vec<u16> = Vec::with_capacity(keys.len());
+    for modifier in modifiers {
+        let vk = modifier_vk(modifier)?;
+        if vks.contains(&vk) {
+            return None;
+        }
+        vks.push(vk);
+    }
+    vks.push(key_vk(&last[0])?);
+    Some(vks)
+}
+
+/// Send one VK chord (downs in order, ups reversed) as a single batched
+/// `SendInput`. Caller must have verified the target is the foreground
+/// window (SendInput is global input), like `send_text_paced`.
+#[cfg(windows)]
+fn send_chord_native(vks: &[u16]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    let make_input = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+    for (index, vk) in vks.iter().chain(vks.iter().rev()).enumerate() {
+        inputs.push(make_input(*vk, index >= vks.len()));
+    }
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        // Compensating key-ups: a partial batch may have pressed a
+        // modifier whose key-up never landed; releasing everything is a
+        // harmless no-op for keys that were never pressed.
+        if sent > 0 {
+            let ups: Vec<INPUT> = vks.iter().rev().map(|vk| make_input(*vk, true)).collect();
+            let _ = unsafe {
+                SendInput(
+                    ups.len() as u32,
+                    ups.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+        }
+        Err("key chord was not fully sent".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn send_chord_native(_vks: &[u16]) -> Result<(), String> {
+    Err("key chord input unavailable".to_string())
+}
+
+/// Whole virtual desktop in physical pixels (all monitors; origin may be
+/// negative when a secondary monitor sits left/above the primary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VirtualScreen {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(crate) fn virtual_screen() -> Option<VirtualScreen> {
+    let (x, y, width, height) = crate::platform::screen_capture::virtual_screen_rect();
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(VirtualScreen {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// Screen fraction (0..=1 over the whole virtual desktop, as seen in a
+/// full-desktop photo) to physical pixels (pure; clamps to the rect).
+pub(crate) fn screen_fraction_to_pixel(fx: f64, fy: f64, vs: VirtualScreen) -> (i32, i32) {
+    let clamp01 = |v: f64| v.clamp(0.0, 1.0);
+    let px = vs.x + (clamp01(fx) * f64::from(vs.width.saturating_sub(1))).round() as i32;
+    let py = vs.y + (clamp01(fy) * f64::from(vs.height.saturating_sub(1))).round() as i32;
+    (px, py)
+}
+
+/// Physical pixels to SendInput absolute-normalized coordinates
+/// (0..=65535 over the virtual desktop; pure, clamped).
+pub(crate) fn normalized_absolute(px: i32, py: i32, vs: VirtualScreen) -> (u32, u32) {
+    let normalize = |p: i32, origin: i32, span: u32| -> u32 {
+        if span <= 1 {
+            return 0;
+        }
+        let relative = (p - origin).clamp(0, span as i32 - 1) as i64;
+        ((relative * 65535) / i64::from(span - 1)) as u32
+    };
+    (
+        normalize(px, vs.x, vs.width),
+        normalize(py, vs.y, vs.height),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Move the real system cursor to normalized absolute coordinates, then
+/// optionally click. Double-clicks send the second down/up pair as its
+/// own batch after a short gap so targets observe a real interval. A
+/// partial insert that landed a button-down gets best-effort
+/// compensating button-ups.
+#[cfg(windows)]
+fn send_mouse_native(
+    nx: u32,
+    ny: u32,
+    button: Option<MouseButton>,
+    double: bool,
+) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    // Coordinates ride only on the MOVE event; button events carry 0,0.
+    let make_mouse = |flags: u32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: if flags & MOUSEEVENTF_MOVE != 0 {
+                    nx as i32
+                } else {
+                    0
+                },
+                dy: if flags & MOUSEEVENTF_MOVE != 0 {
+                    ny as i32
+                } else {
+                    0
+                },
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let (down, up) = match button {
+        Some(MouseButton::Left) => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        Some(MouseButton::Right) => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        Some(MouseButton::Middle) => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        None => (0, 0),
+    };
+    let mut batches: Vec<Vec<INPUT>> = vec![vec![make_mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )]];
+    if button.is_some() {
+        batches[0].push(make_mouse(down));
+        batches[0].push(make_mouse(up));
+        if double {
+            batches.push(vec![make_mouse(down), make_mouse(up)]);
+        }
+    }
+    let send_batch = |batch: &[INPUT]| -> usize {
+        unsafe {
+            SendInput(
+                batch.len() as u32,
+                batch.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) as usize
+        }
+    };
+    let mut down_inserted = false;
+    for (index, batch) in batches.iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let sent = send_batch(batch);
+        if button.is_some() {
+            // Batch 0 inserts move first (down lands from index 1);
+            // later batches start with the down event itself.
+            down_inserted |= if index == 0 { sent >= 2 } else { sent >= 1 };
+        }
+        if sent != batch.len() {
+            if down_inserted {
+                let ups = [make_mouse(up), make_mouse(up)];
+                let _ = send_batch(&ups);
+            }
+            return Err("mouse input was not fully sent".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn send_mouse_native(
+    _nx: u32,
+    _ny: u32,
+    _button: Option<MouseButton>,
+    _double: bool,
+) -> Result<(), String> {
+    Err("mouse input unavailable".to_string())
+}
+
+pub(crate) fn mouse_fraction_valid(fx: f64, fy: f64) -> bool {
+    fx.is_finite() && fy.is_finite() && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)
+}
+
+/// One-syscall cursor read-back after a native mouse send.
+fn cursor_at(px: i32, py: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT { x: 0, y: 0 };
+        let sent = unsafe { GetCursorPos(&mut pt) };
+        sent != 0 && (pt.x - px).abs() <= 2 && (pt.y - py).abs() <= 2
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (px, py);
+        true
+    }
+}
+
+/// Every move Charlie makes is recorded, so only the user's own movement reads as taking the mouse back.
+fn verified_mouse_send(result: Result<(), String>, px: i32, py: i32) -> Result<(), String> {
+    match result {
+        Ok(()) if cursor_at(px, py) => {
+            super::take_back::placed(px, py);
+            Ok(())
+        }
+        Ok(()) => Err("mouse move could not be verified".to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Move the real cursor to a virtual-desktop fraction (0..=1).
+pub(crate) fn mouse_move_screen(fx: f64, fy: f64) -> Result<(), String> {
+    if !mouse_fraction_valid(fx, fy) {
+        return Err("mouse fractions must be finite numbers from 0 to 1".to_string());
+    }
+    let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
+    let (px, py) = screen_fraction_to_pixel(fx, fy, vs);
+    let (nx, ny) = normalized_absolute(px, py, vs);
+    verified_mouse_send(send_mouse_native(nx, ny, None, false), px, py)
+}
+
+/// Click physical screen pixels with the real cursor, chosen button.
+pub(crate) fn mouse_click_pixels_button(
+    px: i32,
+    py: i32,
+    button: MouseButton,
+    double: bool,
+) -> Result<(), String> {
+    let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
+    let (nx, ny) = normalized_absolute(px, py, vs);
+    super::take_back::check()?;
+    verified_mouse_send(send_mouse_native(nx, ny, Some(button), double), px, py)
+}
+
+/// Global shortcut keys to VK codes (pure): distinct modifiers then one key, or a single key (Win alone opens Start).
+pub(crate) fn global_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, String> {
+    let names: Vec<String> = keys
+        .iter()
+        .map(|key| match key.trim().to_ascii_lowercase().as_str() {
+            "meta" | "windows" => "win".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    if names.is_empty() || names.len() > 4 {
+        return Err("a shortcut has 1 to 4 keys".to_owned());
+    }
+    let is_win = |name: &String| name == "win";
+    let has = |name: &str| names.iter().any(|n| n == name);
+    if has("win") && (has("r") || has("x")) {
+        return Err("Win+R and Win+X are blocked: run commands through shell_run".to_owned());
+    }
+    if names.len() == 1 {
+        return if is_win(&names[0]) {
+            Ok(vec![0x5B])
+        } else {
+            key_vk(&names[0])
+                .map(|vk| vec![vk])
+                .ok_or_else(|| format!("unsupported key: {}", names[0]))
+        };
+    }
+    chord_vks(&names).ok_or_else(|| {
+        "use distinct ctrl, alt, shift or win modifiers followed by exactly one key".to_owned()
+    })
+}
+
+/// Press a global shortcut into whatever window is in front, exactly like the owner pressing it.
+pub(crate) fn send_global_hotkey(keys: &[String]) -> Result<(), String> {
+    super::keys_sent();
+    let sent = send_chord_native(&global_hotkey_vks(keys)?);
+    super::keys_sent();
+    sent
+}
+
+/// Modifier names held during a drag (pure): distinct ctrl, alt or shift.
+pub(crate) fn drag_modifier_vks(hold: &[String]) -> Option<Vec<u16>> {
+    let mut vks = Vec::with_capacity(hold.len());
+    for name in hold {
+        let vk = match name.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => 0x11,
+            "alt" => 0x12,
+            "shift" => 0x10,
+            _ => return None,
+        };
+        if vks.contains(&vk) {
+            return None;
+        }
+        vks.push(vk);
+    }
+    Some(vks)
+}
+
+const DRAG_STEPS: u32 = 20;
+
+/// Drag with the real cursor between two virtual-desktop fractions, optionally holding modifiers; always releases on failure.
+pub(crate) fn mouse_drag_screen(
+    from: (f64, f64),
+    to: (f64, f64),
+    button: MouseButton,
+    hold: &[String],
+) -> Result<(), String> {
+    if !mouse_fraction_valid(from.0, from.1) || !mouse_fraction_valid(to.0, to.1) {
+        return Err("mouse fractions must be finite numbers from 0 to 1".to_string());
+    }
+    if button == MouseButton::Middle {
+        return Err("drag uses the left or right button".to_string());
+    }
+    let modifiers = drag_modifier_vks(hold).ok_or("hold accepts distinct ctrl, alt or shift")?;
+    let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
+    let start = screen_fraction_to_pixel(from.0, from.1, vs);
+    let end = screen_fraction_to_pixel(to.0, to.1, vs);
+    let path: Vec<(u32, u32)> = (0..=DRAG_STEPS)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(DRAG_STEPS);
+            let px = start.0 + (f64::from(end.0 - start.0) * t).round() as i32;
+            let py = start.1 + (f64::from(end.1 - start.1) * t).round() as i32;
+            normalized_absolute(px, py, vs)
+        })
+        .collect();
+    verified_mouse_send(send_drag_native(&path, button, &modifiers), end.0, end.1)
+}
+
+#[cfg(windows)]
+fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    let mouse = |flags: u32, (nx, ny): (u32, u32)| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx as i32,
+                dy: ny as i32,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let send = |inputs: &[INPUT]| -> bool {
+        let sent = unsafe {
+            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+        };
+        sent as usize == inputs.len()
+    };
+    let (down, up) = match button {
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+    let moving = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let release = || {
+        let mut ups = vec![mouse(up, (0, 0))];
+        ups.extend(modifiers.iter().rev().map(|vk| key(*vk, true)));
+        send(&ups);
+    };
+    let (first, rest) = path.split_first().ok_or("drag path is empty")?;
+    let mut press: Vec<INPUT> = vec![mouse(moving, *first)];
+    press.extend(modifiers.iter().map(|vk| key(*vk, false)));
+    press.push(mouse(down, (0, 0)));
+    if !send(&press) {
+        release();
+        return Err("drag could not start".to_string());
+    }
+    // Shell drag-and-drop needs time to start its drag loop, steady movement, and a hover over the drop target before release.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for point in rest {
+        if !send(&[mouse(moving, *point)]) {
+            release();
+            return Err("drag movement was not fully sent".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    if let Some(last) = rest.last() {
+        send(&[mouse(moving, *last)]);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let mut finish = vec![mouse(up, (0, 0))];
+    finish.extend(modifiers.iter().rev().map(|vk| key(*vk, true)));
+    if !send(&finish) {
+        release();
+        return Err("drag release was not fully sent".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn send_drag_native(_path: &[(u32, u32)], _button: MouseButton, _modifiers: &[u16]) -> Result<(), String> {
+    Err("mouse input unavailable".to_string())
+}
+
+/// Process-wide executor for `windows_screen_act`, so element numbers resolve against the observed snapshot until its TTL.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 11
+    }
+
+    #[test]
+    fn key_for_scan_takes_plain_and_shift_keys_only() {
+        assert_eq!(key_for_scan(0x0041), Some((0x41, false)));
+        assert_eq!(key_for_scan(0x0141), Some((0x41, true)));
+        assert_eq!(key_for_scan(0x0641), None);
+        assert_eq!(key_for_scan(-1), None);
+    }
+
+    #[test]
+    fn global_hotkeys_map_shortcuts_and_block_run_boxes() {
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        assert_eq!(global_hotkey_vks(&keys(&["win", "d"])), Ok(vec![0x5B, 0x44]));
+        assert_eq!(global_hotkey_vks(&keys(&["alt", "tab"])), Ok(vec![0x12, 0x09]));
+        assert_eq!(global_hotkey_vks(&keys(&["meta", "shift", "s"])), Ok(vec![0x5B, 0x10, 0x53]));
+        assert_eq!(global_hotkey_vks(&keys(&["ctrl", "shift", "escape"])), Ok(vec![0x11, 0x10, 0x1B]));
+        assert_eq!(global_hotkey_vks(&keys(&["win"])), Ok(vec![0x5B]));
+        assert_eq!(global_hotkey_vks(&keys(&["printscreen"])), Ok(vec![0x2C]));
+        assert_eq!(global_hotkey_vks(&keys(&["alt", "f4"])), Ok(vec![0x12, 0x73]));
+        for blocked in [&["win", "r"][..], &["win", "x"], &["Windows", "R"], &["win", "shift", "r"]] {
+            assert!(global_hotkey_vks(&keys(blocked)).unwrap_err().contains("blocked"), "{blocked:?}");
+        }
+        for bad in [&[][..], &["ctrl"], &["d", "win"], &["ctrl", "ctrl", "c"], &["win", "f13"], &["a", "b", "c", "d", "e"]] {
+            assert!(global_hotkey_vks(&keys(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn drag_modifiers_are_distinct_ctrl_alt_shift() {
+        let names = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        assert_eq!(drag_modifier_vks(&names(&[])), Some(vec![]));
+        assert_eq!(drag_modifier_vks(&names(&["Shift", "ctrl"])), Some(vec![0x10, 0x11]));
+        assert_eq!(drag_modifier_vks(&names(&["win"])), None);
+        assert_eq!(drag_modifier_vks(&names(&["alt", "alt"])), None);
+    }
+
+    #[test]
+    fn chord_vks_maps_modifiers_and_keys() {
+        let owned = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        assert_eq!(chord_vks(&owned(&["ctrl", "v"])), Some(vec![0x11, 0x56]));
+        assert_eq!(
+            chord_vks(&owned(&["ctrl", "shift", "t"])),
+            Some(vec![0x11, 0x10, 0x54])
+        );
+        assert_eq!(
+            chord_vks(&owned(&["alt", "arrowleft"])),
+            Some(vec![0x12, 0x25])
+        );
+        assert_eq!(
+            chord_vks(&owned(&["control", "enter"])),
+            Some(vec![0x11, 0x0D])
+        );
+        assert_eq!(chord_vks(&owned(&["ctrl", "5"])), Some(vec![0x11, 0x35]));
+        // No modifier, duplicate modifier, two non-modifiers, unknown key:
+        // all fall back to the driver path.
+        assert_eq!(chord_vks(&owned(&["v"])), None);
+        assert_eq!(chord_vks(&owned(&["ctrl", "ctrl", "v"])), None);
+        assert_eq!(chord_vks(&owned(&["ctrl", "v", "c"])), None);
+        assert_eq!(chord_vks(&owned(&["ctrl", "hyper"])), None);
+        assert_eq!(chord_vks(&owned(&["ctrl"])), None);
+        assert_eq!(chord_vks(&[]), None);
+    }
+
+    #[test]
+    fn mouse_fraction_conversion_covers_virtual_desktop() {
+        // Dual-monitor virtual desktop with a negative origin.
+        let vs = VirtualScreen {
+            x: -1920,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        assert_eq!(screen_fraction_to_pixel(0.0, 0.0, vs), (-1920, 0));
+        assert_eq!(screen_fraction_to_pixel(1.0, 1.0, vs), (1919, 1079));
+        assert_eq!(screen_fraction_to_pixel(0.5, 0.5, vs), (0, 540));
+        // Out-of-range clamps to the rect edges.
+        assert_eq!(screen_fraction_to_pixel(2.0, -1.0, vs), (1919, 0));
+        assert_eq!(normalized_absolute(-1920, 0, vs), (0, 0));
+        assert_eq!(normalized_absolute(1919, 1079, vs), (65535, 65535));
+        assert_eq!(normalized_absolute(0, 540, vs).0, 32776);
+        assert_eq!(normalized_absolute(99999, -50, vs), (65535, 0));
+        assert!(mouse_fraction_valid(0.0, 1.0));
+        assert!(!mouse_fraction_valid(1.5, 0.0));
+        assert!(!mouse_fraction_valid(f64::NAN, 0.0));
+    }
+
+    #[test]
+    fn screen_fraction_and_normalized_sweeps_stay_in_range() {
+        let screens = [
+            VirtualScreen {
+                x: -1920,
+                y: 0,
+                width: 3840,
+                height: 1080,
+            },
+            VirtualScreen {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            VirtualScreen {
+                x: 100,
+                y: -50,
+                width: 7,
+                height: 3,
+            },
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..2000 {
+            let fx = (lcg(&mut state) % 1001) as f64 / 1000.0;
+            let fy = (lcg(&mut state) % 1001) as f64 / 1000.0;
+            for vs in screens {
+                let (px, py) = screen_fraction_to_pixel(fx, fy, vs);
+                assert!(
+                    px >= vs.x && px <= vs.x + (vs.width.saturating_sub(1) as i32),
+                    "px {px} inside {:?} at ({fx},{fy})",
+                    (vs.x, vs.width)
+                );
+                assert!(
+                    py >= vs.y && py <= vs.y + (vs.height.saturating_sub(1) as i32),
+                    "py {py} inside {:?} at ({fx},{fy})",
+                    (vs.y, vs.height)
+                );
+                let (nx, ny) = normalized_absolute(px, py, vs);
+                assert!(nx <= 65535 && ny <= 65535, "normalized range: ({nx},{ny})");
+            }
+        }
+        // Corner round-trip: last pixel maps to the normalized maximum.
+        let vs = screens[0];
+        let (px, py) = screen_fraction_to_pixel(1.0, 1.0, vs);
+        assert_eq!(normalized_absolute(px, py, vs), (65535, 65535));
+    }
+
+    #[test]
+    fn chord_vks_invariants_over_generated_chords() {
+        let modifiers = ["ctrl", "shift", "alt", "win"];
+        let mut state = 0x0bad_5eed_dead_beefu64;
+        for _ in 0..500 {
+            // Random modifier subset, sometimes with alias/duplicates.
+            let mut keys: Vec<String> = Vec::new();
+            for m in modifiers {
+                if lcg(&mut state) % 2 == 0 {
+                    keys.push(m.to_string());
+                }
+            }
+            if keys.is_empty() {
+                continue;
+            }
+            let base = keys.clone();
+            keys.push("v".to_string());
+            let mapped = chord_vks(&keys);
+            let vks = mapped.expect("distinct modifiers + key must map");
+            assert_eq!(vks.len(), keys.len());
+            let mods = &vks[..vks.len() - 1];
+            let distinct: std::collections::HashSet<u16> = mods.iter().copied().collect();
+            assert_eq!(distinct.len(), mods.len(), "modifiers distinct: {keys:?}");
+            assert!(
+                mods.iter().all(|vk| [0x11, 0x10, 0x12, 0x5B].contains(vk)),
+                "modifier prefix domain: {keys:?} -> {vks:?}"
+            );
+            assert_eq!(*vks.last().unwrap(), 0x56, "last key is V");
+            // Alias duplicate (ctrl/control) and exact duplicate reject.
+            let mut aliased = vec!["ctrl".to_string(), "control".to_string(), "v".to_string()];
+            if base.contains(&"ctrl".to_string()) {
+                aliased.clear();
+                aliased.extend(base.iter().cloned());
+                aliased.push("ctrl".to_string());
+                aliased.push("v".to_string());
+            }
+            assert_eq!(chord_vks(&aliased), None, "duplicate modifier: {aliased:?}");
+        }
+        // Structural rejections.
+        assert_eq!(chord_vks(&[]), None);
+        assert_eq!(
+            chord_vks(&["v".to_string()]),
+            None,
+            "bare key is not a chord"
+        );
+        assert_eq!(
+            chord_vks(&["ctrl".to_string(), "shift".to_string()]),
+            None,
+            "modifier as final key rejects"
+        );
+        assert_eq!(
+            chord_vks(&["v".to_string(), "ctrl".to_string()]),
+            None,
+            "key-first order rejects"
+        );
+        assert_eq!(
+            chord_vks(&["ctrl".to_string(), "banana".to_string()]),
+            None,
+            "unknown multi-char key rejects"
+        );
+        // Letter/digit VK sweep: case-insensitive single chars.
+        for c in 'a'..='z' {
+            assert_eq!(key_vk(&c.to_string()), Some(c.to_ascii_uppercase() as u16));
+            assert_eq!(
+                key_vk(&c.to_ascii_uppercase().to_string()),
+                Some(c.to_ascii_uppercase() as u16)
+            );
+        }
+        for d in '0'..='9' {
+            assert_eq!(key_vk(&d.to_string()), Some(d as u16));
+        }
+        assert_eq!(key_vk("é"), None, "non-ASCII single char rejects");
+        assert_eq!(key_vk("/"), Some(0xBF), "YouTube's search shortcut");
+        assert_eq!(key_vk("!"), None);
+        assert_eq!(key_vk(""), None);
+        assert_eq!(modifier_vk("CTRL"), modifier_vk("ctrl"));
+        assert_eq!(modifier_vk("Windows"), Some(0x5B));
+    }
+}

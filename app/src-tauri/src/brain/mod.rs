@@ -60,6 +60,8 @@ pub(crate) struct Line {
     pub say: String,
     /// The marks shown while it is spoken.
     pub draw: Vec<RawDrawOp>,
+    /// Steps to run on the PC after the reply (Classic only; Live acts through its tool).
+    pub act: Vec<Value>,
 }
 
 /// Accepts https anywhere and plain http only on this PC or the local network; keeps the path (Gemini's lives under /v1beta/openai).
@@ -105,7 +107,11 @@ pub(crate) fn recent(history: &[Exchange]) -> Vec<(String, String)> {
     history[history.len().saturating_sub(HISTORY_TURNS)..].iter().map(|e| (clip(&e.ask), clip(&e.reply))).collect()
 }
 
-pub(crate) fn request_body(model: &str, input: &TurnInput) -> Value {
+pub(crate) fn request_body(model: &str, messages: &[Value]) -> Value {
+    json!({ "model": model, "stream": true, "messages": messages })
+}
+
+fn messages(input: &TurnInput) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut ask = match (&input.text, &input.wav) {
         (Some(text), _) => text.clone(),
@@ -128,8 +134,11 @@ pub(crate) fn request_body(model: &str, input: &TurnInput) -> Value {
         messages.push(json!({ "role": "assistant", "content": reply }));
     }
     messages.push(json!({ "role": "user", "content": content }));
-    json!({ "model": model, "stream": true, "messages": messages })
+    messages
 }
+
+/// Act-and-check rounds in one Classic turn before Charlie stops and says where it got to.
+const ACT_ROUNDS: usize = 6;
 
 #[derive(Default)]
 pub(crate) struct Sse {
@@ -189,15 +198,17 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
         say: String,
         #[serde(default)]
         draw: Vec<Value>,
+        #[serde(default)]
+        act: Vec<Value>,
     }
     match serde_json::from_str::<Wire>(line) {
         Ok(wire) => {
             // One malformed mark never costs the sentence it rides with.
             let draw = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).collect();
-            (!wire.say.trim().is_empty()).then(|| Line { say: wire.say.trim().to_string(), draw })
+            (!wire.say.trim().is_empty() || !wire.act.is_empty()).then(|| Line { say: wire.say.trim().to_string(), draw, act: wire.act })
         }
         Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new() }),
+        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new() }),
     }
 }
 
@@ -308,8 +319,12 @@ fn chat_capable(model: &str) -> bool {
     !["live", "native-audio", "tts", "embedding", "imagen", "veo", "image-generation", "aqa"].iter().any(|word| id.contains(word))
 }
 
-/// Streams one turn and calls `on_line` for each complete spoken line as it arrives.
-pub(crate) async fn turn(app: &AppHandle, input: TurnInput, live: impl Fn() -> bool, mut on_line: impl FnMut(Line)) -> Result<(), String> {
+/// Streams one turn and calls `on_line` for each complete spoken line as it arrives; act lines run after the reply, and their report goes back for the next round.
+pub(crate) async fn turn<L, S>(app: &AppHandle, input: TurnInput, live: L, hands: crate::act::Hands<S>, mut on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + 'static,
+{
     let settings = load_settings(app);
     if settings.base_url.is_empty() || settings.model.is_empty() {
         return Err("Connect a brain in Settings first.".into());
@@ -318,25 +333,46 @@ pub(crate) async fn turn(app: &AppHandle, input: TurnInput, live: impl Fn() -> b
         return Err(format!("{} is a realtime or media model. Pick a chat model in Settings → Brain.", settings.model));
     }
     let base = endpoint(&settings.base_url)?;
-    let request = http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &input));
-    let sent = with_key(request, load_key(app)).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
-    let mut response = checked(sent).await?;
-    let (mut sse, mut lines, mut spoken) = (Sse::default(), Lines::default(), 0);
-    while let Some(chunk) = response.chunk().await.map_err(|e| format!("The brain stream broke: {e}"))? {
+    let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input), 0, false);
+    for round in 1..=ACT_ROUNDS {
+        let sent = with_key(http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &messages)), key.clone()).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
+        let mut response = checked(sent).await?;
+        let (mut sse, mut lines, mut reply, mut steps) = (Sse::default(), Lines::default(), String::new(), Vec::new());
+        let mut take = |mut line: Line| {
+            steps.append(&mut line.act);
+            if !line.say.is_empty() || !line.draw.is_empty() {
+                spoken += 1;
+                on_line(line);
+            }
+        };
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("The brain stream broke: {e}"))? {
+            if !live() {
+                // Dropping the response closes the connection, so a cancelled reply stops costing tokens.
+                return Ok(());
+            }
+            let text = sse.push(&chunk);
+            reply.push_str(&text);
+            lines.push(&text).into_iter().for_each(&mut take);
+        }
+        lines.finish().into_iter().for_each(&mut take);
+        // The last round only speaks: it was told it is out of rounds.
+        if steps.is_empty() || round == ACT_ROUNDS {
+            break;
+        }
+        acted = true;
+        let (report, photo) = crate::act::call(&Value::Array(steps), live.clone(), &hands).await;
         if !live() {
-            // Dropping the response closes the connection, so a cancelled reply stops costing tokens.
             return Ok(());
         }
-        for line in lines.push(&sse.push(&chunk)) {
-            spoken += 1;
-            on_line(line);
+        let last = if round + 1 == ACT_ROUNDS { "\nThis is your last reply for this question: do not act again; tell the user where you got to." } else { "" };
+        let mut result = vec![json!({ "type": "text", "text": format!("Result of your act steps:\n{report}{last}") })];
+        if let Some(jpeg) = photo {
+            result.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg)) } }));
         }
+        messages.push(json!({ "role": "assistant", "content": reply }));
+        messages.push(json!({ "role": "user", "content": result }));
     }
-    if let Some(line) = lines.finish() {
-        spoken += 1;
-        on_line(line);
-    }
-    if spoken == 0 {
+    if spoken == 0 && !acted {
         return Err("The brain sent no reply.".into());
     }
     Ok(())
@@ -449,6 +485,13 @@ mod tests {
     }
 
     #[test]
+    fn act_lines_carry_steps_even_without_words() {
+        let line = parse_line(r#"{"act":[{"action":"look"}]}"#).unwrap();
+        assert_eq!((line.say.as_str(), line.act.len()), ("", 1));
+        assert!(parse_line(r#"{"say":"","act":[]}"#).is_none());
+    }
+
+    #[test]
     fn live_and_media_models_are_not_offered_for_chat() {
         assert!(chat_capable("gemini-2.5-flash") && chat_capable("gpt-4o"));
         for id in ["gemini-4-live", "gemini-2.5-flash-native-audio-preview", "gemini-2.5-flash-preview-tts", "text-embedding-004", "imagen-4.0-generate-001"] {
@@ -460,7 +503,7 @@ mod tests {
     fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
         let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
         let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None };
-        let messages = request_body("m", &input)["messages"].as_array().unwrap().clone();
+        let messages = request_body("m", &messages(&input))["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
         assert_eq!(messages[1]["content"], "q2");
         assert_eq!(messages[2]["role"], "assistant");
@@ -471,7 +514,7 @@ mod tests {
     #[test]
     fn request_carries_screen_audio_and_circled_area() {
         let input = TurnInput { history: Vec::new(), text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)) };
-        let body = request_body("m", &input);
+        let body = request_body("m", &messages(&input));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));
         assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,Aw==");
