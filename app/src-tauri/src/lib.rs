@@ -9,6 +9,7 @@ pub mod draw;
 mod brain;
 mod companion;
 mod notch;
+mod rewind;
 #[allow(dead_code)] mod system;
 #[allow(dead_code)]
 pub mod platform;
@@ -69,6 +70,9 @@ pub fn run() {
             brain::brain_models,
             notch::notch_resize,
             notch::notch_focus,
+            rewind::rewind_list,
+            rewind::rewind_show,
+            rewind::rewind_reopen,
             notch::ui_prefs,
             notch::ui_prefs_save,
             system::media_thumbnail,

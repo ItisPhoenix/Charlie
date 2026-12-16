@@ -9,7 +9,7 @@ import { islandBridge, type MediaWidgetState, type SystemChange } from "../islan
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_SIZE, acceptMessage, pillWidth, tickerMs, windowDuring, type NotchMessage, type NotchState, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, pillWidth, rewindStep, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -18,6 +18,8 @@ const MEDIA_POLL_MS = 1000;
 const NO_MEDIA: MediaWidgetState = { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null };
 /** A dropdown's popup briefly takes focus from the page; only a lasting loss of focus closes Settings. */
 const BLUR_GRACE_MS = 200;
+/** Rewind folds away after this long without a step. */
+const REWIND_IDLE_MS = 8000;
 
 const BARS = "<span class='bars'><i></i><i></i><i></i><i></i><i></i></span>";
 
@@ -42,6 +44,11 @@ export function startNotch(): void {
   let mediaBusy = false;
   let frameQueued = false;
   const feed = new MediaFeed();
+  /** The answers Rewind is stepping through and the one shown; null when Rewind is closed. */
+  let rewind: { entries: RewindEntry[]; index: number } | null = null;
+  let rewindTimer = 0;
+  /** Presses that arrived while Rewind's list was loading; null when it is not loading. */
+  let pressesWhileLoading: number | null = null;
 
   const sizeWindow = (next: Size): void => {
     windowSize = next;
@@ -63,7 +70,7 @@ export function startNotch(): void {
   };
 
   /** Charlie's own pill holds the notch while it listens, looks or speaks and while Settings is open; otherwise the island does. */
-  const pillShown = (): boolean => state.kind !== "idle" || settings !== null;
+  const pillShown = (): boolean => state.kind !== "idle" || settings !== null || rewind !== null;
 
   const resize = (width: number, height: number): void => {
     shape.style.width = `${width}px`;
@@ -127,7 +134,18 @@ export function startNotch(): void {
   });
 
   const renderPill = (): void => {
-    pill.dataset.kind = state.kind;
+    pill.dataset.kind = rewind ? "rewind" : state.kind;
+    pill.setAttribute("aria-label", rewind ? "Reopen this answer as a chat" : "Open Charlie settings");
+    if (rewind && state.kind === "idle") {
+      const entry = rewind.entries[rewind.index];
+      const count = Object.assign(document.createElement("b"), { textContent: entry ? `${rewind.index + 1}/${rewind.entries.length}` : "" });
+      const ask = Object.assign(document.createElement("span"), { className: "grow ask", textContent: entry ? entry.ask : "No answers kept yet" });
+      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "rw", textContent: "↶" }), count, ask);
+      if (!settings) resize(REWIND_WIDTH, PILL_HEIGHT);
+      shape.hidden = false;
+      schedule();
+      return;
+    }
     if (state.kind === "idle") pill.innerHTML = "";
     else if (state.kind === "listen") pill.innerHTML = `<span class="grow">Listening</span>${BARS}`;
     else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
@@ -144,7 +162,53 @@ export function startNotch(): void {
     schedule();
   };
 
+  const armRewindTimer = (): void => {
+    clearTimeout(rewindTimer);
+    rewindTimer = window.setTimeout(() => endRewind(true), REWIND_IDLE_MS);
+  };
+
+  /** Closes Rewind; `clearMarks` also takes its redrawn marks off the screen. */
+  const endRewind = (clearMarks: boolean): void => {
+    if (!rewind) return;
+    clearTimeout(rewindTimer);
+    if (clearMarks && rewind.index >= 0) void invoke("rewind_show", { atMs: null });
+    rewind = null;
+    renderPill();
+  };
+
+  const stepRewind = (delta: number): void => {
+    if (!rewind || rewind.entries.length === 0) return;
+    const index = rewind.index < 0 ? 0 : rewindStep(rewind.index, delta, rewind.entries.length);
+    armRewindTimer();
+    if (index === rewind.index) return;
+    rewind.index = index;
+    void invoke("rewind_show", { atMs: rewind.entries[index].at_ms });
+    renderPill();
+  };
+
+  const startRewind = async (): Promise<void> => {
+    if (rewind) return stepRewind(1);
+    // Presses while the list loads step once it has arrived instead of opening Rewind again.
+    if (pressesWhileLoading !== null) return void (pressesWhileLoading += 1);
+    if (settings || state.kind !== "idle") return;
+    pressesWhileLoading = 0;
+    const entries = await invoke<RewindEntry[]>("rewind_list").catch((): RewindEntry[] => []);
+    const extra = pressesWhileLoading;
+    pressesWhileLoading = null;
+    rewind = { entries, index: -1 };
+    for (let step = 0; step <= extra; step += 1) stepRewind(1);
+    armRewindTimer();
+    renderPill();
+  };
+
   const openSettings = (): void => {
+    if (rewind) {
+      // A click on a rewound answer reopens it as a chat at the cursor, with its marks left in place.
+      const entry = rewind.entries[rewind.index];
+      endRewind(false);
+      if (entry) void invoke("rewind_reopen", { atMs: entry.at_ms });
+      return;
+    }
     if (settings) return;
     settings = createRoot(panel);
     settings.render(createElement(Settings));
@@ -178,9 +242,16 @@ export function startNotch(): void {
     if (!next.accept) return;
     const { from: _from, ...rest } = payload;
     state = rest;
+    // A new question ends Rewind; the asking overlay clears its own marks and the rest are cleared here.
+    if (state.kind !== "idle") endRewind(true);
     renderPill();
   });
-  void self.listen("notch://settings", openSettings);
+  void self.listen("notch://settings", () => {
+    endRewind(true);
+    openSettings();
+  });
+  void self.listen("notch://rewind", () => void startRewind());
+  void self.listen("notch://rewind-end", () => endRewind(true));
   void self.onFocusChanged(({ payload: focused }) => {
     if (!focused) setTimeout(() => !document.hasFocus() && closeSettings(false), BLUR_GRACE_MS);
   });
@@ -201,7 +272,8 @@ export function startNotch(): void {
     document.documentElement.setPointerCapture(e.pointerId);
   });
   for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) addEventListener(end, () => island.release());
-  addEventListener("wheel", (e) => island.wheel(e.deltaY, e.clientX, e.clientY), { passive: true });
+  // While Rewind is open the wheel steps through answers (down goes back); otherwise it is the island's, as in Charlie Buddy.
+  addEventListener("wheel", (e) => (rewind ? stepRewind(e.deltaY) : island.wheel(e.deltaY, e.clientX, e.clientY)), { passive: true });
   addEventListener("resize", schedule);
   renderPill();
 }

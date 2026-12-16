@@ -7,6 +7,7 @@ import { hush, speak } from "./speech";
 import { AnnotationPainter } from "../annotate/painter";
 import type { DrawPayload } from "../annotate/types";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
+import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
@@ -21,8 +22,20 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 canvas { position: fixed; inset: 0; }
 .bubble { position: fixed; max-width: 280px; padding: 8px 12px; border-radius: 12px; color: #f4f4fb; background: rgba(22,24,38,.82); border: 1px solid rgba(255,255,255,.1); backdrop-filter: blur(16px); opacity: 0; transform: translateY(4px); transition: opacity .18s, transform .18s; pointer-events: none; }
 .bubble.show { opacity: 1; transform: none; }
-.ask { position: fixed; width: 320px; padding: 9px 12px; border-radius: 12px; color: #f4f4fb; background: rgba(22,24,38,.9); border: 1px solid rgba(255,255,255,.16); outline: none; font: inherit; display: none; }
-.ask.show { display: block; }
+.chat { position: fixed; width: ${CHAT_WIDTH}px; box-sizing: border-box; padding: 12px; border-radius: 18px; color: #f4f4fb; background: rgba(14,14,16,.92); backdrop-filter: blur(20px); border: 1px solid rgba(255,255,255,.1); box-shadow: 0 18px 50px rgba(0,0,0,.4); display: none; }
+.chat.show { display: block; }
+.chat .pin { position: absolute; right: 12px; top: 8px; font-size: 11px; color: rgba(244,244,251,.42); }
+.chat .msgs { display: flex; flex-direction: column; gap: 6px; margin: 14px 0 10px; max-height: 260px; overflow-y: auto; }
+.chat .msgs:empty { display: none; }
+.me, .them { max-width: 85%; padding: 6px 11px; border-radius: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.me { align-self: flex-end; background: #a5b4fc; color: #0b1020; border-bottom-right-radius: 5px; }
+.them { align-self: flex-start; background: #1f1f22; border-bottom-left-radius: 5px; }
+.them.wait { color: rgba(244,244,251,.5); }
+.ask { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 4px 0 14px; border-radius: 999px; background: #1a1a1d; border: 1px solid rgba(255,255,255,.1); }
+.ask input { flex: 1; min-width: 0; background: none; border: 0; color: #f4f4fb; font: inherit; outline: none; }
+.ask input::placeholder { color: rgba(244,244,251,.42); }
+.ask .send { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; flex: none; background: rgba(255,255,255,.08); color: rgba(244,244,251,.7); }
+.ask .send svg { width: 14px; height: 14px; }
 `;
 
 export function startOverlay(): void {
@@ -30,9 +43,13 @@ export function startOverlay(): void {
   style.textContent = STYLE;
   const canvas = document.createElement("canvas");
   const bubble = Object.assign(document.createElement("div"), { className: "bubble" });
-  const input = Object.assign(document.createElement("input"), { className: "ask", placeholder: "Ask Charlie" });
+  const card = Object.assign(document.createElement("div"), { className: "chat" });
+  card.innerHTML = `<span class="pin">Esc to close</span><div class="msgs"></div><div class="ask"><input placeholder="Ask Charlie" aria-label="Ask Charlie" /><span class="send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></span></div>`;
+  const msgs = card.querySelector<HTMLElement>(".msgs");
+  const input = card.querySelector("input");
+  if (!msgs || !input) return;
   document.head.append(style);
-  document.body.append(canvas, bubble, input);
+  document.body.append(canvas, bubble, card);
   const g = canvas.getContext("2d");
   if (!g) return;
 
@@ -49,6 +66,8 @@ export function startOverlay(): void {
   let dirty = true;
   let frameTimes: number[] = [];
   let prefs: UiPrefs = DEFAULT_PREFS;
+  /** The open chat's exchanges; empty when the card is closed. */
+  let chat: Exchange[] = [];
   // The window's own listen: the global one would also receive events emitted to the other monitors' overlays.
   const self = getCurrentWebviewWindow();
 
@@ -80,14 +99,42 @@ export function startOverlay(): void {
   };
 
   // A new turn or a cancel bumps `turn`, so lines still streaming for an older one are dropped.
-  const stopTurn = (): void => {
+  const stopTurn = (keepMarks = false): void => {
     turn += 1;
+    // The superseded ask stops waiting for an end that will now never come.
+    replyEnded?.();
+    replyEnded = null;
     speaking = [];
     hush();
-    painter.clear();
+    if (!keepMarks) painter.clear();
   };
 
-  const ask = async (source: string, text?: string): Promise<void> => {
+  const chatOpen = (): boolean => card.classList.contains("show");
+
+  const renderChat = (): void => {
+    msgs.replaceChildren(
+      ...chat.flatMap((exchange, index) => {
+        const me = Object.assign(document.createElement("div"), { className: "me", textContent: exchange.ask });
+        const waiting = !exchange.reply && index === chat.length - 1;
+        const them = Object.assign(document.createElement("div"), { className: waiting ? "them wait" : "them", textContent: exchange.reply || "…" });
+        return [me, them];
+      }),
+    );
+    msgs.scrollTop = msgs.scrollHeight;
+  };
+
+  /** Opens the chat card where it belongs and holds it there; Rewind reopens one with an earlier answer in it. */
+  const openChat = (start: Exchange[]): void => {
+    chat = start;
+    renderChat();
+    card.classList.add("show");
+    const at = chatPosition(prefs.chat, comet, { width: innerWidth, height: innerHeight }, card.offsetHeight);
+    card.style.left = `${at.left}px`;
+    card.style.top = `${at.top}px`;
+    input.focus();
+  };
+
+  const ask = async (source: string, text?: string, history: Exchange[] = []): Promise<void> => {
     const region = source === "voice" ? lassoRegion(lasso) : null;
     stopTurn();
     const id = turn;
@@ -100,7 +147,7 @@ export function startOverlay(): void {
       replyEnded = resolve;
     });
     try {
-      await invoke("companion_ask", { turn: id, source, text: text ?? null, region });
+      await invoke("companion_ask", { turn: id, source, text: text ?? null, region, history });
       await ended;
       await Promise.all(speaking);
       if (id !== turn) return;
@@ -112,13 +159,18 @@ export function startOverlay(): void {
       if (id !== turn) return;
       comet.setState("idle", performance.now());
       notch({ kind: "idle" });
-      say(String(error), MESSAGE_MS);
+      const last = chat.at(-1);
+      if (chatOpen() && last) {
+        last.reply = last.reply ? `${last.reply} (${String(error)})` : String(error);
+        renderChat();
+      } else say(String(error), MESSAGE_MS);
     }
   };
 
   const closeText = (): void => {
-    input.classList.remove("show");
+    card.classList.remove("show");
     input.value = "";
+    chat = [];
     void invoke("companion_text_closed");
   };
 
@@ -135,11 +187,29 @@ export function startOverlay(): void {
       if (payload.turn !== turn) return;
       comet.setState("idle", performance.now());
       notch({ kind: "speak", caption: payload.say });
-      if (prefs.captions === "cursor") say(payload.say);
+      const last = chat.at(-1);
+      if (chatOpen() && last) {
+        last.reply = last.reply ? `${last.reply} ${payload.say}` : payload.say;
+        renderChat();
+      } else if (prefs.captions === "cursor") say(payload.say);
       if (payload.draw) painter.enqueue(payload.draw);
       dirty = true;
     });
     speaking.push(started);
+  });
+
+  // Rewind's marks: an answer's marks redrawn where they were, or none to clear them.
+  void self.listen<DrawPayload[]>("companion://replay", ({ payload }) => {
+    painter.clear();
+    for (const draw of payload) painter.enqueue(draw);
+    dirty = true;
+  });
+  void self.listen<Exchange>("companion://reopen", ({ payload }) => {
+    stopTurn(true);
+    say("");
+    comet.setState("idle", performance.now());
+    openChat([payload]);
+    dirty = true;
   });
 
   void self.listen<number>("companion://say-end", ({ payload }) => {
@@ -164,8 +234,9 @@ export function startOverlay(): void {
       talking = false;
       drawingLasso = false;
       lasso = [];
-      input.classList.remove("show");
+      card.classList.remove("show");
       input.value = "";
+      chat = [];
       comet.setState("idle", now);
       notch({ kind: "idle" });
       say("");
@@ -173,10 +244,7 @@ export function startOverlay(): void {
       talking = false;
       say("");
       comet.setState("idle", now);
-      input.style.left = `${Math.min(comet.x + 14, innerWidth - 340)}px`;
-      input.style.top = `${Math.min(comet.y + 22, innerHeight - 60)}px`;
-      input.classList.add("show");
-      input.focus();
+      openChat([]);
     }
     dirty = true;
   });
@@ -198,13 +266,17 @@ export function startOverlay(): void {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeText();
     if (e.key === "Enter" && input.value.trim()) {
+      // The card stays open: each answer lands in it and the next question follows on with the chat so far.
       const text = input.value.trim();
-      closeText();
-      void ask("text", text);
+      const history = chatHistory(chat);
+      input.value = "";
+      chat.push({ ask: text, reply: "" });
+      renderChat();
+      void ask("text", text, history);
     }
   });
   input.addEventListener("blur", () => {
-    if (input.classList.contains("show")) closeText();
+    if (chatOpen()) closeText();
   });
 
   let lastPerf = performance.now();

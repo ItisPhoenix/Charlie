@@ -1,6 +1,7 @@
-export type Captions = "cursor" | "notch";
-export type UiPrefs = { captions: Captions; trail: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", trail: true };
+/** Beside the cursor, or at the notch. */
+export type Place = "cursor" | "notch";
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks and speaks. */
 export type NotchState = { kind: "idle" } | { kind: "listen" } | { kind: "think" } | { kind: "speak"; caption: string };
@@ -22,7 +23,7 @@ export function acceptMessage(owner: string | null, message: NotchMessage): { ac
 export const PILL_HEIGHT = 34;
 
 /** The pill's width: a little wider only while a sentence scrolls through it. */
-export function pillWidth(state: NotchState, captions: Captions): number {
+export function pillWidth(state: NotchState, captions: Place): number {
   return state.kind === "speak" && captions === "notch" && state.caption ? 360 : 200;
 }
 
@@ -33,3 +34,12 @@ export function tickerMs(text: string): number {
 
 /** The notch grown into Settings. */
 export const SETTINGS_SIZE = { width: 780, height: 460 };
+
+/** A kept answer as Rewind lists it, newest first. */
+export type RewindEntry = { ask: string; reply: string; at_ms: number };
+export const REWIND_WIDTH = 330;
+
+/** The answer a Rewind step lands on: older for a positive step, held at both ends. */
+export function rewindStep(index: number, delta: number, count: number): number {
+  return Math.min(Math.max(index + Math.sign(delta), 0), count - 1);
+}

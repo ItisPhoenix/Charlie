@@ -155,6 +155,15 @@ function Cursor() {
             <option value="notch">In the notch</option>
           </select>
         </Row>
+        <Row label="Chat" hint="Ctrl+Alt+Space">
+          <select className="input" value={prefs.chat} onChange={(e) => change({ ...prefs, chat: e.target.value === "notch" ? "notch" : "cursor" })}>
+            <option value="cursor">Beside the cursor</option>
+            <option value="notch">Top of the screen</option>
+          </select>
+        </Row>
+        <Row label="Keep answers for Rewind" hint="The last 50, on this PC">
+          <Toggle label="Keep answers for Rewind" on={prefs.rewind} onChange={(rewind) => change({ ...prefs, rewind })} />
+        </Row>
       </div>
     </>
   );

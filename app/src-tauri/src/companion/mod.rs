@@ -22,6 +22,8 @@ static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
 static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
 /// Bumped by every new gesture and by Esc, so a reply still streaming for an older ask stops.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The overlay a Rewind reopen gave the chat to, picked up by the input loop as the gesture owner.
+static REOPENED: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Overlay {
@@ -152,7 +154,14 @@ fn input_loop(app: AppHandle) {
         let keys = keys::read(TEXT_OPEN.load(Ordering::Acquire));
         let (next, event) = keys::step(gesture, keys, start.elapsed().as_millis() as u64);
         gesture = next;
-        if let Some(event) = event {
+        if let Some(label) = crate::lock_recovering(&REOPENED).take() {
+            owner = Some(label);
+        }
+        // Rewind lives in the notch, so its steps and Esc go there whichever monitor the cursor is on.
+        match event {
+            Some(GestureEvent::Rewind) => drop(app.emit_to("island", "notch://rewind", ())),
+            Some(GestureEvent::RewindEnd) => drop(app.emit_to("island", "notch://rewind-end", ())),
+            Some(event) => {
             if matches!(event, GestureEvent::TalkStart | GestureEvent::TextOpen) {
                 let (x, y) = cursor.unwrap_or_default();
                 owner = overlays.iter().find(|o| o.contains(x, y)).map(|o| o.label.clone());
@@ -163,6 +172,8 @@ fn input_loop(app: AppHandle) {
             if matches!(event, GestureEvent::TalkEnd | GestureEvent::Cancel) {
                 owner = None;
             }
+            }
+            None => {}
         }
 
         if let Some(capture) = next_capturing(captured, wants_capture(gesture)) {
@@ -189,26 +200,13 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             remember_foreground();
             mic::start();
         }
-        GestureEvent::TextOpen => {
-            GENERATION.fetch_add(1, Ordering::AcqRel);
-            remember_foreground();
-            TEXT_OPEN.store(true, Ordering::Release);
-            if let Some(window) = app.get_webview_window(owner) {
-                let (app, owner) = (app.clone(), owner.to_string());
-                // The activation ladder can take seconds, so it never runs on the polling thread.
-                std::thread::spawn(move || {
-                    if !take_focus(&window) {
-                        TEXT_OPEN.store(false, Ordering::Release);
-                        let _ = app.emit_to(&owner, "companion://gesture", GestureEvent::Cancel);
-                    }
-                });
-            }
-        }
+        GestureEvent::TextOpen => open_text(app, owner),
         GestureEvent::TalkEnd => {
             // Stopped before the event goes out, so the overlay's ask always finds this recording.
             *crate::lock_recovering(&LAST_AUDIO) = mic::stop();
             restore_foreground();
         }
+        GestureEvent::Rewind | GestureEvent::RewindEnd => {}
         GestureEvent::Cancel => {
             GENERATION.fetch_add(1, Ordering::AcqRel);
             crate::lock_recovering(&LAST_AUDIO).take();
@@ -220,6 +218,33 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
     let _ = app.emit_to(owner, "companion://gesture", event);
 }
 
+/// The text box takes the keyboard: the app that had it is remembered for Esc, and a refused focus cancels instead of leaving a box no key reaches.
+fn open_text(app: &AppHandle, owner: &str) {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    remember_foreground();
+    TEXT_OPEN.store(true, Ordering::Release);
+    if let Some(window) = app.get_webview_window(owner) {
+        let (app, owner) = (app.clone(), owner.to_string());
+        // The activation ladder can take seconds, so it never runs on the polling thread.
+        std::thread::spawn(move || {
+            if !take_focus(&window) {
+                TEXT_OPEN.store(false, Ordering::Release);
+                let _ = app.emit_to(&owner, "companion://gesture", GestureEvent::Cancel);
+            }
+        });
+    }
+}
+
+/// Rewind's reopen: a past answer becomes a chat at the cursor, on the monitor the cursor is on.
+pub(crate) fn reopen_chat(app: &AppHandle, ask: &str, reply: &str) -> Result<(), String> {
+    let (x, y) = cursor_position().unwrap_or_default();
+    let owner = overlays().into_iter().find(|o| o.contains(x, y)).map(|o| o.label).ok_or("No screen under the cursor.")?;
+    app.emit_to(&owner, "companion://reopen", serde_json::json!({ "ask": ask, "reply": reply })).map_err(|e| e.to_string())?;
+    open_text(app, &owner);
+    *crate::lock_recovering(&REOPENED) = Some(owner);
+    Ok(())
+}
+
 #[derive(Clone, serde::Serialize)]
 struct Say {
     turn: u32,
@@ -228,9 +253,10 @@ struct Say {
 }
 
 #[tauri::command]
-pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>) -> Result<(), String> {
+pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>, history: Option<Vec<crate::brain::Exchange>>) -> Result<(), String> {
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
-    let generation = GENERATION.load(Ordering::Acquire);
+    // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let wav = match source.as_str() {
         "voice" => {
             let take = crate::lock_recovering(&LAST_AUDIO).take().ok_or("Nothing was recorded.")?;
@@ -250,18 +276,25 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
         .ok()
         .filter(|(_, mime)| *mime == "image/jpeg")
         .map(|(bytes, _)| bytes);
-    let input = crate::brain::TurnInput { text, wav, jpeg, circled };
+    let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
+    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled };
+    let mut said = Vec::new();
     let label = window.label().to_string();
     let mut index = 0;
     let live = || GENERATION.load(Ordering::Acquire) == generation;
     let result = crate::brain::turn(&app, input, live, |line| {
         index += 1;
+        said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
         let draw = crate::brain::draw_payload(line.draw, &format!("turn-{turn}-{index}"));
         let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw });
     })
     .await;
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
     let _ = app.emit_to(&label, "companion://say-end", turn);
+    if result.is_ok() && live() {
+        let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        crate::rewind::remember(&app, crate::rewind::Answer { at_ms, overlay: label.clone(), ask: asked, lines: said });
+    }
     result
 }
 

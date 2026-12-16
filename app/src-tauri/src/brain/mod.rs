@@ -19,8 +19,20 @@ pub struct BrainSettings {
     pub model: String,
 }
 
-/// What the user gave this turn: typed text and/or spoken audio, the screenshot, and an optional circled area on the 1280x720 canvas.
+/// Most earlier exchanges a chat sends back, and the most characters kept from each side.
+const HISTORY_TURNS: usize = 10;
+const HISTORY_CHARS: usize = 2000;
+
+/// One earlier exchange in a cursor chat: what the user asked and what Charlie said.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Exchange {
+    pub ask: String,
+    pub reply: String,
+}
+
+/// What the user gave this turn: typed text and/or spoken audio, the screenshot, an optional circled area on the 1280x720 canvas, and the chat so far.
 pub(crate) struct TurnInput {
+    pub history: Vec<Exchange>,
     pub text: Option<String>,
     pub wav: Option<Vec<u8>>,
     pub jpeg: Option<Vec<u8>>,
@@ -89,14 +101,14 @@ pub(crate) fn request_body(model: &str, input: &TurnInput) -> Value {
     if let Some(wav) = &input.wav {
         content.push(json!({ "type": "input_audio", "input_audio": { "data": b64(wav), "format": "wav" } }));
     }
-    json!({
-        "model": model,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": PROMPT },
-            { "role": "user", "content": content },
-        ],
-    })
+    let clip = |text: &str| text.chars().take(HISTORY_CHARS).collect::<String>();
+    let mut messages = vec![json!({ "role": "system", "content": PROMPT })];
+    for earlier in &input.history[input.history.len().saturating_sub(HISTORY_TURNS)..] {
+        messages.push(json!({ "role": "user", "content": clip(&earlier.ask) }));
+        messages.push(json!({ "role": "assistant", "content": clip(&earlier.reply) }));
+    }
+    messages.push(json!({ "role": "user", "content": content }));
+    json!({ "model": model, "stream": true, "messages": messages })
 }
 
 #[derive(Default)]
@@ -396,8 +408,20 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
+        let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
+        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None };
+        let messages = request_body("m", &input)["messages"].as_array().unwrap().clone();
+        assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
+        assert_eq!(messages[1]["content"], "q2");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[20]["content"].as_str().unwrap().len(), HISTORY_CHARS);
+        assert_eq!(messages[21]["content"][0]["text"], "now");
+    }
+
+    #[test]
     fn request_carries_screen_audio_and_circled_area() {
-        let input = TurnInput { text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)) };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)) };
         let body = request_body("m", &input);
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));

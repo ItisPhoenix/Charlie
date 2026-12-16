@@ -9,4 +9,6 @@ Every user-facing setting, where it is shown, and where it is stored. Settings o
 | Brain API key | Settings → Brain | `brain.key` | DPAPI-protected, file ACL restricted to the user; written only when a new key is entered and never sent back to the page. |
 | Comet trail | Settings → Cursor | `ui.json` (`trail`) | On by default. Broadcast to every window as `ui://prefs` when changed. |
 | Captions while speaking | Settings → Cursor | `ui.json` (`captions`: `cursor` or `notch`) | `cursor` shows each sentence beside the comet; `notch` scrolls it through the notch pill, which widens to 360 px while speaking. |
+| Chat | Settings → Cursor | `ui.json` (`chat`: `cursor` or `notch`) | Where Ctrl+Alt+Space opens the chat card: beside the comet or centred at the top of the screen it opens on. |
+| Keep answers for Rewind | Settings → Cursor | `ui.json` (`rewind`), `rewind.json` | On by default. Keeps the last 50 answers on this PC; turning it off deletes `rewind.json`. |
 | Dock apps | Settings → Island | `dock-apps.json` | Up to eight of the apps installed on this PC; the island launches only pinned apps. |

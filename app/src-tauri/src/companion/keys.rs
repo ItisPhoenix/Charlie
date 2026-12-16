@@ -1,4 +1,4 @@
-//! Talk/text gesture state machine over polled keys: hold Ctrl+Alt to talk, Ctrl+Alt+Space for text, Esc cancels; nothing is hooked or swallowed.
+//! Talk/text gesture state machine over polled keys: hold Ctrl+Alt to talk, Ctrl+Alt+Space for text, Ctrl+Alt+Z to rewind, Esc cancels; nothing is hooked or swallowed.
 
 /// Milliseconds the bare Ctrl+Alt chord must be held before talking starts.
 pub(crate) const TALK_HOLD_MS: u64 = 150;
@@ -10,6 +10,7 @@ pub(crate) struct Keys {
     pub shift: bool,
     pub win: bool,
     pub space: bool,
+    pub z: bool,
     pub esc: bool,
     /// Any other non-mouse key is down.
     pub other: bool,
@@ -29,6 +30,8 @@ pub(crate) enum Gesture {
     Pending { since_ms: u64 },
     Talking,
     Text,
+    /// Ctrl+Alt held after Z; each new press of Z steps further back.
+    Rewinding { z_held: bool },
     /// Ignore everything until Ctrl and Alt are both released.
     Suppressed,
 }
@@ -40,6 +43,8 @@ pub(crate) enum GestureEvent {
     TalkEnd,
     TextOpen,
     Cancel,
+    Rewind,
+    RewindEnd,
 }
 
 /// Ctrl+Alt+<other key> belongs to another app's shortcut, so it never starts talking.
@@ -48,6 +53,9 @@ pub(crate) fn step(gesture: Gesture, keys: Keys, now_ms: u64) -> (Gesture, Optio
     use GestureEvent::*;
     match gesture {
         Idle | Pending { .. } if keys.chord() && keys.space => (Text, Some(TextOpen)),
+        // Rewind can open the chat without the Ctrl+Alt+Space gesture; it is still the text box.
+        Idle if keys.text_open => (Text, None),
+        Idle | Pending { .. } if keys.chord() && keys.z => (Rewinding { z_held: true }, Some(Rewind)),
         Idle | Pending { .. } if keys.chord() && keys.other => (Suppressed, None),
         Idle if keys.chord() => (Pending { since_ms: now_ms }, None),
         Idle => (Idle, None),
@@ -58,6 +66,10 @@ pub(crate) fn step(gesture: Gesture, keys: Keys, now_ms: u64) -> (Gesture, Optio
         Talking if keys.chord() && keys.space => (Text, Some(TextOpen)),
         Talking if !keys.chord() => (Idle, Some(TalkEnd)),
         Talking => (Talking, None),
+        Rewinding { .. } if keys.esc => (Suppressed, Some(RewindEnd)),
+        Rewinding { .. } if !keys.chord() => if keys.ctrl || keys.alt { (Suppressed, None) } else { (Idle, None) },
+        Rewinding { z_held: false } if keys.z => (Rewinding { z_held: true }, Some(Rewind)),
+        Rewinding { .. } => (Rewinding { z_held: keys.z }, None),
         Text if keys.esc => (Suppressed, Some(Cancel)),
         Text if keys.text_open => (Text, None),
         Text | Suppressed if keys.ctrl || keys.alt => (Suppressed, None),
@@ -79,6 +91,7 @@ pub(crate) fn read(text_open: bool) -> Keys {
         shift: down(0xA0) || down(0xA1),
         win: down(0x5B) || down(0x5C),
         space: down(0x20),
+        z: down(0x5A),
         esc: down(0x1B),
         other: false,
         text_open,
@@ -95,9 +108,9 @@ pub(crate) fn read(text_open: bool) -> Keys {
     Keys { text_open, ..Keys::default() }
 }
 
-/// Mouse buttons, modifiers, Caps Lock, Space and Esc are part of the gesture, not "other" keys.
+/// Mouse buttons, modifiers, Caps Lock, Space, Z and Esc are part of the gesture, not "other" keys.
 fn is_ignored_vk(vk: i32) -> bool {
-    matches!(vk, 0x01..=0x06 | 0x10..=0x12 | 0x14 | 0x1B | 0x20 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFF)
+    matches!(vk, 0x01..=0x06 | 0x10..=0x12 | 0x14 | 0x1B | 0x20 | 0x5A | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFF)
 }
 
 #[cfg(test)]
@@ -106,8 +119,8 @@ mod tests {
     use Gesture::*;
     use GestureEvent::*;
 
-    const CHORD: Keys = Keys { ctrl: true, alt: true, shift: false, win: false, space: false, esc: false, other: false, text_open: false };
-    const NONE: Keys = Keys { ctrl: false, alt: false, shift: false, win: false, space: false, esc: false, other: false, text_open: false };
+    const CHORD: Keys = Keys { ctrl: true, alt: true, shift: false, win: false, space: false, z: false, esc: false, other: false, text_open: false };
+    const NONE: Keys = Keys { ctrl: false, alt: false, shift: false, win: false, space: false, z: false, esc: false, other: false, text_open: false };
 
     fn run(frames: &[(Keys, u64)]) -> Vec<GestureEvent> {
         let mut gesture = Idle;
@@ -168,5 +181,22 @@ mod tests {
     fn mouse_buttons_are_part_of_the_circle_gesture() {
         assert!(is_ignored_vk(0x01) && is_ignored_vk(0x02));
         assert!(!is_ignored_vk(0x54));
+    }
+
+    #[test]
+    fn each_tap_of_z_with_the_chord_held_steps_back_once() {
+        let z = Keys { z: true, ..CHORD };
+        let events = run(&[(CHORD, 0), (z, 40), (z, 80), (CHORD, 120), (z, 160), (CHORD, 400), (NONE, 500), (CHORD, 600), (CHORD, 900)]);
+        assert_eq!(events, vec![Rewind, Rewind, TalkStart]);
+        let esc = Keys { esc: true, ..CHORD };
+        assert_eq!(run(&[(Keys { z: true, ..CHORD }, 0), (esc, 50), (NONE, 90)]), vec![Rewind, RewindEnd]);
+    }
+
+    #[test]
+    fn a_chat_opened_by_rewind_is_the_text_box() {
+        let open = Keys { text_open: true, ..NONE };
+        let held = Keys { text_open: true, ..CHORD };
+        assert!(run(&[(open, 0), (held, 10), (held, 400)]).is_empty());
+        assert_eq!(run(&[(open, 0), (Keys { esc: true, text_open: true, ..NONE }, 10)]), vec![Cancel]);
     }
 }

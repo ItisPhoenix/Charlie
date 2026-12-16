@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptMessage, pillWidth, tickerMs, windowDuring } from "../src/notch/model";
+import { acceptMessage, pillWidth, tickerMs, windowDuring, rewindStep } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
@@ -28,5 +28,13 @@ describe("notch window and owner", () => {
     expect(acceptMessage(owner, { kind: "idle", from: "overlay-0" })).toEqual({ accept: false, owner: "overlay-1" });
     owner = acceptMessage(owner, { kind: "idle", from: "overlay-1" }).owner;
     expect(owner).toBeNull();
+  });
+});
+
+describe("rewind", () => {
+  it("steps one answer at a time and holds at both ends", () => {
+    expect(rewindStep(0, 120, 3)).toBe(1);
+    expect(rewindStep(2, 40, 3)).toBe(2);
+    expect(rewindStep(0, -40, 3)).toBe(0);
   });
 });

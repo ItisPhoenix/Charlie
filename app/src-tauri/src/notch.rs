@@ -11,7 +11,7 @@ const PREFS_FILE: &str = "ui.json";
 static BEFORE_SETTINGS: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "lowercase")]
-pub enum Captions {
+pub enum Place {
     #[default]
     Cursor,
     Notch,
@@ -20,14 +20,18 @@ pub enum Captions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
 pub struct UiPrefs {
     /// Where spoken sentences are shown: beside the comet, or scrolling through the notch pill.
-    pub captions: Captions,
+    pub captions: Place,
+    /// Where Ctrl+Alt+Space opens the chat: beside the cursor, or under the notch.
+    pub chat: Place,
     /// The soft tail behind the comet.
     pub trail: bool,
+    /// Keeps the last answers on this PC so Rewind can step back through them.
+    pub rewind: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { captions: Captions::Cursor, trail: true }
+        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true }
     }
 }
 
@@ -134,6 +138,9 @@ pub fn ui_prefs_save(app: AppHandle, prefs: UiPrefs) -> Result<(), String> {
     let path = crate::brain::data_dir(&app)?.join(PREFS_FILE);
     let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
     crate::platform::keystore::atomic_write(&path, &bytes).map_err(|e| format!("{e:?}"))?;
+    if !prefs.rewind {
+        crate::rewind::forget(&app);
+    }
     // Every window reads the same choices, so a change applies at once in the overlays and the notch.
     app.emit("ui://prefs", &prefs).map_err(|e| e.to_string())
 }
@@ -160,8 +167,8 @@ mod tests {
 
     #[test]
     fn prefs_default_to_cursor_captions_with_a_trail_and_tolerate_missing_fields() {
-        assert_eq!(UiPrefs::default(), UiPrefs { captions: Captions::Cursor, trail: true });
+        assert_eq!(UiPrefs::default(), UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true });
         let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch"}"#).unwrap();
-        assert_eq!(parsed, UiPrefs { captions: Captions::Notch, trail: true });
+        assert_eq!(parsed, UiPrefs { captions: Place::Notch, ..UiPrefs::default() });
     }
 }
