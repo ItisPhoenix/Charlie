@@ -70,7 +70,13 @@ fn take_sentences(text: &mut String) -> Vec<String> {
 
 /// The draw tool's marks; a malformed mark is dropped without losing the rest.
 fn marks(args: &Value) -> Vec<RawDrawOp> {
-    args["marks"].as_array().into_iter().flatten().filter_map(|mark| serde_json::from_value(mark.clone()).ok()).collect()
+    args["marks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|mark| serde_json::from_value(mark.clone()).ok())
+        .filter(crate::draw::draw_ops::raw_mark_is_plausible)
+        .collect()
 }
 
 /// PCM samples and rate from the 44-byte WAV the mic produces.
@@ -786,6 +792,10 @@ where
             if content["interrupted"] == true {
                 stop_speaking(&queue, &mut held);
                 clear_graphics(app);
+                transcript.clear();
+                sentence_at = 0;
+                after_tool = false;
+                ending = None;
             }
             if content["turnComplete"] == true {
                 if after_tool {
@@ -966,8 +976,8 @@ mod tests {
 
     #[test]
     fn a_bad_mark_never_costs_the_others() {
-        let args = json!({ "marks": [{ "kind": "circle", "x": 10, "y": 20, "w": 30, "h": 30 }, { "kind": "sparkle" }] });
-        assert_eq!(marks(&args).len(), 1);
+        let args = json!({ "marks": [{ "kind": "circle", "x": 10, "y": 20, "w": 30, "h": 30 }, { "kind": "sparkle" }, { "kind": "label" }, { "kind": "connect", "to_id": 2 }] });
+        assert_eq!(marks(&args).len(), 2);
     }
 
     #[test]
@@ -1035,6 +1045,10 @@ mod tests {
         assert_eq!(ledger.get("call-1").unwrap()["response"]["result"], "shown");
         ledger.remember("call-1", json!({ "id": "call-1", "response": { "result": "twice" } }));
         assert_eq!(ledger.get("call-1").unwrap()["response"]["result"], "shown");
+        assert!(ledger.reserve("call-2"));
+        assert!(!ledger.reserve("call-2"));
+        ledger.clear_pending();
+        assert!(ledger.reserve("call-2"), "interrupted calls can be answered after a resend");
         for i in 0..70 {
             ledger.remember(&format!("c{i}"), json!({ "id": i }));
         }

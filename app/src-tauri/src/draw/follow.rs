@@ -116,10 +116,10 @@ fn update_group(group_id: &str, group: &mut StoredGroup, resolve: &dyn Fn(usize)
     }
     let mut fresh = group.raw.clone();
     draw_ops::place_on_items(&mut fresh, group.monitor, |id| placed_rects.get(&id).copied());
-    if fresh.is_empty() {
+    let validated = draw_ops::validate_draw_ops_lenient(fresh);
+    if validated.is_empty() {
         return Change::Removed;
     }
-    let Ok(validated) = draw_ops::validate_draw_ops(fresh) else { return Change::Removed };
     let payload = draw_ops::build_draw_payload(&validated, group_id);
     if payload == group.last {
         Change::Unchanged
@@ -221,6 +221,40 @@ mod tests {
         let moved_y = update.updates[0]["ops"][0]["y"].as_f64().unwrap();
         let original = payload["ops"][0]["y"].as_f64().unwrap();
         assert!(moved_y > original, "soft text mark shifted down: {original} -> {moved_y}");
+        clear();
+    }
+
+    #[test]
+    fn a_malformed_companion_op_does_not_discard_a_followed_group() {
+        let _guard = crate::lock_recovering(&TEST_LOCK);
+        clear();
+        let monitor = (0, 0, 1920, 1080);
+        let raw = vec![raw_op(json!({ "kind": "circle", "id": 1 })), raw_op(json!({ "kind": "label", "id": 1 }))];
+        let initial = (100, 100, 300, 140);
+        let mut placed = raw.clone();
+        draw_ops::place_on_items(&mut placed, monitor, |id| (id == 1).then_some(initial));
+        let payload = draw_ops::build_draw_payload(&draw_ops::validate_draw_ops_lenient(placed), "g");
+        let mut group = stored(raw, monitor, payload);
+        group.known.insert(1, initial);
+        crate::lock_recovering(groups()).insert("g".into(), group);
+        let moved = (500, 300, 700, 340);
+        let update = refresh_with(&|id| (id == 1).then_some(moved), &HashMap::new());
+        assert_eq!(update.updates.len(), 1, "{update:?}");
+        assert_eq!(update.updates[0]["ops"].as_array().map(Vec::len), Some(1));
+        assert!(update.removed.is_empty());
+        clear();
+    }
+
+    #[test]
+    fn a_follow_group_expires_after_the_maximum_mark_ttl() {
+        let _guard = crate::lock_recovering(&TEST_LOCK);
+        clear();
+        let mut group = stored(Vec::new(), (0, 0, 1920, 1080), Value::Null);
+        group.created = std::time::Instant::now() - std::time::Duration::from_secs(131);
+        crate::lock_recovering(groups()).insert("old".into(), group);
+        let update = refresh_with(&|_| None, &HashMap::new());
+        assert_eq!(update.removed, vec!["old".to_string()]);
+        assert!(crate::lock_recovering(groups()).is_empty());
         clear();
     }
 }

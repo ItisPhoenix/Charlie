@@ -49,6 +49,27 @@ fn hands_free_setup_enables_server_voice_detection() {
 }
 
 #[test]
+fn item_id_connects_survive_the_mark_gate_but_malformed_marks_do_not() {
+    let args = json!({ "marks": [{ "kind": "connect", "to_id": 2 }, { "kind": "label" }, { "kind": "path", "points": [[1, 1]] }, { "kind": "circle", "id": 1 }] });
+    let valid = marks(&args);
+    assert_eq!(valid.len(), 2);
+    assert!(valid.iter().any(|op| op.kind == crate::draw::draw_ops::DrawOpKind::Connect && op.to_id == Some(2)));
+}
+
+#[test]
+fn interrupt_keeps_a_fresh_push_to_talk_pin_but_release_clears_it() {
+    let mut owner = OwnerState::default();
+    owner.pin("overlay-2".into(), (-1920, 0, 1920, 1080));
+    owner.current = Some(("overlay-1".into(), (0, 0, 1920, 1080)));
+    owner.interrupt();
+    assert_eq!(owner.current, None);
+    assert!(owner.fresh);
+    assert_eq!(owner.target(), ("overlay-2".into(), (-1920, 0, 1920, 1080)));
+    owner.release();
+    assert_eq!(owner.screen_monitor(), None);
+}
+
+#[test]
 fn an_early_tool_target_is_kept_when_the_reply_starts() {
     let mut owner = OwnerState::default();
     owner.current = Some(("overlay-7".into(), (10, 20, 300, 200)));

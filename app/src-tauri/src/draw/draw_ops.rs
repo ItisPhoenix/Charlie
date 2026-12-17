@@ -247,6 +247,14 @@ pub fn validate_draw_ops_lenient(raw_ops: Vec<RawDrawOp>) -> Vec<ValidatedDrawOp
     raw_ops.into_iter().filter_map(|op| validate_one(op).ok()).take(MAX_DRAW_OPS).collect()
 }
 
+/// Pre-placement plausibility check for model marks: a connect op aimed at `to_id` becomes valid once items are placed.
+pub fn raw_mark_is_plausible(op: &RawDrawOp) -> bool {
+    if matches!(op.kind, DrawOpKind::Connect) && op.to_id.is_some() {
+        return true;
+    }
+    validate_one(op.clone()).is_ok()
+}
+
 /// Build the `companion://draw` event payload from validated ops.
 pub fn build_draw_payload(ops: &[ValidatedDrawOp], group_id: &str) -> Value {
     json!({
@@ -810,6 +818,10 @@ mod tests {
         assert_eq!(kept.len(), MAX_DRAW_OPS);
         assert_eq!(kept[0].kind, DrawOpKind::Circle);
         assert!(validate_draw_ops(vec![raw_op(json!({"kind":"circle"})), raw_op(json!({"kind":"label"}))]).is_err());
+        let connect = raw_op(json!({"kind":"connect","id":1,"to_id":2}));
+        assert!(raw_mark_is_plausible(&connect), "connect by item id is valid before placement");
+        assert!(!raw_mark_is_plausible(&raw_op(json!({"kind":"label"}))));
+        assert!(raw_mark_is_plausible(&raw_op(json!({"kind":"connect","x":1,"y":2,"to_x":30,"to_y":40}))));
     }
 
     #[test]

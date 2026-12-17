@@ -50,6 +50,8 @@ export interface ActiveMark {
   canvasHeight: number;
   createdAt: number;
   durationMs: number;
+  /** Index of this op inside its original payload, so follow updates match surviving marks after partial expiry. */
+  slot: number;
 }
 
 export type Part3dShape =

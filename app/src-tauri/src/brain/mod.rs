@@ -231,8 +231,8 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
     }
     match serde_json::from_str::<Wire>(line) {
         Ok(wire) => {
-            // One malformed mark never costs the sentence it rides with.
-            let draw: Vec<RawDrawOp> = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).collect();
+            // One malformed mark never costs the sentence it rides with, but an all-invalid draw list is not visible output.
+            let draw: Vec<RawDrawOp> = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).filter(draw_ops::raw_mark_is_plausible).collect();
             let has_draw = !draw.is_empty();
             let scene: Vec<draw_ops::ValidatedScene3d> = wire
                 .scene3d
@@ -530,7 +530,19 @@ pub fn brain_settings(app: AppHandle) -> BrainView {
 pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, live_key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String, provider_id: String) -> Result<(), String> {
     // Classic and Realtime keep separate connection settings: choosing Realtime never overwrites the Classic endpoint/model.
     let typed_base = base_url.trim();
-    let base_url = if typed_base.is_empty() { String::new() } else { endpoint(typed_base)? };
+    let base_url = if typed_base.is_empty() {
+        String::new()
+    } else {
+        match endpoint(typed_base) {
+            Ok(url) => url,
+            // Realtime/CLI hide the Classic URL; an in-progress invalid URL must not block saving the mode or provider.
+            Err(_) if provider != Provider::Compatible || mode == Mode::Realtime => {
+                let previous = load_settings(&app).base_url;
+                if endpoint(&previous).is_ok() { previous } else { String::new() }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if let Some(live) = live_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         save_live_key(&app, live)?;
     }
@@ -653,6 +665,10 @@ mod tests {
         let draw_only = parse_line(r#"{"draw":[{"kind":"circle","x":100,"y":100}]}"#).expect("draw-only line");
         assert_eq!(draw_only.draw.len(), 1);
         assert!(has_visible_output(&draw_only));
+        assert!(parse_line(r#"{"draw":[{"kind":"label"}]}"#).is_none());
+        assert!(parse_line(r#"{"draw":[{"kind":"path","points":[[1,1]]}]}"#).is_none());
+        let connect_only = parse_line(r#"{"draw":[{"kind":"connect","to_id":2}]}"#).expect("item-id connect stays until placement");
+        assert!(has_visible_output(&connect_only));
         let payload = draw_payload(vec![
             RawDrawOp { kind: draw_ops::DrawOpKind::Circle, id: None, to_id: None, x: Some(100.0), y: Some(100.0), w: None, h: None, to_x: None, to_y: None, text: None, element: None, to_element: None, color: None, fill: None, closed: None, points: None, line_width: None, delay_ms: None, ttl_ms: None },
             RawDrawOp { kind: draw_ops::DrawOpKind::Label, id: None, to_id: None, x: None, y: None, w: None, h: None, to_x: None, to_y: None, text: None, element: None, to_element: None, color: None, fill: None, closed: None, points: None, line_width: None, delay_ms: None, ttl_ms: None },

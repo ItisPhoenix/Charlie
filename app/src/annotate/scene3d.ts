@@ -24,6 +24,7 @@ interface AnimatedLabel {
 
 interface ActiveScene {
   scene: Scene3d;
+  stage: THREE.Scene;
   body: THREE.Group;
   labels: THREE.Group;
   parts: AnimatedPart[];
@@ -160,7 +161,6 @@ export function buildScene(scene: Scene3d): BuiltScene | null {
 /** Renders validated typed 3D figure scenes in the overlay with Three.js; animated build-in, spin, float and fade-out. */
 export class Scene3dPainter {
   private renderer: THREE.WebGLRenderer | null = null;
-  private three = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(36, 1, 0.05, 120);
   private active = new Map<string, ActiveScene>();
   private failed = false;
@@ -182,20 +182,26 @@ export class Scene3dPainter {
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1.08;
-      const ambient = new THREE.AmbientLight(0xffffff, 0.6);
-      const key = new THREE.DirectionalLight(0xffffff, 2.1);
-      key.position.set(3, 5, 4);
-      const rim = new THREE.DirectionalLight(0x93c5fd, 0.95);
-      rim.position.set(-4, 2, -3);
-      const fill = new THREE.PointLight(0x8b5cf6, 0.55, 12);
-      fill.position.set(-1.5, -2, 2.5);
-      this.three.add(ambient, key, rim, fill);
       this.camera.position.set(3.6, 2.6, 5.2);
       this.camera.lookAt(0, 0, 0);
     } catch {
       this.failed = true;
       this.renderer = null;
     }
+  }
+
+  /** Each active scene owns its stage so one scene's scissored pass cannot draw another scene's contents. */
+  private makeStage(): THREE.Scene {
+    const stage = new THREE.Scene();
+    const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+    const key = new THREE.DirectionalLight(0xffffff, 2.1);
+    key.position.set(3, 5, 4);
+    const rim = new THREE.DirectionalLight(0x93c5fd, 0.95);
+    rim.position.set(-4, 2, -3);
+    const fill = new THREE.PointLight(0x8b5cf6, 0.55, 12);
+    fill.position.set(-1.5, -2, 2.5);
+    stage.add(ambient, key, rim, fill);
+    return stage;
   }
 
   enqueue(payload: Draw3dPayload, now = performance.now()): void {
@@ -213,9 +219,11 @@ export class Scene3dPainter {
     const built = buildScene(scene);
     if (!built) return;
     const ttl = Number.isFinite(scene.ttl_ms) ? scene.ttl_ms : 0;
-    this.three.add(built.body, built.labels);
+    const stage = this.makeStage();
+    stage.add(built.body, built.labels);
     const active: ActiveScene = {
       scene,
+      stage,
       body: built.body,
       labels: built.labels,
       parts: built.parts,
@@ -248,7 +256,7 @@ export class Scene3dPainter {
       if (Array.isArray(material)) material.forEach(disposeOne);
       else if (material) disposeOne(material);
     });
-    this.three.remove(group);
+    group.removeFromParent();
   }
 
   private removeScene(active: ActiveScene): void {
@@ -348,8 +356,7 @@ export class Scene3dPainter {
       renderer.setScissor(left, height - top - h, w, h);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.three.background = null;
-      renderer.render(this.three, this.camera);
+      renderer.render(active.stage, this.camera);
     }
   }
 }

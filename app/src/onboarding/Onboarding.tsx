@@ -47,22 +47,27 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
   const [status, setStatus] = useState("");
 
   useEffect(() => {
-    void invoke<ModelProvider[]>("brain_providers").then(async (list) => {
-      setProviders(list);
-      const view = await invoke<BrainView>("brain_settings");
-      const base = view.base_url || GEMINI_URL;
-      setMode(view.mode);
-      setProvider(view.provider);
-      setUrl(base);
-      setProviderId(resolvedProviderId(list, view.provider_id ?? "", base));
-      setModel(view.model);
-      setHasKey(view.has_key);
-      setHasLiveKey(view.has_live_key);
-      setLiveModel(view.live_model);
-      setCliModel(view.cli_model);
-      if (view.live_model) setLiveModels([view.live_model]);
-      if (view.model) setModels([view.model]);
-    }, () => undefined);
+    void (async () => {
+      try {
+        const list = await invoke<ModelProvider[]>("brain_providers");
+        setProviders(list);
+        const view = await invoke<BrainView>("brain_settings");
+        const base = view.base_url || GEMINI_URL;
+        setMode(view.mode);
+        setProvider(view.provider);
+        setUrl(base);
+        setProviderId(resolvedProviderId(list, view.provider_id ?? "", base));
+        setModel(view.model);
+        setHasKey(view.has_key);
+        setHasLiveKey(view.has_live_key);
+        setLiveModel(view.live_model);
+        setCliModel(view.cli_model);
+        if (view.live_model) setLiveModels([view.live_model]);
+        if (view.model) setModels([view.model]);
+      } catch (error) {
+        setStatus(String(error));
+      }
+    })();
   }, []);
 
   useEffect(() => {
@@ -80,8 +85,8 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
     setStatus("");
     try {
       const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key || null });
-      setModels(list);
-      if (!list.includes(model)) setModel(list[0] ?? "");
+      setModels(model && !list.includes(model) ? [model, ...list] : list);
+      setModel((current) => current || list[0] || "");
       if (list.length === 0) setStatus("This endpoint lists no models.");
     } catch (error) {
       setModels([]);
@@ -92,8 +97,8 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
     setStatus("");
     try {
       const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_URL, key: liveKey.trim() || null });
-      setLiveModels(list);
-      if (!list.includes(liveModel)) setLiveModel(list[0] ?? "");
+      setLiveModels(liveModel && !list.includes(liveModel) ? [liveModel, ...list] : list);
+      setLiveModel((current) => current || list[0] || "");
       if (list.length === 0) setStatus("This key lists no Live models.");
     } catch (error) {
       setStatus(String(error));
@@ -194,7 +199,9 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
                   if (!picked) return;
                   setProviderId(picked.id);
                   setUrl(picked.baseUrl);
-                  if (!models.includes(model)) setModels([]);
+                  setModels([]);
+                  setModel("");
+                  setHasKey(false);
                 }}
               />
             </div>
@@ -211,6 +218,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
                 onChange={(e) => {
                   const next = e.target.value;
                   setUrl(next);
+                  setHasKey(false);
                   if (providerId !== CUSTOM_PROVIDER && providerById(providers, providerId)?.baseUrl !== next) setProviderId(CUSTOM_PROVIDER);
                 }}
                 placeholder="https://host/v1"

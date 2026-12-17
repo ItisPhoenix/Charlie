@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CUSTOM_PROVIDER, GEMINI_OPENAI_URL, providerById, providerByName, providerByUrl, providerLabel, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../src/modelProviders";
+import { CUSTOM_PROVIDER, GEMINI_OPENAI_URL, isGeminiUrl, isLocalUrl, providerById, providerByName, providerByUrl, providerLabel, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../src/modelProviders";
 
 const providers: ModelProvider[] = [
   { id: "gemini", name: "Google Gemini", baseUrl: GEMINI_OPENAI_URL, group: "cloud", envKey: "GEMINI_API_KEY", note: "Gemini chat models", keyless: false },
@@ -30,5 +30,17 @@ describe("model provider helpers", () => {
     expect(options).toHaveLength(providers.length + 1);
     expect(providerLabel(providers[1])).toBe("LM Studio (local)");
     expect(options.at(-1)).toEqual({ value: "Custom endpoint", label: "Custom endpoint" });
+  });
+
+  it("recognizes only real local hosts and the exact Gemini origin", () => {
+    for (const url of ["http://127.0.0.1:1234/v1", "http://localhost:11434/v1", "http://[::1]:8080/v1", "http://10.0.0.5:8000/v1", "http://192.168.1.20/v1", "http://172.20.1.5/v1", "http://mybox.local/v1", "http://server:8080/v1"]) {
+      expect(isLocalUrl(url), url).toBe(true);
+    }
+    for (const url of ["https://localhost.evil.test/v1", "http://localhost.evil.test/v1", "http://10.evil.test/v1", "http://127.0.0.1.evil.test/v1", "https://api.openai.com/v1", "not a url"]) {
+      expect(isLocalUrl(url), url).toBe(false);
+    }
+    expect(isGeminiUrl(GEMINI_OPENAI_URL)).toBe(true);
+    expect(isGeminiUrl("https://generativelanguage.googleapis.com.evil.test/v1beta/openai")).toBe(false);
+    expect(isGeminiUrl("http://generativelanguage.googleapis.com/v1beta/openai")).toBe(false);
   });
 });

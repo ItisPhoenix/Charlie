@@ -22,7 +22,7 @@ Charlie is a Windows desktop cursor companion, not a coding agent, a provider ro
 | Output | Validated 2D marks (including element-anchored marks that follow scroll/window movement) and Three.js 3D figures; sandboxed lesson scripts; arbitrary model-written code never runs. |
 | Local data and privacy | Local SQLite memory (keyword + deterministic embeddings), Rewind (last 50 answers; 2D marks, not 3D scenes), zero telemetry, DPAPI-protected secrets; optional Hindsight and Hermes connections. |
 | Optional local models | One-click downloads for STT (Fluid Speech Pro, Parakeet TDT v2), TTS (Supertonic 3/2, Kokoro 82M, Piper Amy) and screen helpers. Every file is SHA-256 pinned and fails closed; license shown before download; nothing heavy bundled. |
-| Maturity and process | Version 0.1.0. **Current working tree (not a 0.1.0 release guarantee): 351 Rust tests (18 ignored live/heavy probes) and 104 frontend tests.** A Windows CI workflow is included in the repository; no public CI run history yet; software is unsigned; no signed update manifest is published or verified end-to-end yet. |
+| Maturity and process | Version 0.1.0. **Current working tree (not a 0.1.0 release guarantee): 355 Rust tests (18 ignored live/heavy probes) and 106 frontend tests.** A Windows CI workflow is included in the repository; no public CI run history yet; software is unsigned; no signed update manifest is published or verified end-to-end yet. |
 
 ## 1. Voice and desktop-control peers (external, re-verify)
 
@@ -67,7 +67,7 @@ Charlie's Classic provider layer is a curated picker, not a provider platform. T
 - **On-screen explanation:** typed, validated 2D marks and Three.js 3D figures paced with speech; saved lessons run through a sandboxed helper interpreter rather than arbitrary generated code.
 - **Local privacy and speech:** optional local STT/TTS downloads with SHA-256 pinning and fail-closed loads, local SQLite memory, zero telemetry, DPAPI-protected secrets, and optional Hindsight/Hermes connections.
 - **Classic provider choice:** 25 OpenAI-compatible endpoints (cloud and local) plus ChatGPT via Codex CLI and Claude via Claude Code, with Classic and Realtime settings stored separately.
-- **Tests (current working tree):** 351 Rust tests (18 ignored live/heavy probes) and 104 frontend tests — a working-tree count, not a 0.1.0 release guarantee.
+- **Tests (current working tree):** 355 Rust tests (18 ignored live/heavy probes) and 106 frontend tests — a working-tree count, not a 0.1.0 release guarantee.
 
 ## Charlie gaps and limitations (0.1.0)
 

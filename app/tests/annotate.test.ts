@@ -360,6 +360,19 @@ describe("AnnotationPainter follow updates", () => {
     painter.replaceGroup({ groupId: "never", canvasWidth: 1280, canvasHeight: 720, ops: [mark(220)] }, 7200);
     expect(painter.activeCount()).toBe(0);
   });
+
+  it("keeps only surviving slots when a partial group update arrives after one mark expired", () => {
+    const painter = new AnnotationPainter();
+    const { ctx } = makeRecordingCtx();
+    const short = { ...mark(100), ttl_ms: 1000 };
+    const long = { ...mark(300), ttl_ms: 5000 };
+    painter.enqueue({ groupId: "g2", canvasWidth: 1280, canvasHeight: 720, ops: [short, long] }, 1000);
+    painter.prune(2500);
+    expect(painter.activeCount()).toBe(1);
+    painter.replaceGroup({ groupId: "g2", canvasWidth: 1280, canvasHeight: 720, ops: [mark(120), mark(320)] }, 2600);
+    expect(painter.activeCount()).toBe(1);
+    expect(painter.render(ctx, 1280, 720, 2700)).toBe(true);
+  });
 });
 
 describe("wrapTextLines", () => {

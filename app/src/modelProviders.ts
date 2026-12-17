@@ -55,7 +55,31 @@ export function providerSelection(providers: readonly ModelProvider[], id: strin
 
 /** True when the current URL uses a local/private HTTP server (no key usually needed). */
 export function isLocalUrl(url: string): boolean {
-  return /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url.trim());
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "::1" || host === "[::1]") return true;
+    if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home.arpa")) return true;
+    const parts = host.split(".");
+    if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
+      const [a, b] = parts.map(Number);
+      return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+    }
+    return !host.includes(".");
+  } catch {
+    return false;
+  }
+}
+
+/** True only for the Google Generative Language HTTPS origin. */
+export function isGeminiUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "https:" && parsed.hostname === "generativelanguage.googleapis.com";
+  } catch {
+    return false;
+  }
 }
 
 export function providerLabel(provider: ModelProvider): string {

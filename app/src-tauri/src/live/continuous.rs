@@ -252,6 +252,14 @@ impl OwnerState {
         self.fresh = false;
         self.current = None;
     }
+
+    /// An interrupt ends the current turn but keeps a fresh push-to-talk pin that arrived with the same gesture.
+    fn interrupt(&mut self) {
+        self.current = None;
+        if !self.fresh {
+            self.pinned = None;
+        }
+    }
 }
 
 fn abort_tasks(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>) {
@@ -328,10 +336,6 @@ fn finish_turn(app: &AppHandle, turn: Turn) {
     crate::rewind::remember(app, crate::rewind::Answer { at_ms, overlay: turn.overlay, ask: asked, lines: turn.said });
 }
 
-fn validate_marks_keep(op: crate::draw::draw_ops::RawDrawOp) -> bool {
-    !crate::draw::draw_ops::validate_draw_ops_lenient(vec![op]).is_empty()
-}
-
 /// Overlay payload for one hands-free line: voiced lines are already heard in Gemini's voice, and marks/scenes ride with their sentence.
 fn line_payload(turn: u32, line: &Line, draw: Option<Value>, scene: Vec<Value>) -> Value {
     serde_json::json!({
@@ -357,7 +361,9 @@ fn emit_line(app: &AppHandle, overlay: &str, monitor: Monitor, turn: u32, index:
         crate::draw::follow::remember(&group, &raw, monitor, payload);
     }
     let scene: Vec<Value> = line.scene.iter().enumerate().map(|(i, item)| build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
-    let _ = app.emit_to(overlay, "companion://say", line_payload(turn, line, draw, scene));
+    if !line.say.is_empty() || draw.is_some() || !scene.is_empty() {
+        let _ = app.emit_to(overlay, "companion://say", line_payload(turn, line, draw, scene));
+    }
     draw_ops
 }
 
@@ -598,6 +604,7 @@ async fn receive_loop(
             crate::act::clear_resume();
             tool_epoch.fetch_add(1, Ordering::AcqRel);
             abort_tasks(&tasks);
+            crate::lock_recovering(&ledger).clear_pending();
             transcript.clear();
             early.reset();
             response_open = false;
@@ -605,7 +612,7 @@ async fn receive_loop(
                 finish_turn(app, done);
             }
             speaking = false;
-            crate::lock_recovering(&owner).release();
+            crate::lock_recovering(&owner).interrupt();
             turn_active.store(false, Ordering::Release);
             let _ = app.emit_to("island", "notch://state", listen_state());
         }
@@ -710,6 +717,7 @@ async fn receive_loop(
             crate::companion::cancel_generation();
             tool_epoch.fetch_add(1, Ordering::AcqRel);
             abort_tasks(&tasks);
+            crate::lock_recovering(&ledger).clear_pending();
             transcript.clear();
             early.reset();
             response_open = false;
@@ -717,7 +725,7 @@ async fn receive_loop(
             if let Some(done) = turn.take() {
                 finish_turn(app, done);
             }
-            crate::lock_recovering(&owner).release();
+            crate::lock_recovering(&owner).interrupt();
             turn_active.store(false, Ordering::Release);
             let _ = app.emit_to("island", "notch://state", listen_state());
         }
@@ -765,7 +773,7 @@ async fn handle_tool_calls(
         match name.as_str() {
             "draw" => {
                 let stopped = stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
-                let valid: Vec<_> = marks(&args).into_iter().filter(|op| validate_marks_keep(op.clone())).collect();
+                let valid = marks(&args);
                 let result = if stopped {
                     "Stopped.".to_string()
                 } else if valid.is_empty() {
@@ -775,8 +783,11 @@ async fn handle_tool_calls(
                     let turn = TURN_ID.fetch_add(1, Ordering::AcqRel);
                     let line = Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), next: Vec::new() };
                     let mut index = 0;
-                    emit_line(app, &overlay, monitor, turn, &mut index, &line);
-                    "shown".to_string()
+                    if emit_line(app, &overlay, monitor, turn, &mut index, &line).is_empty() {
+                        "That draw call had no valid marks.".to_string()
+                    } else {
+                        "shown".to_string()
+                    }
                 };
                 let response = json!({ "id": id, "name": name, "response": { "result": result } });
                 crate::lock_recovering(ledger).remember(&id, response.clone());

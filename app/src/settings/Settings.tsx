@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_PREFS, type UiPrefs } from "../notch/model";
 import "../ui/theme.css";
 import { Select } from "../ui/Select";
-import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, isLocalUrl, providerById, providerByName, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
+import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, isGeminiUrl, isLocalUrl, providerById, providerByName, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
 import "./settings.css";
 
 type Mode = "classic" | "realtime";
@@ -23,7 +23,7 @@ const DOCK_MAX = 8;
 const DOCK_RESULTS = 8;
 
 const GEMINI_URL = GEMINI_OPENAI_URL;
-const isGemini = (value: string): boolean => value.startsWith("https://generativelanguage.googleapis.com");
+const isGemini = isGeminiUrl;
 
 const icon = (d: string): ReactNode => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -85,6 +85,8 @@ function Brain() {
   const [busy, setBusy] = useState<"models" | "live" | "cli" | null>(null);
   const loaded = useRef(false);
   const savedSnapshot = useRef("");
+  const savedUrl = useRef(GEMINI_URL);
+  const pendingSave = useRef<{ snapshot: string; payload: Record<string, unknown> } | null>(null);
 
   const loadAccount = async (next: Provider): Promise<void> => {
     setAccount(null);
@@ -115,26 +117,32 @@ function Brain() {
   };
 
   useEffect(() => {
-    void invoke<ModelProvider[]>("brain_providers").then(async (list) => {
-      setProviders(list);
-      const view = await invoke<BrainView>("brain_settings");
-      const loadedUrl = view.base_url || GEMINI_URL;
-      setUrl(loadedUrl);
-      setModel(view.model);
-      setMode(view.mode);
-      setLiveModel(view.live_model);
-      setProvider(view.provider);
-      setProviderId(resolvedProviderId(list, view.provider_id ?? "", loadedUrl));
-      setCliModel(view.cli_model);
-      setCliModels(view.cli_model ? [{ id: view.cli_model, name: view.cli_model, note: "" }] : []);
-      if (view.live_model) setLiveModels([view.live_model]);
-      setHasKey(view.has_key);
-      setHasLiveKey(view.has_live_key);
-      if (view.model) setModels([view.model]);
-      savedSnapshot.current = JSON.stringify([loadedUrl, view.model, view.mode, view.live_model, view.provider, view.cli_model, resolvedProviderId(list, view.provider_id ?? "", loadedUrl)]);
-      loaded.current = true;
-      if (view.provider !== "compatible") void loadCliModels(view.provider);
-    }, (error_: unknown) => setStatus(String(error_)));
+    void (async () => {
+      try {
+        const list = await invoke<ModelProvider[]>("brain_providers");
+        setProviders(list);
+        const view = await invoke<BrainView>("brain_settings");
+        const loadedUrl = view.base_url || GEMINI_URL;
+        setUrl(loadedUrl);
+        savedUrl.current = loadedUrl;
+        setModel(view.model);
+        setMode(view.mode);
+        setLiveModel(view.live_model);
+        setProvider(view.provider);
+        setProviderId(resolvedProviderId(list, view.provider_id ?? "", loadedUrl));
+        setCliModel(view.cli_model);
+        setCliModels(view.cli_model ? [{ id: view.cli_model, name: view.cli_model, note: "" }] : []);
+        if (view.live_model) setLiveModels([view.live_model]);
+        setHasKey(view.has_key);
+        setHasLiveKey(view.has_live_key);
+        if (view.model) setModels([view.model]);
+        savedSnapshot.current = JSON.stringify([loadedUrl, view.model, view.mode, view.live_model, view.provider, view.cli_model, resolvedProviderId(list, view.provider_id ?? "", loadedUrl)]);
+        loaded.current = true;
+        if (view.provider !== "compatible") void loadCliModels(view.provider);
+      } catch (error) {
+        setStatus(String(error));
+      }
+    })();
   }, []);
 
   const persist = async (quiet: boolean): Promise<void> => {
@@ -149,11 +157,13 @@ function Brain() {
         setHasKey(true);
         setKey("");
       }
+      savedUrl.current = url;
       if (typedLive) {
         setHasLiveKey(true);
         setLiveKey("");
       }
       savedSnapshot.current = snapshot;
+      if (pendingSave.current?.snapshot === snapshot) pendingSave.current = null;
       if (!quiet) setStatus("Saved.");
     } catch (error) {
       setStatus(String(error));
@@ -163,13 +173,20 @@ function Brain() {
   // Discrete settings save themselves instead of depending on the owner finding the Save button or losing edits on close.
   useEffect(() => {
     if (!loaded.current) return;
-    if (provider === "compatible" && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
+    if (mode === "classic" && provider === "compatible" && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
     const snapshot = JSON.stringify([url, model, mode, liveModel, provider, cliModel, providerId]);
     if (snapshot === savedSnapshot.current) return;
+    const payload = { baseUrl: url, model, key: null, liveKey: null, mode, liveModel, provider, cliModel, providerId };
+    pendingSave.current = { snapshot, payload };
     const timer = window.setTimeout(() => {
-      void invoke("brain_save", { baseUrl: url, model, key: null, liveKey: null, mode, liveModel, provider, cliModel, providerId }).then(
+      void invoke("brain_save", payload).then(
         () => {
-          savedSnapshot.current = snapshot;
+          // An older save finishing after a newer edit must not clear or regress the pending snapshot.
+          if (pendingSave.current?.snapshot === snapshot) {
+            savedSnapshot.current = snapshot;
+            savedUrl.current = url;
+            pendingSave.current = null;
+          }
           setStatus("Saved.");
         },
         (error_: unknown) => setStatus(String(error_)),
@@ -177,6 +194,17 @@ function Brain() {
     }, 350);
     return () => window.clearTimeout(timer);
   }, [url, model, mode, liveModel, provider, cliModel, providerId]);
+
+  // Switching Settings tabs unmounts Brain: flush a debounced edit instead of dropping it with the timer.
+  useEffect(
+    () => () => {
+      const pending = pendingSave.current;
+      if (loaded.current && pending && pending.snapshot !== savedSnapshot.current) {
+        void invoke("brain_save", pending.payload).catch(() => undefined);
+      }
+    },
+    [],
+  );
 
   const activeProvider = providerSelection(providers, providerId, url) === CUSTOM_PROVIDER_LABEL ? undefined : providerByUrl(providers, url);
   const providerChoice = providerSelection(providers, providerId, url);
@@ -331,7 +359,9 @@ function Brain() {
                   if (!picked) return;
                   setProviderId(picked.id);
                   setUrl(picked.baseUrl);
-                  setModels((current) => (current.includes(model) && model ? current : []));
+                  setModels([]);
+                  setModel("");
+                  if (picked.baseUrl !== savedUrl.current) setHasKey(false);
                 }}
               />
             </Row>
@@ -343,6 +373,7 @@ function Brain() {
                 onChange={(e) => {
                   const next = e.target.value;
                   setUrl(next);
+                  if (next !== savedUrl.current) setHasKey(false);
                   if (providerId !== CUSTOM_PROVIDER && providerById(providers, providerId)?.baseUrl !== next) setProviderId(CUSTOM_PROVIDER);
                 }}
                 placeholder="https://host/v1"

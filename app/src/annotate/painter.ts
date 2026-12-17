@@ -316,6 +316,7 @@ export class AnnotationPainter {
         canvasHeight: height,
         createdAt: now + Math.max(op.delay_ms ?? 0, i * 90),
         durationMs: DEFAULT_REVEAL_MS,
+        slot: i,
       });
     }
   }
@@ -339,25 +340,28 @@ export class AnnotationPainter {
   }
 
   /** Swap one group's marks in place, keeping each mark's reveal start when the count still lines up. */
-  replaceGroup(payload: DrawPayload, now = performance.now()): void {
+  replaceGroup(payload: DrawPayload, _now = performance.now()): void {
     if (!this.enabled) return;
     const width = payload.canvasWidth > 0 ? payload.canvasWidth : 1280;
     const height = payload.canvasHeight > 0 ? payload.canvasHeight : 720;
     const existing = this.marks.filter((mark) => mark.groupId === payload.groupId);
     // Follow updates only refresh marks still on screen; an update arriving after TTL/clear must not resurrect them.
     if (existing.length === 0) return;
+    const bySlot = new Map(existing.map((mark) => [mark.slot, mark]));
     const next: ActiveMark[] = [];
     for (let i = 0; i < payload.ops.length; i++) {
       const op = payload.ops[i];
       if (op.kind === "clear") continue;
-      const prior = existing[i];
+      const prior = bySlot.get(i);
+      if (!prior) continue;
       next.push({
         op,
         groupId: payload.groupId,
         canvasWidth: width,
         canvasHeight: height,
-        createdAt: prior?.createdAt ?? now + Math.max(op.delay_ms ?? 0, i * 90),
-        durationMs: prior?.durationMs ?? DEFAULT_REVEAL_MS,
+        createdAt: prior.createdAt,
+        durationMs: prior.durationMs,
+        slot: i,
       });
     }
     this.marks = [...this.marks.filter((mark) => mark.groupId !== payload.groupId), ...next];

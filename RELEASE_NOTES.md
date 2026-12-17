@@ -34,7 +34,7 @@
 | Local TTS probes ("Hello, I'm Charlie. This is a voice test.") | Supertonic 3 F2: 191,107 samples @ 44.1 kHz (10.1 s incl. first load); S3 M1: 195,524 @ 44.1 kHz; Supertonic 2 F2: 190,804 @ 44.1 kHz (6.0 s); Kokoro af_heart: 90,600 @ 24 kHz (4.0 s); Piper Amy: 59,904 @ 22.05 kHz (2.6 s) |
 | Local pipeline probe (debug) | capture median 300 ms (299-533), numbered items median 218 ms (214-579), decide median 2.37 ms, auto-match 5/5 |
 | Laya decision probe | load+run 17.6 s cold, warm choice 431 ms, Save p=0.99 |
-| Tests | 351 Rust tests passing (18 ignored live/heavy probes), 104 frontend tests passing |
+| Tests | 355 Rust tests passing (18 ignored live/heavy probes), 106 frontend tests passing |
 
 ## What the GitHub release should contain
 
