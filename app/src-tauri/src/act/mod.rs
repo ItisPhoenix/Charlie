@@ -4,7 +4,9 @@ mod desktop;
 pub(crate) mod input;
 mod stops;
 
-pub(crate) use desktop::{Step, MAX_STEPS};
+#[cfg(test)]
+pub(crate) use desktop::item_line;
+pub(crate) use desktop::{item_rect, screen_items, use_items, Step, MAX_STEPS};
 
 use std::sync::OnceLock;
 

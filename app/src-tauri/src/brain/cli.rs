@@ -497,15 +497,27 @@ mod tests {
     fn cli_smoke() {
         let provider = if std::env::var("CHARLIE_CLI").as_deref() == Ok("codex") { Provider::Codex } else { Provider::Claude };
         let model = std::env::var("CHARLIE_CLI_MODEL").unwrap_or_default();
-        let jpeg = crate::platform::screen_capture::capture_active_monitor_frame().ok().map(|(bytes, _)| bytes);
-        let input = super::super::TurnInput { history: Vec::new(), text: Some("Name one thing you see on my screen and circle it.".into()), wav: None, jpeg, circled: None };
+        let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+        let (jpeg, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
+        let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref()))).unwrap();
+        let ask = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Name one thing you see on my screen and circle it.".into());
+        let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items) };
         let messages = super::super::messages(&input);
         let data = std::env::temp_dir().join("charlie-cli-smoke");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let (mut text, started) = (String::new(), std::time::Instant::now());
         runtime.block_on(reply(provider, &model, &data, &messages, &|| true, &mut |t| text.push_str(t))).unwrap();
-        println!("{provider:?} {} ms\n{text}", started.elapsed().as_millis());
-        let lines = text.lines().filter_map(super::super::parse_line).collect::<Vec<_>>();
+        let mut lines = text.lines().filter_map(super::super::parse_line).collect::<Vec<_>>();
+        // Marks only, as the model gave them and as placed: the spoken text describes the user's screen.
+        println!("{provider:?} {} ms", started.elapsed().as_millis());
+        for line in &mut lines {
+            for op in &line.draw {
+                let named = |id: Option<usize>| id.and_then(|id| crate::act::item_line(id)).unwrap_or_default();
+                println!("given  {:?} id {:?} = {} to_id {:?} = {}", op.kind, op.id, named(op.id), op.to_id, named(op.to_id));
+            }
+            crate::draw::draw_ops::place_on_items(&mut line.draw, monitor, crate::act::item_rect);
+            println!("placed {:?}", line.draw.iter().map(|op| (op.x, op.y, op.w, op.h, op.to_x, op.to_y)).collect::<Vec<_>>());
+        }
         assert!(!lines.is_empty() && lines.iter().any(|l| !l.say.is_empty()));
     }
 }

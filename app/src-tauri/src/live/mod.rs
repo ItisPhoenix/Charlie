@@ -56,10 +56,11 @@ fn setup(model: &str) -> Value {
         "type": "OBJECT",
         "properties": {
             "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "check", "cross"] },
+            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" },
             "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
             "text": { "type": "STRING" },
         },
-        "required": ["kind", "x", "y"],
+        "required": ["kind"],
     });
     let text = json!({ "type": "STRING" });
     let step = json!({
@@ -95,7 +96,7 @@ fn setup(model: &str) -> Value {
 /// The messages that ask the question: earlier exchanges and the screenshot as context, then typed text or the recording bracketed as one spoken turn.
 fn question(input: &TurnInput) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    let turns: Vec<Value> = crate::brain::recent(&input.history)
+    let mut turns: Vec<Value> = crate::brain::recent(&input.history)
         .into_iter()
         .flat_map(|(ask, reply)| [json!({ "role": "user", "parts": [{ "text": ask }] }), json!({ "role": "model", "parts": [{ "text": reply }] })])
         .collect();
@@ -107,12 +108,13 @@ fn question(input: &TurnInput) -> Vec<Value> {
             parts.push(json!({ "inlineData": { "mimeType": "image/jpeg", "data": b64(jpeg) } }));
         }
         parts.extend(circled.map(|text| json!({ "text": text })));
+        parts.extend(input.items.as_deref().map(|text| json!({ "text": text })));
         parts.extend(input.text.as_deref().map(|text| json!({ "text": text })));
-        let mut turns = turns;
         turns.push(json!({ "role": "user", "parts": parts }));
         return vec![json!({ "clientContent": { "turns": turns, "turnComplete": true } })];
     };
-    // Spoken: history as context, then the screenshot and the recording on the realtime channel, so they arrive in order.
+    // Spoken: history and the numbered items as context, then the screenshot and the recording on the realtime channel, so they arrive in order.
+    turns.extend(input.items.as_deref().map(|text| json!({ "role": "user", "parts": [{ "text": text }] })));
     let mut out = Vec::new();
     if !turns.is_empty() {
         out.push(json!({ "clientContent": { "turns": turns, "turnComplete": false } }));
@@ -341,16 +343,19 @@ mod tests {
             let samples: Vec<f32> = bytes[at..].as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
             crate::companion::mic_wav(&samples, 16_000)
         });
-        let text = wav.is_none().then(|| "Say hello in five words and circle the middle of the screen.".to_string());
-        // The real screen goes along, as it does from the overlay.
-        let jpeg = crate::platform::screen_capture::capture_active_monitor_frame().ok().map(|(bytes, _)| bytes);
-        assert!(jpeg.is_some(), "screen capture");
-        let input = TurnInput { history: Vec::new(), text, wav, jpeg, circled: None };
+        let question = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Say hello in five words and circle the middle of the screen.".into());
+        let text = wav.is_none().then_some(question);
+        // The real screen and its numbered items go along, as they do from the overlay.
+        let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+        let (jpeg, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("screen capture");
+        let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref()))).unwrap();
+        let input = TurnInput { history: Vec::new(), text, wav, jpeg: Some(jpeg), circled: None, items: Some(items) };
         let mut lines = Vec::new();
         let no_hands: Option<crate::act::Hands<fn(crate::act::Status)>> = None;
         runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
         for line in &lines {
-            println!("say={:?} marks={}", line.say, line.draw.len());
+            let named = |id: Option<usize>| id.and_then(crate::act::item_line).unwrap_or_default();
+            println!("said {} chars; marks {:?}", line.say.chars().count(), line.draw.iter().map(|op| (op.kind.clone(), op.id, named(op.id), op.x, op.y)).collect::<Vec<_>>());
         }
         assert!(lines.iter().any(|l| !l.say.is_empty()));
     }
@@ -389,7 +394,7 @@ mod tests {
     #[test]
     fn a_spoken_question_is_one_bracketed_turn_after_its_context() {
         let wav = crate::companion::mic_wav(&[0.1; 72_000], 48_000);
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None };
         let out = question(&input);
         assert_eq!(out[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
         assert!(out[1]["realtimeInput"]["activityStart"].is_object());
@@ -400,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_typed_question_completes_its_turn() {
-        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None };
+        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None };
         let out = question(&input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["clientContent"]["turnComplete"], true);

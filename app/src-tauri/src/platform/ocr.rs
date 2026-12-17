@@ -122,13 +122,9 @@ pub(crate) fn recognize_bgra_capped(
         .collect())
 }
 
-pub(crate) fn recognize_active_monitor() -> Result<Vec<OcrWord>, String> {
-    let monitor = crate::platform::monitors::front_monitor_rect()
-        .or_else(crate::platform::monitors::active_monitor_rect);
-    let frame = crate::platform::screen_capture::with_overlay_protected(|| {
-        crate::platform::capture_dxgi::capture_monitor_bgra(monitor)
-    })?;
-    let words = recognize_bgra(&frame.bgra, frame.width, frame.height)?;
+/// Words on a captured monitor frame, in desktop pixels.
+pub(crate) fn recognize_frame(frame: &crate::platform::capture_dxgi::CapturedFrame) -> Result<Vec<OcrWord>, String> {
+    let words = recognize_bgra_capped(&frame.bgra, frame.width, frame.height, max_dimension())?;
     let (mx, my, mw, mh) = frame.monitor;
     let sx = if frame.width > 0 { mw as f64 / frame.width as f64 } else { 1.0 };
     let sy = if frame.height > 0 { mh as f64 / frame.height as f64 } else { 1.0 };
@@ -144,6 +140,38 @@ pub(crate) fn recognize_active_monitor() -> Result<Vec<OcrWord>, String> {
             ),
         })
         .collect())
+}
+
+#[cfg(windows)]
+fn max_dimension() -> u32 {
+    windows::Media::Ocr::OcrEngine::MaxImageDimension().unwrap_or(2600)
+}
+
+#[cfg(not(windows))]
+fn max_dimension() -> u32 {
+    2600
+}
+
+/// Joins words into lines: a word continues the line when it shares the row (vertical overlap over half the shorter
+/// height) and starts within 1.5 heights of the previous word's end.
+pub(crate) fn lines(words: Vec<OcrWord>) -> Vec<OcrWord> {
+    let mut out: Vec<OcrWord> = Vec::new();
+    for word in words {
+        if let Some(line) = out.last_mut() {
+            let (l, w) = (line.rect, word.rect);
+            let shorter = (l.3 - l.1).min(w.3 - w.1).max(1);
+            let overlap = l.3.min(w.3) - l.1.max(w.1);
+            let gap = w.0 - l.2;
+            if overlap * 2 > shorter && gap >= -shorter && gap * 2 <= shorter * 3 {
+                line.text.push(' ');
+                line.text.push_str(&word.text);
+                line.rect = (l.0.min(w.0), l.1.min(w.1), l.2.max(w.2), l.3.max(w.3));
+                continue;
+            }
+        }
+        out.push(word);
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -228,6 +256,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn words_on_one_row_join_and_far_or_lower_words_do_not() {
+        let word = |text: &str, rect| OcrWord { text: text.into(), rect };
+        let joined = lines(vec![
+            word("Save", (100, 10, 140, 30)),
+            word("as", (148, 12, 165, 30)),
+            word("Cancel", (400, 10, 460, 30)),
+            word("Next", (100, 60, 140, 80)),
+        ]);
+        let texts: Vec<_> = joined.iter().map(|w| (w.text.as_str(), w.rect)).collect();
+        assert_eq!(texts, vec![("Save as", (100, 10, 165, 30)), ("Cancel", (400, 10, 460, 30)), ("Next", (100, 60, 140, 80))]);
+    }
+
+    #[test]
     fn rejects_invalid_pixels() {
         assert!(recognize_bgra(&[], 0, 10).is_err());
         assert!(recognize_bgra(&[0; 4], 2, 2).is_err());
@@ -271,7 +312,12 @@ mod tests {
     #[test]
     #[ignore = "reads the live desktop through DXGI"]
     fn probe_live_ocr() {
-        let words = recognize_active_monitor().expect("OCR");
+        let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+        let (_, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
+        let frame = frame.expect("DXGI frame");
+        let lit = frame.bgra.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
+        println!("frame {}x{} monitor {:?}, lit pixels {lit}", frame.width, frame.height, frame.monitor);
+        let words = recognize_frame(&frame).expect("OCR");
         println!("{} words: {:?}", words.len(), words.iter().take(8).collect::<Vec<_>>());
     }
 }

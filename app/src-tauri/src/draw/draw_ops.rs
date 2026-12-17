@@ -16,7 +16,7 @@ pub const MAX_ELEMENT_CHARS: usize = 120;
 pub const DEFAULT_COLOR: &str = "#7a2cff";
 pub const MAX_DELAY_MS: u32 = 5_000;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrawOpKind {
     Circle,
@@ -54,6 +54,12 @@ pub struct RawDrawOp {
     pub element: Option<String>,
     #[serde(default)]
     pub to_element: Option<String>,
+    /// A numbered screen item the mark sits on (an arrow points at it), placed exactly by `place_on_items`.
+    #[serde(default)]
+    pub id: Option<usize>,
+    /// The numbered item a connect line or arrow ends at.
+    #[serde(default)]
+    pub to_id: Option<usize>,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
@@ -302,33 +308,64 @@ pub(crate) fn op_canvas_box(op: &ValidatedDrawOp) -> (f64, f64, f64, f64) {
     }
 }
 
-fn apply_canvas_box(op: &mut ValidatedDrawOp, left: f64, top: f64, width: f64, height: f64) {
-    let width = width.max(12.0);
-    let height = height.max(12.0);
-    match op.kind {
-        DrawOpKind::Circle | DrawOpKind::Target => {
-            op.x = left + width * 0.5;
-            op.y = top + height * 0.5;
-            op.w = width;
-            op.h = height;
-        }
-        DrawOpKind::Underline => {
-            op.x = left;
-            op.y = top + height;
-            op.w = width;
-            op.h = height;
-        }
-        _ => {
-            op.x = left;
-            op.y = top;
-            op.w = width;
-            op.h = height;
-        }
+/// Where a mark sits on a canvas box: circles, targets, checks and crosses centre on it, underlines run under it, labels go just below it, the rest cover it.
+fn anchor(kind: DrawOpKind, left: f64, top: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
+    let (width, height) = (width.max(12.0), height.max(12.0));
+    match kind {
+        DrawOpKind::Circle | DrawOpKind::Target | DrawOpKind::Check | DrawOpKind::Cross => (left + width * 0.5, top + height * 0.5, width, height),
+        DrawOpKind::Underline => (left, top + height, width, height),
+        DrawOpKind::Label => (left, top + height + 4.0, width, height),
+        _ => (left, top, width, height),
     }
+}
+
+fn apply_canvas_box(op: &mut ValidatedDrawOp, left: f64, top: f64, width: f64, height: f64) {
+    (op.x, op.y, op.w, op.h) = anchor(op.kind, left, top, width, height);
     op.x = op.x.clamp(0.0, CANVAS_WIDTH);
     op.y = op.y.clamp(0.0, CANVAS_HEIGHT);
     op.w = op.w.clamp(12.0, CANVAS_WIDTH);
     op.h = op.h.clamp(12.0, CANVAS_HEIGHT);
+}
+
+/// Pins marks that name numbered screen items to those items' exact boxes on the monitor's canvas. A mark naming a number
+/// that is not on the list is dropped rather than drawn somewhere wrong.
+pub(crate) fn place_on_items(
+    ops: &mut Vec<RawDrawOp>,
+    monitor: (i32, i32, u32, u32),
+    rect_of: impl Fn(usize) -> Option<(i32, i32, i32, i32)>,
+) {
+    let canvas = |id: Option<usize>| id.map(|id| rect_of(id).and_then(|rect| physical_rect_to_canvas(rect, monitor)));
+    ops.retain_mut(|op| {
+        let (at, to) = (canvas(op.id.take()), canvas(op.to_id.take()));
+        if matches!(at, Some(None)) || matches!(to, Some(None)) {
+            return false;
+        }
+        let (at, to) = (at.flatten(), to.flatten());
+        if let Some((left, top, width, height)) = to {
+            (op.to_x, op.to_y) = (Some(left + width * 0.5), Some(top + height * 0.5));
+        }
+        let Some((left, top, width, height)) = at else { return true };
+        match op.kind {
+            DrawOpKind::Arrow if to.is_none() => {
+                // Tip just left of the item, tail up and to the left (from the right near the left edge, from below near the top) unless the model gave one.
+                let tip = (left - 4.0, top + height * 0.5);
+                let tail_x = if tip.0 >= 130.0 { tip.0 - 120.0 } else { left + width + 120.0 };
+                (op.to_x, op.to_y) = (Some(if tip.0 >= 130.0 { tip.0 } else { left + width + 4.0 }), Some(tip.1));
+                // A tail the model put on the item itself would make a stub; it is replaced.
+                let inside = op.x.zip(op.y).is_some_and(|(x, y)| (left..=left + width).contains(&x) && (top..=top + height).contains(&y));
+                if inside || op.x.is_none() || op.y.is_none() {
+                    op.x = Some(tail_x.clamp(0.0, CANVAS_WIDTH));
+                    op.y = Some(if tip.1 >= 80.0 { tip.1 - 70.0 } else { tip.1 + 70.0 });
+                }
+            }
+            DrawOpKind::Arrow | DrawOpKind::Connect => (op.x, op.y) = (Some(left + width * 0.5), Some(top + height * 0.5)),
+            _ => {
+                let (x, y, w, h) = anchor(op.kind, left, top, width, height);
+                (op.x, op.y, op.w, op.h) = (Some(x), Some(y), Some(w), Some(h));
+            }
+        }
+        true
+    });
 }
 
 /// Snap element-targeted ops to live UIA rectangles in the selected monitor's
@@ -620,6 +657,8 @@ mod tests {
     fn validates_and_clamps_draw_ops() {
         let ops = validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Circle,
+            id: None,
+            to_id: None,
             x: Some(1500.0),
             y: Some(-20.0),
             w: Some(120.0),
@@ -651,6 +690,8 @@ mod tests {
     fn validates_path_op_and_rejects_short_path() {
         let valid = validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Path,
+            id: None,
+            to_id: None,
             x: None,
             y: None,
             w: None,
@@ -675,6 +716,8 @@ mod tests {
 
         assert!(validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Path,
+            id: None,
+            to_id: None,
             x: None,
             y: None,
             w: None,
@@ -700,6 +743,8 @@ mod tests {
         assert!(validate_draw_ops(vec![]).is_err());
         assert!(validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Label,
+            id: None,
+            to_id: None,
             x: Some(100.0),
             y: Some(100.0),
             w: None,
@@ -772,6 +817,35 @@ mod tests {
         assert_eq!((ops[2].x, ops[2].y, ops[2].to_x, ops[2].to_y), (64.0, 36.0, 704.0, 378.0));
         assert_eq!((ops[3].x, ops[3].y, ops[3].w, ops[3].h), (30.0, 40.0, 50.0, 20.0));
         assert_eq!((ops[4].x, ops[4].y, ops[4].w, ops[4].h), (640.0, 396.0, 128.0, 36.0));
+    }
+
+    #[test]
+    fn marks_on_numbered_items_land_on_their_exact_boxes() {
+        let monitor = (-1920, 0, 1920, 1080);
+        let rect_of = |id: usize| match id {
+            1 => Some((-1920 + 300, 150, -1920 + 600, 210)),
+            2 => Some((-1920 + 30, 600, -1920 + 90, 630)),
+            _ => None,
+        };
+        let mut ops = vec![
+            raw_op(json!({ "kind": "circle", "id": 1 })),
+            raw_op(json!({ "kind": "underline", "id": 1 })),
+            raw_op(json!({ "kind": "arrow", "id": 1 })),
+            raw_op(json!({ "kind": "arrow", "id": 2, "x": 40, "y": 410 })),
+            raw_op(json!({ "kind": "connect", "id": 1, "to_id": 2 })),
+            raw_op(json!({ "kind": "circle", "id": 9 })),
+            raw_op(json!({ "kind": "circle", "x": 5, "y": 6 })),
+        ];
+        place_on_items(&mut ops, monitor, rect_of);
+        assert_eq!(ops.len(), 6, "a mark on an unknown item is dropped");
+        let at = |op: &RawDrawOp| (op.x.unwrap(), op.y.unwrap());
+        assert_eq!((at(&ops[0]), ops[0].w, ops[0].h), ((300.0, 120.0), Some(200.0), Some(40.0)));
+        assert_eq!(at(&ops[1]), (200.0, 140.0));
+        assert_eq!((ops[2].to_x, ops[2].to_y, at(&ops[2])), (Some(196.0), Some(120.0), (76.0, 50.0)));
+        assert!(ops[3].to_x.unwrap() > 60.0 && at(&ops[3]).0 > ops[3].to_x.unwrap(), "a tail on the item is replaced, and near the left edge it comes from the right");
+        assert_eq!((at(&ops[4]), ops[4].to_x, ops[4].to_y), ((300.0, 120.0), Some(40.0), Some(410.0)));
+        assert_eq!(at(&ops[5]), (5.0, 6.0));
+        assert!(ops.iter().all(|op| op.id.is_none() && op.to_id.is_none()));
     }
 
     #[test]

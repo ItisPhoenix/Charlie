@@ -63,6 +63,8 @@ pub(crate) struct TurnInput {
     pub wav: Option<Vec<u8>>,
     pub jpeg: Option<Vec<u8>>,
     pub circled: Option<(f64, f64, f64, f64)>,
+    /// The numbered screen items, as text for the model.
+    pub items: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +133,9 @@ fn messages(input: &TurnInput) -> Vec<Value> {
     };
     if let Some((x, y, w, h)) = input.circled {
         ask.push_str(&format!(" They circled the area x={x:.0} y={y:.0} w={w:.0} h={h:.0} on the canvas."));
+    }
+    if let Some(items) = &input.items {
+        ask.push_str(&format!("\n\n{items}"));
     }
     let mut content = vec![json!({ "type": "text", "text": ask })];
     if let Some(jpeg) = &input.jpeg {
@@ -533,7 +538,7 @@ mod tests {
     #[test]
     fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
         let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
-        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None };
+        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None };
         let messages = request_body("m", &messages(&input))["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
         assert_eq!(messages[1]["content"], "q2");
@@ -544,7 +549,7 @@ mod tests {
 
     #[test]
     fn request_carries_screen_audio_and_circled_area() {
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)) };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None };
         let body = request_body("m", &messages(&input));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));

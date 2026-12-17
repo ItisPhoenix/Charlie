@@ -278,6 +278,9 @@ struct Say {
     voiced: bool,
 }
 
+/// How long a question waits for its numbered items before going without them.
+const ITEMS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 #[tauri::command]
 pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>, history: Option<Vec<crate::brain::Exchange>>) -> Result<(), String> {
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
@@ -298,23 +301,32 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     });
     // The overlay is one pixel short of its monitor; the screenshot is the whole monitor.
     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
-    let jpeg = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_monitor_frame(monitor))
+    let shot = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_question(monitor))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| eprintln!("charlie capture: {e}"))
         .ok()
-        .filter(|(_, mime)| *mime == "image/jpeg")
-        .map(|(bytes, _)| bytes);
+        .filter(|(_, mime, _)| *mime == "image/jpeg");
+    let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+    // The numbered items the model points and clicks by; a slow read is skipped rather than holding the question up.
+    let started = std::time::Instant::now();
+    let reading = tauri::async_runtime::spawn_blocking(move || crate::act::screen_items(monitor, frame.as_ref()));
+    let items = crate::act::use_items(match tokio::time::timeout(ITEMS_WAIT, reading).await {
+        Ok(Ok(items)) => Some(items),
+        _ => None,
+    });
+    eprintln!("charlie items: {} in {} ms", items.as_deref().map_or(0, |t| t.lines().count()), started.elapsed().as_millis());
     let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
-    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled };
+    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items };
     let mut said = Vec::new();
     let label = window.label().to_string();
     let mut index = 0;
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
     let settings = crate::brain::load_settings(&app);
     let voiced = settings.mode == crate::brain::Mode::Realtime;
-    let on_line = |line: crate::brain::Line| {
+    let on_line = |mut line: crate::brain::Line| {
         index += 1;
+        crate::draw::draw_ops::place_on_items(&mut line.draw, monitor, crate::act::item_rect);
         said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
         let draw = crate::brain::draw_payload(line.draw, &format!("turn-{turn}-{index}"));
         let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw, voiced });

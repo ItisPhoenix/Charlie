@@ -1397,20 +1397,24 @@ fn capture_active_monitor_png_inner() -> Result<Vec<u8>, String> {
     }
 }
 
-/// Raw active-monitor frame body (no overlay wrap; see
-/// [`capture_active_monitor_frame`]). Tries DXGI + WIC JPEG on the
-/// foreground window's monitor and stores the downscaled BGRA frame
-/// for contrast ink; falls back to the GDI PNG path.
 #[cfg(windows)]
-fn capture_active_monitor_frame_inner() -> Result<(Vec<u8>, &'static str), String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    let monitor = window_monitor_rect(unsafe { GetForegroundWindow() })
-        .or_else(crate::platform::monitors::active_monitor_rect);
-    capture_monitor_frame_inner(monitor)
+fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>, &'static str), String> {
+    capture_with_frame(monitor).map(|(bytes, mime, _)| (bytes, mime))
+}
+
+/// The screenshot sent with a question, plus the full-size frame it came from (none for the PNG fallback).
+#[cfg(windows)]
+pub(crate) fn capture_question(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
+    with_overlay_protected(|| capture_with_frame(Some(monitor)))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn capture_question(_monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
+    Err("screen capture is unavailable on this platform".into())
 }
 
 #[cfg(windows)]
-fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>, &'static str), String> {
+fn capture_with_frame(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
     if let Ok(frame) = crate::platform::capture_dxgi::capture_monitor_bgra(monitor) {
         let mut dims = (FRAME_MAX_WIDTH, FRAME_MAX_HEIGHT);
         loop {
@@ -1430,7 +1434,7 @@ fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<
             {
                 if jpeg.len() <= FRAME_MAX_PNG_BYTES {
                     store_recent_frame(frame.monitor, frame_width, frame_height, small_bgra);
-                    return Ok((jpeg, "image/jpeg"));
+                    return Ok((jpeg, "image/jpeg", Some(frame)));
                 }
             }
             match frame_retry_dims(dims.0, dims.1) {
@@ -1439,20 +1443,7 @@ fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<
             }
         }
     }
-    capture_active_monitor_png_inner().map(|png| (png, "image/png"))
-}
-
-/// Capture the active monitor as `(bytes, mime)` for continuous
-/// watching: DXGI JPEG when possible, GDI PNG otherwise. The
-/// downscaled frame is stored for [`recent_frame_luma`].
-#[cfg(windows)]
-pub(crate) fn capture_active_monitor_frame() -> Result<(Vec<u8>, &'static str), String> {
-    with_overlay_protected(capture_active_monitor_frame_inner)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn capture_active_monitor_frame() -> Result<(Vec<u8>, &'static str), String> {
-    Err("screen capture is unavailable on this platform".into())
+    capture_active_monitor_png_inner().map(|png| (png, "image/png", None))
 }
 
 /// One monitor (physical x, y, width, height) as `(bytes, mime)`, the same way as the active one.

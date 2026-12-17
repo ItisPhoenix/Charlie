@@ -284,3 +284,29 @@ fn step(action: &str) -> Step {
     assert_eq!(clip("a\n  b", 10), "a b");
     assert_eq!(clip("abcdef", 3), "abc…");
 }
+
+#[test]
+fn screen_items_keep_controls_on_the_monitor_and_add_text_no_control_names() {
+    let control = |name: &str, rect| Element { role: "button", name: name.into(), value: String::new(), rect };
+    let line = |text: &str, rect| crate::platform::ocr::OcrWord { text: text.into(), rect };
+    let controls = on_monitor(vec![control("Save", (10, 10, 90, 40)), control("Elsewhere", (2000, 10, 2100, 40))], (0, 0, 1920, 1080));
+    let items = with_screen_text(controls, vec![line("save", (20, 15, 60, 35)), line("Checkmate in 3", (500, 300, 700, 330)), line("  ", (0, 0, 5, 5))]);
+    let names: Vec<_> = items.iter().map(|e| (e.role, e.name.as_str())).collect();
+    assert_eq!(names, vec![("button", "Save"), ("text", "Checkmate in 3")]);
+}
+
+#[test]
+#[ignore = "reads the live desktop"]
+fn probe_screen_items() {
+    let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+    let started = std::time::Instant::now();
+    let (_, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
+    let captured = started.elapsed();
+    let items = screen_items(monitor, frame.as_ref());
+    println!("capture {captured:?}, items {:?}, {} chars", started.elapsed() - captured, items.text.chars().count());
+    let mut roles = std::collections::BTreeMap::new();
+    for element in &items.snapshot.elements {
+        *roles.entry(element.role).or_insert(0) += 1;
+    }
+    println!("{roles:?}");
+}

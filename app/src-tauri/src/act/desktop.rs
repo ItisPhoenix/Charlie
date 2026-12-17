@@ -69,6 +69,8 @@ struct Snapshot {
 }
 
 static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
+/// Bumped when a question sets or clears the list, so a look still running from a cancelled act never replaces it.
+static ITEMS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Last usable non-Charlie foreground window, so push-to-talk focus on Charlie's own window does not pick a random window.
 static LAST_USER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -564,6 +566,7 @@ fn same_view(a: &(String, String, Vec<Element>), b: &(String, String, Vec<Elemen
 
 /// Read the front window's elements (after a page settles when asked), keep them for the next steps, and render them for the model.
 fn look_settled(settle: bool) -> Result<String, String> {
+    let generation = ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire);
     // A page that is still loading makes UI Automation fail for a moment; retry briefly.
     let mut attempt = read_front_window();
     for _ in 0..3 {
@@ -596,8 +599,91 @@ fn look_settled(settle: bool) -> Result<String, String> {
         text.push_str(&overview);
     }
     elements.truncate(shown);
-    *crate::lock_recovering(&LAST) = Some(Snapshot { key, window: front_window().map_or(0, |w| w as isize), elements });
+    let mut last = crate::lock_recovering(&LAST);
+    if ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire) == generation {
+        *last = Some(Snapshot { key, window: front_window().map_or(0, |w| w as isize), elements });
+    }
     Ok(text)
+}
+
+/// The numbered list sent with a question, not yet the list ids resolve against.
+pub(crate) struct Items {
+    pub text: String,
+    snapshot: Snapshot,
+}
+
+/// Smaller than a look: it goes with every question.
+const ITEMS_RENDER_CHARS: usize = 9_000;
+const MAX_ITEMS: usize = 160;
+
+/// What is on the asking monitor, numbered: the front window's controls there, then screen text (OCR on the question's own
+/// frame) that no control already names. Read in parallel; nothing changes until `use_items`.
+pub(crate) fn screen_items(monitor: (i32, i32, u32, u32), frame: Option<&crate::platform::capture_dxgi::CapturedFrame>) -> Items {
+    let (front, words) = std::thread::scope(|scope| {
+        let ocr = scope.spawn(|| frame.map(crate::platform::ocr::recognize_frame));
+        (read_front_window(), ocr.join().ok().flatten())
+    });
+    let (title, process, controls) = front.unwrap_or_default();
+    let lines = words.and_then(Result::ok).map(crate::platform::ocr::lines).unwrap_or_default();
+    let elements = with_screen_text(on_monitor(controls, monitor), lines);
+    let key = lesson_key(&process, &elements);
+    let (text, shown) = render_bounded(&title, &process, &elements, &notes_for(&key), ITEMS_RENDER_CHARS, MAX_ITEMS);
+    let mut elements = elements;
+    elements.truncate(shown);
+    Items { text, snapshot: Snapshot { key, window: front_window().map_or(0, |w| w as isize), elements } }
+}
+
+/// Makes these items the list ids resolve against, and returns their text for the model.
+pub(crate) fn use_items(items: Option<Items>) -> Option<String> {
+    let mut last = crate::lock_recovering(&LAST);
+    ITEMS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // Without a list, ids from an older one must not resolve: unknown ids are then dropped (marks) or refused (acts).
+    let (text, snapshot) = items.map(|items| (items.text, items.snapshot)).unzip();
+    *last = snapshot;
+    text
+}
+
+/// The physical rectangle of item `id` in the current list.
+pub(crate) fn item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref()?.elements.get(id.checked_sub(1)?).map(|element| element.rect)
+}
+
+/// Item `id` as listed, for checks.
+#[cfg(test)]
+pub(crate) fn item_line(id: usize) -> Option<String> {
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref()?.elements.get(id.checked_sub(1)?).map(|e| format!("{} \"{}\"", e.role, clip(&e.name, 40)))
+}
+
+/// Controls whose centre is on the monitor.
+fn on_monitor(elements: Vec<Element>, (mx, my, mw, mh): (i32, i32, u32, u32)) -> Vec<Element> {
+    let (right, bottom) = (mx as i64 + mw as i64, my as i64 + mh as i64);
+    elements
+        .into_iter()
+        .filter(|e| {
+            let (cx, cy) = ((e.rect.0 as i64 + e.rect.2 as i64) / 2, (e.rect.1 as i64 + e.rect.3 as i64) / 2);
+            (mx as i64..right).contains(&cx) && (my as i64..bottom).contains(&cy)
+        })
+        .collect()
+}
+
+/// Appends OCR lines as text items, skipping a line that sits on a control already naming it.
+fn with_screen_text(mut elements: Vec<Element>, lines: Vec<crate::platform::ocr::OcrWord>) -> Vec<Element> {
+    let controls = elements.len();
+    for line in lines {
+        let lower = clip(&line.text, usize::MAX).to_lowercase();
+        let text = clip(&line.text, 120);
+        let (cx, cy) = ((line.rect.0 + line.rect.2) / 2, (line.rect.1 + line.rect.3) / 2);
+        let named = elements[..controls].iter().any(|e| {
+            let (l, t, r, b) = e.rect;
+            (l..=r).contains(&cx) && (t..=b).contains(&cy) && (e.name.to_lowercase().contains(&lower) || e.value.to_lowercase().contains(&lower))
+        });
+        if !named && !text.is_empty() {
+            elements.push(Element { role: "text", name: text, value: String::new(), rect: line.rect });
+        }
+    }
+    elements
 }
 
 const MAX_RENDER_CHARS: usize = 15_000;
@@ -613,7 +699,7 @@ fn render_bounded(
     max_chars: usize,
     limit: usize,
 ) -> (String, usize) {
-    let header = format!("Front window: \"{title}\" ({process}). Elements (act by id):");
+    let header = format!("Front window: \"{title}\" ({process}). Items (point at or act on by id):");
     let mut lessons = String::new();
     for note in notes {
         lessons.push_str(&format!("\nLesson from before: {note}"));

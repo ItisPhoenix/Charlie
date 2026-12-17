@@ -426,17 +426,27 @@ unsafe fn acquire_frame(
         IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     };
 
+    let deadline = Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut resource: Option<IDXGIResource> = None;
-    if let Err(error) = session
-        .duplication
-        .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-    {
-        return Err(if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
-            AcquireError::Timeout
-        } else {
-            AcquireError::Other(format!("acquire frame failed: {error}"))
-        });
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if let Err(error) = session.duplication.AcquireNextFrame(left, &mut info, &mut resource) {
+            return Err(if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                AcquireError::Timeout
+            } else {
+                AcquireError::Other(format!("acquire frame failed: {error}"))
+            });
+        }
+        // A pointer-only update carries no desktop image (on a new session its texture is still black): wait on for one that does.
+        if info.LastPresentTime != 0 {
+            break;
+        }
+        resource = None;
+        let _ = session.duplication.ReleaseFrame();
+        if left == 0 {
+            return Err(AcquireError::Timeout);
+        }
     }
     let _release = ReleaseFrameGuard(&session.duplication);
     let resource = resource.ok_or_else(|| AcquireError::Other("no desktop frame".into()))?;
