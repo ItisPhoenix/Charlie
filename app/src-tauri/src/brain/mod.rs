@@ -38,6 +38,9 @@ pub struct BrainSettings {
     /// The model a CLI brain uses; empty keeps the CLI's own default.
     #[serde(default)]
     pub cli_model: String,
+    /// CLI brains the user connected in Settings; a CLI that is merely signed in is not used.
+    #[serde(default)]
+    pub connected: Vec<Provider>,
 }
 
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
@@ -341,6 +344,9 @@ where
     if compatible && !chat_capable(&settings.model) {
         return Err(format!("{} is a realtime or media model. Pick a chat model in Settings → Brain.", settings.model));
     }
+    if !compatible && !settings.connected.contains(&settings.provider) {
+        return Err("Connect ChatGPT or Claude in Settings → Brain first.".into());
+    }
     if !compatible && input.wav.is_some() {
         return Err("ChatGPT and Claude can't hear yet. Type with Ctrl+Alt+Space, or use Realtime.".into());
     }
@@ -417,7 +423,8 @@ pub fn brain_settings(app: AppHandle) -> BrainView {
 pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String) -> Result<(), String> {
     // The key is written only when a new one is given and is never read back to the page; a CLI brain needs no endpoint.
     let base_url = if base_url.trim().is_empty() && provider != Provider::Compatible { String::new() } else { endpoint(&base_url)? };
-    let settings = BrainSettings { base_url, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string(), provider, cli_model: cli_model.trim().to_string() };
+    let connected = load_settings(&app).connected;
+    let settings = BrainSettings { base_url, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string(), provider, cli_model: cli_model.trim().to_string(), connected };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
 }
 

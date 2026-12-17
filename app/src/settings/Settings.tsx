@@ -5,7 +5,8 @@ import "./settings.css";
 
 type Mode = "classic" | "realtime";
 type Provider = "compatible" | "codex" | "claude";
-type Account = { installed: boolean; signed_in: boolean; who: string };
+type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
+type ModelChoice = { id: string; name: string; note: string };
 type BrainView = { base_url: string; model: string; has_key: boolean; mode: Mode; live_model: string; provider: Provider; cli_model: string };
 const BRAINS: { id: Provider; name: string }[] = [
   { id: "compatible", name: "Endpoint" },
@@ -66,7 +67,7 @@ function Brain() {
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [provider, setProvider] = useState<Provider>("compatible");
   const [cliModel, setCliModel] = useState("");
-  const [cliModels, setCliModels] = useState<string[]>([]);
+  const [cliModels, setCliModels] = useState<ModelChoice[]>([]);
   const asked = useRef<Provider>("compatible");
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
@@ -82,16 +83,15 @@ function Brain() {
     void loadAccount(next);
     setStatus("Loading models…");
     try {
-      const list = await invoke<string[]>("brain_cli_models", { provider: next });
+      const list = await invoke<ModelChoice[]>("brain_cli_models", { provider: next });
       // A slower answer for a brain the user has since switched away from is dropped.
       if (asked.current !== next) return;
       setCliModels(list);
-      setCliModel((current) => (list.includes(current) ? current : (list[0] ?? "")));
+      setCliModel((current) => (list.some((m) => m.id === current) ? current : (list[0]?.id ?? "")));
       setStatus("");
     } catch (error) {
       if (asked.current !== next) return;
-      setCliModels([""]);
-      setCliModel("");
+      setCliModels([]);
       setStatus(String(error));
     }
   };
@@ -104,7 +104,7 @@ function Brain() {
       setLiveModel(view.live_model);
       setProvider(view.provider);
       setCliModel(view.cli_model);
-      setCliModels([view.cli_model]);
+      setCliModels(view.cli_model ? [{ id: view.cli_model, name: view.cli_model, note: "" }] : []);
       if (view.provider !== "compatible") void loadCliModels(view.provider);
       if (view.live_model) setLiveModels([view.live_model]);
       setHasKey(view.has_key);
@@ -143,16 +143,16 @@ function Brain() {
     if (next !== "compatible") void loadCliModels(next);
   };
 
-  const signIn = async (signOut: boolean): Promise<void> => {
+  const connect = async (disconnect: boolean): Promise<void> => {
     const next = provider;
     setSigning(true);
-    setStatus(signOut ? "" : "Finish signing in in your browser…");
+    setStatus(disconnect ? "" : `Approve ${brainName} in your browser…`);
     try {
-      const found = await invoke<Account>(signOut ? "brain_cli_sign_out" : "brain_cli_sign_in", { provider: next });
+      const found = await invoke<Account>(disconnect ? "brain_cli_disconnect" : "brain_cli_connect", { provider: next });
       if (asked.current !== next) return;
       setAccount(found);
       setStatus("");
-      if (!signOut) void loadCliModels(next);
+      if (!disconnect) void loadCliModels(next);
     } catch (error) {
       setStatus(String(error));
     } finally {
@@ -197,23 +197,28 @@ function Brain() {
         </Row>
         )}
         {mode === "classic" && cli && (
-          <Row label="Account" hint={account?.signed_in ? account.who : undefined}>
-            <span className={account?.signed_in ? "state on" : "state"}>
-              {account === null ? "Checking…" : !account.installed ? (provider === "codex" ? "Install the Codex CLI" : "Install Claude Code") : account.signed_in ? "Connected" : "Not signed in"}
+          <Row label="Account" hint={account?.connected ? account.who : undefined}>
+            <span className={account?.connected ? "state on" : "state"}>
+              {account === null ? "Checking…" : !account.installed ? (provider === "codex" ? "Install the Codex CLI" : "Install Claude Code") : account.connected ? "Connected" : "Not connected"}
             </span>
+            {account?.installed && account.connected && (
+              <button type="button" className="btn" disabled={signing} onClick={() => void connect(false)}>
+                Switch account
+              </button>
+            )}
             {account?.installed && (
-              <button type="button" className={account.signed_in ? "btn" : "btn primary"} disabled={signing} onClick={() => void signIn(account.signed_in)}>
-                {account.signed_in ? "Sign out" : `Sign in to ${brainName}`}
+              <button type="button" className={account.connected ? "btn" : "btn primary"} disabled={signing} onClick={() => void connect(account.connected)}>
+                {account.connected ? "Disconnect" : `Connect ${brainName}`}
               </button>
             )}
           </Row>
         )}
-        {mode === "classic" && cli && account?.signed_in && (
+        {mode === "classic" && cli && account?.connected && (
           <Row label="Model">
             <select className="input" value={cliModel} onChange={(e) => setCliModel(e.target.value)}>
               {cliModels.map((m) => (
-                <option key={m} value={m}>
-                  {m || "Default"}
+                <option key={m.id} value={m.id}>
+                  {m.note ? `${m.name} — ${m.note}` : m.name}
                 </option>
               ))}
             </select>
@@ -272,7 +277,7 @@ function Brain() {
         <span className="status" role="status">
           {status}
         </span>
-        <button type="button" className="btn primary" onClick={() => void save()} disabled={mode === "realtime" ? !url || !liveModel : cli ? !account?.signed_in : !url || !model}>
+        <button type="button" className="btn primary" onClick={() => void save()} disabled={mode === "realtime" ? !url || !liveModel : cli ? !account?.connected : !url || !model}>
           Save
         </button>
       </div>

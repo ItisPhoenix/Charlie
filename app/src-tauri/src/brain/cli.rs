@@ -17,8 +17,21 @@ pub enum Provider {
     Claude,
 }
 
-/// Claude Code takes these aliases for its newest models; empty keeps the CLI's own default.
-const CLAUDE_MODELS: [&str; 4] = ["", "opus", "sonnet", "haiku"];
+/// The Claude models Claude Code runs, as (id, name, note); the first is preselected.
+const CLAUDE_MODELS: [(&str, &str, &str); 4] = [
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced speed and smarts"),
+    ("claude-opus-5-5", "Claude Opus 5.5", "Most capable, slower"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5", "Fastest"),
+    ("claude-fable-5-2", "Claude Fable 5.2", "Needs usage credits on your plan"),
+];
+
+/// One model a CLI brain offers, as Settings lists it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ModelChoice {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+}
 
 /// Codex features that would let the model run commands, browse, start helpers or pull in the user's skills, hooks and memories; any tool it still uses stops the turn (`text_of`).
 const CODEX_OFF: [&str; 26] = [
@@ -49,25 +62,31 @@ fn find(provider: Provider) -> Option<PathBuf> {
     std::env::split_paths(&path).chain(fallback).map(|dir| dir.join(exe)).find(|candidate| candidate.is_file())
 }
 
-/// Pure: the image-capable models Codex lists for this account, from its own model cache.
-pub(crate) fn codex_models(cache: &Value) -> Vec<String> {
-    let models = cache["models"].as_array().map(Vec::as_slice).unwrap_or_default();
-    models
-        .iter()
+/// Pure: the image-capable models Codex lists for this account, from its own model cache, in its own order.
+pub(crate) fn codex_models(cache: &Value) -> Vec<ModelChoice> {
+    let mut models: Vec<&Value> = cache["models"].as_array().into_iter().flatten()
         .filter(|m| m["visibility"] == "list" && m["input_modalities"].as_array().is_some_and(|kinds| kinds.iter().any(|k| k == "image")))
-        .filter_map(|m| m["slug"].as_str().map(str::to_string))
+        .collect();
+    models.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));
+    models
+        .into_iter()
+        .filter_map(|m| {
+            let id = m["slug"].as_str()?.to_string();
+            let name = m["display_name"].as_str().map_or_else(|| id.clone(), |n| n.replace('-', " "));
+            Some(ModelChoice { id, name, note: m["description"].as_str().unwrap_or_default().trim_end_matches('.').to_string() })
+        })
         .collect()
 }
 
 #[tauri::command]
-pub fn brain_cli_models(provider: Provider) -> Result<Vec<String>, String> {
+pub fn brain_cli_models(provider: Provider) -> Result<Vec<ModelChoice>, String> {
     find(provider).ok_or_else(|| missing(provider))?;
     match provider {
-        Provider::Claude => Ok(CLAUDE_MODELS.iter().map(|m| m.to_string()).collect()),
+        Provider::Claude => Ok(CLAUDE_MODELS.iter().map(|(id, name, note)| ModelChoice { id: id.to_string(), name: name.to_string(), note: note.to_string() }).collect()),
         Provider::Codex => {
             let cache = codex_home().map(|home| home.join("models_cache.json")).and_then(|path| std::fs::read_to_string(path).ok());
             let cache: Value = cache.and_then(|text| serde_json::from_str(&text).ok()).ok_or("Open Codex once and sign in, so it lists your models.")?;
-            Ok(std::iter::once(String::new()).chain(codex_models(&cache)).collect())
+            Ok(codex_models(&cache))
         }
         Provider::Compatible => Err("That brain lists models through its endpoint.".into()),
     }
@@ -78,6 +97,8 @@ pub fn brain_cli_models(provider: Provider) -> Result<Vec<String>, String> {
 pub struct Account {
     pub installed: bool,
     pub signed_in: bool,
+    /// The user connected this brain to Charlie (Connect in Settings), which a signed-in CLI alone does not do.
+    pub connected: bool,
     /// The plan and email when the CLI says, else how it is signed in.
     pub who: String,
 }
@@ -87,14 +108,14 @@ pub(crate) fn claude_account(json: &str) -> Account {
     let status: Value = serde_json::from_str(json).unwrap_or_default();
     let plan = status["subscriptionType"].as_str().map(|p| format!("Claude {}{}", p[..1].to_uppercase(), &p[1..]));
     let who = [plan, status["email"].as_str().map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    Account { installed: true, signed_in: status["loggedIn"] == true, who }
+    Account { installed: true, signed_in: status["loggedIn"] == true, who, connected: false }
 }
 
 /// Pure: an account from `codex login status`, which prints one line and exits 0 only when signed in.
 pub(crate) fn codex_account(ok: bool, said: &str) -> Account {
     let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     let who = line.strip_prefix("Logged in using ").map_or_else(String::new, |how| format!("Signed in with {how}"));
-    Account { installed: true, signed_in: ok && line.starts_with("Logged in"), who }
+    Account { installed: true, signed_in: ok && line.starts_with("Logged in"), who, connected: false }
 }
 
 /// Runs a CLI's own account command, hidden, and returns whether it succeeded and everything it printed.
@@ -111,8 +132,7 @@ fn account_command(provider: Provider, args: &[&str]) -> Result<(bool, String), 
     Ok((out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
-#[tauri::command]
-pub async fn brain_cli_account(provider: Provider) -> Account {
+async fn account(provider: Provider) -> Account {
     tauri::async_runtime::spawn_blocking(move || {
         if find(provider).is_none() {
             return Account::default();
@@ -127,24 +147,39 @@ pub async fn brain_cli_account(provider: Provider) -> Account {
     .unwrap_or_default()
 }
 
-/// Opens the CLI's own sign-in in the browser and waits until the user finishes it there (or gives up after 10 minutes).
 #[tauri::command]
-pub async fn brain_cli_sign_in(provider: Provider) -> Result<Account, String> {
+pub async fn brain_cli_account(app: tauri::AppHandle, provider: Provider) -> Account {
+    let connected = super::load_settings(&app).connected.contains(&provider);
+    let found = account(provider).await;
+    Account { connected: connected && found.signed_in, ..found }
+}
+
+/// Connect (and Switch account): always opens the provider's own sign-in page in the browser, so the user approves the account Charlie will use, then remembers the brain as connected.
+#[tauri::command]
+pub async fn brain_cli_connect(app: tauri::AppHandle, provider: Provider) -> Result<Account, String> {
     let args: &[&str] = if provider == Provider::Claude { &["auth", "login", "--claudeai"] } else { &["login"] };
     let finished = tokio::time::timeout(Duration::from_secs(600), tauri::async_runtime::spawn_blocking(move || account_command(provider, args))).await;
     match finished {
-        Ok(Ok(Ok((true, _)))) => Ok(brain_cli_account(provider).await),
-        Ok(Ok(Ok((false, said)))) => Err(super::redact(said.trim().lines().last().unwrap_or("Sign-in did not finish."))),
-        Ok(Ok(Err(error))) => Err(error),
-        _ => Err("Sign-in did not finish.".into()),
+        Ok(Ok(Ok((true, _)))) => {}
+        Ok(Ok(Ok((false, said)))) => return Err(super::redact(said.trim().lines().last().unwrap_or("Sign-in did not finish."))),
+        Ok(Ok(Err(error))) => return Err(error),
+        _ => return Err("Sign-in did not finish.".into()),
     }
+    let mut settings = super::load_settings(&app);
+    if !settings.connected.contains(&provider) {
+        settings.connected.push(provider);
+        super::save(&app, &settings, None)?;
+    }
+    Ok(brain_cli_account(app, provider).await)
 }
 
+/// Disconnect from Charlie only: the CLI stays signed in for its own use elsewhere on this PC.
 #[tauri::command]
-pub async fn brain_cli_sign_out(provider: Provider) -> Result<Account, String> {
-    let args: &[&str] = if provider == Provider::Claude { &["auth", "logout"] } else { &["logout"] };
-    tauri::async_runtime::spawn_blocking(move || account_command(provider, args)).await.map_err(|e| e.to_string())??;
-    Ok(brain_cli_account(provider).await)
+pub async fn brain_cli_disconnect(app: tauri::AppHandle, provider: Provider) -> Result<Account, String> {
+    let mut settings = super::load_settings(&app);
+    settings.connected.retain(|p| *p != provider);
+    super::save(&app, &settings, None)?;
+    Ok(brain_cli_account(app, provider).await)
 }
 
 fn missing(provider: Provider) -> String {
@@ -397,11 +432,14 @@ mod tests {
     #[test]
     fn codex_lists_only_listed_image_models() {
         let cache = json!({ "models": [
-            { "slug": "gpt-6-luna", "visibility": "list", "input_modalities": ["text", "image"] },
+            { "slug": "gpt-old", "visibility": "list", "priority": 4, "display_name": "GPT-Old", "input_modalities": ["text", "image"] },
+            { "slug": "gpt-6-luna", "visibility": "list", "priority": 2, "display_name": "GPT-6-Luna", "description": "Fast model.", "input_modalities": ["text", "image"] },
             { "slug": "gpt-reserve", "visibility": "hide", "input_modalities": ["text", "image"] },
             { "slug": "text-only", "visibility": "list", "input_modalities": ["text"] },
         ] });
-        assert_eq!(codex_models(&cache), vec!["gpt-6-luna"]);
+        let models = codex_models(&cache);
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gpt-6-luna", "gpt-old"]);
+        assert_eq!((models[0].name.as_str(), models[0].note.as_str()), ("GPT 6 Luna", "Fast model"));
     }
 
     #[test]
@@ -438,7 +476,7 @@ mod tests {
     #[test]
     fn accounts_read_from_each_cli() {
         let claude = claude_account(r#"{"loggedIn": true, "email": "a@b.c", "subscriptionType": "pro"}"#);
-        assert_eq!(claude, Account { installed: true, signed_in: true, who: "Claude Pro · a@b.c".into() });
+        assert_eq!(claude, Account { installed: true, signed_in: true, who: "Claude Pro · a@b.c".into(), connected: false });
         assert!(!claude_account(r#"{"loggedIn": false}"#).signed_in);
         assert_eq!(codex_account(true, "Logged in using ChatGPT\n").who, "Signed in with ChatGPT");
         assert!(!codex_account(false, "Not logged in").signed_in);
