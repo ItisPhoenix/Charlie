@@ -1,19 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { acceptMessage, pillWidth, tickerMs, windowDuring, rewindStep } from "../src/notch/model";
+import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, tickerMs, windowDuring, rewindStep } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
-    for (const kind of ["idle", "listen", "think"] as const) expect(pillWidth({ kind }, "notch")).toBe(200);
-    expect(pillWidth({ kind: "speak", caption: "Hi" }, "cursor")).toBe(200);
+    for (const kind of ["idle", "listen", "think"] as const) expect(pillWidth({ kind }, "notch")).toBe(208);
+    expect(pillWidth({ kind: "speak", caption: "Hi" }, "cursor")).toBe(208);
   });
 
   it("widens only while a sentence scrolls through it", () => {
-    expect(pillWidth({ kind: "speak", caption: "The Save button is top left." }, "notch")).toBe(360);
-    expect(pillWidth({ kind: "speak", caption: "" }, "notch")).toBe(200);
+    expect(pillWidth({ kind: "speak", caption: "The Save button is top left." }, "notch")).toBe(380);
+    expect(pillWidth({ kind: "speak", caption: "" }, "notch")).toBe(208);
   });
 
   it("gives longer sentences longer to glide through", () => {
     expect(tickerMs("a much longer sentence than this")).toBeGreaterThan(tickerMs("short"));
+  });
+
+  it("reserves room for Pause and Stop while the hands-free Realtime session owns the pill", () => {
+    expect(pillWidth({ kind: "listen", continuous: true }, "notch", true)).toBe(296 + 104);
+    expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380 + 104);
   });
 });
 
@@ -41,6 +46,28 @@ describe("rewind", () => {
 
 describe("acting", () => {
   it("widens the pill for what Charlie is doing", () => {
-    expect(pillWidth({ kind: "act", caption: "Click Save" }, "cursor")).toBe(300);
+    expect(pillWidth({ kind: "act", caption: "Click Save" }, "cursor")).toBe(320);
+  });
+});
+
+describe("hand-back", () => {
+  it("offers resume for paused steps and dismiss for a hard stop", () => {
+    expect(handClick({ kind: "hand", caption: "Paused: you moved the mouse.", resume: true })).toBe("resume");
+    expect(handClick({ kind: "hand", caption: "That's a password field." })).toBe("dismiss");
+    expect(handClick({ kind: "idle" })).toBeNull();
+    expect(handClick({ kind: "act", caption: "Click Save" })).toBeNull();
+  });
+
+  it("keeps a paused plan waiting until clicked but lets a hard stop fade", () => {
+    expect(handLifetime({ kind: "hand", caption: "Paused", resume: true })).toBeNull();
+    expect(handLifetime({ kind: "hand", caption: "Your turn" })).toBe(HAND_MS);
+    expect(handLifetime({ kind: "idle" })).toBe(HAND_MS);
+  });
+
+  it("counts confirmation seconds down to zero and never below", () => {
+    expect(confirmSecondsLeft(30, 0)).toBe(30);
+    expect(confirmSecondsLeft(30, 1500)).toBe(29);
+    expect(confirmSecondsLeft(30, 30_000)).toBe(0);
+    expect(confirmSecondsLeft(30, 45_000)).toBe(0);
   });
 });

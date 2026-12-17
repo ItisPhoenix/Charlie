@@ -29,7 +29,16 @@ pub(crate) fn refusal(stop: Stop) -> String {
 
 const HUMAN_CHECK: [&str; 4] = ["i'm not a robot", "i am not a robot", "verify you are human", "are you a robot"];
 const CARD_FIELDS: [&str; 6] = ["card number", "cvv", "cvc", "security code", "expiration", "expiry"];
-const PAY_BUTTONS: [&str; 9] = ["pay", "pay now", "buy now", "place order", "place your order", "complete purchase", "complete order", "confirm payment", "submit payment"];
+
+
+pub(crate) type Rect = (i32, i32, i32, i32);
+
+#[derive(Debug, Clone)]
+pub(crate) struct Control {
+    pub role: &'static str,
+    pub name: String,
+    pub rect: Rect,
+}
 
 /// What the front window shows, read before each step that clicks, types or presses keys.
 #[derive(Debug, Default)]
@@ -37,51 +46,79 @@ pub(crate) struct Front {
     pub process: String,
     pub class: String,
     pub title: String,
-    /// Controls as (role, name), names lowercased.
-    pub controls: Vec<(&'static str, String)>,
+    pub controls: Vec<Control>,
+    pub window: Option<Rect>,
     pub elevated: bool,
 }
 
-/// Pure: the hard stop a step calls for in this window. Card fields stop typing; pay buttons stop only the click aimed at them; a human check stops everything; a "protected by reCAPTCHA" footer does not.
-pub(crate) fn classify(front: &Front, action: &str, target: Option<&str>) -> Option<Stop> {
+fn human_check(role: &str, name: &str) -> bool {
+    HUMAN_CHECK.iter().any(|w| name.contains(w)) || (role == "checkbox" && name.contains("captcha"))
+}
+
+fn card_field(role: &str, name: &str) -> bool {
+    role == "edit" && CARD_FIELDS.iter().any(|w| name.contains(w))
+}
+
+/// Pure: the hard stop a step calls for in this window. Card fields stop typing; elevated, UAC and credential windows and any human check stop everything; a "protected by reCAPTCHA" footer does not.
+pub(crate) fn classify(front: &Front, action: &str, _target: Option<&str>) -> Option<Stop> {
     if front.elevated || front.process.eq_ignore_ascii_case("consent.exe") || front.class == "Credential Dialog Xaml Host" {
         return Some(Stop::Elevated);
     }
     let title = front.title.to_lowercase();
     let human_check = title.contains("captcha")
         || HUMAN_CHECK.iter().any(|w| title.contains(w))
-        || front.controls.iter().any(|(role, name)| HUMAN_CHECK.iter().any(|w| name.contains(w)) || (*role == "checkbox" && name.contains("captcha")));
+        || front.controls.iter().any(|control| human_check(control.role, &control.name));
     if human_check {
         return Some(Stop::Captcha);
     }
-    let card_form = front.controls.iter().any(|(role, name)| *role == "edit" && CARD_FIELDS.iter().any(|w| name.contains(w)));
-    let pay_click = action.contains("click") && target.is_some_and(|t| PAY_BUTTONS.contains(&t.trim().to_lowercase().as_str()));
-    ((card_form && action == "type") || pay_click).then_some(Stop::Payment)
+    let card_form = front.controls.iter().any(|control| card_field(control.role, &control.name));
+    (card_form && action == "type").then_some(Stop::Payment)
 }
 
-pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, String, Vec<(&'static str, String)>)) -> Front {
+/// The field or window a hard stop refers to, so the overlay can point at it.
+pub(crate) fn target(front: &Front, stop: Stop, action: &str, aimed: Option<&str>) -> Option<Rect> {
+    let usable = |rect: Rect| (rect.2 > rect.0 && rect.3 > rect.1).then_some(rect);
+    let rect = match stop {
+        Stop::Captcha => front.controls.iter().find(|control| human_check(control.role, &control.name)).map(|control| control.rect).or(front.window),
+        Stop::Payment => {
+            let wanted = aimed.map(|name| name.trim().to_lowercase());
+            let control = if action == "type" {
+                front.controls.iter().find(|control| card_field(control.role, &control.name))
+            } else {
+                front.controls.iter().find(|control| wanted.as_deref().is_some_and(|w| !w.is_empty() && control.name.trim().to_lowercase() == w))
+            };
+            control.map(|control| control.rect).or(front.window)
+        }
+        Stop::Elevated => front.window,
+        Stop::Password => None,
+    };
+    rect.and_then(usable)
+}
+
+pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, String, Vec<(&'static str, String, Rect)>)) -> Front {
     Front {
         class: class_of(hwnd),
         elevated: elevated_above_us(hwnd),
         process,
         title,
-        controls: controls.into_iter().map(|(role, name)| (role, name.to_lowercase())).collect(),
+        controls: controls.into_iter().map(|(role, name, rect)| Control { role, name: name.to_lowercase(), rect }).collect(),
+        window: window_rect(hwnd),
     }
 }
 
-static PASSWORD_STOP: Mutex<bool> = Mutex::new(false);
+static PASSWORD_STOP: Mutex<Option<Option<Rect>>> = Mutex::new(None);
 
 /// Right before typing, after any click that moved focus: refuse when the focused field is a password.
 pub(crate) fn password_guard() -> Result<(), String> {
-    if focus_is_password() {
-        *crate::lock_recovering(&PASSWORD_STOP) = true;
+    if let Some(rect) = focused_password_rect() {
+        *crate::lock_recovering(&PASSWORD_STOP) = Some(rect);
         return Err(refusal(Stop::Password));
     }
     Ok(())
 }
 
-pub(crate) fn take_password_stop() -> Option<Stop> {
-    std::mem::take(&mut *crate::lock_recovering(&PASSWORD_STOP)).then_some(Stop::Password)
+pub(crate) fn take_password_stop() -> Option<(Stop, Option<Rect>)> {
+    crate::lock_recovering(&PASSWORD_STOP).take().map(|rect| (Stop::Password, rect))
 }
 
 #[cfg(windows)]
@@ -92,14 +129,42 @@ fn class_of(hwnd: isize) -> String {
 }
 
 #[cfg(windows)]
-fn focus_is_password() -> bool {
+fn window_rect(hwnd: isize) -> Option<Rect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    (unsafe { GetWindowRect(hwnd as _, &mut rect) } != 0).then_some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+#[cfg(not(windows))]
+fn window_rect(_hwnd: isize) -> Option<Rect> {
+    None
+}
+
+/// Some(rect) when the focused element is a password field (rect when readable).
+#[cfg(windows)]
+fn focused_password_rect() -> Option<Option<Rect>> {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(automation) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return false };
-        automation.GetFocusedElement().and_then(|e| e.CurrentIsPassword()).is_ok_and(|b| b.as_bool())
+        let automation = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = automation.GetFocusedElement().ok()?;
+        if !element.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        let rect = element
+            .CurrentBoundingRectangle()
+            .ok()
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .filter(|r| r.2 > r.0 && r.3 > r.1);
+        Some(rect)
     }
+}
+
+#[cfg(not(windows))]
+fn focused_password_rect() -> Option<Option<Rect>> {
+    None
 }
 
 /// An elevated window ignores Charlie's input (Windows blocks it) unless Charlie is elevated too.
@@ -143,11 +208,6 @@ fn class_of(_hwnd: isize) -> String {
 }
 
 #[cfg(not(windows))]
-fn focus_is_password() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
 fn elevated_above_us(_hwnd: isize) -> bool {
     false
 }
@@ -157,7 +217,11 @@ mod tests {
     use super::*;
 
     fn front(controls: &[(&'static str, &str)]) -> Front {
-        Front { process: "chrome.exe".into(), controls: controls.iter().map(|(r, n)| (*r, n.to_string())).collect(), ..Front::default() }
+        Front {
+            process: "chrome.exe".into(),
+            controls: controls.iter().map(|(r, n)| Control { role: r, name: n.to_string(), rect: (0, 0, 0, 0) }).collect(),
+            ..Front::default()
+        }
     }
 
     #[test]
@@ -177,10 +241,26 @@ mod tests {
     }
 
     #[test]
-    fn payments_stop_card_typing_and_the_pay_click_only() {
+    fn payments_stop_card_typing_only_while_pay_clicks_confirm() {
         let checkout = front(&[("edit", "card number"), ("edit", "full name"), ("button", "pay now")]);
         assert_eq!(classify(&checkout, "type", None), Some(Stop::Payment));
-        assert_eq!(classify(&checkout, "click", Some("Pay now")), Some(Stop::Payment));
+        assert_eq!(classify(&checkout, "click", Some("Pay now")), None);
         assert_eq!(classify(&checkout, "click", Some("Back to cart")), None);
+    }
+
+    #[test]
+    fn a_hard_stop_names_the_field_to_mark() {
+        let mut captcha = front(&[("checkbox", "i'm not a robot")]);
+        captcha.controls[0].rect = (100, 200, 140, 240);
+        assert_eq!(classify(&captcha, "click", None), Some(Stop::Captcha));
+        assert_eq!(target(&captcha, Stop::Captcha, "click", None), Some((100, 200, 140, 240)));
+        let mut checkout = front(&[("edit", "card number"), ("button", "pay now")]);
+        checkout.controls[0].rect = (10, 20, 210, 50);
+        checkout.controls[1].rect = (10, 80, 110, 110);
+        assert_eq!(target(&checkout, Stop::Payment, "type", None), Some((10, 20, 210, 50)));
+        assert_eq!(target(&checkout, Stop::Payment, "click", Some("Pay now")), Some((10, 80, 110, 110)));
+        let window = Front { window: Some((5, 5, 505, 405)), ..Front::default() };
+        assert_eq!(target(&window, Stop::Captcha, "click", None), Some((5, 5, 505, 405)));
+        assert_eq!(target(&window, Stop::Password, "type", None), None);
     }
 }

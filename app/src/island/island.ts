@@ -1,27 +1,30 @@
 import type { ClipEntry, ForegroundState, IslandBridge, Meeting, MediaWidgetState, SystemChange, TaskSnapshot } from "./bridge";
 import {
-  ANNOUNCE_MS,
-  FLOAT_GAP,
+  GRAPH_STEP,
   MIN_HIT_HEIGHT,
+  SHOULDER,
   TASK_POLL_MS,
   addSample,
   addToShelf,
+  graphPoints,
   mmss,
   rate,
   emptyHistory,
+  emptyPerfScale,
+  nextPerfScale,
   pickMode,
   popupFor,
   sizeFor,
   type IdleStyle,
   type Mode,
   type PerfHistory,
+  type PerfScale,
   type PopupKind,
   type Popup,
   type Size,
   type Tab,
 } from "./model";
-import { idleView, liveView, meetingLine, openView, popupView, type VolumeState } from "./views";
-import { centre, dash, react, type Reaction } from "./fx";
+import { idleView, liveView, meetingLine, openView, perfCardClass, popupView, topAppsRows, type PerfMetric, type VolumeState } from "./views";
 
 /** An assistant scene (captions, a decision, a timer…) the island hosts when one owns it. */
 export interface IslandScene {
@@ -58,6 +61,10 @@ export interface IslandInput {
   timer?: { remainingMs: number; paused: boolean } | null;
   /** The mic is listening, so the closed island offers a mute button. */
   micLive?: boolean;
+  /** Settings → Island: keep the quiet, minimal pill while closed. Pointing at it still opens the island. */
+  minimized?: boolean;
+  /** Settings → Island: show the roomier player while media is active on the Now tab. */
+  expandPlayer?: boolean;
 }
 
 /** How often the next meeting is read from Windows Calendar. */
@@ -66,28 +73,11 @@ const MEETING_POLL_MS = 5 * 60_000;
 /** Content fades: out fast as the shape changes, in once it has mostly grown. */
 const FADE_OUT_MS = 90;
 const FADE_IN_MS = 160;
-const FADE_IN_DELAY_MS = 90;
-const SLIDE_MS = 220;
+const FADE_IN_DELAY_MS = 80;
+const SLIDE_MS = 200;
 /** Text that rises into place, one after another, when new content shows. */
-const RISE = ".isl-idle b, .isl-live b, .isl-pop-label, .isl-popup b, .isl-track b, .isl-track span, .isl-idle-text b, .isl-idle-text span, .isl-perf, .isl-key, .isl-file, .isl-head";
-const RISE_STEP_MS = 30;
-/** The Sakuga reaction each island action earns; the rest flash. */
-const FEEL: Partial<Record<string, Reaction>> = {
-  "dock-launch": "launch",
-  "shelf-open": "launch",
-  "shelf-clear": "clear",
-  "shelf-remove": "remove",
-  "shelf-copy": "copy",
-  clip: "copy",
-  "mic-mute": "mute",
-  "media-play": "play",
-  "media-pause": "pause",
-  "media-next": "next",
-  "media-previous": "previous",
-};
-
-/** At most one volume spark per this many ms while the level moves. */
-const VOLUME_FX_MS = 90;
+const RISE = ".isl-idle b, .isl-live b, .isl-pop-label, .isl-popup b, .isl-header, .isl-tab, .isl-track b, .isl-track span, .isl-idle-text b, .isl-idle-text span, .isl-perf, .isl-key, .isl-file, .isl-head, .isl-ask";
+const RISE_STEP_MS = 24;
 
 /** Volume change per wheel notch, in percent. */
 const WHEEL_VOLUME_STEP = 2;
@@ -120,23 +110,16 @@ export class Island {
   private readonly el: HTMLElement;
   /** One highlight that springs from the hovered item to the next. */
   private readonly hl: HTMLElement;
-  /** The active tab's dot, sliding between tabs. */
-  private readonly dot: HTMLElement;
   private readonly box: HTMLElement;
   private shownTab: Tab | null = null;
   private hlTarget: Element | null = null;
   private input: IslandInput | null = null;
   private mode: Mode = "idle";
   private tab: Tab = "now";
+  /** Opened by a click and stays open until the close cross is pressed. */
   private hover = false;
-  /** The pointer was over the island at the last reading; hover opens only on entry. */
-  private inside = false;
-  private lastPointer = { x: Number.NaN, y: Number.NaN };
-  private hoverOpen: Timer | null = null;
-  private hoverClose: Timer | null = null;
   private popup: Popup | null = null;
   private popupTimer: Timer | null = null;
-  private announceTimer: Timer | null = null;
   private announced = false;
   private dock: string[] = [];
   private shelf: string[] = [];
@@ -148,12 +131,17 @@ export class Island {
   private pressedFile: { path: string; x: number; y: number } | null = null;
   private tasks: TaskSnapshot | null = null;
   private history: PerfHistory = emptyHistory();
+  private perfScale: PerfScale = emptyPerfScale();
+  /** When the newest task sample arrived, and the cadence to slide the graphs over until the next one. */
+  private perfUpdatedAt = 0;
+  private perfInterval = TASK_POLL_MS;
+  private taskRaf = 0;
+  private taskShown: Record<PerfMetric, number | null> = { cpu: null, gpu: null, ram: null, disk: null, net: null };
   private dragging = false;
   private volume: VolumeState | null = null;
   /** A volume write is on its way; a newer level waits for it. */
   private volumeBusy = false;
   private volumeWanted: number | null = null;
-  private volumeFxAt = 0;
   /** The seek or volume bar being dragged, with its place on screen. */
   private sliding: { kind: "seek" | "volume"; left: number; width: number } | null = null;
   private seek: number | null = null;
@@ -165,7 +153,7 @@ export class Island {
   /** The playing track's cover art or video thumbnail, and the title it belongs to. */
   private cover: string | null = null;
   private coverFor: string | null = null;
-  private taskPoll: ReturnType<typeof setInterval> | null = null;
+  private taskPoll: Timer | null = null;
   private lastKey = "";
   private shownMode: Mode | null = null;
   private shownTitle: string | null = null;
@@ -175,22 +163,23 @@ export class Island {
     this.el = document.createElement("div");
     this.el.className = "island";
     this.hl = Object.assign(document.createElement("div"), { className: "isl-hl" });
-    this.dot = Object.assign(document.createElement("div"), { className: "isl-dot" });
     this.box = Object.assign(document.createElement("div"), { className: "isl-content" });
-    const petals = Object.assign(document.createElement("div"), { className: "isl-petals", innerHTML: "<i></i><i></i><i></i><i></i>" });
-    this.el.append(petals, this.hl, this.box, this.dot);
+    this.el.append(this.hl, this.box);
     parent.append(this.el);
     this.stopClips = host.bridge.onClipboardChange(() => void this.loadClips());
     void this.loadMeeting();
     this.meetingPoll = setInterval(() => void this.loadMeeting(), MEETING_POLL_MS);
+    // Sample tasks from launch so the Tasks tab opens with live numbers and history instead of "Reading…".
+    void this.refreshTasks();
   }
 
-  /** A Chief task finished: a star burst over the island and a short glow. */
-  celebrate(): void {
-    react("done", centre(this.box), this.el);
-    this.el.classList.remove("done");
-    void this.el.offsetWidth;
-    this.el.classList.add("done");
+  /** Collapses an open island: the close cross, or the Ask row handing off to the cursor chat. */
+  close(): void {
+    this.hover = false;
+    this.announced = false;
+    this.dragging = false;
+    this.lastKey = "";
+    this.host.onChange();
   }
 
   private async loadMeeting(): Promise<void> {
@@ -203,7 +192,7 @@ export class Island {
     this.input = input;
     this.noteMedia(input.media);
     if (!input.tabs.includes(this.tab)) this.tab = "now";
-    const next = pickMode({
+    const picked = pickMode({
       foreground: input.hideInFullscreen ? input.foreground : "normal",
       decisionPending: input.decisionPending,
       scene: input.scene !== null,
@@ -212,17 +201,23 @@ export class Island {
       visible: input.visible,
       live: Boolean(input.media.available && input.media.playing && input.media.title) && !input.busy,
     });
+    const quiet = picked === "idle" || picked === "live";
+    const next: Mode = input.minimized && quiet ? "mini" : picked;
     if (next !== this.mode) this.setMode(next);
-    this.syncPolls();
     this.render();
+  }
+
+  /** Settings → Island can expand the player for media; it never changes the other tabs. */
+  private expandsPlayer(input: IslandInput): boolean {
+    return Boolean(input.expandPlayer) && this.tab === "now" && Boolean(input.media.available && input.media.title);
   }
 
   /** Where the island catches the pointer, or null while it is hidden; a thin line is still 12 px tall. */
   rect(): IslandRect | null {
     if (!this.input || this.mode === "hidden") return null;
     const { width, height } = this.lastSize;
-    const top = this.mode === "open" ? FLOAT_GAP : 0;
-    return { x: Math.round((this.input.viewportWidth - width) / 2), width: Math.round(width), height: Math.round(Math.max(MIN_HIT_HEIGHT, top + height)) };
+    const frame = width + SHOULDER * 2;
+    return { x: Math.round((this.input.viewportWidth - frame) / 2), width: Math.round(frame), height: Math.round(Math.max(MIN_HIT_HEIGHT, height)) };
   }
 
   private contains(x: number, y: number): boolean {
@@ -244,34 +239,19 @@ export class Island {
     }
     const inside = this.sliding !== null || this.contains(x, y);
     this.highlight(inside ? x : Number.NaN, y);
-    const moved = x !== this.lastPointer.x || y !== this.lastPointer.y;
-    const entered = inside && !this.inside && moved;
-    this.inside = inside;
-    this.lastPointer = { x, y };
-    if (inside) {
-      if (this.hoverClose) this.hoverClose = this.clear(this.hoverClose);
-      if (entered && !this.hover && !this.hoverOpen && (this.mode === "idle" || this.mode === "live" || this.mode === "popup")) {
-        this.hoverOpen = setTimeout(() => {
-          this.hoverOpen = null;
-          this.hover = true;
-          this.announced = false;
-          this.host.onChange();
-        }, this.input?.openDelayMs ?? 0);
-      }
-      return;
-    }
-    if (this.hoverOpen) this.hoverOpen = this.clear(this.hoverOpen);
-    if (this.hover && !this.hoverClose) {
-      this.hoverClose = setTimeout(() => {
-        this.hoverClose = null;
-        this.hover = false;
-        this.host.onChange();
-      }, this.input?.closeDelayMs ?? 0);
-    }
   }
 
-  /** A press at a point: runs the island button under it. False when the press missed every button. */
+  /** A press at a point: opens the closed island, or runs the button under it when already open. False when nothing was hit. */
   click(x: number, y: number): boolean {
+    if (this.mode !== "open") {
+      if (!(this.mode === "idle" || this.mode === "live" || this.mode === "popup" || this.mode === "mini")) return false;
+      if (!this.contains(x, y)) return false;
+      this.hover = true;
+      this.announced = false;
+      this.lastKey = "";
+      this.host.onChange();
+      return true;
+    }
     const under = document.elementsFromPoint(x, y);
     const slider = under.map((element) => element.closest<HTMLElement>("[data-slider]")).find((element) => element && this.el.contains(element));
     if (slider) {
@@ -291,7 +271,6 @@ export class Island {
       if (path) this.pressedFile = { path, x, y };
       return true;
     }
-    this.feel(action, button);
     this.act(action);
     return true;
   }
@@ -309,7 +288,6 @@ export class Island {
       const ms = Math.round(this.seek * duration);
       this.seekTo = { ms, at: Date.now() };
       void this.host.bridge.mediaSeek(ms).catch(() => (this.seekTo = null));
-      react("seek", { x: sliding.left + this.seek * sliding.width, y: this.lastPointer.y }, this.el);
     }
     this.seek = null;
     this.lastKey = "";
@@ -353,25 +331,12 @@ export class Island {
   /** Shows the new level at once (a popup on the closed island) and writes it, one write at a time. */
   private setVolume(percent: number): void {
     const level = Math.min(100, Math.max(0, Math.round(percent)));
-    this.sparkVolume(level);
     this.volume = { percent: level, muted: false };
     this.volumeWanted = level;
     this.lastKey = "";
     if (this.mode !== "open") this.notify({ kind: "volume", value: { percent: level, muted: level === 0 } });
     this.host.onChange();
     void this.flushVolume();
-  }
-
-  /** A spark at the new level on the volume bar (or the island's centre when closed); full and silent get their own beat. */
-  private sparkVolume(level: number): void {
-    const before = this.volume?.percent;
-    const now = Date.now();
-    const edge = level !== before && (level === 100 || level === 0);
-    if (!edge && now - this.volumeFxAt < VOLUME_FX_MS) return;
-    this.volumeFxAt = now;
-    const track = this.box.querySelector(".isl-vol-track")?.getBoundingClientRect();
-    const spot = track ? { x: track.left + (level / 100) * track.width, y: track.top + track.height / 2 } : centre(this.box);
-    react(level === 100 && edge ? "loud" : level === 0 && edge ? "silent" : "volume", spot, this.el);
   }
 
   private async flushVolume(): Promise<void> {
@@ -412,7 +377,6 @@ export class Island {
     if (!this.input.popups.includes(change.kind)) return;
     const popup = popupFor(change.kind, change.value);
     if (!popup) return;
-    if (this.popup?.label !== popup.label) react("pop", centre(this.box), this.el);
     this.popup = popup;
     this.lastKey = "";
     if (this.popupTimer) clearTimeout(this.popupTimer);
@@ -429,7 +393,6 @@ export class Island {
   dragOver(over: boolean): void {
     if (over === this.dragging) return;
     this.dragging = over;
-    if (over) react("pull", centre(this.box), this.el);
     if (over && this.input?.tabs.includes("shelf")) this.tab = "shelf";
     this.host.onChange();
   }
@@ -437,23 +400,19 @@ export class Island {
   drop(paths: readonly string[]): void {
     this.dragging = false;
     this.shelf = addToShelf(this.shelf, paths);
-    react("drop", centre(this.box), this.el);
     if (this.input?.tabs.includes("shelf")) this.announce("shelf");
     this.lastKey = "";
     this.host.onChange();
   }
 
   dispose(): void {
-    for (const timer of [this.hoverOpen, this.hoverClose, this.popupTimer, this.announceTimer]) if (timer) clearTimeout(timer);
-    if (this.taskPoll) clearInterval(this.taskPoll);
+    if (this.popupTimer) clearTimeout(this.popupTimer);
+    if (this.taskPoll) clearTimeout(this.taskPoll);
     if (this.meetingPoll) clearInterval(this.meetingPoll);
+    if (this.taskRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.taskRaf);
+    this.taskRaf = 0;
     this.stopClips?.();
     this.el.remove();
-  }
-
-  private clear(timer: Timer): null {
-    clearTimeout(timer);
-    return null;
   }
 
   /** Springs the highlight to the hoverable item under the pointer, or fades it out. */
@@ -483,11 +442,9 @@ export class Island {
   }
 
   private setMode(mode: Mode): void {
-    if (mode === "open" && this.mode !== "open") requestAnimationFrame(() => react("open", { x: centre(this.box).x, y: this.box.getBoundingClientRect().bottom }, this.el));
     this.mode = mode;
     if (mode !== "open") this.highlight(Number.NaN, 0);
     this.lastKey = "";
-    if (mode === "hidden") this.inside = false;
     if (mode === "open" && this.tab === "dock") void this.loadDock();
     if (mode === "open") void this.loadVolume();
   }
@@ -497,16 +454,13 @@ export class Island {
     if (media.fetchedAtMs !== undefined) this.noteCover(media);
   }
 
-  /** Opens the island on a tab for a few seconds without the pointer. */
+  /** Opens the island pinned on a tab without the pointer; it stays open until closed with the cross. */
   private announce(tab: Tab): void {
     this.tab = tab;
-    this.announced = true;
-    if (this.announceTimer) clearTimeout(this.announceTimer);
-    this.announceTimer = setTimeout(() => {
-      this.announceTimer = null;
-      this.announced = false;
-      this.host.onChange();
-    }, ANNOUNCE_MS);
+    this.hover = true;
+    this.announced = false;
+    this.lastKey = "";
+    this.host.onChange();
   }
 
   /** A new track (or video) brings its own cover; until it arrives the old one is cleared. */
@@ -534,17 +488,6 @@ export class Island {
     if (wait !== undefined) setTimeout(() => void this.fetchCover(key, previous, attempt + 1), wait);
   }
 
-  /** The Sakuga reaction a press earns: tabs dash, launches burst, the rest flash. */
-  private feel(action: string, button: HTMLElement): void {
-    const [name] = action.split(":");
-    if (name === "tab") {
-      const from = this.box.querySelector(".isl-tab.on");
-      if (from && from !== button) dash(centre(from), centre(button), this.el);
-      return;
-    }
-    react(FEEL[name] ?? "press", centre(button), this.el);
-  }
-
   private act(action: string): void {
     const [name, ...rest] = action.split(":");
     const argument = rest.join(":");
@@ -562,6 +505,9 @@ export class Island {
     } else if (name === "shelf-reveal" || name === "shelf-copy") {
       const path = this.shelf[Number(argument)];
       if (path) void (name === "shelf-reveal" ? this.host.bridge.shelfReveal(path) : this.host.bridge.shelfCopyPath(path)).catch(() => undefined);
+    } else if (name === "close") {
+      this.close();
+      return;
     } else if (name === "mic-mute") {
       void this.host.bridge.micMute().catch(() => undefined);
     } else if (name === "clip") {
@@ -575,9 +521,7 @@ export class Island {
   }
 
   private async loadClips(): Promise<void> {
-    const before = this.clips[0]?.id;
     this.clips = await this.host.bridge.clipboardHistory().catch(() => this.clips);
-    if (before !== undefined && this.clips[0]?.id !== before && this.mode !== "hidden") react("clip", centre(this.box), this.el);
     this.lastKey = "";
     this.host.onChange();
   }
@@ -595,26 +539,119 @@ export class Island {
   }
 
   private async refreshTasks(): Promise<void> {
+    const started = performance.now();
     try {
       this.tasks = await this.host.bridge.taskSnapshot();
       this.history = addSample(this.history, this.tasks);
-      this.lastKey = "";
-      this.host.onChange();
+      this.perfScale = nextPerfScale(this.perfScale, this.history);
+      const now = performance.now();
+      this.perfInterval = this.perfUpdatedAt > 0 ? Math.min(5000, Math.max(400, now - this.perfUpdatedAt)) : TASK_POLL_MS;
+      this.perfUpdatedAt = now;
+      if (this.mode === "open" && this.tab === "tasks") this.host.onChange();
     } catch {
       // The tab keeps its last numbers.
+    } finally {
+      if (this.taskPoll) clearTimeout(this.taskPoll);
+      const wait = Math.max(200, TASK_POLL_MS - (performance.now() - started));
+      this.taskPoll = setTimeout(() => void this.refreshTasks(), wait);
     }
   }
 
-  /** Task numbers refresh every 2 s, only while the Tasks tab is open. */
-  private syncPolls(): void {
-    const wanted = this.mode === "open" && this.tab === "tasks";
-    if (wanted && !this.taskPoll) {
-      void this.refreshTasks();
-      this.taskPoll = setInterval(() => void this.refreshTasks(), TASK_POLL_MS);
-    } else if (!wanted && this.taskPoll) {
-      clearInterval(this.taskPoll);
-      this.taskPoll = null;
-    }
+  /** Shift (in graph user units) that slides the newest sample smoothly from the right edge to its place before the next sample lands. */
+  private graphShift(now: number): number {
+    const elapsed = Math.max(0, now - this.perfUpdatedAt);
+    const progress = this.perfUpdatedAt > 0 ? Math.min(1, elapsed / this.perfInterval) : 1;
+    return (1 - progress) * GRAPH_STEP;
+  }
+
+  private applyGraphShift(now: number): void {
+    const shift = this.graphShift(now);
+    const transform = shift > 0.0005 ? `translateX(${shift.toFixed(3)}px)` : "";
+    for (const plot of this.box.querySelectorAll<SVGGElement>(".isl-graph .isl-scroll")) plot.style.transform = transform;
+  }
+
+  /** Updates numbers, details, top apps and graph geometry in place so a poll never restarts CSS animations or rebuilds the cards. */
+  private patchTasks(): void {
+    const t = this.tasks;
+    if (!t) return;
+    const h = this.history;
+    const gb = (mb: number) => (mb / 1024).toFixed(1);
+
+    const patchGraph = (card: HTMLElement, values: readonly number[], max: number) => {
+      const plot = card.querySelector<SVGGElement>(".isl-graph .isl-scroll");
+      if (!plot) return;
+      const { start, points, lastY } = graphPoints(values, max);
+      plot.querySelector("polygon")?.setAttribute("points", values.length < 2 ? "" : `${start.toFixed(2)},40 ${points} 100,40`);
+      plot.querySelector("polyline")?.setAttribute("points", values.length < 2 ? "" : points);
+      const tip = card.querySelector<HTMLElement>(".isl-tip");
+      if (tip) {
+        tip.hidden = values.length === 0;
+        if (values.length > 0) tip.style.top = `${((lastY / 40) * 100).toFixed(1)}%`;
+      }
+    };
+
+    const patchCard = (
+      metric: PerfMetric,
+      shown: number,
+      count: { from: number | undefined; to: number; fmt: "pct" | "rate" } | null,
+      detail: string,
+      values: readonly number[],
+      max: number,
+    ) => {
+      const card = this.box.querySelector<HTMLElement>(`[data-metric="${metric}"]`);
+      if (!card) return;
+      card.className = perfCardClass(metric, shown);
+      const detailEl = card.querySelector<HTMLElement>("small");
+      if (detailEl) detailEl.textContent = detail;
+      const target = count ? count.to : null;
+      const previous = this.taskShown[metric];
+      const changed = previous !== target;
+      this.taskShown[metric] = target;
+      const valueEl = card.querySelector<HTMLElement>(".isl-perf-head b");
+      if (valueEl) {
+        if (count) {
+          valueEl.dataset.from = String(changed ? (previous ?? count.from ?? count.to) : count.to);
+          valueEl.dataset.count = String(count.to);
+          valueEl.dataset.fmt = count.fmt;
+        } else {
+          delete valueEl.dataset.from;
+          delete valueEl.dataset.count;
+          delete valueEl.dataset.fmt;
+          if (changed) valueEl.textContent = "—";
+        }
+      }
+      patchGraph(card, values, max);
+    };
+
+    const ram = h.ram.at(-1) ?? 0;
+    const total = t.netDownBps + t.netUpBps;
+    patchCard("cpu", t.cpu, { from: h.cpu.at(-2), to: t.cpu, fmt: "pct" }, `${t.processes} processes`, h.cpu, 100);
+    patchCard("gpu", t.gpu ?? 0, t.gpu === null ? null : { from: h.gpu.at(-2), to: t.gpu, fmt: "pct" }, t.gpu === null ? "No reading yet" : "Busiest engine", h.gpu, 100);
+    patchCard("ram", ram, { from: h.ram.at(-2), to: ram, fmt: "pct" }, `${gb(t.ramUsedMb)} of ${gb(t.ramTotalMb)} GB`, h.ram, 100);
+    patchCard("disk", 0, { from: h.disk.at(-2), to: t.diskBps, fmt: "rate" }, "Read and write", h.disk, this.perfScale.disk);
+    patchCard("net", 0, { from: h.net.at(-2), to: total, fmt: "rate" }, `↓ ${rate(t.netDownBps)}  ↑ ${rate(t.netUpBps)}`, h.net, this.perfScale.net);
+    const top = this.box.querySelector<HTMLElement>('[data-metric="top"] .isl-top');
+    if (top) top.innerHTML = topAppsRows(t.top);
+    this.applyGraphShift(performance.now());
+  }
+
+  private startTaskGraphs(): void {
+    if (typeof requestAnimationFrame !== "function") return;
+    if (this.taskRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.taskRaf);
+    const tick = (now: number) => {
+      if (this.mode !== "open" || this.tab !== "tasks") {
+        this.taskRaf = 0;
+        return;
+      }
+      this.applyGraphShift(now);
+      this.taskRaf = requestAnimationFrame(tick);
+    };
+    this.taskRaf = requestAnimationFrame(tick);
+  }
+
+  private stopTaskGraphs(): void {
+    if (this.taskRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.taskRaf);
+    this.taskRaf = 0;
   }
 
   /** After a seek the bar starts from the new place until the player reports it. */
@@ -634,14 +671,21 @@ export class Island {
       case "popup":
         return { key: `popup:${JSON.stringify(this.popup)}`, html: this.popup ? popupView(this.popup) : "" };
       case "open": {
-        const state = { tab: this.tab, tabs: input.tabs, media: this.seekedMedia(input.media), cover: this.cover, dock: this.dock, icons: this.icons, shelf: this.shelf, clips: this.clips, tasks: this.tasks, history: this.history, volume: this.volume, seek: this.seek, now };
-        const clockSecond = this.tab === "now" ? Math.floor(now.getTime() / 1000) : 0;
+        const expanded = this.expandsPlayer(input);
+        const state = { tab: this.tab, tabs: input.tabs, media: this.seekedMedia(input.media), cover: this.cover, dock: this.dock, icons: this.icons, shelf: this.shelf, clips: this.clips, tasks: this.tasks, history: this.history, perfScale: this.perfScale, volume: this.volume, seek: this.seek, now, expanded };
+        if (this.tab === "tasks") {
+          // Task samples update the DOM in place (patchTasks) so graphs, numbers and icons never rebuild or restart.
+          return { key: `open:${JSON.stringify({ tab: this.tab, tabs: input.tabs, expanded })}`, html: openView(state) };
+        }
+        const clockSecond = Math.floor(now.getTime() / 1000);
         // Images stand in by size in the key: they are large and fixed for their track or app.
         const key = JSON.stringify({ ...state, cover: this.cover?.length ?? 0, icons: Object.keys(this.icons).length, now: clockSecond });
         return { key: `open:${key}`, html: openView(state) };
       }
+      case "mini":
+        return { key: "mini", html: "" };
       case "live":
-        return { key: `live:${input.media.title}:${this.cover?.length ?? 0}`, html: liveView(input.media, this.cover) };
+        return { key: `live:${input.media.title}:${this.cover?.length ?? 0}:${Math.floor(now.getTime() / 60000)}`, html: liveView(input.media, this.cover, now) };
       case "idle":
       {
         const timer = input.timer ? `${input.timer.paused ? "❚❚ " : ""}${mmss(input.timer.remainingMs)}` : null;
@@ -656,20 +700,26 @@ export class Island {
   private render(): void {
     const input = this.input;
     if (!input) return;
-    const size = sizeFor(this.mode, { tab: this.tab, viewportWidth: Math.max(input.viewportWidth, screen.width), scene: input.scene, idle: input.idle, level: this.popup !== null && this.popup.progress !== null });
+    const expanded = this.mode === "open" && this.expandsPlayer(input);
+    const roomWidth = Math.max(160, Math.max(input.viewportWidth, screen.width) - SHOULDER * 2);
+    const size = sizeFor(this.mode, { tab: this.tab, viewportWidth: roomWidth, scene: input.scene, idle: input.idle, level: this.popup !== null && this.popup.progress !== null, expanded });
     this.lastSize = size;
     this.el.dataset.mode = this.mode;
     this.el.dataset.idle = input.idle;
     this.el.dataset.surface = input.surface;
-    this.el.dataset.shape = this.mode === "open" ? "floating" : "hanging";
+    this.el.dataset.shape = "hanging";
+    this.el.dataset.expanded = String(expanded);
+    this.el.dataset.minimized = String(this.mode === "mini");
     this.el.style.width = `${size.width}px`;
     this.el.style.height = `${size.height}px`;
-    this.el.style.left = `${Math.round((input.viewportWidth - size.width) / 2)}px`;
-    this.el.style.setProperty("--ap-content-x", "40px");
-    this.el.style.setProperty("--ap-content-w", `${Math.max(0, size.width - 80)}px`);
-    this.el.style.setProperty("--ap-content-h", `${size.height}px`);
     const { key, html } = this.content(input, new Date());
-    if (key === this.lastKey) return;
+    if (key === this.lastKey) {
+      if (this.mode === "open" && this.tab === "tasks") {
+        this.patchTasks();
+        this.countUp();
+      }
+      return;
+    }
     this.lastKey = key;
     const modeChanged = this.shownMode !== this.mode;
     const tabChanged = !modeChanged && this.mode === "open" && this.shownTab !== this.tab;
@@ -684,12 +734,11 @@ export class Island {
     }
     this.box.innerHTML = html;
     if (canAnimate && modeChanged) {
+      // Content fades inside the same surface as it grows/shrinks; no separate-window slide or pop.
       const open = this.mode === "open";
       this.box.animate(
-        open
-          ? [{ opacity: 0, transform: "translateY(-6px) scale(0.98)" }, { opacity: 1, transform: "none" }]
-          : [{ opacity: 0 }, { opacity: 1 }],
-        { duration: open ? FADE_IN_MS + 60 : FADE_IN_MS, delay: FADE_IN_DELAY_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" },
+        [{ opacity: 0 }, { opacity: 1 }],
+        { duration: open ? FADE_IN_MS + 40 : FADE_IN_MS, delay: open ? FADE_IN_DELAY_MS + 30 : FADE_IN_DELAY_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" },
       );
     } else if (canAnimate && tabChanged && this.shownTab) {
       const order = input.tabs;
@@ -700,9 +749,14 @@ export class Island {
       );
     }
     if (canAnimate && (modeChanged || tabChanged || titleChanged)) this.rise(modeChanged ? FADE_IN_DELAY_MS : 0);
+    if (this.mode === "open" && this.tab === "tasks") {
+      this.patchTasks();
+      this.startTaskGraphs();
+    } else {
+      this.stopTaskGraphs();
+    }
     this.countUp();
     this.slideLevel();
-    this.placeDot(modeChanged);
     this.shownMode = this.mode;
     this.shownTab = this.mode === "open" ? this.tab : null;
   }
@@ -736,27 +790,13 @@ export class Island {
     this.shownLevel = level;
   }
 
-  /** Text and tiles fade up from a soft blur, a few milliseconds apart. */
+  /** Text and tiles fade up a few milliseconds apart. */
   private rise(delay: number): void {
     this.box.querySelectorAll<HTMLElement>(RISE).forEach((el, index) =>
       el.animate(
-        [{ opacity: 0, transform: "translateY(5px)", filter: "blur(3px)" }, { opacity: 1, transform: "none", filter: "none" }],
-        { duration: 300, delay: delay + Math.min(index, 8) * RISE_STEP_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" },
+        [{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }],
+        { duration: 260, delay: delay + Math.min(index, 8) * RISE_STEP_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" },
       ),
     );
-  }
-
-  /** Puts the dot under the active tab: sliding between tabs, at once when the island opens. */
-  private placeDot(jump: boolean): void {
-    const tab = this.mode === "open" ? this.box.querySelector<HTMLElement>(".isl-tab.on") : null;
-    this.dot.classList.toggle("on", tab !== null);
-    if (!tab) return;
-    this.dot.classList.toggle("jump", jump);
-    // Measured from the centre: the tabs stay centred while the island springs wider, so this holds mid-animation.
-    const strip = tab.parentElement as HTMLElement;
-    const fromCentre = tab.offsetLeft + tab.offsetWidth / 2 - (strip.offsetLeft + strip.offsetWidth / 2);
-    this.dot.style.transform = `translate(${fromCentre - 2}px, ${tab.offsetTop + tab.offsetHeight + 1}px)`;
-    void this.dot.offsetWidth;
-    this.dot.classList.remove("jump");
   }
 }

@@ -1,16 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
-import { addSample, addToShelf, dropAnnouncement, emptyHistory, enabledTabs, fileName, pickMode, playbackPosition, popupFor, sizeFor, type SizeInput } from "../src/island/model";
-import { dash, react } from "../src/island/fx";
-import type * as Fx from "../src/island/fx";
+import { addSample, addToShelf, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, sizeFor, type SizeInput } from "../src/island/model";
 import { heat, idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
-
-// jsdom has no matchMedia, which the vendored Sakuga core reads on load.
-vi.hoisted(() => {
-  window.matchMedia ??= (media: string) => ({ matches: false, media, onchange: null, addEventListener: () => undefined, removeEventListener: () => undefined, addListener: () => undefined, removeListener: () => undefined, dispatchEvent: () => false });
-});
-// jsdom has no 2D canvas, so the Sakuga effects become no-ops the tests can still observe.
-vi.mock("../src/island/fx", async (importOriginal: () => Promise<typeof Fx>) => ({ ...(await importOriginal()), react: vi.fn(), dash: vi.fn() }));
 
 const quiet = { foreground: "normal", decisionPending: false, scene: false, popup: false, hover: false, visible: true, live: false } as const;
 const noMedia = { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null };
@@ -51,19 +42,19 @@ describe("island size", () => {
   const at: SizeInput = { tab: "now", viewportWidth: 1920, scene: null, idle: "clock", level: false };
 
   it("rests as a slim pill in each closed style", () => {
-    expect(sizeFor("idle", at)).toEqual({ width: 168, height: 32 });
-    expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 84, height: 20 });
-    expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 110, height: 6 });
-    expect(sizeFor("live", at)).toEqual({ width: 196, height: 32 });
+    expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
+    expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 92, height: 24 });
+    expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 112, height: 6 });
+    expect(sizeFor("live", at)).toEqual({ width: 344, height: 36 });
   });
 
   it("makes level popups smaller than text popups", () => {
-    expect(sizeFor("popup", { ...at, level: true })).toEqual({ width: 220, height: 36 });
-    expect(sizeFor("popup", at)).toEqual({ width: 300, height: 48 });
+    expect(sizeFor("popup", { ...at, level: true })).toEqual({ width: 236, height: 40 });
+    expect(sizeFor("popup", at)).toEqual({ width: 316, height: 48 });
   });
 
-  it("opens 460 wide, taller for lists, and never wider than the screen", () => {
-    expect(sizeFor("open", at)).toEqual({ width: 460, height: 196 });
+  it("opens 480 wide, taller for lists, and never wider than the screen", () => {
+    expect(sizeFor("open", at)).toEqual({ width: 480, height: 272 });
     expect(sizeFor("open", { ...at, tab: "tasks" }).height).toBeGreaterThan(sizeFor("open", at).height);
     expect(sizeFor("open", { ...at, viewportWidth: 400 }).width).toBe(384);
   });
@@ -81,6 +72,19 @@ describe("island tabs", () => {
 });
 
 describe("island data", () => {
+  it("holds auto-scaled graph ceilings through noise and decays them only slowly", () => {
+    const grow = addSample(addSample(emptyHistory(), { cpu: 0, ramUsedMb: 0, ramTotalMb: 1024, diskBps: 4 * 1024 * 1024, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] }), { cpu: 0, ramUsedMb: 0, ramTotalMb: 1024, diskBps: 4 * 1024 * 1024, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] });
+    const high = nextPerfScale(emptyPerfScale(), grow);
+    expect(high.disk).toBeGreaterThan(4 * 1024 * 1024);
+    const quiet = addSample(emptyHistory(), { cpu: 0, ramUsedMb: 0, ramTotalMb: 1024, diskBps: 0, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] });
+    const next = nextPerfScale(high, quiet);
+    expect(next.disk).toBeLessThan(high.disk);
+    expect(next.disk).toBeGreaterThan(high.disk * 0.9);
+    const points = graphPoints([0, 50, 100], 100);
+    expect(points.points.split(" ")).toHaveLength(3);
+    expect(points.points.split(" ").at(-1)).toBe("100.00,4.00");
+  });
+
   it("builds one popup per kind and drops unusable values", () => {
     expect(popupFor("volume", { percent: 40, muted: false })).toEqual({ label: "Volume", value: "40%", progress: 0.4 });
     expect(popupFor("volume", { percent: 40, muted: true })?.value).toBe("Muted");
@@ -163,9 +167,11 @@ describe("island views", () => {
     expect(openView({ ...base, media: playing, seek: 0.5 })).toContain("width:50.00%");
   });
 
-  it("shows the playing title with bars, escaped", () => {
-    const html = liveView({ ...noMedia, available: true, title: "<x>", playing: true }, null);
+  it("shows the playing title with bars, the time and the date, escaped", () => {
+    const html = liveView({ ...noMedia, available: true, title: "<x>", playing: true }, null, new Date(2026, 11, 18, 14, 5));
     expect(html).toContain("isl-bars");
+    expect(html).toContain("isl-live-clock");
+    expect(html).toContain("2:05");
     expect(html).not.toContain("<x>");
   });
 
@@ -194,7 +200,9 @@ describe("island views", () => {
     const html = openView({ ...base, tab: "tasks", tasks, history });
     expect(html.match(/class="isl-graph"/g)).toHaveLength(5);
     expect(html).toContain("isl-perf gpu");
-    expect(html).toContain("<em>chrome</em><small>2.0 GB</small><b>9%</b>");
+    expect(html).toContain("<em>chrome</em>");
+    expect(html).toContain("<small>2.0 GB</small>");
+    expect(html).toContain("<b>9%</b>");
     expect(html).toContain("50%");
     expect(html).toContain("3.0 MB/s");
     expect(html).not.toContain("task-end");
@@ -265,33 +273,36 @@ describe("Island", () => {
     document.body.innerHTML = "";
   });
 
-  it("rests flat and centred", () => {
+  it("rests flat and centred, including room for the curved shoulders", () => {
     const { island, el } = make();
     expect(el.dataset.mode).toBe("idle");
-    expect(island.rect()).toEqual({ x: 876, width: 168, height: 32 });
+    expect(island.rect()).toEqual({ x: 860, width: 200, height: 36 });
     island.update(input({ idle: "line" }));
-    expect(island.rect()).toEqual({ x: 905, width: 110, height: 12 });
+    expect(island.rect()).toEqual({ x: 892, width: 136, height: 12 });
   });
 
-  it("opens 250 ms after the pointer enters and closes 350 ms after it leaves", () => {
+  it("opens on click, stays open when the pointer leaves, and closes only with the close cross", () => {
     const { island, el } = make();
     island.pointer(960, 10);
-    vi.advanceTimersByTime(249);
+    vi.advanceTimersByTime(1000);
     island.update(input());
     expect(el.dataset.mode).toBe("idle");
-    vi.advanceTimersByTime(2);
+    expect(island.click(960, 10)).toBe(true);
     island.update(input());
     expect(el.dataset.mode).toBe("open");
     island.pointer(100, 500);
-    vi.advanceTimersByTime(349);
+    vi.advanceTimersByTime(2000);
     island.update(input());
     expect(el.dataset.mode).toBe("open");
-    vi.advanceTimersByTime(2);
+    const close = el.querySelector<HTMLElement>('[data-act="close"]')!;
+    expect(close).not.toBeNull();
+    document.elementsFromPoint = () => [close];
+    expect(island.click(0, 0)).toBe(true);
     island.update(input());
     expect(el.dataset.mode).toBe("idle");
   });
 
-  it("does not open under a resting pointer until it leaves and comes back", () => {
+  it("does not open under a resting pointer; a click on a popup opens it", () => {
     const { island, el } = make();
     island.pointer(960, 50);
     island.notify({ kind: "caps-lock", value: true });
@@ -300,19 +311,18 @@ describe("Island", () => {
     vi.advanceTimersByTime(500);
     island.update(input());
     expect(el.dataset.mode).toBe("popup");
-    island.pointer(100, 500);
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(251);
+    expect(island.click(960, 10)).toBe(true);
     island.update(input());
     expect(el.dataset.mode).toBe("open");
   });
 
   it("does not open while a scene owns it", () => {
     const { island, el } = make();
-    island.update(input({ scene: { key: "k", html: "<div>caption</div>", width: 480, height: 54 } }));
-    island.pointer(960, 10);
+    const scene = { key: "k", html: "<div>caption</div>", width: 480, height: 54 };
+    island.update(input({ scene }));
+    expect(island.click(960, 10)).toBe(false);
     vi.advanceTimersByTime(1000);
-    island.update(input({ scene: { key: "k", html: "<div>caption</div>", width: 480, height: 54 } }));
+    island.update(input({ scene }));
     expect(el.dataset.mode).toBe("scene");
   });
 
@@ -350,16 +360,43 @@ describe("Island", () => {
     expect(el.dataset.mode).toBe("idle");
   });
 
-  it("keeps the closed island on the top edge and floats the open cards", () => {
+  it("keeps every state hanging from the top edge with curved shoulders", () => {
     const { island, el } = make();
     island.update(input());
-    expect([el.dataset.shape, island.rect()?.height]).toEqual(["hanging", 32]);
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    expect([el.dataset.shape, island.rect()?.height]).toEqual(["hanging", 36]);
+    island.click(960, 10);
     island.update(input());
     expect(el.dataset.mode).toBe("open");
-    expect(el.dataset.shape).toBe("floating");
-    expect(island.rect()?.height).toBe(8 + 196);
+    expect(el.dataset.shape).toBe("hanging");
+    expect(island.rect()?.height).toBe(272);
+  });
+
+  it("shrinks to a very thin empty pill when minimized from Settings, and opens on click", () => {
+    const { island, el } = make();
+    island.update(input({ minimized: true }));
+    expect(el.dataset.mode).toBe("mini");
+    expect(el.dataset.minimized).toBe("true");
+    expect(el.textContent?.trim()).toBe("");
+    expect(el.querySelector("button, svg")).toBeNull();
+    expect(island.rect()).toMatchObject({ width: 120 + 24, height: 12 });
+    island.click(960, 10);
+    island.update(input({ minimized: true }));
+    expect(el.dataset.mode).toBe("open");
+  });
+
+  it("expands the Now player from Settings when media is active", () => {
+    const { island, el } = make();
+    const media = { ...noMedia, available: true, title: "Video", artist: "Site", playing: true, positionMs: 0, durationMs: 60_000, fetchedAtMs: 1 };
+    island.update(input({ expandPlayer: true, media }));
+    island.click(960, 10);
+    island.update(input({ expandPlayer: true, media }));
+    expect(el.dataset.mode).toBe("open");
+    expect(el.dataset.expanded).toBe("true");
+    expect(el.querySelector(".isl-panel")?.classList.contains("expanded")).toBe(true);
+    expect(island.rect()?.height).toBe(360);
+    island.update(input({ expandPlayer: false, media }));
+    expect(el.dataset.expanded).toBe("false");
+    expect(island.rect()?.height).toBe(272);
   });
 
   it("updates a changed track in the music pill without opening the island", () => {
@@ -376,8 +413,7 @@ describe("Island", () => {
 
   it("runs its own buttons and passes the rest to the host", async () => {
     const { island, host, bridge, el } = make();
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    island.click(960, 10);
     island.update(input());
     const click = (action: string) => {
       const button = el.querySelector<HTMLElement>(`[data-act="${action}"]`)!;
@@ -388,10 +424,10 @@ describe("Island", () => {
     await vi.advanceTimersByTimeAsync(0);
     island.update(input());
     expect(bridge.dockGet).toHaveBeenCalled();
-    expect(dash).toHaveBeenCalledOnce();
     expect(click("dock-launch:Notepad")).toBe(true);
     expect(bridge.dockLaunch).toHaveBeenCalledWith("Notepad");
-    expect(react).toHaveBeenLastCalledWith("launch", expect.anything(), el);
+    expect(click("ask")).toBe(true);
+    expect(host.onAction).toHaveBeenCalledWith("ask");
     el.insertAdjacentHTML("beforeend", '<button data-ap-action="decision-approve"></button>');
     document.elementsFromPoint = () => [el.querySelector<HTMLElement>('[data-ap-action="decision-approve"]')!];
     expect(island.click(0, 0)).toBe(true);
@@ -400,8 +436,8 @@ describe("Island", () => {
 
   it("opens, reveals, copies and drags out shelf files, and restores clipboard copies", async () => {
     const { island, bridge, el } = make();
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    island.click(960, 10);
+    island.update(input());
     island.drop([String.raw`C:\a\report.pdf`]);
     island.update(input());
     const press = (action: string, x = 0, y = 0) => {
@@ -443,8 +479,7 @@ describe("Island", () => {
 
   it("scrolls the dock list under the wheel instead of changing the volume", async () => {
     const { island, bridge, el } = make();
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    island.click(960, 10);
     island.update(input());
     (island as unknown as { act(a: string): void }).act("tab:dock");
     await vi.advanceTimersByTimeAsync(0);
@@ -470,8 +505,7 @@ describe("Island", () => {
     const { island, bridge, el } = make();
     const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 0, durationMs: 100_000, fetchedAtMs: 0 };
     island.update(input({ media: playing }));
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    island.click(960, 10);
     island.update(input({ media: playing }));
     const bar = el.querySelector<HTMLElement>('[data-slider="seek"]')!;
     bar.getBoundingClientRect = () => ({ left: 800, width: 400 }) as DOMRect;
@@ -493,23 +527,22 @@ describe("Island", () => {
     expect(el.textContent).toContain("a.txt");
   });
 
-  it("polls the meters only while the Tasks tab is open and keeps their history", async () => {
+  it("samples the meters from launch so Tasks is ready the moment it opens", async () => {
     const { island, bridge, el } = make();
-    island.pointer(960, 10);
-    vi.advanceTimersByTime(300);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.taskSnapshot).toHaveBeenCalledTimes(1);
+    island.click(960, 10);
     island.update(input());
     const button = el.querySelector<HTMLElement>('[data-act="tab:tasks"]')!;
     document.elementsFromPoint = () => [button];
     island.click(0, 0);
     island.update(input());
-    await vi.advanceTimersByTimeAsync(4100);
-    expect(bridge.taskSnapshot).toHaveBeenCalledTimes(3);
-    island.update(input());
+    expect(bridge.taskSnapshot).toHaveBeenCalledTimes(1);
     expect(el.querySelectorAll(".isl-perf")).toHaveLength(6);
     island.pointer(-1, -1);
     vi.advanceTimersByTime(1000);
     island.update(input());
-    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(4100);
     expect(bridge.taskSnapshot).toHaveBeenCalledTimes(3);
   });
 });

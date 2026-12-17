@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
 import { springStep } from "../src/companion/comet";
 import { lassoRegion } from "../src/companion/lasso";
 import { Blend, BLEND_MS, HAND, PALETTE, nextIndex } from "../src/companion/palette";
@@ -29,6 +30,32 @@ describe("comet follow", () => {
     let vel = 0;
     for (let i = 0; i < 120; i++) [pos, vel] = springStep(pos, vel, 100, 1);
     expect(pos).toBeCloseTo(100, 1);
+  });
+});
+
+describe("Charlie's own background cursor", () => {
+  it("eases smoothly to a target and fades out when the run ends", () => {
+    expect(easeOutCubic(0)).toBe(0);
+    expect(easeOutCubic(1)).toBe(1);
+    let last = 0;
+    for (let i = 1; i <= 10; i += 1) {
+      const value = easeOutCubic(i / 10);
+      expect(value).toBeGreaterThanOrEqual(last);
+      last = value;
+    }
+    const actor = new CharlieCursor();
+    actor.handle({ kind: "move", x: 400, y: 300, rect: { x: 360, y: 280, width: 80, height: 40 } }, 1000, { width: 1000, height: 800 });
+    actor.update(1016);
+    expect(actor.visible).toBe(true);
+    expect(actor.x).toBeLessThan(500);
+    actor.update(1000 + ACTOR_MOVE_MS);
+    expect(actor.x).toBeCloseTo(400, 1);
+    expect(actor.y).toBeCloseTo(300, 1);
+    actor.handle({ kind: "click", x: 400, y: 300, action: "double_click" }, 1400, { width: 1000, height: 800 });
+    expect(actor.animating(1400)).toBe(true);
+    actor.handle({ kind: "clear" }, 1700, { width: 1000, height: 800 });
+    for (let t = 1700; t <= 2300; t += 16) actor.update(t);
+    expect(actor.visible).toBe(false);
   });
 });
 

@@ -141,7 +141,7 @@ export class Comet {
 }
 
 /** Arrow-cursor silhouette with rounded corners, tip at the origin. */
-function roundedCursor(g: CanvasRenderingContext2D): void {
+export function roundedCursor(g: CanvasRenderingContext2D): void {
   const p = [
     [0, 0],
     [0, 15.5],

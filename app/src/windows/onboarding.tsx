@@ -1,3 +1,4 @@
 import { mount } from "./mount";
+import { Onboarding } from "../onboarding/Onboarding";
 
-mount(<main data-window="onboarding" />);
+mount(<Onboarding />);

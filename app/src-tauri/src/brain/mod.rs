@@ -10,10 +10,12 @@ use tauri::{AppHandle, Manager};
 use crate::draw::draw_ops::{self, RawDrawOp};
 
 pub(crate) mod cli;
+pub mod providers;
 pub use cli::Provider;
 
 const PROMPT: &str = include_str!("prompt.md");
 const KEY_FILE: &str = "brain.key";
+const LIVE_KEY_FILE: &str = "live.key";
 const SETTINGS_FILE: &str = "brain.json";
 
 /// Classic speaks the brain's text with the Windows voices; Realtime holds a Gemini Live session and speaks in Gemini's own voice.
@@ -41,6 +43,9 @@ pub struct BrainSettings {
     /// CLI brains the user connected in Settings; a CLI that is merely signed in is not used.
     #[serde(default)]
     pub connected: Vec<Provider>,
+    /// Catalog entry for the Classic endpoint (or "custom"); base_url stays authoritative.
+    #[serde(default)]
+    pub provider_id: String,
 }
 
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
@@ -65,6 +70,10 @@ pub(crate) struct TurnInput {
     pub circled: Option<(f64, f64, f64, f64)>,
     /// The numbered screen items, as text for the model.
     pub items: Option<String>,
+    /// Voice audio and context were already streamed to the warm Live session while the chord was held.
+    pub streamed: bool,
+    /// Background jobs answer without acting on the PC.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +84,10 @@ pub(crate) struct Line {
     pub draw: Vec<RawDrawOp>,
     /// Steps to run on the PC after the reply (Classic only; Live acts through its tool).
     pub act: Vec<Value>,
+    /// Validated 3D figure scenes shown while the sentence is spoken.
+    pub scene: Vec<draw_ops::ValidatedScene3d>,
+    /// Optional short follow-up suggestions.
+    pub next: Vec<String>,
 }
 
 /// Accepts https anywhere and plain http only on this PC or the local network; keeps the path (Gemini's lives under /v1beta/openai).
@@ -124,13 +137,10 @@ pub(crate) fn request_body(model: &str, messages: &[Value]) -> Value {
     json!({ "model": model, "stream": true, "messages": messages })
 }
 
-fn messages(input: &TurnInput) -> Vec<Value> {
+fn messages(input: &TurnInput, memory: &str) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut ask = match (&input.text, &input.wav) {
-        (Some(text), _) => text.clone(),
-        (None, Some(_)) => "The user's request is in the attached audio.".to_string(),
-        (None, None) => "The user asked without words; describe what is on screen that matters.".to_string(),
-    };
+    // Classic voice is transcribed locally before this point; endpoints get text, screenshot and screen items only.
+    let mut ask = input.text.clone().unwrap_or_else(|| "The user asked without words; describe what is on screen that matters.".to_string());
     if let Some((x, y, w, h)) = input.circled {
         ask.push_str(&format!(" They circled the area x={x:.0} y={y:.0} w={w:.0} h={h:.0} on the canvas."));
     }
@@ -141,10 +151,8 @@ fn messages(input: &TurnInput) -> Vec<Value> {
     if let Some(jpeg) = &input.jpeg {
         content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }));
     }
-    if let Some(wav) = &input.wav {
-        content.push(json!({ "type": "input_audio", "input_audio": { "data": b64(wav), "format": "wav" } }));
-    }
-    let mut messages = vec![json!({ "role": "system", "content": PROMPT })];
+    let system = if memory.trim().is_empty() { PROMPT.to_string() } else { format!("{PROMPT}\n\nWhat Charlie remembers (use only when relevant):\n{memory}") };
+    let mut messages = vec![json!({ "role": "system", "content": system })];
     for (ask, reply) in recent(&input.history) {
         messages.push(json!({ "role": "user", "content": ask }));
         messages.push(json!({ "role": "assistant", "content": reply }));
@@ -216,22 +224,51 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
         draw: Vec<Value>,
         #[serde(default)]
         act: Vec<Value>,
+        #[serde(default, alias = "figure3d")]
+        scene3d: Vec<Value>,
+        #[serde(default)]
+        next: Vec<String>,
     }
     match serde_json::from_str::<Wire>(line) {
         Ok(wire) => {
             // One malformed mark never costs the sentence it rides with.
-            let draw = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).collect();
-            (!wire.say.trim().is_empty() || !wire.act.is_empty()).then(|| Line { say: wire.say.trim().to_string(), draw, act: wire.act })
+            let draw: Vec<RawDrawOp> = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).collect();
+            let has_draw = !draw.is_empty();
+            let scene: Vec<draw_ops::ValidatedScene3d> = wire
+                .scene3d
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<draw_ops::RawScene3d>(value).ok())
+                .filter_map(|raw| draw_ops::validate_scene_3d(raw).ok())
+                .collect();
+            let next: Vec<String> = wire
+                .next
+                .into_iter()
+                .map(|item| item.trim().chars().take(80).collect::<String>())
+                .filter(|item| !item.is_empty())
+                .take(4)
+                .collect();
+            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || !scene.is_empty()).then(|| Line {
+                say: wire.say.trim().to_string(),
+                draw,
+                act: wire.act,
+                scene,
+                next,
+            })
         }
         Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new() }),
+        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() }),
     }
 }
 
 /// Validated marks as the overlay's draw payload, or None when nothing survives validation.
 pub(crate) fn draw_payload(ops: Vec<RawDrawOp>, group: &str) -> Option<Value> {
-    let ops = draw_ops::validate_draw_ops(ops).ok()?;
+    let ops = draw_ops::validate_draw_ops_lenient(ops);
     (!ops.is_empty()).then(|| draw_ops::build_draw_payload(&ops, group))
+}
+
+/// A Classic line is shown or spoken when it carries a sentence, marks or a 3D scene; act-only lines just run steps.
+fn has_visible_output(line: &Line) -> bool {
+    !line.say.is_empty() || !line.draw.is_empty() || !line.scene.is_empty()
 }
 
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -248,9 +285,32 @@ pub(crate) fn load_settings(app: &AppHandle) -> BrainSettings {
         .unwrap_or_default()
 }
 
-/// The saved key, only when it was saved for Google's endpoint, so a key meant for another host never reaches Gemini Live.
+/// Realtime's Gemini key: its own DPAPI-sealed key, or a legacy Google key saved for a Classic Google endpoint.
+/// A key saved for a non-Google Classic host never reaches Gemini Live.
 pub(crate) fn google_key(app: &AppHandle) -> Option<String> {
-    (origin(&load_settings(app).base_url).as_deref() == Some(GOOGLE)).then(|| load_key(app)).flatten()
+    load_live_key(app).or_else(|| (origin(&load_settings(app).base_url).as_deref() == Some(GOOGLE)).then(|| load_key(app)).flatten())
+}
+
+/// Pure: typed key, then the saved Realtime key, then a legacy Google key saved for Classic.
+fn live_key_from(typed_key: Option<&str>, live_saved: Option<&str>, saved_base_url: &str, classic_saved: Option<&str>) -> Result<String, String> {
+    typed_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| live_saved.map(str::trim).filter(|key| !key.is_empty()).map(str::to_string))
+        .or_else(|| (origin(saved_base_url).as_deref() == Some(GOOGLE)).then(|| classic_saved.map(str::trim).filter(|key| !key.is_empty()).map(str::to_string)).flatten())
+        .ok_or_else(|| "Enter the Gemini API key, or save it first.".into())
+}
+
+/// The Gemini key for the Live model list, using what is on the page before anything is saved.
+pub(crate) fn google_live_key_for(app: &AppHandle, base_url: Option<&str>, typed_key: Option<&str>) -> Result<String, String> {
+    if let Some(base) = base_url.map(str::trim).filter(|url| !url.is_empty()) {
+        if origin(base).as_deref() != Some(GOOGLE) {
+            return Err("Realtime uses Gemini Live. Choose the Gemini endpoint and enter its key.".into());
+        }
+    }
+    let settings = load_settings(app);
+    live_key_from(typed_key, load_live_key(app).as_deref(), &settings.base_url, load_key(app).as_deref())
 }
 
 /// GET with one header, through the shared client and its error handling.
@@ -263,6 +323,21 @@ fn load_key(app: &AppHandle) -> Option<String> {
     let sealed = std::fs::read(data_dir(app).ok()?.join(KEY_FILE)).ok()?;
     let raw = crate::platform::keystore::dpapi_unprotect(&sealed).ok()?;
     String::from_utf8(raw).ok().filter(|key| !key.is_empty())
+}
+
+fn load_live_key(app: &AppHandle) -> Option<String> {
+    let sealed = std::fs::read(data_dir(app).ok()?.join(LIVE_KEY_FILE)).ok()?;
+    let raw = crate::platform::keystore::dpapi_unprotect(&sealed).ok()?;
+    String::from_utf8(raw).ok().filter(|key| !key.is_empty())
+}
+
+fn save_live_key(app: &AppHandle, key: &str) -> Result<(), String> {
+    use crate::platform::keystore::{atomic_write, dpapi_protect, restrict_file_acl};
+    let path = data_dir(app)?.join(LIVE_KEY_FILE);
+    let sealed = dpapi_protect(key.trim().as_bytes()).map_err(|e| format!("{e:?}"))?;
+    atomic_write(&path, &sealed).map_err(|e| format!("{e:?}"))?;
+    restrict_file_acl(&path)?;
+    Ok(())
 }
 
 fn save(app: &AppHandle, settings: &BrainSettings, key: Option<&str>) -> Result<(), String> {
@@ -336,7 +411,7 @@ fn chat_capable(model: &str) -> bool {
 }
 
 /// Streams one turn and calls `on_line` for each complete spoken line as it arrives; act lines run after the reply, and their report goes back for the next round.
-pub(crate) async fn turn<L, S>(app: &AppHandle, input: TurnInput, live: L, hands: crate::act::Hands<S>, mut on_line: impl FnMut(Line)) -> Result<(), String>
+pub(crate) async fn turn<L, S>(app: &AppHandle, mut input: TurnInput, live: L, hands: crate::act::Hands<S>, mut on_line: impl FnMut(Line)) -> Result<(), String>
 where
     L: Fn() -> bool + Clone + Send + 'static,
     S: Fn(crate::act::Status) + Clone + Send + 'static,
@@ -352,17 +427,28 @@ where
     if !compatible && !settings.connected.contains(&settings.provider) {
         return Err("Connect ChatGPT or Claude in Settings → Brain first.".into());
     }
-    if !compatible && input.wav.is_some() {
-        return Err("ChatGPT and Claude can't hear yet. Type with Ctrl+Alt+Space, or use Realtime.".into());
+    // Classic voice always goes through the local speech model so local vision LLMs (which reject input_audio)
+    // and CLI brains work from the same transcript; Realtime never takes this path.
+    if input.wav.is_some() {
+        if input.text.is_none() {
+            let wav = input.wav.take().unwrap_or_default();
+            let text = transcribe_wav(wav).await?;
+            input.text = Some(text);
+        } else {
+            input.wav = None;
+        }
     }
     let base = if compatible { endpoint(&settings.base_url)? } else { String::new() };
     let data = if compatible { PathBuf::new() } else { data_dir(app)? };
-    let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input), 0, false);
+    let memory = crate::memory::recall_context(input.text.as_deref()).await;
+    let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input, &memory), 0, false);
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
         let mut take = |mut line: Line| {
-            steps.append(&mut line.act);
-            if !line.say.is_empty() || !line.draw.is_empty() {
+            if !input.read_only {
+                steps.append(&mut line.act);
+            }
+            if has_visible_output(&line) {
                 spoken += 1;
                 on_line(line);
             }
@@ -411,25 +497,46 @@ where
     Ok(())
 }
 
+/// Classic voice transcript: one local STT pass before any brain request.
+pub(crate) async fn transcribe_wav(wav: Vec<u8>) -> Result<String, String> {
+    if !crate::voice::stt_installed() {
+        return Err("Download local speech-to-text in Settings → Downloads to ask by voice in Classic mode.".into());
+    }
+    let text = tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe_wav(&wav)).await.map_err(|error| error.to_string())??;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("I couldn't make out the question; try again a little closer to the microphone.".into());
+    }
+    Ok(text)
+}
+
 #[derive(Serialize)]
 pub struct BrainView {
     #[serde(flatten)]
     settings: BrainSettings,
     has_key: bool,
+    has_live_key: bool,
 }
 
 #[tauri::command]
 pub fn brain_settings(app: AppHandle) -> BrainView {
-    BrainView { settings: load_settings(&app), has_key: load_key(&app).is_some() }
+    let settings = load_settings(&app);
+    let has_live_key = load_live_key(&app).is_some() || (origin(&settings.base_url).as_deref() == Some(GOOGLE) && load_key(&app).is_some());
+    BrainView { settings, has_key: load_key(&app).is_some(), has_live_key }
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String) -> Result<(), String> {
-    // The key is written only when a new one is given and is never read back to the page; a CLI brain needs no endpoint.
-    let base_url = if base_url.trim().is_empty() && provider != Provider::Compatible { String::new() } else { endpoint(&base_url)? };
+pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, live_key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String, provider_id: String) -> Result<(), String> {
+    // Classic and Realtime keep separate connection settings: choosing Realtime never overwrites the Classic endpoint/model.
+    let typed_base = base_url.trim();
+    let base_url = if typed_base.is_empty() { String::new() } else { endpoint(typed_base)? };
+    if let Some(live) = live_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        save_live_key(&app, live)?;
+    }
     let connected = load_settings(&app).connected;
-    let settings = BrainSettings { base_url, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string(), provider, cli_model: cli_model.trim().to_string(), connected };
+    let provider_id = providers::normalize_id(&provider_id, &base_url);
+    let settings = BrainSettings { base_url, model: model.trim().to_string(), mode, live_model: live_model.trim().to_string(), provider, cli_model: cli_model.trim().to_string(), connected, provider_id };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
 }
 
@@ -528,6 +635,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_only_line_is_still_visible_but_an_act_only_line_is_not() {
+        let mut lines = Lines::default();
+        let got = lines.push("{\"scene3d\":[{\"parts\":[{\"shape\":\"box\"}]}]}\n");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].say.is_empty() && got[0].draw.is_empty());
+        assert_eq!(got[0].scene.len(), 1);
+        assert!(has_visible_output(&got[0]));
+        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], scene: Vec::new(), next: Vec::new() };
+        assert!(!has_visible_output(&act_only));
+        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), scene: Vec::new(), next: Vec::new() };
+        assert!(has_visible_output(&marks_only));
+    }
+
+    #[test]
+    fn draw_only_and_partly_invalid_mark_lines_survive() {
+        let draw_only = parse_line(r#"{"draw":[{"kind":"circle","x":100,"y":100}]}"#).expect("draw-only line");
+        assert_eq!(draw_only.draw.len(), 1);
+        assert!(has_visible_output(&draw_only));
+        let payload = draw_payload(vec![
+            RawDrawOp { kind: draw_ops::DrawOpKind::Circle, id: None, to_id: None, x: Some(100.0), y: Some(100.0), w: None, h: None, to_x: None, to_y: None, text: None, element: None, to_element: None, color: None, fill: None, closed: None, points: None, line_width: None, delay_ms: None, ttl_ms: None },
+            RawDrawOp { kind: draw_ops::DrawOpKind::Label, id: None, to_id: None, x: None, y: None, w: None, h: None, to_x: None, to_y: None, text: None, element: None, to_element: None, color: None, fill: None, closed: None, points: None, line_width: None, delay_ms: None, ttl_ms: None },
+        ], "g");
+        assert_eq!(payload.expect("one good mark survives")["ops"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
     fn live_and_media_models_are_not_offered_for_chat() {
         assert!(chat_capable("gemini-2.5-flash") && chat_capable("gpt-4o"));
         for id in ["gemini-4-live", "gemini-2.5-flash-native-audio-preview", "gemini-2.5-flash-preview-tts", "text-embedding-004", "imagen-4.0-generate-001"] {
@@ -538,8 +671,8 @@ mod tests {
     #[test]
     fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
         let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
-        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None };
-        let messages = request_body("m", &messages(&input))["messages"].as_array().unwrap().clone();
+        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None, streamed: false, read_only: false };
+        let messages = request_body("m", &messages(&input, ""))["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
         assert_eq!(messages[1]["content"], "q2");
         assert_eq!(messages[2]["role"], "assistant");
@@ -548,13 +681,25 @@ mod tests {
     }
 
     #[test]
-    fn request_carries_screen_audio_and_circled_area() {
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(vec![1, 2]), jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None };
-        let body = request_body("m", &messages(&input));
+    fn request_carries_screen_and_circled_area_without_raw_audio() {
+        let input = TurnInput { history: Vec::new(), text: Some("what is this".into()), wav: None, jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None, streamed: false, read_only: false };
+        let body = request_body("m", &messages(&input, ""));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));
         assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,Aw==");
-        assert_eq!(parts[2]["input_audio"]["format"], "wav");
+        assert!(parts.iter().all(|part| part["type"] != "input_audio"));
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn live_key_discovery_prefers_typed_then_saved_live_then_legacy_google_key() {
+        let google = "https://generativelanguage.googleapis.com/v1beta/openai";
+        let other = "https://openrouter.ai/api/v1";
+        assert_eq!(live_key_from(Some(" typed-key "), Some("live-key"), google, Some("classic-key")), Ok("typed-key".into()));
+        assert_eq!(live_key_from(None, Some("live-key"), other, Some("classic-key")), Ok("live-key".into()));
+        assert_eq!(live_key_from(None, None, google, Some("classic-key")), Ok("classic-key".into()));
+        assert_eq!(live_key_from(Some(""), Some(""), google, Some("classic-key")), Ok("classic-key".into()));
+        assert!(live_key_from(None, None, other, Some("other-key")).is_err());
+        assert!(live_key_from(Some(""), Some(""), google, Some("")).is_err());
     }
 }

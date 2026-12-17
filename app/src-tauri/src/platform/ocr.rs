@@ -142,6 +142,13 @@ pub(crate) fn recognize_frame(frame: &crate::platform::capture_dxgi::CapturedFra
         .collect())
 }
 
+/// Capture the active monitor once and recognize its words in desktop pixels.
+pub(crate) fn recognize_active_monitor() -> Result<Vec<OcrWord>, String> {
+    let monitor = crate::platform::monitors::active_monitor_rect().ok_or("no active monitor")?;
+    let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor))?;
+    recognize_frame(&frame)
+}
+
 #[cfg(windows)]
 fn max_dimension() -> u32 {
     windows::Media::Ocr::OcrEngine::MaxImageDimension().unwrap_or(2600)

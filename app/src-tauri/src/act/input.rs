@@ -75,6 +75,14 @@ pub(crate) fn send_text_paced(text: &str, pace: std::time::Duration, real_keys: 
         }
         let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } as usize;
         if sent != inputs.len() {
+            // A partial batch may have left Shift or the key itself down; release both before reporting.
+            if let Some((vk, shift)) = planned {
+                let mut ups = vec![key(vk, true)];
+                if shift {
+                    ups.push(key(0x10, true));
+                }
+                let _ = unsafe { SendInput(ups.len() as u32, ups.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+            }
             return Err(typed);
         }
         typed += character.len_utf16();

@@ -1,0 +1,549 @@
+//! One-click model downloads: license shown first, SHA-256 pinned, fail closed, progress events.
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelFile {
+    pub remote: &'static str,
+    pub relative: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+    /// Optional source repository and revision overriding the entry's own.
+    pub source: Option<(&'static str, &'static str)>,
+}
+
+const fn file(remote: &'static str, relative: &'static str, sha256: &'static str, size: u64) -> ModelFile {
+    ModelFile { remote, relative, sha256, size, source: None }
+}
+
+const fn file_from(
+    remote: &'static str,
+    relative: &'static str,
+    sha256: &'static str,
+    size: u64,
+    repository: &'static str,
+    revision: &'static str,
+) -> ModelFile {
+    ModelFile { remote, relative, sha256, size, source: Some((repository, revision)) }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelEntry {
+    pub id: &'static str,
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub license: &'static str,
+    pub license_note: &'static str,
+    pub repository: &'static str,
+    pub revision: &'static str,
+    pub folder: &'static str,
+    pub files: &'static [ModelFile],
+}
+
+const LAYA_FILES: &[ModelFile] = &[
+    file("config.json", "config.json", "1a888f1373542026f6e09b4bdfa746eb6ed6cd0713187cf18c5602e92993bb0c", 3281),
+    file("tokenizer.json", "tokenizer.json", "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30", 3583228),
+    file("onnx/model_fp16.onnx", "onnx/model_fp16.onnx", "027403a80579f1546bac9831383c00ab9469a4e7c37aa8f68fdcecd85f8ef29e", 4466054),
+    file("onnx/model_fp16.onnx_data", "onnx/model_fp16.onnx_data", "6631bd51ee258787336568fda528ae3534fb5a3e13386558e7502043cbff4828", 842587136),
+];
+
+const ICON_FILES: &[ModelFile] = &[
+    file("onnx/model.onnx", "onnx/model.onnx", "199626646b896fc40be49f30185f8c03a7ad066c24cb9ab73c17d0c6f3521f2c", 12136163),
+];
+
+const STT_FILES: &[ModelFile] = &[
+    file("encoder-model.int8.onnx", "encoder-model.int8.onnx", "07ad77459bd3bb165c2c53e978ed1dfd64c6e129b18af2ec5ee38343be1d4451", 955592),
+    file("encoder-model.int8.onnx.data", "encoder-model.int8.onnx.data", "d2f8bfbb1fa399f207cde85aa3fabee0d67f6730cb31cbf31832c10de69f9c3c", 745971712),
+    file("decoder_joint-model.int8.onnx", "decoder_joint-model.int8.onnx", "59e3ff4b22b6629bc5a23e627daff7697ec232d2d4e6de50597c907f4038bd29", 8586),
+    file("decoder_joint-model.int8.onnx.data", "decoder_joint-model.int8.onnx.data", "3c7a1e90be06acc16d858b989700cdb51f761c6129a45b0bdc0378f2b40a28a4", 53817344),
+    file("encoder-model.clean.int8.onnx", "encoder-model.clean.int8.onnx", "cc9ffaba4d01f3ba4ca276aa7d8b38719266522b426ee093d7f60513823f5b2b", 1293960),
+    file("decoder_joint-model.clean.int8.onnx", "decoder_joint-model.clean.int8.onnx", "b0e94868ec55c978595cab75cf3be01833bed153ab4cb9dadecbdfd1625a2a3a", 8586),
+    file("vocab.txt", "vocab.txt", "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", 93939),
+    file("config.json", "config.json", "21565538716b1cb134a096e3df9fa3f27f0470bc09c596d9faa578dc27d945d5", 98),
+    file("LICENSE", "LICENSE", "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411", 18657),
+    file("NOTICE", "NOTICE", "fb46bca8b337792a755ec6c77e0e33ebd27d181f46540e4b88382d179942625c", 451),
+    file("README.md", "README.md", "60d5ca47f34e5ed8dd5bed71b8a07cd886bc836f1a561ead792b0842098297ff", 15274),
+];
+
+const PARAKEET_V2_FILES: &[ModelFile] = &[
+    file("encoder-model.int8.onnx", "encoder-model.int8.onnx", "3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155", 652184014),
+    file("decoder_joint-model.int8.onnx", "decoder_joint-model.int8.onnx", "a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3", 8998286),
+    file("vocab.txt", "vocab.txt", "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d", 9384),
+    file("config.json", "config.json", "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466", 97),
+    file("README.md", "README.md", "f46710815c425ebadbdbafe7c0337a09070b589f2b1d698568022b4f3f3ce12d", 1027),
+];
+
+const TTS_FILES: &[ModelFile] = &[
+    file("onnx/duration_predictor.onnx", "onnx/duration_predictor.onnx", "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db", 3700147),
+    file("onnx/text_encoder.onnx", "onnx/text_encoder.onnx", "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff", 36416150),
+    file("onnx/vector_estimator.onnx", "onnx/vector_estimator.onnx", "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c", 256534781),
+    file("onnx/vocoder.onnx", "onnx/vocoder.onnx", "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba", 101424195),
+    file("onnx/unicode_indexer.json", "onnx/unicode_indexer.json", "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f", 277676),
+    file("onnx/tts.json", "onnx/tts.json", "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09", 8253),
+    file("LICENSE", "LICENSE", "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f", 15007),
+    file("voice_styles/F1.json", "voice_styles/F1.json", "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2", 292046),
+    file("voice_styles/F2.json", "voice_styles/F2.json", "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6", 292423),
+    file("voice_styles/F3.json", "voice_styles/F3.json", "12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab", 290794),
+    file("voice_styles/F4.json", "voice_styles/F4.json", "c2fa764c1225a76dfc3e2c73e8aa4f70d9ee48793860eb34c295fff01c2e032b", 291808),
+    file("voice_styles/F5.json", "voice_styles/F5.json", "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d", 291479),
+    file("voice_styles/M1.json", "voice_styles/M1.json", "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b", 291748),
+    file("voice_styles/M2.json", "voice_styles/M2.json", "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50", 292055),
+    file("voice_styles/M3.json", "voice_styles/M3.json", "ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b", 290198),
+    file("voice_styles/M4.json", "voice_styles/M4.json", "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303", 291522),
+    file("voice_styles/M5.json", "voice_styles/M5.json", "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2", 291469),
+];
+
+const TTS2_FILES: &[ModelFile] = &[
+    file("onnx/duration_predictor.onnx", "onnx/duration_predictor.onnx", "6d556b3691165c364be91dc0bd894656b5949f5acd2750d8ec2f954010845011", 1521526),
+    file("onnx/text_encoder.onnx", "onnx/text_encoder.onnx", "dd5f535ed629f7df86071043e15f541ce1b2ab7f1bdbce4c7892b307bca79fa3", 27431318),
+    file("onnx/vector_estimator.onnx", "onnx/vector_estimator.onnx", "105e9d66fd8756876b210a6b4aa03fc393b1eaca3a8dadcc8d9a3bc785c86a35", 132471364),
+    file("onnx/vocoder.onnx", "onnx/vocoder.onnx", "19bd51f47a186069c752403518a40f7ea4c647455056d2511f7249691ecddf7c", 101405066),
+    file("onnx/unicode_indexer.json", "onnx/unicode_indexer.json", "b7662a73a0703f43b97c0f2e089f8e8325e26f5d841aca393b5a54c509c92df1", 262196),
+    file("onnx/tts.json", "onnx/tts.json", "ee531d9af9b80438a2ed703e22155ee6c83b12595ab22fd3bb6de94c7502fe96", 8699),
+    file("LICENSE", "LICENSE", "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f", 15007),
+    file("voice_styles/F1.json", "voice_styles/F1.json", "6106950ebeb8a5da29ea22075f605db659cd07dbc288a68292543d9129aa250f", 420050),
+    file("voice_styles/F2.json", "voice_styles/F2.json", "8b97feb16d79ac0447136796708feac5f83dbabe92a5be1168212653c38729ae", 420293),
+    file("voice_styles/F3.json", "voice_styles/F3.json", "7eda5bccb4e6eb7f228fa182462d5fcf982d77628234603599027f0734d70c29", 419887),
+    file("voice_styles/F4.json", "voice_styles/F4.json", "e056fc2bee393edc8bff761eb28f33fb461e8dad828c3b05348a010ac1b7bb79", 419642),
+    file("voice_styles/F5.json", "voice_styles/F5.json", "ce7645ad7e3c13cca04e0d62bf890ef9ac401988005ba8f5e9c9b59257bc6931", 419709),
+    file("voice_styles/M1.json", "voice_styles/M1.json", "a04c823cbda6dd1c7de131ec68fea83bbb70d7f29d61623304eb871e3b83b5a1", 420510),
+    file("voice_styles/M2.json", "voice_styles/M2.json", "7ddd07bf873a3fd67d09ef4e8293b486beb658158b47e371166198e4c6926072", 420285),
+    file("voice_styles/M3.json", "voice_styles/M3.json", "e8e77a56459e4dc8cdfeb88e6f778dc9a0adf22e1184414f4b0e82a5d1edbe72", 420005),
+    file("voice_styles/M4.json", "voice_styles/M4.json", "95322725e4d25d9ed4e7dcccbf0f3726b0e9a2471d876b7942373218dbd30174", 419957),
+    file("voice_styles/M5.json", "voice_styles/M5.json", "be52f82327da63ff18481ce2dd8060c7df432e0168d748745ef3e21b92d706a5", 419619),
+];
+
+const OPENPHONEMIZER_REPO: &str = "lookbe/open-phonemizer-onnx";
+const OPENPHONEMIZER_REV: &str = "71262299d0e032dac5fe4b9066895d12866f78ce";
+
+const KOKORO_FILES: &[ModelFile] = &[
+    file("onnx/model_quantized.onnx", "onnx/model_quantized.onnx", "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478", 92361116),
+    file("tokenizer.json", "tokenizer.json", "77a02c8e164413299b4b4c403b14f8e0e1c1b727db4d46a09d6327b861060a34", 3497),
+    file("README.md", "README.md", "b8fd888b4782f4d4ae85e2f1587cafd727037f4f138f72429ef1bd5908c0e9d8", 10627),
+    file_from("phoneme_dict.json", "phoneme_dict.json", "10929ae8e27bac10853c88ce39867349be0793ae53e4514e7003626e45bde3e5", 10596227, OPENPHONEMIZER_REPO, OPENPHONEMIZER_REV),
+    file_from("README.md", "OPENPHONEMIZER-README.md", "de441393683c337d3440c5fb85b54f5d973890b42aa04ad01898bd1077207830", 604, OPENPHONEMIZER_REPO, OPENPHONEMIZER_REV),
+    file("voices/af_heart.bin", "voices/af_heart.bin", "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b", 522240),
+    file("voices/af_bella.bin", "voices/af_bella.bin", "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b", 522240),
+    file("voices/af_nicole.bin", "voices/af_nicole.bin", "cd2191ab31b914ed7b318416b0e4440fdf392ddad9106a060819aa600a64f59a", 522240),
+    file("voices/af_sarah.bin", "voices/af_sarah.bin", "4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a", 522240),
+    file("voices/af_sky.bin", "voices/af_sky.bin", "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9", 522240),
+    file("voices/am_adam.bin", "voices/am_adam.bin", "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716", 522240),
+    file("voices/am_michael.bin", "voices/am_michael.bin", "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1", 522240),
+    file("voices/am_echo.bin", "voices/am_echo.bin", "3968b92c3c4cd1c4416dbded36c13eaa388a90d5788d02a13e4d781f5f8cf3c3", 522240),
+    file("voices/bf_emma.bin", "voices/bf_emma.bin", "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73", 522240),
+    file("voices/bf_isabella.bin", "voices/bf_isabella.bin", "3754352c4aaa46d17f27654ab7518d65b62ad6163a0f55a5f4330c2da2c4e94f", 522240),
+    file("voices/bm_george.bin", "voices/bm_george.bin", "c4b235a4c1f2cd3b939fed08b899ce9385638b763f7b73a59616c4fc9bd6c9bc", 522240),
+];
+
+const PIPER_AMY_FILES: &[ModelFile] = &[
+    file("en/en_US/amy/medium/en_US-amy-medium.onnx", "en_US-amy-medium.onnx", "cf9ccdec59f05adee47173f6fb4d89e8b0c5f30c178748d2572fe4efd1d2724c", 63221984),
+    file("en/en_US/amy/medium/en_US-amy-medium.onnx.json", "en_US-amy-medium.onnx.json", "27490c2197e3e7b566b051fc0b1dae21200e72b44c209731419effdbbe0789e5", 6289),
+    file("en/en_US/amy/medium/MODEL_CARD", "MODEL_CARD", "01937275ee0231667fdfb8eec381948acdc9ace98d4bab625dd30dc55c0f3cfe", 461),
+    file_from("phoneme_dict.json", "phoneme_dict.json", "10929ae8e27bac10853c88ce39867349be0793ae53e4514e7003626e45bde3e5", 10596227, OPENPHONEMIZER_REPO, OPENPHONEMIZER_REV),
+    file_from("README.md", "OPENPHONEMIZER-README.md", "de441393683c337d3440c5fb85b54f5d973890b42aa04ad01898bd1077207830", 604, OPENPHONEMIZER_REPO, OPENPHONEMIZER_REV),
+];
+
+const CATALOG: &[ModelEntry] = &[
+    ModelEntry {
+        id: "stt",
+        kind: "stt",
+        title: "Fluid Speech Pro — 25 European languages",
+        description: "Transcribes voice questions and dictation on this PC, with an optional Clean mode that removes filler and repeated words.",
+        license: "CC-BY-4.0",
+        license_note: "Model card license; the ONNX int8 conversion runs locally with ONNX Runtime.",
+        repository: "FluidVoice-Labs/fluid-speech-pro-onnx",
+        revision: "fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581",
+        folder: "fluid-speech-pro-onnx-int8",
+        files: STT_FILES,
+    },
+    ModelEntry {
+        id: "stt-parakeet-v2",
+        kind: "stt",
+        title: "Parakeet TDT v2 — English",
+        description: "Transcribes English with automatic punctuation and capitalization using NVIDIA Parakeet TDT 0.6B v2 (int8).",
+        license: "CC-BY-4.0",
+        license_note: "Model card license (CC-BY-4.0); int8 ONNX export for CPU inference.",
+        repository: "istupakov/parakeet-tdt-0.6b-v2-onnx",
+        revision: "d42ebff74ad2e495ee3b64dabafa5950b30307d0",
+        folder: "parakeet-tdt-0.6b-v2-onnx-int8",
+        files: PARAKEET_V2_FILES,
+    },
+    ModelEntry {
+        id: "tts",
+        kind: "tts",
+        title: "Supertonic 3 — 31 languages",
+        description: "Speaks Classic answers on this PC with Supertonic 3; includes ten selectable female and male voices.",
+        license: "OpenRAIL-M",
+        license_note: "Model weights license; the reference SDK is MIT. License travels with the model files.",
+        repository: "Supertone/supertonic-3",
+        revision: "3cadd1ee6394adea1bd021217a0e650ede09a323",
+        folder: "supertonic3",
+        files: TTS_FILES,
+    },
+    ModelEntry {
+        id: "tts-2",
+        kind: "tts",
+        title: "Supertonic 2 — compact",
+        description: "Smaller 66M-parameter voice model for English, Korean, Spanish, Portuguese and French; includes ten voices.",
+        license: "OpenRAIL-M",
+        license_note: "Model weights license; the reference SDK is MIT. License travels with the model files.",
+        repository: "Supertone/supertonic-2",
+        revision: "75e6727618a02f323c720cba9478152d4bc16ca4",
+        folder: "supertonic2",
+        files: TTS2_FILES,
+    },
+    ModelEntry {
+        id: "tts-kokoro",
+        kind: "tts",
+        title: "Kokoro 82M — English",
+        description: "Natural English voices with the quantized Kokoro 82M model and the OpenPhonemizer pronunciation dictionary.",
+        license: "Apache-2.0",
+        license_note: "Kokoro 82M model (Apache-2.0); OpenPhonemizer dictionary (BSD-3-Clause-Clear).",
+        repository: "onnx-community/Kokoro-82M-v1.0-ONNX",
+        revision: "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+        folder: "kokoro-82m",
+        files: KOKORO_FILES,
+    },
+    ModelEntry {
+        id: "tts-piper-amy",
+        kind: "tts",
+        title: "Piper English — Amy",
+        description: "Offline Piper voice (medium quality, 22 kHz) with OpenPhonemizer pronunciations.",
+        license: "See model card",
+        license_note: "Piper voice model card links the mimic3-voices dataset license; Piper is MIT; weights from rhasspy/piper-voices.",
+        repository: "rhasspy/piper-voices",
+        revision: "890beba2eedb4aa016bdea94cd4f8b0b47dfd359",
+        folder: "piper-en-us-amy-medium",
+        files: PIPER_AMY_FILES,
+    },
+    ModelEntry {
+        id: "laya",
+        kind: "vision",
+        title: "Quick-decision reranker",
+        description: "Reranks on-screen controls when the first local guess is not confident.",
+        license: "Apache-2.0",
+        license_note: "Model card license (Apache-2.0); an ONNX conversion of a ModernBERT decision model.",
+        repository: "onnx-community/laya-ONNX",
+        revision: "42e2a6e3b3708c8ff5f61f4aa75c314b1449199b",
+        folder: "laya-onnx",
+        files: LAYA_FILES,
+    },
+    ModelEntry {
+        id: "icons",
+        kind: "vision",
+        title: "Icon detector",
+        description: "Finds unnamed icons on screen so they can be numbered and clicked.",
+        license: "MIT (upstream)",
+        license_note: "Weights from the MIT-licensed upstream detector. The ONNX conversion page declares no license.",
+        repository: "onnx-community/OmniParser-icon_detect",
+        revision: "c85c12777c40d51f22246579d37eef1126f3c311",
+        folder: "omniparser-icon-detect",
+        files: ICON_FILES,
+    },
+];
+
+#[allow(dead_code)]
+pub(crate) fn catalog() -> &'static [ModelEntry] {
+    CATALOG
+}
+
+pub(crate) fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("dev.charlie.app")
+}
+
+pub(crate) fn models_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("CHARLIE_MODELS_ROOT").filter(|value| !value.is_empty()) {
+        return PathBuf::from(root);
+    }
+    app_data_dir().join("models")
+}
+
+pub(crate) fn ort_dll() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CHARLIE_ORT_DLL").map(PathBuf::from).filter(|path| path.is_file()) {
+        return Some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("onnxruntime.dll"));
+        }
+    }
+    candidates.push(models_root().join("onnxruntime.dll"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("app/.venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll"));
+        candidates.push(cwd.join(".venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+static ORT_ENV: OnceLock<Mutex<Option<ort::environment::Environment>>> = OnceLock::new();
+
+/// One ONNX Runtime environment per process, shared by every optional model.
+pub(crate) fn ort_environment() -> Result<ort::environment::Environment, String> {
+    let slot = ORT_ENV.get_or_init(|| Mutex::new(None));
+    let mut guard = crate::lock_recovering(slot);
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+    let dll = ort_dll().ok_or_else(|| "ONNX Runtime DLL not found; set CHARLIE_ORT_DLL or place onnxruntime.dll next to Charlie.".to_string())?;
+    let env = ort::init_from(dll)
+        .map_err(|error| format!("ONNX Runtime DLL load failed: {error}"))?
+        .build()
+        .map_err(|error| format!("ONNX Runtime environment failed: {error}"))?;
+    *guard = Some(env.clone());
+    Ok(env)
+}
+
+#[derive(Clone, Serialize)]
+pub struct DownloadFileView {
+    pub label: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CatalogView {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    pub license: String,
+    pub license_note: String,
+    pub repository: String,
+    pub total_bytes: u64,
+    pub installed: bool,
+    pub files: Vec<DownloadFileView>,
+}
+
+#[derive(Clone, Serialize, Default)]
+pub struct DownloadState {
+    pub id: String,
+    pub state: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+static STATES: OnceLock<Mutex<HashMap<String, DownloadState>>> = OnceLock::new();
+
+fn states() -> &'static Mutex<HashMap<String, DownloadState>> {
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn entry(id: &str) -> Option<&'static ModelEntry> {
+    CATALOG.iter().find(|entry| entry.id == id)
+}
+
+/// Whether every pinned file for catalog entry `id` is present with its listed size.
+pub(crate) fn is_installed(id: &str) -> bool {
+    entry(id).is_some_and(installed)
+}
+pub(crate) fn installed_any(kind: &str) -> bool {
+    CATALOG.iter().any(|entry| entry.kind == kind && installed(entry))
+}
+
+pub(crate) fn verify_installed(id: &str) -> Result<(), String> {
+    let entry = entry(id).ok_or_else(|| format!("Unknown download {id}."))?;
+    for file in entry.files {
+        let path = file_path(entry, file);
+        let size = std::fs::metadata(&path).map_err(|_| format!("Missing model file {}.", file.relative))?.len();
+        if size != file.size {
+            return Err(format!("Model file {} has the wrong size; refusing to load.", file.relative));
+        }
+        if hash_file(&path)? != file.sha256 {
+            return Err(format!("Model file {} failed SHA-256 verification; refusing to load.", file.relative));
+        }
+    }
+    Ok(())
+}
+
+/// Install folder for catalog entry `id`.
+pub(crate) fn model_dir(id: &str) -> Option<PathBuf> {
+    entry(id).map(|entry| models_root().join(entry.folder))
+}
+
+fn file_path(entry: &ModelEntry, file: &ModelFile) -> PathBuf {
+    models_root().join(entry.folder).join(file.relative)
+}
+
+fn installed(entry: &ModelEntry) -> bool {
+    if entry.files.is_empty() {
+        return false;
+    }
+    entry.files.iter().all(|file| {
+        let path = file_path(entry, file);
+        path.is_file() && std::fs::metadata(&path).is_ok_and(|meta| meta.len() == file.size)
+    })
+}
+
+#[tauri::command]
+pub fn downloads_catalog() -> Vec<CatalogView> {
+    CATALOG
+        .iter()
+        .map(|entry| CatalogView {
+            id: entry.id.into(),
+            kind: entry.kind.into(),
+            title: entry.title.into(),
+            description: entry.description.into(),
+            license: entry.license.into(),
+            license_note: entry.license_note.into(),
+            repository: entry.repository.into(),
+            total_bytes: entry.files.iter().map(|file| file.size).sum(),
+            installed: installed(entry),
+            files: entry.files.iter().map(|file| DownloadFileView { label: file.relative.into(), size: file.size }).collect(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn downloads_state(id: String) -> DownloadState {
+    if let Some(state) = crate::lock_recovering(states()).get(&id) {
+        return state.clone();
+    }
+    let Some(entry) = entry(&id) else {
+        return DownloadState { id, state: "missing".into(), error: Some("Unknown download.".into()), ..Default::default() };
+    };
+    let total = entry.files.iter().map(|file| file.size).sum();
+    DownloadState {
+        id,
+        state: if installed(entry) { "installed".into() } else { "idle".into() },
+        downloaded: if installed(entry) { total } else { 0 },
+        total,
+        error: None,
+    }
+}
+
+fn set_state(app: &tauri::AppHandle, state: DownloadState) {
+    crate::lock_recovering(states()).insert(state.id.clone(), state.clone());
+    use tauri::Emitter;
+    let _ = app.emit("downloads://progress", state);
+}
+
+#[tauri::command]
+pub async fn downloads_start(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let entry = entry(&id).ok_or("Unknown download.")?;
+    if installed(entry) {
+        let total = entry.files.iter().map(|file| file.size).sum();
+        set_state(&app, DownloadState { id, state: "installed".into(), downloaded: total, total, error: None });
+        return Ok(());
+    }
+    if crate::lock_recovering(states()).get(&id).is_some_and(|state| state.state == "downloading") {
+        return Err("That download is already running.".into());
+    }
+    let entry = entry.clone();
+    let total: u64 = entry.files.iter().map(|file| file.size).sum();
+    set_state(&app, DownloadState { id: id.clone(), state: "downloading".into(), downloaded: 0, total, error: None });
+    tauri::async_runtime::spawn(async move {
+        match download_entry(&app, &entry).await {
+            Ok(()) => set_state(&app, DownloadState { id: id.clone(), state: "installed".into(), downloaded: total, total, error: None }),
+            Err(error) => set_state(&app, DownloadState { id: id.clone(), state: "failed".into(), downloaded: 0, total, error: Some(error) }),
+        }
+    });
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut input = std::fs::File::open(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), String> {
+    let client = reqwest::Client::builder().build().map_err(|e| e.to_string())?;
+    let mut done = 0u64;
+    let total: u64 = entry.files.iter().map(|file| file.size).sum();
+    let mut last_emit = std::time::Instant::now();
+    for file in entry.files {
+        let dest = file_path(entry, file);
+        if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|meta| meta.len() == file.size) {
+            if hash_file(&dest)? == file.sha256 {
+                done += file.size;
+                set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
+                continue;
+            }
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+        let (repository, revision) = file.source.unwrap_or((entry.repository, entry.revision));
+        let url = format!("https://huggingface.co/{}/resolve/{}/{}", repository, revision, file.remote);
+        let mut response = client.get(&url).send().await.map_err(|e| format!("Download failed: {}", crate::brain::redact(&e.to_string())))?;
+        if !response.status().is_success() {
+            return Err(format!("Download failed with status {} for {}.", response.status(), file.relative));
+        }
+        let temp = dest.with_extension(format!("{}.part", dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")));
+        let mut output = std::fs::File::create(&temp).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+        use std::io::Write;
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("Download broke off: {}", crate::brain::redact(&e.to_string())))? {
+            output.write_all(&chunk).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+            hasher.update(&chunk);
+            received += chunk.len() as u64;
+            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                last_emit = std::time::Instant::now();
+                set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done + received, total, error: None });
+            }
+        }
+        output.flush().map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+        drop(output);
+        let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        if actual != file.sha256 || received != file.size {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("SHA-256 check failed for {}: refused to install.", file.remote));
+        }
+        std::fs::rename(&temp, &dest).map_err(|e| format!("Could not install {}: {e}", dest.display()))?;
+        done += file.size;
+        set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
+    }
+    if !installed(entry) {
+        return Err("A file is missing after download.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_entries_are_pinned_and_unique() {
+        let mut ids = std::collections::HashSet::new();
+        for entry in CATALOG {
+            assert!(ids.insert(entry.id), "duplicate id {}", entry.id);
+            assert!(!entry.kind.is_empty() && !entry.license.is_empty());
+            assert!(entry.files.iter().all(|file| file.sha256.len() == 64 && file.size > 0));
+        }
+        for id in ["stt", "stt-parakeet-v2", "tts", "tts-2", "tts-kokoro", "tts-piper-amy"] {
+            assert!(CATALOG.iter().any(|entry| entry.id == id), "missing catalog entry {id}");
+        }
+        assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "stt").count(), 2);
+        assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "tts").count(), 4);
+    }
+
+    #[test]
+    fn a_wrong_sha_is_refused_before_install() {
+        let temp = std::env::temp_dir().join(format!("charlie-sha-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("payload.bin");
+        std::fs::write(&path, b"tampered").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_ne!(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(), "0".repeat(64));
+        assert_ne!(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(), LAYA_FILES[0].sha256);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+}

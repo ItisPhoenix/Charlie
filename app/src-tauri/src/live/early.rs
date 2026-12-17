@@ -1,0 +1,156 @@
+//! Realtime early action: Gemini Live streams the user's input transcription while they are still speaking;
+//! once a short, explicit local command settles, the guarded fast lane acts on it before the model's turn ends.
+
+use super::Ws;
+use futures_util::stream::SplitSink;
+use futures_util::SinkExt;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
+
+pub(super) type Sink = Arc<Mutex<SplitSink<Ws, Message>>>;
+
+/// How long a partial transcript must stay unchanged before its command is acted on.
+const EARLY_DEBOUNCE: Duration = Duration::from_millis(320);
+const MAX_TRANSCRIPT_CHARS: usize = 600;
+const MAX_ATTEMPTS: usize = 16;
+
+/// Merges delta or cumulative transcription chunks into one partial transcript.
+pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
+    let chunk = chunk.trim();
+    if chunk.is_empty() {
+        return;
+    }
+    let current_trim = current.trim_end();
+    if !current_trim.is_empty() && chunk.starts_with(current_trim) {
+        *current = chunk.to_string();
+    } else if chunk == current_trim {
+        return;
+    } else if current.is_empty() {
+        *current = chunk.to_string();
+    } else {
+        if !current.ends_with(char::is_whitespace) && !chunk.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';')) {
+            current.push(' ');
+        }
+        current.push_str(chunk);
+    }
+    let count = current.chars().count();
+    if count > MAX_TRANSCRIPT_CHARS {
+        *current = current.chars().skip(count - MAX_TRANSCRIPT_CHARS).collect();
+    }
+}
+
+/// Extracts an explicit local command from a partial transcript, preferring its latest sentence.
+pub(crate) fn early_command(transcript: &str) -> Option<crate::local_command::LocalCommand> {
+    let text = transcript.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(command) = crate::local_command::parse_command(text) {
+        return Some(command);
+    }
+    let tail = text.rsplit(['.', '!', '?', '\n', ';']).next().unwrap_or("").trim_start_matches([' ', ',']);
+    if tail.is_empty() || tail == text {
+        return None;
+    }
+    crate::local_command::parse_command(tail)
+}
+
+/// Tracks the live input transcript and spawns one guarded fast-lane attempt per settled command.
+pub(crate) struct EarlyWatch {
+    transcript: String,
+    changed_at: Option<Instant>,
+    attempted: Vec<String>,
+    busy: Arc<AtomicBool>,
+}
+
+impl EarlyWatch {
+    pub(crate) fn new() -> Self {
+        Self { transcript: String::new(), changed_at: None, attempted: Vec::new(), busy: Arc::new(AtomicBool::new(false)) }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.transcript.clear();
+        self.changed_at = None;
+        self.attempted.clear();
+    }
+
+    pub(crate) fn push(&mut self, chunk: &str) {
+        append_chunk(&mut self.transcript, chunk);
+        self.changed_at = Some(Instant::now());
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant, sink: &Sink, stop: &Arc<AtomicBool>, tasks: &Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
+        if self.busy.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(changed_at) = self.changed_at else {
+            return;
+        };
+        if now.duration_since(changed_at) < EARLY_DEBOUNCE {
+            return;
+        }
+        let Some(command) = early_command(&self.transcript) else {
+            return;
+        };
+        let phrase = command.phrase();
+        if self.attempted.iter().any(|prior| prior == &phrase) {
+            return;
+        }
+        self.attempted.push(phrase.clone());
+        if self.attempted.len() > MAX_ATTEMPTS {
+            self.attempted.remove(0);
+        }
+        self.changed_at = None;
+        self.busy.store(true, Ordering::Release);
+        let sink = sink.clone();
+        let stop = stop.clone();
+        let busy = self.busy.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&phrase)).await.ok().flatten();
+            if let Some(done) = outcome {
+                if !stop.load(Ordering::Acquire) {
+                    let note = format!("System note: the local fast lane already handled this (\"{done}\"). Do not repeat that action; reply with one short confirmation or stay silent.");
+                    let value = json!({ "realtimeInput": { "text": note } });
+                    let mut guard = sink.lock().await;
+                    let _ = guard.send(Message::Text(value.to_string().into())).await;
+                }
+            }
+            busy.store(false, Ordering::Release);
+        });
+        crate::lock_recovering(tasks).push(handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcription_chunks_merge_deltas_and_cumulative_updates() {
+        let mut text = String::new();
+        for chunk in ["click", " Save"] {
+            append_chunk(&mut text, chunk);
+        }
+        assert_eq!(text, "click Save");
+        append_chunk(&mut text, "click Save as");
+        assert_eq!(text, "click Save as", "a cumulative snapshot replaces the partial");
+        let mut delta = String::new();
+        for chunk in ["please ", "open ", "Notepad"] {
+            append_chunk(&mut delta, chunk);
+        }
+        assert_eq!(delta, "please open Notepad");
+    }
+
+    #[test]
+    fn early_command_fires_only_on_explicit_local_commands() {
+        assert_eq!(early_command("click the Save button"), Some(crate::local_command::LocalCommand::Click("Save".into())));
+        assert_eq!(early_command("I finished that. please open Notepad"), Some(crate::local_command::LocalCommand::Open("Notepad".into())));
+        assert_eq!(early_command("what is on my screen"), None);
+        assert_eq!(early_command("click"), None);
+        assert_eq!(early_command(""), None);
+    }
+}

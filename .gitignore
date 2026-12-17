@@ -49,7 +49,9 @@ model-config.*
 /evidence/
 /drafts/
 /art/
-/scripts/
+/scripts/*
+!/scripts/sign-update.mjs
+/prompts/
 /.agents/
 /.claude/
 /.codex/
@@ -61,9 +63,10 @@ model-config.*
 /skills-lock.json
 /.gitleaksignore
 
-# Documentation: keep only the current guides
+# Documentation: keep only the current guides (the interactive HTML explainer stays local)
 /docs/*
 !/docs/ARCHITECTURE.md
+!/docs/COMPARISON.md
 !/docs/CONNECTIONS.md
 !/docs/MEMORY.md
 !/docs/SETTINGS-MAP.md

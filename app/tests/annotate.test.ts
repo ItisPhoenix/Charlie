@@ -342,6 +342,26 @@ describe("AnnotationPainter", () => {
   });
 });
 
+describe("AnnotationPainter follow updates", () => {
+  const mark = (x: number) => ({ kind: "circle" as const, x, y: 200, w: 80, h: 40, to_x: x, to_y: 200, color: "#7a2cff", ttl_ms: 5000 });
+
+  it("updates an existing group in place and ignores updates for expired or cleared groups", () => {
+    const painter = new AnnotationPainter();
+    const { ctx } = makeRecordingCtx();
+    painter.enqueue({ groupId: "g1", canvasWidth: 1280, canvasHeight: 720, ops: [mark(100)] }, 1000);
+    painter.replaceGroup({ groupId: "g1", canvasWidth: 1280, canvasHeight: 720, ops: [mark(160)] }, 1200);
+    expect(painter.activeCount()).toBe(1);
+    expect(painter.render(ctx, 1280, 720, 1300)).toBe(true);
+    // An update arriving after the TTL must not resurrect the expired mark.
+    painter.prune(7000);
+    expect(painter.activeCount()).toBe(0);
+    painter.replaceGroup({ groupId: "g1", canvasWidth: 1280, canvasHeight: 720, ops: [mark(220)] }, 7100);
+    expect(painter.activeCount()).toBe(0);
+    painter.replaceGroup({ groupId: "never", canvasWidth: 1280, canvasHeight: 720, ops: [mark(220)] }, 7200);
+    expect(painter.activeCount()).toBe(0);
+  });
+});
+
 describe("wrapTextLines", () => {
   const measure = (text: string): number => text.length * 10;
 

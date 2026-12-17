@@ -1,4 +1,4 @@
-//! Acting on the PC: Buddy's UI Automation step runner and SendInput layer, wrapped in Charlie's rules. No approval cards: a real mouse movement or Esc stops it, and passwords, CAPTCHAs, payments and admin windows hand control back.
+//! Acting on the PC: the UI Automation step runner and SendInput layer, wrapped in Charlie's rules. Irreversible steps ask with a countdown pill; password, CAPTCHA, card typing and admin windows hand control back.
 
 mod desktop;
 pub(crate) mod input;
@@ -6,16 +6,41 @@ mod stops;
 
 #[cfg(test)]
 pub(crate) use desktop::item_line;
-pub(crate) use desktop::{item_rect, screen_items, use_items, Step, MAX_STEPS};
+pub(crate) use desktop::screen_items;
+pub(crate) use desktop::{current_foreground_window, front_elements_for_fast_lane, front_window_text_in_rect, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, Step, MAX_STEPS};
+#[cfg(test)]
+pub(crate) use desktop::item_candidates;
 
 use std::sync::OnceLock;
 
+pub(crate) type Rect = (i32, i32, i32, i32);
+
+/// A hand-back to show in the notch: why, the field to mark, and whether leftover steps can resume.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HandBack {
+    pub why: String,
+    pub at: Option<Rect>,
+    pub resume: bool,
+}
+
+/// Where Charlie's own cursor goes during a Background-mode action; it is only drawn on the overlay, never moves the user's mouse.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PointerHint {
+    Move { at: Rect, action: String },
+    Click { at: Rect, action: String },
+    Clear,
+}
+
 /// What Charlie shows in the notch while acting.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Status {
     /// Doing one step, described in a few words.
     Doing(String),
-    /// Control handed back, with the reason.
-    HandBack(String),
+    /// Charlie's own cursor gliding to or clicking a background target.
+    Pointer(PointerHint),
+    HandBack(HandBack),
+    /// Asking Now/Cancel before an irreversible action, with a countdown.
+    Confirm(crate::confirm::ConfirmRequest),
 }
 
 /// Folder for the per-app lessons file, set once at startup.
@@ -33,9 +58,12 @@ fn notes_path() -> Option<std::path::PathBuf> {
 pub(crate) mod take_back {
     use std::sync::Mutex;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     /// Movement smaller than this is a hand resting on the mouse, not taking it back.
     const SLACK: i32 = 4;
     static PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    static STOPPED: AtomicBool = AtomicBool::new(false);
 
     /// Pure: whether the pointer has left where Charlie put it.
     pub(crate) fn moved(placed: (i32, i32), now: (i32, i32)) -> bool {
@@ -43,6 +71,7 @@ pub(crate) mod take_back {
     }
 
     pub(crate) fn start() {
+        STOPPED.store(false, Ordering::Release);
         *crate::lock_recovering(&PLACED) = cursor();
     }
 
@@ -52,9 +81,16 @@ pub(crate) mod take_back {
 
     pub(crate) fn check() -> Result<(), String> {
         match (*crate::lock_recovering(&PLACED), cursor()) {
-            (Some(placed), Some(now)) if moved(placed, now) => Err("you moved the mouse, so Charlie stopped".into()),
+            (Some(placed), Some(now)) if moved(placed, now) => {
+                STOPPED.store(true, Ordering::Release);
+                Err("you moved the mouse, so Charlie stopped".into())
+            }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn stopped() -> bool {
+        STOPPED.load(Ordering::Acquire)
     }
 
     #[cfg(windows)]
@@ -93,7 +129,20 @@ pub(crate) fn on_monitor(mut steps: Vec<Step>, monitor: (i32, i32, u32, u32)) ->
     steps
 }
 
+/// Gate for a typed quick click: real front-window hard stops and context-sensitive confirmations escalate like any click.
+pub(crate) fn local_click_allowed(target: &str) -> bool {
+    let front = stops::read_front(desktop::front_elements());
+    if stops::classify(&front, "click", Some(target)).is_some() {
+        return false;
+    }
+    match crate::confirm::classify("click", Some(target), None, &[], &front.title, &front.process) {
+        Some(kind) => !crate::confirm::needs_confirm(kind, &crate::behavior::load()),
+        None => true,
+    }
+}
+
 /// Where and how a question may act: the monitor its screenshot shows (physical x, y, width, height), and the notch status line.
+#[derive(Clone)]
 pub(crate) struct Hands<S> {
     pub monitor: (i32, i32, u32, u32),
     /// The question's generation, so Esc stops this question's acting and no other.
@@ -133,6 +182,7 @@ where
     };
     let steps = on_monitor(steps, hands.monitor);
     let (status, monitor) = (hands.status.clone(), hands.monitor);
+    clear_resume();
     crate::companion::acting(hands.generation);
     let ran = tauri::async_runtime::spawn_blocking(move || {
         let report = run(&steps, &|| !live(), &status);
@@ -159,25 +209,196 @@ fn describe(step: &Step) -> String {
     what.map_or(verb.clone(), |what| format!("{verb} {what}"))
 }
 
+static PENDING_RESUME: std::sync::Mutex<Option<Vec<Step>>> = std::sync::Mutex::new(None);
+
+fn stop_status(stop: stops::Stop, at: Option<Rect>, resume: bool) -> Status {
+    Status::HandBack(HandBack { why: stop.say().to_string(), at, resume })
+}
+
+fn paused_status(why: &str, at: Option<Rect>) -> Status {
+    Status::HandBack(HandBack { why: why.to_string(), at, resume: true })
+}
+
+/// Steps left when the step at `index` is interrupted, including that step.
+fn remaining_after(steps: &[Step], index: usize) -> &[Step] {
+    steps.get(index..).unwrap_or(&[])
+}
+
+fn remember_resume(remaining: &[Step]) {
+    if !remaining.is_empty() {
+        *crate::lock_recovering(&PENDING_RESUME) = Some(remaining.to_vec());
+    }
+}
+
+pub(crate) fn clear_resume() {
+    crate::lock_recovering(&PENDING_RESUME).take();
+}
+
+pub(crate) fn has_resume() -> bool {
+    crate::lock_recovering(&PENDING_RESUME).is_some()
+}
+
+pub(crate) fn take_resume() -> Option<Vec<Step>> {
+    crate::lock_recovering(&PENDING_RESUME).take()
+}
+
+fn non_drive_report(steps: &[Step], mode: crate::behavior::ControlMode) -> Result<String, String> {
+    for step in steps {
+        desktop::validate(step)?;
+    }
+    let lines = steps
+        .iter()
+        .map(|step| match mode {
+            crate::behavior::ControlMode::Guide => format!("Guide: ask the user to {}.", describe(step).to_lowercase()),
+            _ => format!("Dry run, nothing touched: would {}.", describe(step)),
+        })
+        .collect::<Vec<_>>();
+    Ok(lines.join("\n"))
+}
+
+/// Sleeps while checking for stop in short slices, so Esc or a newer ask ends a background cursor glide at once.
+fn pause_background(ms: u64, stop: &dyn Fn() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(ms) {
+        if stop() {
+            return true;
+        }
+        let left = ms.saturating_sub(started.elapsed().as_millis() as u64).min(25);
+        std::thread::sleep(std::time::Duration::from_millis(left));
+    }
+    stop()
+}
+
+fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+    for step in steps {
+        desktop::validate(step)?;
+    }
+    let outcome = run_background_steps(steps, stop, status);
+    // Always fade Charlie's own cursor when the run ends, including on failure or stop.
+    status(Status::Pointer(PointerHint::Clear));
+    outcome
+}
+
+fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+    let behavior = crate::behavior::load();
+    let mut report = Vec::new();
+    for step in steps {
+        if stop() {
+            return Err("stopped".into());
+        }
+        status(Status::Doing(describe(step)));
+        match step.action.as_str() {
+            "look" => report.push("Looked.".into()),
+            "photo" => report.push("Photo requested.".into()),
+            "wait" => {
+                if pause_background(u64::from(step.amount.unwrap_or(1000).min(5000)), stop) {
+                    return Err("stopped".into());
+                }
+                report.push("Waited.".into());
+            }
+            "learn" => report.push("Lesson noted.".into()),
+            "click" | "double_click" | "right_click" => {
+                let aimed = desktop::target_name(step).ok_or("Background mode needs a button name or id; switch to Drive for pointer steps.")?;
+                let front = stops::read_front(desktop::front_elements());
+                if let Some(hard) = stops::classify(&front, &step.action, Some(&aimed)) {
+                    status(stop_status(hard, stops::target(&front, hard, &step.action, Some(&aimed)), false));
+                    return Err(stops::refusal(hard));
+                }
+                if let Some(kind) = crate::confirm::classify(&step.action, Some(&aimed), None, &[], &front.title, &front.process) {
+                    if crate::confirm::needs_confirm(kind, &behavior) && !crate::confirm::ask(kind, &describe(step), crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                        status(Status::Doing("Not confirmed".into()));
+                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                    }
+                }
+                // Background mode never moves the user's mouse: Charlie's own overlay cursor glides to the control,
+                // then UI Automation activates it while the user's pointer stays free.
+                let at = desktop::uia_target_rect(&aimed);
+                if let Some(at) = at {
+                    status(Status::Pointer(PointerHint::Move { at, action: step.action.clone() }));
+                    if pause_background(320, stop) {
+                        return Err("stopped".into());
+                    }
+                }
+                let outcome = desktop::uia_invoke(&aimed);
+                if let Some(at) = at {
+                    status(Status::Pointer(PointerHint::Click { at, action: step.action.clone() }));
+                    if pause_background(180, stop) {
+                        return Err("stopped".into());
+                    }
+                }
+                report.push(outcome?);
+            }
+            other => return Err(format!("Background mode cannot {}; switch to Drive.", other.replace('_', " "))),
+        }
+    }
+    Ok(report.join("\n"))
+}
+
+static ACTING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// True while another action run holds the single acting lock (used to keep the local fast lane from overlapping it).
+pub(crate) fn is_acting() -> bool {
+    ACTING_LOCK.try_lock().is_err()
+}
+
 /// Runs the steps on a blocking thread's behalf: the report the model reads next, and the hand-back if one happened.
 pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+    let _acting = ACTING_LOCK.try_lock().map_err(|_| "Charlie is already doing something on the PC.".to_string())?;
+    let behavior = crate::behavior::load();
+    match behavior.mode {
+        crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => return non_drive_report(steps, behavior.mode),
+        crate::behavior::ControlMode::Background => return run_background(steps, stop, status),
+        crate::behavior::ControlMode::Drive => {}
+    }
     take_back::start();
-    let mut handed_back = None;
+    let mut handed_back: Option<Status> = None;
+    let mut next_index = 0usize;
+    let mut attempted = None;
     let report = desktop::run(steps, &|| stop(), &mut |step| {
-        take_back::check().inspect_err(|reason| handed_back = Some(format!("Paused: {reason}.")))?;
+        let index = next_index;
+        next_index += 1;
+        attempted = Some(index);
+        if let Err(reason) = take_back::check() {
+            remember_resume(remaining_after(steps, index));
+            handed_back = Some(paused_status(&format!("Paused: {reason}."), None));
+            return Err(reason);
+        }
         if touches_window(step) {
-            if let Some(hard) = stops::classify(&stops::read_front(desktop::front_elements()), &step.action, desktop::target_name(step).as_deref()) {
-                handed_back = Some(hard.say().to_string());
+            desktop::focus_item_window(step)?;
+            let front = stops::read_front(desktop::front_elements());
+            let aimed = desktop::target_name(step);
+            if let Some(hard) = stops::classify(&front, &step.action, aimed.as_deref()) {
+                handed_back = Some(stop_status(hard, stops::target(&front, hard, &step.action, aimed.as_deref()), false));
                 return Err(stops::refusal(hard));
+            }
+            if let Some(kind) = crate::confirm::classify(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
+                if crate::confirm::needs_confirm(kind, &behavior) && !crate::confirm::ask(kind, &describe(step), crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                    status(Status::Doing("Not confirmed".into()));
+                    return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                }
             }
         }
         status(Status::Doing(describe(step)));
         Ok(())
     });
-    if let Some(reason) = handed_back.or_else(|| stops::take_password_stop().map(|stop| stop.say().to_string())) {
-        status(Status::HandBack(reason));
+    if handed_back.is_none() && take_back::stopped() {
+        let index = attempted.unwrap_or(0);
+        remember_resume(remaining_after(steps, index));
+        handed_back = Some(paused_status("Paused: you moved the mouse, so Charlie stopped.", None));
+    }
+    if handed_back.is_none() {
+        handed_back = stops::take_password_stop().map(|(stop, at)| stop_status(stop, at, false));
+    }
+    if let Some(hand) = handed_back {
+        status(hand);
     }
     report
+}
+
+/// Continues steps saved after a take-back; `None` when nothing was paused.
+pub(crate) fn resume(stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Option<Result<String, String>> {
+    let steps = take_resume()?;
+    Some(run(&steps, stop, status))
 }
 
 #[cfg(test)]
@@ -203,5 +424,66 @@ mod tests {
         assert_eq!(describe(&step), "Double click Save");
         let keys: Step = serde_json::from_value(serde_json::json!({ "action": "key", "keys": ["ctrl", "s"] })).unwrap();
         assert_eq!(describe(&keys), "Key ctrl+s");
+    }
+
+    #[test]
+    fn hard_stops_hand_back_with_the_field_marked() {
+        let front = stops::Front {
+            process: "chrome.exe".into(),
+            controls: vec![stops::Control { role: "checkbox", name: "i'm not a robot".into(), rect: (40, 60, 80, 100) }],
+            ..Default::default()
+        };
+        let hard = stops::classify(&front, "click", None).expect("captcha stop");
+        let status = stop_status(hard, stops::target(&front, hard, "click", None), false);
+        match status {
+            Status::HandBack(hand) => {
+                assert_eq!(hand.at, Some((40, 60, 80, 100)));
+                assert!(!hand.resume);
+                assert!(hand.why.contains("human check"), "{}", hand.why);
+            }
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+        }
+        let password = stop_status(stops::Stop::Password, Some((1, 2, 3, 4)), false);
+        match password {
+            Status::HandBack(hand) => assert_eq!(hand.at, Some((1, 2, 3, 4))),
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+        }
+    }
+
+    #[test]
+    fn dry_run_and_guide_modes_report_without_touching_the_pc() {
+        let steps: Vec<Step> = vec![
+            serde_json::from_value(serde_json::json!({ "action": "click", "name": "Save" })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "action": "wait", "amount": 1 })).unwrap(),
+        ];
+        let dry = non_drive_report(&steps, crate::behavior::ControlMode::DryRun).unwrap();
+        assert!(dry.contains("Dry run") && dry.contains("would Click Save") && dry.contains("would Wait"), "{dry}");
+        let guide = non_drive_report(&steps, crate::behavior::ControlMode::Guide).unwrap();
+        assert!(guide.lines().all(|line| line.starts_with("Guide: ask the user to ")), "{guide}");
+        assert!(guide.contains("click save"));
+        assert_eq!(non_drive_report(&steps, crate::behavior::ControlMode::Drive).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn take_back_offers_resume_of_the_remaining_steps() {
+        let steps: Vec<Step> = (1..=3)
+            .map(|amount| serde_json::from_value(serde_json::json!({ "action": "wait", "amount": amount })).unwrap())
+            .collect();
+        clear_resume();
+        remember_resume(remaining_after(&steps, 1));
+        let status = paused_status("Paused: you moved the mouse, so Charlie stopped.", None);
+        match status {
+            Status::HandBack(hand) => {
+                assert!(hand.resume);
+                assert!(hand.why.contains("moved the mouse"));
+                assert_eq!(hand.at, None);
+            }
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+        }
+        let remaining = take_resume().expect("paused steps remembered");
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].amount, Some(2));
+        assert!(take_resume().is_none());
+        clear_resume();
     }
 }

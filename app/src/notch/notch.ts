@@ -8,8 +8,9 @@ import { Island, type IslandInput } from "../island/island";
 import { islandBridge, type MediaWidgetState, type SystemChange } from "../island/bridge";
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
+import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, HAND_MS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, pillWidth, rewindStep, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -28,14 +29,27 @@ export function startNotch(): void {
   const shape = Object.assign(document.createElement("div"), { className: "notch" });
   const pill = Object.assign(document.createElement("button"), { type: "button", className: "pill" });
   pill.setAttribute("aria-label", "Open Charlie settings");
+  const confirm = Object.assign(document.createElement("div"), { className: "confirm-bar" });
+  const cancel = Object.assign(document.createElement("button"), { type: "button", className: "no", textContent: "Cancel" });
+  const countdown = Object.assign(document.createElement("span"), { className: "time" });
+  const what = Object.assign(document.createElement("span"), { className: "what" });
+  const accept = Object.assign(document.createElement("button"), { type: "button", className: "yes", textContent: "Now" });
+  confirm.append(cancel, countdown, what, accept);
+  const liveControls = Object.assign(document.createElement("div"), { className: "live-controls" });
+  liveControls.hidden = true;
+  const livePause = Object.assign(document.createElement("button"), { type: "button", className: "live-btn", textContent: "Pause" });
+  const liveStop = Object.assign(document.createElement("button"), { type: "button", className: "live-btn stop", textContent: "Stop" });
+  livePause.setAttribute("aria-label", "Pause listening");
+  liveStop.setAttribute("aria-label", "Stop speaking and acting");
+  liveControls.append(livePause, liveStop);
   const panel = Object.assign(document.createElement("div"), { className: "panel" });
-  shape.append(pill, panel);
+  shape.append(pill, confirm, liveControls, panel);
   document.body.append(shape);
 
   let state: NotchState = { kind: "idle" };
   let prefs: UiPrefs = DEFAULT_PREFS;
   let settings: Root | null = null;
-  let size: Size = { width: 200, height: PILL_HEIGHT };
+  let size: Size = { width: 208, height: PILL_HEIGHT };
   let windowSize: Size = size;
   let owner: string | null = null;
   let windowTarget: Size = size;
@@ -52,6 +66,11 @@ export function startNotch(): void {
   /** While a hand-back shows, a later idle waits for it instead of hiding it. */
   let handUntil = 0;
   let handTimer = 0;
+  let confirmUntil = 0;
+  let confirmTimer = 0;
+  /** The hands-free Realtime session owns the pill until it ends, so its pause/stop controls stay reachable in every live state. */
+  let liveSession = false;
+  let livePaused = false;
 
   const sizeWindow = (next: Size): void => {
     windowSize = next;
@@ -92,6 +111,8 @@ export function startNotch(): void {
     media,
     scene: null,
     idle: "clock",
+    minimized: prefs.minimized,
+    expandPlayer: prefs.expandPlayer,
     tabs: enabledTabs(OPTIONAL_TABS),
     surface: "solid",
     hideInFullscreen: false,
@@ -130,36 +151,81 @@ export function startNotch(): void {
     bridge: islandBridge,
     onChange: schedule,
     onAction: (action) => {
-      if (action === "settings") return openSettings();
+      if (action === "settings") {
+        island.close();
+        return openSettings();
+      }
+      if (action === "ask") {
+        island.close();
+        void invoke("companion_open_chat").catch(() => undefined);
+        return;
+      }
       const control = /^media-(play|pause|next|previous)$/.exec(action)?.[1];
       if (control) void islandBridge.mediaControl(control).then(refreshMedia, () => undefined);
     },
   });
 
   const renderPill = (): void => {
-    pill.dataset.kind = rewind ? "rewind" : state.kind;
-    pill.setAttribute("aria-label", rewind ? "Reopen this answer as a chat" : "Open Charlie settings");
+    const kind = rewind ? "rewind" : state.kind;
+    pill.dataset.kind = kind;
+    shape.dataset.kind = settings ? "settings" : kind;
+    const live = liveSession && !settings && !rewind && (state.kind === "listen" || state.kind === "speak" || state.kind === "think" || state.kind === "act");
+    shape.dataset.live = live ? "true" : "false";
+    liveControls.hidden = !live;
+    if (live) {
+      if (state.kind === "listen" && typeof state.paused === "boolean") livePaused = state.paused;
+      livePause.textContent = livePaused ? "Resume" : "Pause";
+      livePause.setAttribute("aria-label", livePaused ? "Resume listening" : "Pause listening");
+    }
+    if (state.kind === "confirm") {
+      clearTimeout(shrinkTimer);
+      shape.classList.remove("hand");
+      shape.classList.add("confirm");
+      what.textContent = `${state.prompt} ${state.label}`;
+      what.title = what.textContent;
+      countdown.textContent = `${confirmSecondsLeft(state.seconds, 0)}s`;
+      cancel.disabled = false;
+      accept.disabled = false;
+      if (!settings) resize(CONFIRM_SIZE.width, CONFIRM_SIZE.height);
+      shape.hidden = false;
+      schedule();
+      return;
+    }
+    shape.classList.remove("confirm");
+    const handAction = handClick(state);
+    pill.setAttribute("aria-label", rewind ? "Reopen this answer as a chat" : handAction === "resume" ? "Resume paused steps" : handAction === "dismiss" ? "Dismiss" : "Open Charlie settings");
     if (rewind && state.kind === "idle") {
       const entry = rewind.entries[rewind.index];
-      const count = Object.assign(document.createElement("b"), { textContent: entry ? `${rewind.index + 1}/${rewind.entries.length}` : "" });
+      const total = rewind.entries.length;
+      const count = Object.assign(document.createElement("span"), { className: "count", textContent: entry ? `${rewind.index + 1}/${total}` : "" });
       const ask = Object.assign(document.createElement("span"), { className: "grow ask", textContent: entry ? entry.ask : "No answers kept yet" });
+      const dots = Object.assign(document.createElement("span"), { className: "rewind-dots" });
+      if (entry) ask.title = `${rewindTime(entry.at_ms)} · ${entry.ask}`;
+      const marks = Math.min(total, 6);
+      for (let i = 0; i < marks; i += 1) {
+        const bucket = Math.floor(((rewind.index < 0 ? 0 : rewind.index) / Math.max(1, total)) * marks);
+        dots.append(Object.assign(document.createElement("i"), { className: i === bucket ? "on" : "" }));
+      }
       pill.replaceChildren(Object.assign(document.createElement("span"), { className: "rw", textContent: "↶" }), count, ask);
+      if (dots.childElementCount > 1) pill.append(dots);
       if (!settings) resize(REWIND_WIDTH, PILL_HEIGHT);
       shape.hidden = false;
       schedule();
       return;
     }
     if (state.kind === "idle") pill.innerHTML = "";
-    else if (state.kind === "listen") pill.innerHTML = `<span class="grow">Listening</span>${BARS}`;
+    else if (state.kind === "listen") pill.innerHTML = state.continuous && livePaused ? `<span class="grow">Paused</span>` : `<span class="grow">Listening</span>${BARS}`;
     else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
     else if (state.kind === "act") {
       const doing = Object.assign(document.createElement("span"), { className: "grow ask", textContent: state.caption });
       pill.replaceChildren(Object.assign(document.createElement("i"), { className: "dot busy" }), doing);
     } else if (state.kind === "hand") {
-      const eyebrow = Object.assign(document.createElement("span"), { className: "eyebrow", textContent: "Your turn" });
+      const eyebrow = Object.assign(document.createElement("span"), { className: "eyebrow", textContent: state.resume ? "Paused" : "Your turn" });
+      const head = Object.assign(document.createElement("span"), { className: "hand-head" });
+      head.append(eyebrow, Object.assign(document.createElement("span"), { className: "resume", textContent: state.resume ? "Resume" : "Got it" }));
       const text = Object.assign(document.createElement("span"), { className: "text", textContent: state.caption });
       pill.replaceChildren(Object.assign(document.createElement("span"), { className: "handback" }));
-      pill.firstElementChild?.append(eyebrow, text);
+      pill.firstElementChild?.append(head, text);
     }
     else if (prefs.captions === "notch" && state.caption) {
       const ticker = Object.assign(document.createElement("span"), { className: "ticker" });
@@ -171,7 +237,7 @@ export function startNotch(): void {
     } else pill.innerHTML = `<span class="grow">Speaking</span>${BARS}`;
     shape.classList.toggle("hand", state.kind === "hand");
     const hand = state.kind === "hand";
-    if (!settings) resize(hand ? HAND_SIZE.width : pillWidth(state, prefs.captions), hand ? HAND_SIZE.height : PILL_HEIGHT);
+    if (!settings) resize(hand ? HAND_SIZE.width : pillWidth(state, prefs.captions, live), hand ? HAND_SIZE.height : PILL_HEIGHT);
     shape.hidden = !pillShown();
     schedule();
   };
@@ -215,10 +281,76 @@ export function startNotch(): void {
     renderPill();
   };
 
+  const answerConfirm = (ok: boolean): void => {
+    if (state.kind !== "confirm") return;
+    const id = state.id;
+    clearInterval(confirmTimer);
+    cancel.disabled = true;
+    accept.disabled = true;
+    state = { kind: "act", caption: ok ? "Confirmed" : "Cancelled" };
+    renderPill();
+    void invoke("confirm_answer", { id, accept: ok }).catch(() => {
+      if (state.kind === "act") {
+        state = { kind: "idle" };
+        renderPill();
+      }
+    });
+  };
+  cancel.addEventListener("click", (event) => {
+    event.stopPropagation();
+    answerConfirm(false);
+  });
+  accept.addEventListener("click", (event) => {
+    event.stopPropagation();
+    answerConfirm(true);
+  });
+  livePause.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const next = !livePaused;
+    livePaused = next;
+    if (state.kind === "listen") state = { ...state, paused: next };
+    renderPill();
+    void invoke<boolean>("live_set_paused", { paused: next }).then(
+      (paused) => {
+        livePaused = paused;
+        if (state.kind === "listen") state = { ...state, paused };
+        renderPill();
+      },
+      () => {
+        livePaused = !next;
+        renderPill();
+      },
+    );
+  });
+  liveStop.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void invoke("live_stop_now").catch(() => undefined);
+  });
+
   const openSettings = (): void => {
     if (state.kind === "hand") {
-      // A click on the hand-back dismisses it.
       handUntil = 0;
+      clearTimeout(handTimer);
+      if (handClick(state) === "resume") {
+        state = { kind: "act", caption: "Resuming" };
+        renderPill();
+        void invoke<boolean>("companion_resume").then(
+          (ran) => {
+            if (!ran && state.kind === "act") {
+              state = { kind: "idle" };
+              renderPill();
+            }
+          },
+          () => {
+            if (state.kind === "act") {
+              state = { kind: "idle" };
+              renderPill();
+            }
+          },
+        );
+        return;
+      }
+      // A click on a hard-stop hand-back dismisses it.
       state = { kind: "idle" };
       renderPill();
       return;
@@ -232,8 +364,9 @@ export function startNotch(): void {
     }
     if (settings) return;
     settings = createRoot(panel);
-    settings.render(createElement(Settings));
+    settings.render(createElement(Settings, { onClose: () => closeSettings(true) }));
     shape.classList.add("open");
+    shape.dataset.kind = "settings";
     shape.hidden = false;
     resize(SETTINGS_SIZE.width, SETTINGS_SIZE.height);
     // Settings without the keyboard could never close on Esc or blur, so a refused focus folds it straight back.
@@ -249,31 +382,59 @@ export function startNotch(): void {
     renderPill();
   };
 
-  void invoke<UiPrefs>("ui_prefs").then((p) => {
-    prefs = p;
+  const applyPrefs = (next: UiPrefs): void => {
+    prefs = next;
+    document.documentElement.dataset.theme = next.theme;
     renderPill();
-  });
-  void listen<UiPrefs>("ui://prefs", ({ payload }) => {
-    prefs = payload;
-    renderPill();
-  });
+  };
+  void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
+  void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
   void self.listen<NotchMessage>("notch://state", ({ payload }) => {
     const next = acceptMessage(owner, payload);
     owner = next.owner;
     if (!next.accept) return;
     const { from: _from, ...rest } = payload;
+    if (payload.from === "live") {
+      if (rest.kind === "idle") {
+        liveSession = false;
+        livePaused = false;
+      } else if (rest.kind === "listen" && rest.continuous) {
+        liveSession = true;
+        if (typeof rest.paused === "boolean") livePaused = rest.paused;
+      }
+    }
     if (rest.kind === "hand") {
-      handUntil = Date.now() + HAND_MS;
+      const lifetime = handLifetime(rest);
+      handUntil = lifetime === null ? Number.POSITIVE_INFINITY : Date.now() + lifetime;
       clearTimeout(handTimer);
-      handTimer = window.setTimeout(() => {
-        handUntil = 0;
-        if (state.kind === "hand") {
-          state = { kind: "idle" };
-          renderPill();
-        }
-      }, HAND_MS);
+      if (lifetime !== null) {
+        handTimer = window.setTimeout(() => {
+          handUntil = 0;
+          if (state.kind === "hand") {
+            state = { kind: "idle" };
+            renderPill();
+          }
+        }, lifetime);
+      }
     } else if ((rest.kind === "idle" || rest.kind === "speak") && Date.now() < handUntil) return;
-    else handUntil = 0;
+    else {
+      handUntil = 0;
+      clearTimeout(handTimer);
+    }
+    if (rest.kind === "confirm") {
+      confirmUntil = Date.now() + rest.seconds * 1000;
+      clearInterval(confirmTimer);
+      confirmTimer = window.setInterval(() => {
+        if (state.kind !== "confirm") {
+          clearInterval(confirmTimer);
+          return;
+        }
+        countdown.textContent = `${confirmSecondsLeft(state.seconds, Date.now() - (confirmUntil - state.seconds * 1000))}s`;
+      }, 250);
+    } else {
+      clearInterval(confirmTimer);
+      confirmTimer = 0;
+    }
     state = rest;
     // A new question ends Rewind; the asking overlay clears its own marks and the rest are cleared here.
     if (state.kind !== "idle") endRewind(true);

@@ -1,6 +1,6 @@
 import type { MediaWidgetState } from "./bridge";
 import type { ClipEntry, TaskSnapshot, TopApp } from "./bridge";
-import { PERF_SAMPLES, TABS, clock, fileName, mmss, playbackPosition, rate, type IdleStyle, type PerfHistory, type Popup, type Tab } from "./model";
+import { TABS, clock, fileName, graphPoints, mmss, playbackPosition, rate, type IdleStyle, type PerfHistory, type PerfScale, type Popup, type Tab } from "./model";
 
 const esc = (text: string) => text.replaceAll(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 
@@ -19,9 +19,11 @@ const TAB_ICONS: Record<Tab, string> = {
   tasks: svg('<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7 12h2.5l1.5-3 2 6 1.5-3H17"/>'),
 };
 
-const GEAR = '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>';
+const GEAR = '<circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>';
 const FOLDER = '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>';
 const COPY = '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>';
+const BRAND = solid('<path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z"/>', 13);
+const ASK = svg('<path d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>', 16);
 
 const MEDIA_ICONS = {
   previous: solid('<path d="M11 6v12L2.5 12zM21 6v12l-8.5-6z"/>', 26),
@@ -91,10 +93,14 @@ export function meetingLine(meeting: { title: string; startMs: number; endMs: nu
   return `${meeting.title} · ${mins <= 0 ? "now" : `${mins} min`}`;
 }
 
-/** Music playing on the closed island: a note tile, the title and moving bars. */
-export function liveView(media: MediaWidgetState, cover: string | null): string {
+/** Music playing on the closed island: art, title, the time and date, and moving bars. */
+export function liveView(media: MediaWidgetState, cover: string | null, now: Date): string {
   const bars = "<i></i><i></i><i></i><i></i>";
-  return `<div class="isl-live">${art("isl-art", media.title ?? "", cover, 13)}<b>${esc(media.title ?? "")}</b><span class="isl-bars">${bars}</span></div>`;
+  const { time, date } = clock(now);
+  return (
+    `<div class="isl-live">${art("isl-art", media.title ?? "", cover, 13)}<b>${esc(media.title ?? "")}</b>` +
+    `<span class="isl-live-clock"><strong>${esc(time)}</strong><small>${esc(date)}</small></span><span class="isl-bars">${bars}</span></div>`
+  );
 }
 
 /** Cover art: the track's own picture when Windows has one, else a tinted note tile. */
@@ -132,10 +138,9 @@ export function popupView(popup: Popup): string {
 
 function tabStrip(active: Tab, shown: readonly Tab[]): string {
   const buttons = TABS.filter((tab) => shown.includes(tab.name)).map(
-    (tab) => `<button type="button" data-hl class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" title="${tab.label}" aria-label="${tab.label}">${TAB_ICONS[tab.name]}</button>`,
+    (tab) => `<button type="button" data-hl class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" title="${tab.label}" aria-label="${tab.label}" role="tab" aria-selected="${tab.name === active}">${TAB_ICONS[tab.name]}<span>${tab.label}</span></button>`,
   ).join("");
-  const gear = `<button type="button" data-hl class="isl-tab" data-act="settings" title="Settings" aria-label="Settings">${svg(GEAR)}</button>`;
-  return `<div class="isl-tabs">${buttons}${gear}</div>`;
+  return `<div class="isl-tabs" role="tablist" aria-label="Island views">${buttons}</div>`;
 }
 
 /** The master volume as the player shows it; null until it has been read. */
@@ -232,15 +237,12 @@ function clipBody(clips: readonly ClipEntry[], now: Date): string {
   return `<div class="isl-clips">${rows}</div>`;
 }
 
-/** A filled line graph of the readings on a fixed time scale, newest at the right edge, scaled to `max`; it slides one step left over each poll and a glowing dot marks the newest reading. */
-function graph(values: readonly number[], max: number): string {
-  const step = 100 / (PERF_SAMPLES - 1);
-  const y = (v: number) => 40 - Math.min(1, v / max) * 36;
-  const start = 100 - (values.length - 1) * step;
-  const points = values.map((v, i) => `${(start + i * step).toFixed(2)},${y(v).toFixed(2)}`).join(" ");
-  const shape = values.length < 2 ? "" : `<g class="isl-scroll" style="--step:${step.toFixed(3)}px"><polygon points="${start.toFixed(2)},40 ${points} 100,40"/><polyline points="${points}" vector-effect="non-scaling-stroke"/></g>`;
-  const tip = values.length ? `<i class="isl-tip" style="top:${((y(values.at(-1) ?? 0) / 40) * 100).toFixed(1)}%"></i>` : "";
-  return `<div class="isl-graph"><svg viewBox="0 0 100 40" preserveAspectRatio="none">${shape}</svg>${tip}</div>`;
+/** A filled line graph of the readings on a fixed time scale, newest at the right edge, scaled to `max`; the island slides it smoothly between samples and a glowing dot marks the newest reading. */
+export function graph(metric: string, values: readonly number[], max: number): string {
+  const { start, points, lastY } = graphPoints(values, max);
+  const shape = `<g class="isl-scroll"><polygon points="${values.length < 2 ? "" : `${start.toFixed(2)},40 ${points} 100,40`}"/><polyline points="${values.length < 2 ? "" : points}" vector-effect="non-scaling-stroke"/></g>`;
+  const tip = values.length ? `<i class="isl-tip" style="top:${((lastY / 40) * 100).toFixed(1)}%"></i>` : `<i class="isl-tip" hidden></i>`;
+  return `<div class="isl-graph" data-graph="${metric}"><svg viewBox="0 0 100 40" preserveAspectRatio="none">${shape}</svg>${tip}</div>`;
 }
 
 /** A number that counts from its last reading to the new one; the island runs the count. */
@@ -250,24 +252,35 @@ const counter = (from: number | undefined, to: number, format: "pct" | "rate") =
 /** Busy at 60 %, very busy at 85 % (pure). */
 export const heat = (percent: number) => (percent >= 85 ? " hot" : percent >= 60 ? " warm" : "");
 
-function card(kind: string, label: string, value: string, detail: string, values: readonly number[], max: number): string {
-  return `<div class="isl-perf ${kind}"><div class="isl-perf-head"><span>${label}</span>${value}</div><small>${esc(detail)}</small>${graph(values, max)}</div>`;
+export type PerfMetric = "cpu" | "gpu" | "ram" | "disk" | "net";
+
+/** Card classes shared by the initial render and in-place updates. */
+export function perfCardClass(metric: PerfMetric, value: number): string {
+  return metric === "disk" || metric === "net" ? `isl-perf ${metric}` : `isl-perf ${metric}${heat(value)}`;
 }
 
-/** The busiest apps with their own icons, CPU share and memory. */
-function topApps(apps: readonly TopApp[]): string {
-  const rows = apps
+function card(metric: PerfMetric, label: string, value: string, detail: string, values: readonly number[], max: number): string {
+  const shown = metric === "cpu" ? values.at(-1) ?? 0 : metric === "ram" ? values.at(-1) ?? 0 : values.at(-1) ?? 0;
+  return `<div class="${perfCardClass(metric, shown)}" data-metric="${metric}"><div class="isl-perf-head"><span>${label}</span>${value}</div><small>${esc(detail)}</small>${graph(metric, values, max)}</div>`;
+}
+
+/** The busiest apps' rows with their own icons, CPU share and memory. */
+export function topAppsRows(apps: readonly TopApp[]): string {
+  return apps
     .map((app) => {
       const icon = app.icon ? `<img src="${esc(app.icon)}" alt="">` : `<span class="isl-glyph" style="--h:${hue(app.name)}">${esc(app.name.slice(0, 1).toUpperCase())}</span>`;
       const ram = app.ramMb >= 1024 ? `${(app.ramMb / 1024).toFixed(1)} GB` : `${Math.round(app.ramMb)} MB`;
-      return `<li>${icon}<em>${esc(app.name)}</em><small>${ram}</small><b>${Math.round(app.cpu)}%</b></li>`;
+      return `<li>${icon}<span class="isl-top-name"><em>${esc(app.name)}</em><small>${ram}</small></span><b>${Math.round(app.cpu)}%</b></li>`;
     })
     .join("");
-  return `<div class="isl-perf top"><div class="isl-perf-head"><span>Top apps</span></div><ul class="isl-top">${rows}</ul></div>`;
+}
+
+function topApps(apps: readonly TopApp[]): string {
+  return `<div class="isl-perf top" data-metric="top"><div class="isl-perf-head"><span>Top apps</span></div><ul class="isl-top">${topAppsRows(apps)}</ul></div>`;
 }
 
 /** Task Manager in small: CPU, GPU, memory, disk and network with their recent history, and the busiest apps. */
-function tasksBody(t: TaskSnapshot | null, h: PerfHistory): string {
+function tasksBody(t: TaskSnapshot | null, h: PerfHistory, scale?: PerfScale): string {
   if (!t) return empty("Reading…");
   const busiest = (values: readonly number[]) => Math.max(256 * 1024, ...values) * 1.15;
   const gb = (mb: number) => (mb / 1024).toFixed(1);
@@ -275,11 +288,11 @@ function tasksBody(t: TaskSnapshot | null, h: PerfHistory): string {
   const gpu = t.gpu === null ? `<b>—</b>` : counter(h.gpu.at(-2), t.gpu, "pct");
   return (
     `<div class="isl-perfs">` +
-    card(`cpu${heat(t.cpu)}`, "CPU", counter(h.cpu.at(-2), t.cpu, "pct"), `${t.processes} processes`, h.cpu, 100) +
-    card(`gpu${heat(t.gpu ?? 0)}`, "GPU", gpu, t.gpu === null ? "No reading yet" : "Busiest engine", h.gpu, 100) +
-    card(`ram${heat(ram)}`, "Memory", counter(h.ram.at(-2), ram, "pct"), `${gb(t.ramUsedMb)} of ${gb(t.ramTotalMb)} GB`, h.ram, 100) +
-    card("disk", "Disk", counter(h.disk.at(-2), t.diskBps, "rate"), "Read and write", h.disk, busiest(h.disk)) +
-    card("net", "Network", counter(h.net.at(-2), t.netDownBps + t.netUpBps, "rate"), `↓ ${rate(t.netDownBps)}  ↑ ${rate(t.netUpBps)}`, h.net, busiest(h.net)) +
+    card("cpu", "CPU", counter(h.cpu.at(-2), t.cpu, "pct"), `${t.processes} processes`, h.cpu, 100) +
+    card("gpu", "GPU", gpu, t.gpu === null ? "No reading yet" : "Busiest engine", h.gpu, 100) +
+    card("ram", "Memory", counter(h.ram.at(-2), ram, "pct"), `${gb(t.ramUsedMb)} of ${gb(t.ramTotalMb)} GB`, h.ram, 100) +
+    card("disk", "Disk", counter(h.disk.at(-2), t.diskBps, "rate"), "Read and write", h.disk, scale?.disk ?? busiest(h.disk)) +
+    card("net", "Network", counter(h.net.at(-2), t.netDownBps + t.netUpBps, "rate"), `↓ ${rate(t.netDownBps)}  ↑ ${rate(t.netUpBps)}`, h.net, scale?.net ?? busiest(h.net)) +
     topApps(t.top) +
     `</div>`
   );
@@ -296,13 +309,37 @@ export interface OpenInput {
   clips: ClipEntry[];
   tasks: TaskSnapshot | null;
   history: PerfHistory;
+  /** Held auto-scale ceilings for the disk and network graphs. */
+  perfScale?: PerfScale;
   volume: VolumeState | null;
   /** The seek bar while it is dragged (0..1), else null. */
   seek: number | null;
   now: Date;
+  /** Roomier view with a larger player for media. */
+  expanded?: boolean;
 }
 
-/** The open island: the tab strip above the active tab's body. */
+/** The open island's header: the Charlie mark, the Settings gear and the close cross on the top right. */
+function topBar(): string {
+  return (
+    `<div class="isl-header"><span class="isl-brand"><span class="isl-brand-mark">${BRAND}</span><b>Charlie</b></span>` +
+    `<span class="isl-head-actions">` +
+    `<button type="button" data-hl class="isl-gear" data-act="settings" title="Settings" aria-label="Settings">${svg(GEAR, 17)}</button>` +
+    `<button type="button" data-hl class="isl-gear isl-close" data-act="close" title="Close" aria-label="Close">${svg('<path d="M6 6l12 12M18 6L6 18"/>', 17)}</button>` +
+    `</span></div>`
+  );
+}
+
+/** A compact launcher under the tabs that opens the existing cursor chat. */
+function askRow(): string {
+  return (
+    `<button type="button" class="isl-ask" data-hl data-act="ask" aria-label="Ask Charlie">` +
+    `<span class="isl-ask-icon">${ASK}</span><span class="isl-ask-label">Ask Charlie</span>` +
+    `<span class="isl-ask-hint"><kbd>Ctrl Alt Space</kbd></span></button>`
+  );
+}
+
+/** The open island: header, labelled tab strip, the active tab's body and the Ask launcher. */
 export function openView(input: OpenInput): string {
   const body =
     input.tab === "now"
@@ -313,6 +350,7 @@ export function openView(input: OpenInput): string {
           ? shelfBody(input.shelf)
           : input.tab === "clip"
             ? clipBody(input.clips, input.now)
-            : tasksBody(input.tasks, input.history);
-  return tabStrip(input.tab, input.tabs) + `<div class="isl-body">${body}</div>`;
+            : tasksBody(input.tasks, input.history, input.perfScale);
+  const expanded = Boolean(input.expanded);
+  return `<div class="isl-panel${expanded ? " expanded" : ""}">${topBar()}${tabStrip(input.tab, input.tabs)}<div class="isl-body">${body}</div>${askRow()}</div>`;
 }

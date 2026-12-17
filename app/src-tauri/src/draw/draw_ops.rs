@@ -156,92 +156,95 @@ fn sanitize_element(text: Option<&str>) -> Option<String> {
     sanitize_text_limit(text, MAX_ELEMENT_CHARS)
 }
 
+fn validate_one(op: RawDrawOp) -> Result<ValidatedDrawOp, String> {
+    let ttl_ms = op
+        .ttl_ms
+        .unwrap_or(DEFAULT_TTL_MS)
+        .clamp(MIN_TTL_MS, MAX_TTL_MS);
+    let color = sanitize_color(op.color.as_deref());
+    let text = sanitize_text(op.text.as_deref());
+    let element = sanitize_element(op.element.as_deref());
+    let to_element = sanitize_element(op.to_element.as_deref());
+
+    if matches!(op.kind, DrawOpKind::Label | DrawOpKind::Write) && text.is_none() {
+        return Err("Label and write ops require non-empty text.".to_string());
+    }
+    if matches!(op.kind, DrawOpKind::Connect)
+        && to_element.is_none()
+        && (op.to_x.is_none() || op.to_y.is_none())
+    {
+        return Err("Connect op requires to_element or to_x with to_y.".to_string());
+    }
+    let points: Vec<[f64; 2]> = op
+        .points
+        .unwrap_or_default()
+        .into_iter()
+        .take(64)
+        .map(|[px, py]| [clamp_x(Some(px), 0.0), clamp_y(Some(py), 0.0)])
+        .collect();
+    if matches!(op.kind, DrawOpKind::Path) && points.len() < 2 {
+        return Err("Path op requires at least 2 points.".to_string());
+    }
+    let fill = op
+        .fill
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| sanitize_color(Some(value)));
+    let closed = op.closed.unwrap_or(false);
+    let line_width = op
+        .line_width
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(3.25)
+        .clamp(1.0, 12.0);
+    let delay_ms = op.delay_ms.unwrap_or(0).min(MAX_DELAY_MS);
+
+    let x = clamp_x(op.x, CANVAS_WIDTH * 0.5);
+    let y = clamp_y(op.y, CANVAS_HEIGHT * 0.5);
+    let w = op
+        .w
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(96.0)
+        .clamp(12.0, CANVAS_WIDTH);
+    let h = op
+        .h
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(44.0)
+        .clamp(12.0, CANVAS_HEIGHT);
+    let to_x = clamp_x(op.to_x, x);
+    let to_y = clamp_y(op.to_y, y);
+
+    Ok(ValidatedDrawOp {
+        kind: op.kind,
+        x,
+        y,
+        w,
+        h,
+        to_x,
+        to_y,
+        text,
+        element,
+        to_element,
+        color,
+        fill,
+        closed,
+        points,
+        line_width,
+        delay_ms,
+        ttl_ms,
+    })
+}
+
 /// Validate, clamp, and cap a batch of `buddy_draw` operations.
 pub fn validate_draw_ops(raw_ops: Vec<RawDrawOp>) -> Result<Vec<ValidatedDrawOp>, String> {
     if raw_ops.is_empty() || raw_ops.len() > MAX_DRAW_OPS {
         return Err("Draw op count out of range.".to_string());
     }
+    raw_ops.into_iter().map(validate_one).collect()
+}
 
-    let mut out = Vec::with_capacity(raw_ops.len());
-    for op in raw_ops {
-        let ttl_ms = op
-            .ttl_ms
-            .unwrap_or(DEFAULT_TTL_MS)
-            .clamp(MIN_TTL_MS, MAX_TTL_MS);
-        let color = sanitize_color(op.color.as_deref());
-        let text = sanitize_text(op.text.as_deref());
-        let element = sanitize_element(op.element.as_deref());
-        let to_element = sanitize_element(op.to_element.as_deref());
-
-        if matches!(op.kind, DrawOpKind::Label | DrawOpKind::Write) && text.is_none() {
-            return Err("Label and write ops require non-empty text.".to_string());
-        }
-        if matches!(op.kind, DrawOpKind::Connect)
-            && to_element.is_none()
-            && (op.to_x.is_none() || op.to_y.is_none())
-        {
-            return Err("Connect op requires to_element or to_x with to_y.".to_string());
-        }
-        let points: Vec<[f64; 2]> = op
-            .points
-            .unwrap_or_default()
-            .into_iter()
-            .take(64)
-            .map(|[px, py]| [clamp_x(Some(px), 0.0), clamp_y(Some(py), 0.0)])
-            .collect();
-        if matches!(op.kind, DrawOpKind::Path) && points.len() < 2 {
-            return Err("Path op requires at least 2 points.".to_string());
-        }
-        let fill = op
-            .fill
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| sanitize_color(Some(value)));
-        let closed = op.closed.unwrap_or(false);
-        let line_width = op
-            .line_width
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(3.25)
-            .clamp(1.0, 12.0);
-        let delay_ms = op.delay_ms.unwrap_or(0).min(MAX_DELAY_MS);
-
-        let x = clamp_x(op.x, CANVAS_WIDTH * 0.5);
-        let y = clamp_y(op.y, CANVAS_HEIGHT * 0.5);
-        let w = op
-            .w
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(96.0)
-            .clamp(12.0, CANVAS_WIDTH);
-        let h = op
-            .h
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(44.0)
-            .clamp(12.0, CANVAS_HEIGHT);
-        let to_x = clamp_x(op.to_x, x);
-        let to_y = clamp_y(op.to_y, y);
-
-        out.push(ValidatedDrawOp {
-            kind: op.kind,
-            x,
-            y,
-            w,
-            h,
-            to_x,
-            to_y,
-            text,
-            element,
-            to_element,
-            color,
-            fill,
-            closed,
-            points,
-            line_width,
-            delay_ms,
-            ttl_ms,
-        });
-    }
-
-    Ok(out)
+/// Lenient batch validation for model output: drops only malformed ops (and extra ops past the cap) so one bad mark never costs the rest.
+pub fn validate_draw_ops_lenient(raw_ops: Vec<RawDrawOp>) -> Vec<ValidatedDrawOp> {
+    raw_ops.into_iter().filter_map(|op| validate_one(op).ok()).take(MAX_DRAW_OPS).collect()
 }
 
 /// Build the `companion://draw` event payload from validated ops.
@@ -793,6 +796,20 @@ mod tests {
         assert_eq!(ops.len(), 5);
         assert!(validate_draw_ops(vec![raw_op(json!({"kind":"write","x":1,"y":2}))]).is_err());
         assert!(validate_draw_ops(vec![raw_op(json!({"kind":"connect","x":1,"y":2}))]).is_err());
+    }
+
+    #[test]
+    fn lenient_validation_drops_only_bad_ops_and_caps_valid_survivors() {
+        let mut ops = vec![
+            raw_op(json!({"kind":"circle","x":10,"y":20})),
+            raw_op(json!({"kind":"label"})),
+            raw_op(json!({"kind":"path","points":[[1,2]]})),
+        ];
+        ops.extend((0..30).map(|i| raw_op(json!({"kind":"frame","x":i,"y":i}))));
+        let kept = validate_draw_ops_lenient(ops);
+        assert_eq!(kept.len(), MAX_DRAW_OPS);
+        assert_eq!(kept[0].kind, DrawOpKind::Circle);
+        assert!(validate_draw_ops(vec![raw_op(json!({"kind":"circle"})), raw_op(json!({"kind":"label"}))]).is_err());
     }
 
     #[test]

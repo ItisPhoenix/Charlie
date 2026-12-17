@@ -20,6 +20,12 @@ function easeOutCubic(t: number): number {
   return 1 - (1 - clamped) ** 3;
 }
 
+function easeOutBack(t: number): number {
+  const x = Math.min(1, Math.max(0, t));
+  const c3 = 2.25;
+  return 1 + c3 * (x - 1) ** 3 + 1.25 * (x - 1) ** 2;
+}
+
 /** Deterministic subtle wobble so strokes look hand-drawn without jittering across frames. */
 function wobbleAt(seed: number, i: number, amplitude = 1.35): number {
   return Math.sin(seed * 1.7 + i * 1.85) * amplitude;
@@ -212,6 +218,8 @@ export class AnnotationPainter {
   private enabled = true;
   private reducedMotion = false;
   private defaultColor = DEFAULT_INK;
+  private markProgress = 1;
+  private labelThreshold = 0.45;
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
@@ -330,6 +338,31 @@ export class AnnotationPainter {
     return this.marks.length !== before;
   }
 
+  /** Swap one group's marks in place, keeping each mark's reveal start when the count still lines up. */
+  replaceGroup(payload: DrawPayload, now = performance.now()): void {
+    if (!this.enabled) return;
+    const width = payload.canvasWidth > 0 ? payload.canvasWidth : 1280;
+    const height = payload.canvasHeight > 0 ? payload.canvasHeight : 720;
+    const existing = this.marks.filter((mark) => mark.groupId === payload.groupId);
+    // Follow updates only refresh marks still on screen; an update arriving after TTL/clear must not resurrect them.
+    if (existing.length === 0) return;
+    const next: ActiveMark[] = [];
+    for (let i = 0; i < payload.ops.length; i++) {
+      const op = payload.ops[i];
+      if (op.kind === "clear") continue;
+      const prior = existing[i];
+      next.push({
+        op,
+        groupId: payload.groupId,
+        canvasWidth: width,
+        canvasHeight: height,
+        createdAt: prior?.createdAt ?? now + Math.max(op.delay_ms ?? 0, i * 90),
+        durationMs: prior?.durationMs ?? DEFAULT_REVEAL_MS,
+      });
+    }
+    this.marks = [...this.marks.filter((mark) => mark.groupId !== payload.groupId), ...next];
+  }
+
   /** Move every group offset toward its target; returns true while any glide is unfinished. */
   private advanceGroupOffsets(now: number): boolean {
     if (this.offsets.size === 0) return false;
@@ -410,6 +443,8 @@ export class AnnotationPainter {
     const seed = (op.x + op.y) * 0.03;
 
     const ink = !op.color || op.color.toLowerCase() === DEFAULT_INK ? this.defaultColor : op.color;
+    this.markProgress = progress;
+    this.labelThreshold = op.kind === "label" ? 0 : op.kind === "frame" || op.kind === "path" ? 0.5 : 0.45;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.lineCap = "round";
@@ -658,6 +693,17 @@ export class AnnotationPainter {
     const left = Math.max(8, Math.min(x, Math.max(8, viewWidth - pillW - 8)));
     const top = Math.max(8, Math.min(y, Math.max(8, viewHeight - pillH - 8)));
 
+    if (!this.reducedMotion) {
+      const pop = Math.min(1, Math.max(0, (this.markProgress - this.labelThreshold) / 0.3));
+      const scale = 0.88 + 0.12 * easeOutBack(pop);
+      if (Math.abs(scale - 1) > 0.002) {
+        const cx = left + pillW / 2;
+        const cy = top + pillH / 2;
+        ctx.translate(cx, cy);
+        ctx.scale(scale, scale);
+        ctx.translate(-cx, -cy);
+      }
+    }
     ctx.shadowBlur = 0;
     ctx.fillStyle = "rgba(15, 19, 30, 0.92)";
     ctx.beginPath();

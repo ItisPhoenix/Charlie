@@ -17,7 +17,14 @@ pub enum Place {
     Notch,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, rename_all = "camelCase")]
 pub struct UiPrefs {
     /// Where spoken sentences are shown: beside the comet, or scrolling through the notch pill.
     pub captions: Place,
@@ -27,11 +34,20 @@ pub struct UiPrefs {
     pub trail: bool,
     /// Keeps the last answers on this PC so Rewind can step back through them.
     pub rewind: bool,
+    /// Look of the island, notch, overlays and Settings.
+    #[serde(default)]
+    pub theme: Theme,
+    /// Settings → Island: keep the closed island as the quiet, minimal time pill.
+    #[serde(default)]
+    pub minimized: bool,
+    /// Settings → Island: use the roomier player while media is active on the Now tab.
+    #[serde(default)]
+    pub expand_player: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true }
+        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false }
     }
 }
 
@@ -40,7 +56,7 @@ pub fn start(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else { return };
     // A missing notch must not stop the rest of Charlie from starting. It never activates on a click; only Settings takes the keyboard.
     set_no_activate(&window, true);
-    if let Err(error) = place(&window, 200.0, 34.0).and_then(|()| crate::companion::show_without_focus(&window)) {
+    if let Err(error) = place(&window, 208.0, 36.0).and_then(|()| crate::companion::show_without_focus(&window)) {
         eprintln!("charlie notch: {error}");
     }
 }
@@ -167,8 +183,8 @@ mod tests {
 
     #[test]
     fn prefs_default_to_cursor_captions_with_a_trail_and_tolerate_missing_fields() {
-        assert_eq!(UiPrefs::default(), UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true });
-        let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch"}"#).unwrap();
-        assert_eq!(parsed, UiPrefs { captions: Place::Notch, ..UiPrefs::default() });
+        assert_eq!(UiPrefs::default(), UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false });
+        let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch","expandPlayer":true}"#).unwrap();
+        assert_eq!(parsed, UiPrefs { captions: Place::Notch, expand_player: true, ..UiPrefs::default() });
     }
 }

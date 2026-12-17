@@ -1,0 +1,505 @@
+import type { DrawOp, DrawOpKind, Part3d, Scene3d } from "./types";
+
+const MAX_SCRIPT_CHARS = 20_000;
+const MAX_CALLS = 200;
+const MAX_DEPTH = 8;
+
+const TONES: Record<string, string> = {
+  violet: "#7a2cff",
+  purple: "#7a2cff",
+  amber: "#f59e0b",
+  gold: "#f59e0b",
+  yellow: "#f59e0b",
+  cyan: "#22d3ee",
+  aqua: "#22d3ee",
+  teal: "#14b8a6",
+  red: "#ef4444",
+  crimson: "#ef4444",
+  green: "#22c55e",
+  emerald: "#22c55e",
+  blue: "#3b82f6",
+  sky: "#3b82f6",
+  indigo: "#6366f1",
+  pink: "#ec4899",
+  magenta: "#ec4899",
+  white: "#f1f5f9",
+  silver: "#cbd5e1",
+  gray: "#64748b",
+  grey: "#64748b",
+  black: "#1e293b",
+};
+
+export type ScriptEvent =
+  | { type: "step"; n: number }
+  | { type: "say"; text: string }
+  | { type: "draw"; op: DrawOp }
+  | { type: "scene3d"; scene: Scene3d }
+  | { type: "askNext"; options: Array<[string, string]> }
+  | { type: "seen"; text: string }
+  | { type: "waitFor"; target: string; mode: "hover" | "click" };
+
+export interface ScriptProgram {
+  events: ScriptEvent[];
+  maxStep: number;
+}
+
+export interface StepGroup {
+  step: number;
+  events: ScriptEvent[];
+}
+
+type Value = null | boolean | number | string | Value[] | { [key: string]: Value };
+type Args = Value[];
+
+const number = (value: Value | undefined, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) ? value : fallback;
+const text = (value: Value | undefined, fallback = ""): string => (typeof value === "string" ? value : fallback);
+const object = (value: Value | undefined): { [key: string]: Value } | null =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
+
+function color(value: Value | undefined, fallback = "#7a2cff"): string {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (/^#[0-9a-f]{6}$/.test(raw)) return raw;
+  return TONES[raw] ?? fallback;
+}
+
+function tone(options: { [key: string]: Value } | null | undefined): string | undefined {
+  const value = options?.color ?? options?.tone;
+  return typeof value === "string" ? value : undefined;
+}
+
+function drawOp(kind: DrawOpKind, fields: Partial<DrawOp> & { x: number; y: number }): DrawOp {
+  const x = clamp(number(fields.x, 640), 0, 1280);
+  const y = clamp(number(fields.y, 360), 0, 720);
+  return {
+    kind,
+    x,
+    y,
+    w: clamp(number(fields.w ?? 96, 96), 12, 1280),
+    h: clamp(number(fields.h ?? 44, 44), 12, 720),
+    to_x: clamp(number(fields.to_x, x), 0, 1280),
+    to_y: clamp(number(fields.to_y, y), 0, 720),
+    text: fields.text?.slice(0, 80),
+    color: color(fields.color),
+    fill: fields.fill ? color(fields.fill, "#1e293b") : undefined,
+    closed: fields.closed,
+    points: fields.points,
+    line_width: fields.line_width ? clamp(number(fields.line_width, 3.25), 1, 12) : undefined,
+    delay_ms: clamp(number(fields.delay_ms, 0), 0, 5000),
+    ttl_ms: clamp(number(fields.ttl_ms, 20_000), 500, 120_000),
+  };
+}
+
+function points(value: Value | undefined): Array<[number, number]> {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((point): point is Value[] => Array.isArray(point) && point.length >= 2)
+    .slice(0, 64)
+    .map((point) => [clamp(number(point[0], 0), 0, 1280), clamp(number(point[1], 0), 0, 720)]);
+}
+
+function pathOp(list: Array<[number, number]>, opts: Value | undefined, kind: DrawOpKind = "path"): DrawOp | null {
+  if (list.length < 2) return null;
+  const options = object(opts);
+  const xs = list.map((point) => point[0]);
+  const ys = list.map((point) => point[1]);
+  const left = Math.min(...xs);
+  const top = Math.min(...ys);
+  const right = Math.max(...xs);
+  const bottom = Math.max(...ys);
+  return drawOp(kind, {
+    x: list[0][0],
+    y: list[0][1],
+    w: Math.max(12, right - left),
+    h: Math.max(12, bottom - top),
+    points: list,
+    color: tone(options),
+    fill: options?.fill as string | undefined,
+    closed: options?.closed === true,
+    line_width: options ? number(options.width ?? options.line_width, 3.25) : 3.25,
+  });
+}
+
+function scenePart(value: Value): Part3d | null {
+  const part = object(value);
+  if (!part) return null;
+  const shapes = ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube"] as const;
+  const shape = shapes.find((name) => name === part.shape);
+  if (!shape) return null;
+  const vec3 = (value: Value | undefined, fallback: [number, number, number]): [number, number, number] => {
+    if (!Array.isArray(value) || value.length < 3) return fallback;
+    return [number(value[0], fallback[0]), number(value[1], fallback[1]), number(value[2], fallback[2])];
+  };
+  const profile = Array.isArray(part.profile)
+    ? part.profile.filter((pair): pair is Value[] => Array.isArray(pair) && pair.length >= 2).slice(0, 64).map((pair) => [number(pair[0], 0), number(pair[1], 0)] as [number, number])
+    : undefined;
+  const path = Array.isArray(part.path)
+    ? part.path.filter((triple): triple is Value[] => Array.isArray(triple) && triple.length >= 3).slice(0, 64).map((triple) => [number(triple[0], 0), number(triple[1], 0), number(triple[2], 0)] as [number, number, number])
+    : undefined;
+  return {
+    shape,
+    pos: vec3(part.pos, [0, 0, 0]),
+    rot: vec3(part.rot, [0, 0, 0]),
+    scale: vec3(part.scale, [1, 1, 1]),
+    color: color(part.color, "#7a2cff"),
+    outline: part.outline !== false,
+    profile,
+    path,
+  };
+}
+
+function scene3d(value: Value | undefined): Scene3d | null {
+  const recipe = object(value);
+  if (!recipe) return null;
+  const rawParts = Array.isArray(recipe.parts) ? recipe.parts : [recipe];
+  const parts = rawParts.slice(0, 24).map(scenePart).filter((part): part is Part3d => part !== null);
+  if (parts.length === 0) return null;
+  const labels = Array.isArray(recipe.labels)
+    ? recipe.labels
+        .map((item) => object(item))
+        .filter((item): item is { [key: string]: Value } => item !== null)
+        .slice(0, 24)
+        .map((item) => {
+          const pos = Array.isArray(item.pos) && item.pos.length >= 3 ? [number(item.pos[0], 0), number(item.pos[1], 0), number(item.pos[2], 0)] as [number, number, number] : [0, 1, 0] as [number, number, number];
+          return { pos, text: text(item.text).slice(0, 80) };
+        })
+        .filter((item) => item.text.length > 0)
+    : undefined;
+  return {
+    clear: recipe.clear === true,
+    parts,
+    labels,
+    mode: recipe.mode === "davinci" ? "davinci" : "studio",
+    x: clamp(number(recipe.x, 640), 0, 1280),
+    y: clamp(number(recipe.y, 360), 0, 720),
+    w: clamp(number(recipe.w, 420), 120, 1280),
+    h: clamp(number(recipe.h, 420), 120, 720),
+    spin_y: clamp(number(recipe.spin_y, 0.012), -0.1, 0.1),
+    title: text(recipe.title).slice(0, 80) || undefined,
+    ttl_ms: clamp(number(recipe.ttl_ms, 30_000), 500, 120_000),
+  };
+}
+
+class Parser {
+  private index = 0;
+  private calls = 0;
+  constructor(private readonly source: string) {}
+
+  private skip(): void {
+    for (;;) {
+      while (this.index < this.source.length && /\s/.test(this.source[this.index])) this.index += 1;
+      if (this.source.startsWith("//", this.index)) {
+        const end = this.source.indexOf("\n", this.index);
+        this.index = end === -1 ? this.source.length : end + 1;
+        continue;
+      }
+      if (this.source.startsWith("/*", this.index)) {
+        const end = this.source.indexOf("*/", this.index + 2);
+        if (end === -1) throw new Error("Unclosed comment.");
+        this.index = end + 2;
+        continue;
+      }
+      break;
+    }
+  }
+
+  private peek(): string {
+    return this.source[this.index] ?? "";
+  }
+
+  private expect(char: string): void {
+    if (this.peek() !== char) throw new Error(`Expected "${char}" at ${this.index}.`);
+    this.index += 1;
+  }
+
+  private string(): string {
+    const quote = this.peek();
+    this.index += 1;
+    let out = "";
+    while (this.index < this.source.length) {
+      const ch = this.source[this.index++];
+      if (ch === quote) return out;
+      if (ch === "\n") throw new Error("Unclosed string.");
+      if (ch !== "\\") {
+        out += ch;
+        continue;
+      }
+      const escaped = this.source[this.index++] ?? "";
+      out += escaped === "n" ? "\n" : escaped === "t" ? "\t" : escaped === "r" ? "\r" : escaped;
+    }
+    throw new Error("Unclosed string.");
+  }
+
+  private value(depth: number): Value {
+    if (depth > MAX_DEPTH) throw new Error("Script nesting is too deep.");
+    this.skip();
+    const ch = this.peek();
+    if (ch === '"' || ch === "'") return this.string();
+    if (ch === "[") {
+      this.index += 1;
+      const items: Value[] = [];
+      this.skip();
+      while (this.peek() !== "]") {
+        if (this.peek() === "") throw new Error("Unclosed array.");
+        items.push(this.value(depth + 1));
+        if (items.length > 256) throw new Error("Array is too long.");
+        this.skip();
+        if (this.peek() === ",") {
+          this.index += 1;
+          this.skip();
+          continue;
+        }
+        break;
+      }
+      this.expect("]");
+      return items;
+    }
+    if (ch === "{") {
+      this.index += 1;
+      const result: { [key: string]: Value } = {};
+      this.skip();
+      while (this.peek() !== "}") {
+        if (this.peek() === "") throw new Error("Unclosed object.");
+        let key: string;
+        if (this.peek() === '"' || this.peek() === "'") key = this.string();
+        else {
+          const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(this.source.slice(this.index));
+          if (!match) throw new Error(`Expected a property name at ${this.index}.`);
+          key = match[0];
+          this.index += key.length;
+        }
+        this.skip();
+        this.expect(":");
+        result[key] = this.value(depth + 1);
+        this.skip();
+        if (this.peek() === ",") {
+          this.index += 1;
+          this.skip();
+          continue;
+        }
+        break;
+      }
+      this.expect("}");
+      return result;
+    }
+    if (ch === "-" || ch === "." || /[0-9]/.test(ch)) {
+      const match = /^-?(?:\d+\.?\d*|\.\d+)/.exec(this.source.slice(this.index));
+      if (!match) throw new Error(`Bad number at ${this.index}.`);
+      this.index += match[0].length;
+      return Number(match[0]);
+    }
+    const word = /^[A-Za-z_][A-Za-z0-9_]*/.exec(this.source.slice(this.index));
+    if (word) {
+      this.index += word[0].length;
+      if (word[0] === "true") return true;
+      if (word[0] === "false") return false;
+      if (word[0] === "null") return null;
+      throw new Error(`Unexpected identifier "${word[0]}" at ${this.index}.`);
+    }
+    throw new Error(`Unexpected character "${ch}" at ${this.index}.`);
+  }
+
+  private args(): Args {
+    this.expect("(");
+    const args: Args = [];
+    this.skip();
+    while (this.peek() !== ")") {
+      if (this.peek() === "") throw new Error("Unclosed call.");
+      args.push(this.value(0));
+      this.skip();
+      if (this.peek() === ",") {
+        this.index += 1;
+        this.skip();
+        continue;
+      }
+      break;
+    }
+    this.expect(")");
+    return args;
+  }
+
+  parse(): ScriptProgram {
+    if (this.source.length > MAX_SCRIPT_CHARS) throw new Error("Script is too long.");
+    const events: ScriptEvent[] = [];
+    let maxStep = 1;
+    for (;;) {
+      this.skip();
+      while (this.peek() === ";") {
+        this.index += 1;
+        this.skip();
+      }
+      if (this.peek() === "") break;
+      const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(this.source.slice(this.index));
+      if (!match) throw new Error(`Expected a helper call at ${this.index}.`);
+      this.calls += 1;
+      if (this.calls > MAX_CALLS) throw new Error("Script has too many calls.");
+      const name = match[0];
+      this.index += name.length;
+      this.skip();
+      const args = this.args();
+      this.skip();
+      if (this.peek() === ";") this.index += 1;
+      const emitted = this.dispatch(name, args);
+      for (const event of emitted) {
+        events.push(event);
+        if (event.type === "step") maxStep = Math.max(maxStep, event.n);
+      }
+    }
+    return { events, maxStep };
+  }
+
+  private dispatch(name: string, args: Args): ScriptEvent[] {
+    const first = args.at(0);
+    const options = object(args.at(-1));
+    switch (name) {
+      case "step": {
+        const n = Math.max(1, Math.min(999, Math.round(number(first, 1))));
+        return [{ type: "step", n }];
+      }
+      case "say": {
+        const said = text(first).trim();
+        return said ? [{ type: "say", text: said.slice(0, 600) }] : [];
+      }
+      case "underline": {
+        return [{ type: "draw", op: drawOp("underline", { x: number(first, 640), y: number(args[1], 360), w: number(args[2], 120), h: 14, color: tone(options), line_width: options ? number(options.width, 3.25) : undefined }) }];
+      }
+      case "curve":
+      case "pen":
+      case "trace": {
+        const op = pathOp(points(first), args[1]);
+        return op ? [{ type: "draw", op }] : [];
+      }
+      case "circle":
+      case "ring": {
+        const cx = Array.isArray(first) ? number(first[0], 640) : number(first, 640);
+        const cy = Array.isArray(first) ? number(first[1], 360) : number(args[1], 360);
+        const size = Array.isArray(first) ? number(first[2], 120) : number(args[2], 120);
+        return [{ type: "draw", op: drawOp("circle", { x: cx, y: cy, w: size, h: size, color: tone(options) }) }];
+      }
+      case "target":
+      case "point": {
+        const cx = Array.isArray(first) ? number(first[0], 640) : number(first, 640);
+        const cy = Array.isArray(first) ? number(first[1], 360) : number(args[1], 360);
+        const size = Array.isArray(first) ? number(first[2], 96) : number(args[2], 96);
+        return [{ type: "draw", op: drawOp("target", { x: cx, y: cy, w: size, h: size, color: tone(options) }) }];
+      }
+      case "frame":
+      case "hover":
+      case "highlight": {
+        return [{ type: "draw", op: drawOp("frame", { x: number(first, 600), y: number(args[1], 320), w: number(args[2], 140), h: number(args[3], 44), color: tone(options), fill: typeof options?.fill === "string" ? options.fill : undefined, line_width: options ? number(options.width, 3.25) : undefined }) }];
+      }
+      case "label":
+      case "write":
+      case "num": {
+        let x: number;
+        let y: number;
+        let value: string;
+        if (typeof first === "string") {
+          x = number(args[1], 640);
+          y = number(args[2], 360);
+          value = first;
+        } else {
+          x = number(first, 640);
+          y = number(args[1], 360);
+          value = text(args[2]);
+        }
+        return value.trim() ? [{ type: "draw", op: drawOp("label", { x, y, text: value.slice(0, 80), color: tone(options) }) }] : [];
+      }
+      case "connect":
+      case "arrow": {
+        const from = Array.isArray(first) ? points(first).at(0) : null;
+        const to = Array.isArray(args[1]) ? points(args[1]).at(0) : null;
+        const x = from?.[0] ?? number(first, 600);
+        const y = from?.[1] ?? number(args[1], 320);
+        const tx = to?.[0] ?? (Array.isArray(first) ? number(args[1], x + 120) : number(args[2], x + 120));
+        const ty = to?.[1] ?? (Array.isArray(first) ? number(args[2], y + 60) : number(args[3], y));
+        return [{ type: "draw", op: drawOp(name === "connect" ? "connect" : "arrow", { x, y, to_x: tx, to_y: ty, color: tone(options) }) }];
+      }
+      case "check":
+      case "cross":
+      case "strike": {
+        return [{ type: "draw", op: drawOp(name === "check" ? "check" : "cross", { x: number(first, 640), y: number(args[1], 360), w: number(args[2], 48), h: number(args[2], 48), color: tone(options) }) }];
+      }
+      case "card": {
+        const spec = object(first);
+        const x = number(spec?.x ?? first, 480);
+        const y = number(spec?.y ?? args[1], 260);
+        const w = number(spec?.w ?? args[2], 320);
+        const h = number(spec?.h ?? args[3], 180);
+        const title = text(spec?.title ?? (typeof args[4] === "string" ? args[4] : ""), "");
+        const body = text(spec?.text ?? spec?.body ?? (typeof args[5] === "string" ? args[5] : ""), "");
+        const out: ScriptEvent[] = [{ type: "draw", op: drawOp("frame", { x, y, w, h, color: tone(spec) ?? "#f59e0b", fill: typeof spec?.fill === "string" ? spec.fill : "#15151d", line_width: 3.25 }) }];
+        if (title.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 16, text: title.slice(0, 80), color: tone(spec) ?? "#f1f5f9" }) });
+        if (body.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 56, text: body.slice(0, 80), color: "#cbd5e1" }) });
+        return out;
+      }
+      case "shape3d":
+      case "scene3d": {
+        const recipe = typeof first === "string" ? { ...(object(args[1]) ?? {}), shape: first } : first;
+        const scene = scene3d(recipe);
+        return scene ? [{ type: "scene3d", scene }] : [];
+      }
+      case "askNext": {
+        const list = Array.isArray(first) ? first : [];
+        const optionsOut: Array<[string, string]> = [];
+        for (const item of list.slice(0, 4)) {
+          if (typeof item === "string") optionsOut.push([item.slice(0, 60), item.slice(0, 300)]);
+          else if (Array.isArray(item)) optionsOut.push([text(item[0]).slice(0, 60), text(item[1] ?? item[0]).slice(0, 300)]);
+          else {
+            const entry = object(item);
+            if (entry) optionsOut.push([text(entry.label).slice(0, 60), text(entry.prompt ?? entry.label).slice(0, 300)]);
+          }
+        }
+        const cleaned = optionsOut.filter(([label, prompt]) => label.trim() !== "" && prompt.trim() !== "");
+        return cleaned.length ? [{ type: "askNext", options: cleaned }] : [];
+      }
+      case "seen": {
+        const marker = text(first).trim();
+        return marker ? [{ type: "seen", text: marker.slice(0, 120) }] : [];
+      }
+      case "waitFor": {
+        const spec = object(first);
+        const target = text(spec?.name ?? spec?.target ?? first).trim();
+        const mode = text(spec?.mode ?? spec?.action ?? (object(args[1])?.mode ?? args[1])) === "click" ? "click" : "hover";
+        return target ? [{ type: "waitFor", target: target.slice(0, 120), mode }] : [];
+      }
+      case "typeText":
+      case "copyText":
+      case "openPage":
+      case "handOff": {
+        return [];
+      }
+      default:
+        throw new Error(`Unknown helper "${name}".`);
+    }
+  }
+}
+
+/** Parses the safe subset of helper-call drawing scripts; no JavaScript is evaluated. */
+export function parseScript(source: string): ScriptProgram {
+  return new Parser(source).parse();
+}
+
+/** Groups events by step markers; events before any step() belong to step 1. */
+export function groupSteps(events: ScriptEvent[]): StepGroup[] {
+  const groups = new Map<number, ScriptEvent[]>();
+  let current = 1;
+  const ensure = (step: number): ScriptEvent[] => {
+    let list = groups.get(step);
+    if (!list) {
+      list = [];
+      groups.set(step, list);
+    }
+    return list;
+  };
+  for (const event of events) {
+    if (event.type === "step") {
+      current = event.n;
+      ensure(current);
+      continue;
+    }
+    ensure(current).push(event);
+  }
+  return [...groups.entries()].sort(([a], [b]) => a - b).map(([step, list]) => ({ step, events: list }));
+}

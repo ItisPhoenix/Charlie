@@ -4,8 +4,55 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
 
 type Samples = Result<(Vec<f32>, u32), String>;
+/// Chunk size (ms) sent to the live audio stream while the chord is held.
+const STREAM_CHUNK_MS: u64 = 40;
+
+/// Converts device-rate mono samples into 16 kHz 16-bit PCM chunks for a live voice session.
+#[derive(Debug)]
+pub(crate) struct StreamResampler {
+    rate: u32,
+    pending: Vec<f32>,
+    phase: f64,
+}
+
+impl StreamResampler {
+    pub(crate) fn new(rate: u32) -> Self {
+        Self { rate: rate.max(1), pending: Vec::new(), phase: 0.0 }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) -> Vec<i16> {
+        if samples.is_empty() && self.pending.is_empty() {
+            return Vec::new();
+        }
+        if self.rate == 16_000 {
+            return samples.iter().map(|s| to_i16(*s)).collect();
+        }
+        self.pending.extend_from_slice(samples);
+        let ratio = self.rate as f64 / 16_000.0;
+        let mut out = Vec::new();
+        let len = self.pending.len();
+        while self.phase + 1.0 < len as f64 {
+            let i = self.phase.floor() as usize;
+            let frac = (self.phase - i as f64) as f32;
+            let (a, b) = (self.pending[i], self.pending[i + 1]);
+            out.push(to_i16(a + (b - a) * frac));
+            self.phase += ratio;
+        }
+        let drop = (self.phase.floor() as usize).min(self.pending.len().saturating_sub(1));
+        if drop > 0 {
+            self.pending.drain(..drop);
+            self.phase -= drop as f64;
+        }
+        out
+    }
+}
+
+fn to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0) as i16
+}
 
 /// Longest single recording; a stuck chord never grows the buffer without bound.
 const MAX_RECORDING: Duration = Duration::from_secs(120);
@@ -28,12 +75,13 @@ impl Take {
     }
 }
 
-pub(crate) fn start() {
+/// Starts recording; when `stream` is given, 16 kHz PCM chunks are also pushed while the chord is held.
+pub(crate) fn start_with_stream(stream: Option<UnboundedSender<Vec<i16>>>) {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let (send, receive) = sync_channel(1);
     let thread = std::thread::Builder::new().name("charlie-mic".into()).spawn(move || {
-        let _ = send.send(record(&flag));
+        let _ = send.send(record(&flag, stream));
     });
     if thread.is_ok() {
         // A recording left over from an interrupted gesture is dropped; its thread ends on the stop flag.
@@ -56,31 +104,166 @@ pub(crate) fn cancel() {
     }
 }
 
-fn record(stop: &AtomicBool) -> Samples {
+fn open_input(push: Arc<dyn Fn(&[f32], usize) + Send + Sync>) -> Result<(cpal::Stream, u32), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let device = cpal::default_host().default_input_device().ok_or("No microphone was found.")?;
     let config = device.default_input_config().map_err(|e| format!("The microphone is unavailable: {e}"))?;
     let channels = config.channels().max(1) as usize;
     let rate = config.sample_rate();
-    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let sink = samples.clone();
     let error = |e| eprintln!("charlie mic: {e}");
-    // One mono sample per frame keeps the length truthful (interleaved channels otherwise double it).
-    let push = move |frames: Vec<f32>| crate::lock_recovering(&sink).extend(frames.chunks(channels).map(|f| f.iter().sum::<f32>() / f.len() as f32));
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(config.config(), move |d: &[f32], _: &_| push(d.to_vec()), error, None),
-        cpal::SampleFormat::I16 => device.build_input_stream(config.config(), move |d: &[i16], _: &_| push(d.iter().map(|s| *s as f32 / 32768.0).collect()), error, None),
+        cpal::SampleFormat::F32 => {
+            let push = push.clone();
+            device.build_input_stream(config.config(), move |d: &[f32], _: &_| push(d, channels), error, None)
+        }
+        cpal::SampleFormat::I16 => {
+            let push = push.clone();
+            device.build_input_stream(
+                config.config(),
+                move |d: &[i16], _: &_| {
+                    let samples: Vec<f32> = d.iter().map(|s| *s as f32 / 32768.0).collect();
+                    push(&samples, channels);
+                },
+                error,
+                None,
+            )
+        }
         format => return Err(format!("Unsupported microphone format {format:?}.")),
     }
     .map_err(|e| format!("The microphone could not start: {e}"))?;
     stream.play().map_err(|e| format!("The microphone could not start: {e}"))?;
+    Ok((stream, rate))
+}
+
+fn mono_push(samples: Arc<Mutex<Vec<f32>>>) -> Arc<dyn Fn(&[f32], usize) + Send + Sync> {
+    // One mono sample per frame keeps the length truthful (interleaved channels otherwise double it).
+    Arc::new(move |data: &[f32], channels: usize| {
+        let mono: Vec<f32> = data.chunks(channels).map(|f| f.iter().sum::<f32>() / f.len() as f32).collect();
+        crate::lock_recovering(&samples).extend(mono);
+    })
+}
+
+fn record(stop: &AtomicBool, stream_tx: Option<UnboundedSender<Vec<i16>>>) -> Samples {
+    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let (stream, rate) = open_input(mono_push(samples.clone()))?;
     let started = std::time::Instant::now();
+    let mut resampler = StreamResampler::new(rate);
+    let mut sent = 0usize;
+    let mut last_chunk = std::time::Instant::now();
+    let take_new = |sent: &mut usize| -> Vec<f32> {
+        let lock = crate::lock_recovering(&samples);
+        let fresh = if *sent < lock.len() { lock[*sent..].to_vec() } else { Vec::new() };
+        *sent = lock.len();
+        fresh
+    };
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX_RECORDING {
         std::thread::sleep(std::time::Duration::from_millis(10));
+        if stream_tx.is_some() && last_chunk.elapsed() >= Duration::from_millis(STREAM_CHUNK_MS) {
+            let fresh = take_new(&mut sent);
+            let pcm = resampler.push(&fresh);
+            if !pcm.is_empty() {
+                if let Some(tx) = &stream_tx {
+                    let _ = tx.send(pcm);
+                }
+            }
+            last_chunk = std::time::Instant::now();
+        }
     }
     drop(stream);
+    if let Some(tx) = &stream_tx {
+        let fresh = take_new(&mut sent);
+        let pcm = resampler.push(&fresh);
+        if !pcm.is_empty() {
+            let _ = tx.send(pcm);
+        }
+    }
     let samples = std::mem::take(&mut *crate::lock_recovering(&samples));
     Ok((samples, rate))
+}
+
+/// One owned continuous microphone stream; stopping joins its thread so a replacement never overlaps on the device.
+pub(crate) struct ContinuousMic {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ContinuousMic {
+    pub(crate) fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ContinuousMic {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts a continuous 16 kHz PCM stream for hands-free Realtime; `paused` drops audio while keeping the device open.
+pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<AtomicBool>) -> Result<ContinuousMic, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let (ready_tx, ready) = sync_channel::<Result<(), String>>(1);
+    let thread = std::thread::Builder::new()
+        .name("charlie-mic-live".into())
+        .spawn(move || {
+            if let Err(error) = stream_continuous(&flag, &paused, tx, ready_tx) {
+                eprintln!("charlie mic live: {error}");
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    match ready.recv_timeout(HANDOVER) {
+        Ok(Ok(())) => Ok(ContinuousMic { stop, thread: Some(thread) }),
+        Ok(Err(error)) => {
+            stop.store(true, Ordering::Release);
+            Err(error)
+        }
+        Err(_) => {
+            // Abandon the opening thread: the stop flag makes it exit as soon as the device responds.
+            stop.store(true, Ordering::Release);
+            Err("The microphone did not respond.".into())
+        }
+    }
+}
+
+fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender<Vec<i16>>, ready: std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
+    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let (stream, rate) = match open_input(mono_push(samples.clone())) {
+        Ok(opened) => {
+            let _ = ready.send(Ok(()));
+            opened
+        }
+        Err(error) => {
+            let _ = ready.send(Err(error.clone()));
+            return Err(error);
+        }
+    };
+    let mut resampler = StreamResampler::new(rate);
+    let mut last_chunk = std::time::Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if last_chunk.elapsed() < Duration::from_millis(STREAM_CHUNK_MS) {
+            continue;
+        }
+        let fresh = std::mem::take(&mut *crate::lock_recovering(&samples));
+        if paused.load(Ordering::Acquire) {
+            let _ = resampler.push(&fresh);
+        } else {
+            let pcm = resampler.push(&fresh);
+            if !pcm.is_empty() && tx.send(pcm).is_err() {
+                break;
+            }
+        }
+        last_chunk = std::time::Instant::now();
+    }
+    drop(stream);
+    Ok(())
 }
 
 /// 16-bit mono WAV, averaged down to 16 kHz when the device rate is an exact multiple (a third of the upload at 48 kHz).
@@ -125,5 +308,21 @@ mod tests {
         let out = wav(&[0.0; 441], 44_100);
         assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 44_100);
         assert_eq!(out.len(), 44 + 882);
+    }
+
+    #[test]
+    fn stream_resampler_makes_16k_pcm16_chunks_across_boundaries() {
+        let mut same = StreamResampler::new(16_000);
+        assert_eq!(same.push(&[0.5, -0.5]), vec![16383, -16383]);
+        let mut down = StreamResampler::new(48_000);
+        let first = down.push(&[0.5; 480]);
+        let second = down.push(&[0.5; 480]);
+        assert_eq!(first.len(), 160);
+        assert_eq!(second.len(), 160);
+        assert!(first.iter().chain(second.iter()).all(|s| (*s - 16383).abs() <= 2));
+        let mut odd = StreamResampler::new(44_100);
+        let out = odd.push(&[0.25; 4410]);
+        assert!((out.len() as i32 - 1600).abs() <= 2, "{}", out.len());
+        assert!(out.iter().all(|s| s.abs() < 9000));
     }
 }

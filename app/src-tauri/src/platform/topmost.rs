@@ -58,7 +58,29 @@ unsafe extern "system" fn on_foreground(_hook: windows_sys::Win32::UI::Accessibi
     }
 }
 
-/// Watches foreground changes in other processes and re-promotes after each one.
+/// True when the foreground window is an ordinary app surface Charlie may safely sit above
+/// (not one of the shell's taskbar/tray/flyout surfaces and not an open window menu).
+fn foreground_is_clear() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return true;
+    }
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..length]);
+    let mut process = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let in_menu = unsafe { GetGUIThreadInfo(thread, &mut info) } != 0 && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE) != 0;
+    should_lift(true, &class, in_menu)
+}
+
+/// Watches foreground changes in other processes and re-promotes after each one; a slow tick also lifts back above
+/// apps that set themselves topmost or go fullscreen without a new foreground event, while still staying under the shell.
 pub fn spawn_watch() {
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
@@ -78,6 +100,15 @@ pub fn spawn_watch() {
     });
     if let Err(error) = spawned {
         eprintln!("charlie topmost: {error}");
+    }
+    let tick = std::thread::Builder::new().name("charlie-topmost-tick".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        if foreground_is_clear() {
+            reassert();
+        }
+    });
+    if let Err(error) = tick {
+        eprintln!("charlie topmost tick: {error}");
     }
 }
 

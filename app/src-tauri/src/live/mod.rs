@@ -1,12 +1,21 @@
-//! Realtime mode: one Gemini Live session per question, with the screenshot, the recorded question and the chat so far going in, and Gemini's own voice, its words and its marks coming back as they happen.
+//! Realtime mode: a warm Gemini Live session with streamed hold-to-talk audio, held captions and marks, barge-in and task delegation to the Brain.
 
 mod playback;
+mod continuous;
+mod early;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::brain::{Line, TurnInput};
 use crate::draw::draw_ops::RawDrawOp;
@@ -15,17 +24,36 @@ const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generati
 const MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
 const PROMPT: &str = include_str!("prompt.md");
 /// Longest silence from Live before the question is given up.
-const QUIET_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const QUIET_LIMIT: Duration = Duration::from_secs(30);
 /// Longest wait for the connection to open.
-const CONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// How long a turn that ended on a tool call waits for the spoken reply after it.
-const AFTER_TOOL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const AFTER_TOOL_WAIT: Duration = Duration::from_secs(3);
 /// Kept open after the last sample so a slow output device still plays it.
-const SPEAKER_TAIL: std::time::Duration = std::time::Duration::from_millis(400);
+const SPEAKER_TAIL: Duration = Duration::from_millis(400);
 /// How often a quiet connection checks whether the user has moved on.
-const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(100);
 /// Audio sent per message: one second of 16-bit mono at 16 kHz.
 const AUDIO_CHUNK: usize = 32_000;
+/// A warm Live session closes after this long with no question.
+const IDLE_CLOSE: Duration = Duration::from_secs(5 * 60);
+/// How long a question waits for its numbered items before going without them.
+const ITEMS_WAIT: Duration = Duration::from_millis(1500);
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_continuous, note_continuous, pause_continuous};
+
+/// Island pill controls for the always-listening Realtime session: pause/resume the microphone, or stop the current reply and action.
+#[tauri::command]
+pub fn live_set_paused(app: AppHandle, paused: bool) -> bool {
+    continuous::live_set_paused(&app, paused)
+}
+
+#[tauri::command]
+pub fn live_stop_now(app: AppHandle) {
+    continuous::live_stop_now(&app);
+}
 
 /// Sentences finished so far in the running transcript; the unfinished rest stays in `text`.
 fn take_sentences(text: &mut String) -> Vec<String> {
@@ -50,15 +78,24 @@ fn pcm(wav: &[u8]) -> Option<(&[u8], u32)> {
     (wav.len() >= 44 && &wav[0..4] == b"RIFF").then(|| (&wav[44..], u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]])))
 }
 
-fn setup(model: &str) -> Value {
+fn circled_line(input: &TurnInput) -> Option<String> {
+    input.circled.map(|(x, y, w, h)| format!("I circled the area x={x:.0} y={y:.0} w={w:.0} h={h:.0} on the canvas."))
+}
+
+fn setup(model: &str, resumption: Option<&str>, continuous: bool) -> Value {
     let number = json!({ "type": "NUMBER" });
     let mark = json!({
         "type": "OBJECT",
         "properties": {
-            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "check", "cross"] },
+            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "check", "cross", "path", "connect", "write", "clear"] },
             "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" },
             "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
             "text": { "type": "STRING" },
+            "color": { "type": "STRING" },
+            "points": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
+            "element": { "type": "STRING" }, "to_element": { "type": "STRING" },
+            "ttl_ms": { "type": "INTEGER" }, "delay_ms": { "type": "INTEGER" },
+            "line_width": { "type": "NUMBER" }, "closed": { "type": "BOOLEAN" },
         },
         "required": ["kind"],
     });
@@ -75,7 +112,20 @@ fn setup(model: &str) -> Value {
         },
         "required": ["action"],
     });
-    json!({ "setup": {
+    let mut session_resumption = json!({});
+    if let Some(handle) = resumption {
+        session_resumption["handle"] = json!(handle);
+    }
+    // Hands-free uses the server's voice activity detection so one warm session listens and acts while the user keeps talking.
+    let activity = if continuous {
+        json!({
+            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH", "silenceDurationMs": 350 },
+            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+        })
+    } else {
+        json!({ "automaticActivityDetection": { "disabled": true }, "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" })
+    };
+    let mut body = json!({ "setup": {
         "model": format!("models/{model}"),
         "generationConfig": { "responseModalities": ["AUDIO"] },
         "systemInstruction": { "parts": [{ "text": PROMPT }] },
@@ -84,25 +134,53 @@ fn setup(model: &str) -> Value {
             "description": "Shows marks on the user's screen while you talk about them.",
             "parameters": { "type": "OBJECT", "properties": { "marks": { "type": "ARRAY", "items": mark } }, "required": ["marks"] },
         }, {
+            "name": "draw3d",
+            "description": "Shows a labelled 3D figure on the user's screen while you talk about it.",
+            "parameters": { "type": "OBJECT", "properties": { "scene": { "type": "OBJECT", "properties": {
+                "parts": { "type": "ARRAY", "items": { "type": "OBJECT", "properties": {
+                    "shape": { "type": "STRING", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube"] },
+                    "pos": { "type": "ARRAY", "items": { "type": "NUMBER" } },
+                    "rot": { "type": "ARRAY", "items": { "type": "NUMBER" } },
+                    "scale": { "type": "ARRAY", "items": { "type": "NUMBER" } },
+                    "color": { "type": "STRING" }, "outline": { "type": "BOOLEAN" },
+                    "profile": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
+                    "path": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } }
+                }, "required": ["shape"] } },
+                "labels": { "type": "ARRAY", "items": { "type": "OBJECT", "properties": { "pos": { "type": "ARRAY", "items": { "type": "NUMBER" } }, "text": { "type": "STRING" } } } },
+                "title": { "type": "STRING" }, "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
+                "x": { "type": "NUMBER" }, "y": { "type": "NUMBER" }, "w": { "type": "NUMBER" }, "h": { "type": "NUMBER" },
+                "spin_y": { "type": "NUMBER" }, "ttl_ms": { "type": "INTEGER" }, "clear": { "type": "BOOLEAN" }
+            }, "required": ["parts"] } }, "required": ["scene"] },
+        }, {
             "name": "act",
             "description": "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the front window's controls afterwards.",
             "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
+        }, {
+            "name": "delegate",
+            "description": "Hands a long or multi-step task to Charlie's Brain, which can look at the screen, use the mouse and keyboard in verified rounds, and report back.",
+            "parameters": { "type": "OBJECT", "properties": { "task": { "type": "STRING", "description": "The task to finish, in the user's words." } }, "required": ["task"] },
         }] }],
         "outputAudioTranscription": {},
-        "realtimeInputConfig": { "automaticActivityDetection": { "disabled": true } },
-    } })
+        "realtimeInputConfig": activity,
+        "contextWindowCompression": { "slidingWindow": {} },
+        "sessionResumption": session_resumption,
+    } });
+    if continuous {
+        // Hands-free input transcription lets the local early lane act on a settled explicit command while the user is still talking.
+        body["setup"]["inputAudioTranscription"] = json!({});
+    }
+    body
 }
 
-/// The messages that ask the question: earlier exchanges and the screenshot as context, then typed text or the recording bracketed as one spoken turn.
+/// A typed question as one complete turn, or a whole WAV as context then one bracketed spoken turn.
 fn question(input: &TurnInput) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let mut turns: Vec<Value> = crate::brain::recent(&input.history)
         .into_iter()
         .flat_map(|(ask, reply)| [json!({ "role": "user", "parts": [{ "text": ask }] }), json!({ "role": "model", "parts": [{ "text": reply }] })])
         .collect();
-    let circled = input.circled.map(|(x, y, w, h)| format!("I circled the area x={x:.0} y={y:.0} w={w:.0} h={h:.0} on the canvas."));
+    let circled = circled_line(input);
     let Some((samples, rate)) = input.wav.as_deref().and_then(pcm) else {
-        // Typed: the screenshot, the circled area and the words go as one complete turn after the history.
         let mut parts = Vec::new();
         if let Some(jpeg) = &input.jpeg {
             parts.push(json!({ "inlineData": { "mimeType": "image/jpeg", "data": b64(jpeg) } }));
@@ -113,7 +191,6 @@ fn question(input: &TurnInput) -> Vec<Value> {
         turns.push(json!({ "role": "user", "parts": parts }));
         return vec![json!({ "clientContent": { "turns": turns, "turnComplete": true } })];
     };
-    // Spoken: history and the numbered items as context, then the screenshot and the recording on the realtime channel, so they arrive in order.
     turns.extend(input.items.as_deref().map(|text| json!({ "role": "user", "parts": [{ "text": text }] })));
     let mut out = Vec::new();
     if !turns.is_empty() {
@@ -129,21 +206,14 @@ fn question(input: &TurnInput) -> Vec<Value> {
     out
 }
 
-/// Asks Live one question: its voice plays on the speaker as it streams, each finished sentence and each set of marks goes to `on_line`, and the call returns once the reply has been heard.
-pub(crate) async fn turn<L, S>(app: &AppHandle, model: &str, input: TurnInput, live: L, hands: crate::act::Hands<S>, on_line: impl FnMut(Line)) -> Result<(), String>
-where
-    L: Fn() -> bool + Clone + Send + Sync + 'static,
-    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
-{
-    let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
-    if model.is_empty() {
-        return Err("Pick a Live model in Settings → Brain.".into());
-    }
-    ask(&key, model, input, live, Some(hands), on_line).await
-}
-
 /// A line held until the voice reaches the point it belongs to, counted in queued samples.
 type Held = std::collections::VecDeque<(u64, Line)>;
+
+/// Queues a line in playback order; timestamps never go backwards, so a later sentence cannot sit behind an earlier tool graphic.
+fn hold(held: &mut Held, at: u64, line: Line) {
+    let at = held.back().map_or(at, |(last, _)| at.max(*last));
+    held.push_back((at, line));
+}
 
 /// Hands over every held line whose point in the voice has been played.
 fn release(held: &mut Held, played: u64, on_line: &mut impl FnMut(Line)) {
@@ -154,145 +224,612 @@ fn release(held: &mut Held, played: u64, on_line: &mut impl FnMut(Line)) {
     }
 }
 
+/// Barge-in or a server interruption: drop queued voice and held lines at once.
+fn stop_speaking(queue: &StdMutex<playback::Queue>, held: &mut Held) {
+    crate::lock_recovering(queue).clear();
+    held.clear();
+}
 
-async fn ask<L, S>(key: &str, model: &str, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, mut on_line: impl FnMut(Line)) -> Result<(), String>
-where
-    L: Fn() -> bool + Clone + Send + Sync + 'static,
-    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
-{
+/// Clears marks/scenes and remembered item-anchored groups on every overlay after an interruption or session end.
+pub(super) fn clear_graphics(app: Option<&AppHandle>) {
+    crate::draw::follow::clear();
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit("companion://clear", ());
+    }
+}
+
+/// Remembers tool-call answers so a call delivered again after a reconnect never runs twice.
+#[derive(Default)]
+struct ToolLedger {
+    order: Vec<String>,
+    answers: HashMap<String, Value>,
+    pending: std::collections::HashSet<String>,
+}
+
+impl ToolLedger {
+    fn get(&self, id: &str) -> Option<Value> {
+        if id.is_empty() {
+            return None;
+        }
+        self.answers.get(id).cloned()
+    }
+
+    /// Claims a call id before a slow tool starts, so a repeated id never runs the work twice.
+    fn reserve(&mut self, id: &str) -> bool {
+        if id.is_empty() || self.pending.contains(id) {
+            return false;
+        }
+        self.pending.insert(id.to_string());
+        true
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    fn remember(&mut self, id: &str, answer: Value) {
+        if !id.is_empty() {
+            self.pending.remove(id);
+        }
+        if id.is_empty() || self.answers.contains_key(id) {
+            return;
+        }
+        self.order.push(id.to_string());
+        self.answers.insert(id.to_string(), answer);
+        while self.order.len() > 64 {
+            let oldest = self.order.remove(0);
+            self.answers.remove(&oldest);
+        }
+    }
+}
+
+struct Warm {
+    id: u64,
+    key: String,
+    model: String,
+    ws: Ws,
+    speaker: playback::Speaker,
+    resumption: Option<String>,
+    rotate: bool,
+    answered: ToolLedger,
+    last_used: Instant,
+}
+
+static SESSION: OnceLock<Mutex<Option<Warm>>> = OnceLock::new();
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
+
+fn session() -> &'static Mutex<Option<Warm>> {
+    SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn absorb_control(warm: &mut Warm, frame: &Value) {
+    let update = &frame["sessionResumptionUpdate"];
+    let handle = update["newHandle"].as_str().or_else(|| frame["session_resumption_update"]["new_handle"].as_str());
+    if let Some(handle) = handle.filter(|handle| !handle.is_empty()) {
+        warm.resumption = Some(handle.to_string());
+    }
+    if frame.get("goAway").is_some() || frame.get("go_away").is_some() {
+        warm.rotate = true;
+    }
+}
+
+fn frame_of(message: Message) -> Result<Option<Value>, String> {
+    match message {
+        Message::Text(text) => Ok(Some(serde_json::from_str(&text).unwrap_or_default())),
+        Message::Binary(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
+        Message::Close(close) => Err(close.as_ref().map_or_else(|| "Gemini Live closed the connection.".into(), |c| format!("Gemini Live refused: {}", crate::brain::redact(&c.reason)))),
+        _ => Ok(None),
+    }
+}
+
+async fn send_json(ws: &mut Ws, value: Value) -> Result<(), String> {
+    ws.send(Message::Text(value.to_string().into())).await.map_err(|e| format!("Gemini Live broke off: {e}"))
+}
+
+/// Sends one message, reconnecting once when the warm socket dropped between questions.
+async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str, value: Value) -> Result<(), String> {
+    let first = {
+        let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+        send_json(&mut warm.ws, value.clone()).await
+    };
+    if first.is_ok() {
+        return Ok(());
+    }
+    reconnect_guard(guard, key, model).await?;
+    let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+    send_json(&mut warm.ws, value).await
+}
+
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool) -> Result<Ws, String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
-    // The key travels in a header, never in the URL.
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
         .await
         .map_err(|_| "Gemini Live did not answer.".to_string())?
         .map_err(|e| format!("Could not reach Gemini Live: {e}"))?;
-    let send = |value: Value| Message::Text(value.to_string().into());
-    ws.send(send(setup(model))).await.map_err(|e| e.to_string())?;
-    let speaker = tauri::async_runtime::spawn_blocking(playback::Speaker::open).await.map_err(|e| e.to_string())??;
-    let queue = |f: &mut dyn FnMut(&mut playback::Queue)| f(&mut crate::lock_recovering(&speaker.queue));
-    let mut held = Held::new();
-    let mut ready = false;
-    let mut transcript = String::new();
-    // Where in the voice the sentence being transcribed began.
-    let mut sentence_at = 0;
-    // A tool call ends Live's turn; the spoken reply usually follows our tool response, so a bare turn end after one waits briefly for it.
-    let mut after_tool = false;
-    let mut ending: Option<std::time::Instant> = None;
-    let mut quiet = std::time::Duration::ZERO;
+    send_json(&mut ws, setup(model, resumption, continuous)).await?;
+    let deadline = Instant::now() + CONNECT_LIMIT;
     loop {
-        // Esc, a new talk or a follow-up silences the reply even while Live sends nothing.
-        if !live() {
-            queue(&mut |q| q.clear());
-            return Ok(());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Gemini Live setup timed out.".into());
         }
-        let (pushed, played) = { let q = crate::lock_recovering(&speaker.queue); (q.pushed, q.played) };
-        release(&mut held, played, &mut on_line);
-        if ending.is_some_and(|at| std::time::Instant::now() >= at) {
-            break;
-        }
-        let message = match tokio::time::timeout(TICK, ws.next()).await {
-            Err(_) if quiet >= QUIET_LIMIT => return Err("Gemini Live stopped answering.".into()),
-            Err(_) => {
-                quiet += TICK;
-                continue;
-            }
-            Ok(None) => return Err("Gemini Live closed the connection.".into()),
-            Ok(Some(message)) => message.map_err(|e| format!("Gemini Live broke off: {e}"))?,
+        let message = match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) => return Err("Gemini Live setup timed out.".into()),
+            Ok(None) => return Err("Gemini Live closed the connection during setup.".into()),
+            Ok(Some(Err(e))) => return Err(format!("Gemini Live refused the connection: {e}")),
+            Ok(Some(Ok(message))) => message,
         };
-        quiet = std::time::Duration::ZERO;
-        let frame: Value = match &message {
-            Message::Text(text) => serde_json::from_str(text).unwrap_or_default(),
-            Message::Binary(bytes) => serde_json::from_slice(bytes).unwrap_or_default(),
-            Message::Close(close) => return Err(close.as_ref().map_or_else(|| "Gemini Live closed the connection.".into(), |c| format!("Gemini Live refused: {}", crate::brain::redact(&c.reason)))),
-            _ => continue,
+        let Some(frame) = frame_of(message)? else { continue };
+        if let Some(error) = frame.get("error") {
+            let status = error["status"].as_str().or_else(|| error["message"].as_str()).unwrap_or("setup failed");
+            return Err(format!("Gemini Live setup error: {}", crate::brain::redact(status)));
+        }
+        if frame.get("setupComplete").is_some() || frame.get("setup_complete").is_some() {
+            return Ok(ws);
+        }
+    }
+}
+
+async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool) -> Result<Warm, String> {
+    let ws = match open_socket(key, model, resumption.as_deref(), continuous).await {
+        Ok(ws) => ws,
+        Err(first) if resumption.is_some() => open_socket(key, model, None, continuous).await.map_err(|error| format!("{first}; {error}"))?,
+        Err(error) => return Err(error),
+    };
+    let speaker = tauri::async_runtime::spawn_blocking(playback::Speaker::open).await.map_err(|e| e.to_string())??;
+    let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
+    Ok(Warm { id, key: key.to_string(), model: model.to_string(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now() })
+}
+
+fn spawn_idle_closer(id: u64) {
+    tokio::spawn(async move {
+        loop {
+            let wait = {
+                let guard = session().lock().await;
+                match guard.as_ref() {
+                    Some(warm) if warm.id == id => IDLE_CLOSE.saturating_sub(warm.last_used.elapsed()).max(Duration::from_millis(50)),
+                    _ => return,
+                }
+            };
+            tokio::time::sleep(wait).await;
+            let old = {
+                let mut guard = session().lock().await;
+                match guard.as_ref() {
+                    Some(warm) if warm.id == id && warm.last_used.elapsed() >= IDLE_CLOSE => guard.take(),
+                    Some(warm) if warm.id == id => None,
+                    _ => return,
+                }
+            };
+            if let Some(mut warm) = old {
+                let _ = warm.ws.close(None).await;
+                return;
+            }
+        }
+    });
+}
+
+async fn acquire_session(key: &str, model: &str) -> Result<MutexGuard<'static, Option<Warm>>, String> {
+    let mut guard = session().lock().await;
+    let same = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model);
+    let reusable = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model && !warm.rotate && warm.last_used.elapsed() < IDLE_CLOSE);
+    if !reusable {
+        let resumption = if same { guard.as_ref().and_then(|warm| warm.resumption.clone()) } else { None };
+        let mut answered = ToolLedger::default();
+        if let Some(mut old) = guard.take() {
+            if same {
+                answered = std::mem::take(&mut old.answered);
+            }
+            let _ = old.ws.close(None).await;
+        }
+        let mut warm = open_warm(key, model, resumption, false).await?;
+        warm.answered = answered;
+        let id = warm.id;
+        *guard = Some(warm);
+        spawn_idle_closer(id);
+    }
+    if let Some(warm) = guard.as_mut() {
+        warm.last_used = Instant::now();
+    }
+    Ok(guard)
+}
+
+async fn reconnect_guard(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str) -> Result<(), String> {
+    let resumption = guard.as_ref().and_then(|warm| warm.resumption.clone());
+    let mut answered = ToolLedger::default();
+    if let Some(mut old) = guard.take() {
+        answered = std::mem::take(&mut old.answered);
+        let _ = old.ws.close(None).await;
+    }
+    let mut warm = open_warm(key, model, resumption, false).await?;
+    warm.answered = answered;
+    let id = warm.id;
+    **guard = Some(warm);
+    spawn_idle_closer(id);
+    Ok(())
+}
+
+/// Starts the hands-free Realtime supervisor: in Realtime mode one Live session listens continuously; Classic stops it.
+pub(crate) fn start_live_supervisor(app: AppHandle) {
+    let _ = std::thread::Builder::new().name("charlie-live".into()).spawn(move || loop {
+        continuous::sync(&app);
+        std::thread::sleep(Duration::from_millis(700));
+    });
+}
+
+async fn reset_session() {
+    let old = { session().lock().await.take() };
+    if let Some(mut old) = old {
+        let _ = old.ws.close(None).await;
+    }
+}
+
+/// Context read while the chord is held and reused by the question that follows.
+pub(crate) struct HoldInfo {
+    pub(crate) jpeg: Option<Vec<u8>>,
+    pub(crate) items: Option<String>,
+}
+
+struct HoldSlot {
+    generation: u64,
+    done: oneshot::Receiver<Result<HoldInfo, String>>,
+}
+
+static HOLD: OnceLock<StdMutex<Option<HoldSlot>>> = OnceLock::new();
+
+fn hold_slot() -> &'static StdMutex<Option<HoldSlot>> {
+    HOLD.get_or_init(|| StdMutex::new(None))
+}
+
+/// Starts capturing the screen and streaming held-to-talk PCM into the warm Live session while the chord is held.
+pub(crate) fn start_hold(app: AppHandle, generation: u64, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, rx: mpsc::UnboundedReceiver<Vec<i16>>) {
+    let (done_tx, done) = oneshot::channel();
+    *crate::lock_recovering(hold_slot()) = Some(HoldSlot { generation, done });
+    tauri::async_runtime::spawn(async move {
+        let result = run_hold(&app, monitor, focus, rx).await;
+        if result.is_err() {
+            reset_session().await;
+        }
+        let _ = done_tx.send(result);
+    });
+}
+
+/// Drops a pending hold, returning its completion receiver only for the matching talk generation.
+pub(crate) fn take_hold(generation: u64) -> Option<oneshot::Receiver<Result<HoldInfo, String>>> {
+    let mut slot = crate::lock_recovering(hold_slot());
+    if slot.as_ref().is_some_and(|slot| slot.generation == generation) {
+        slot.take().map(|slot| slot.done)
+    } else {
+        None
+    }
+}
+
+/// Cancels a held talk: the next Live question reconnects cleanly.
+pub(crate) fn cancel_hold() {
+    let had = crate::lock_recovering(hold_slot()).take().is_some();
+    if had {
+        tauri::async_runtime::spawn(async move { reset_session().await });
+    }
+}
+
+async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, mut rx: mpsc::UnboundedReceiver<Vec<i16>>) -> Result<HoldInfo, String> {
+    let settings = crate::brain::load_settings(app);
+    let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
+    let model = settings.live_model;
+    if model.is_empty() {
+        return Err("Pick a Live model in Settings → Brain.".into());
+    }
+    let reading = crate::act::start_items_read();
+    let shot = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_question(monitor))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| eprintln!("charlie capture: {e}"))
+        .ok()
+        .filter(|(_, mime, _)| *mime == "image/jpeg");
+    let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+    let started = Instant::now();
+    let reading = tauri::async_runtime::spawn_blocking(move || reading.finish(monitor, frame.as_ref(), &focus));
+    let items = crate::act::use_items(match tokio::time::timeout(ITEMS_WAIT, reading).await {
+        Ok(Ok(items)) => Some(items),
+        _ => None,
+    });
+    eprintln!("charlie items: {} in {} ms", items.as_deref().map_or(0, |t| t.lines().count()), started.elapsed().as_millis());
+    let mut guard = acquire_session(&key, &model).await?;
+    if let Some(text) = items.as_deref() {
+        send_reconnecting(&mut guard, &key, &model, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": false } })).await?;
+    }
+    if let Some(jpeg) = &jpeg {
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        send_reconnecting(&mut guard, &key, &model, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+    }
+    send_reconnecting(&mut guard, &key, &model, json!({ "realtimeInput": { "activityStart": {} } })).await?;
+    let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+    let mut chunks = 0usize;
+    while let Some(chunk) = rx.recv().await {
+        if chunk.is_empty() {
+            continue;
+        }
+        chunks += 1;
+        let bytes: Vec<u8> = chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        send_json(&mut warm.ws, json!({ "realtimeInput": { "audio": { "mimeType": "audio/pcm;rate=16000", "data": data } } })).await?;
+    }
+    if chunks == 0 {
+        return Err("The microphone did not send any audio. Check the default input device and try again.".into());
+    }
+    warm.last_used = Instant::now();
+    drop(guard);
+    Ok(HoldInfo { jpeg, items })
+}
+
+/// Asks Live one question: its voice plays on the speaker as it streams, each finished sentence and each set of marks goes to `on_line`, and the call returns once the reply has been heard.
+pub(crate) async fn turn<L, S>(app: &AppHandle, model: &str, input: TurnInput, live: L, hands: crate::act::Hands<S>, on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + Sync + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
+{
+    let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
+    if model.is_empty() {
+        return Err("Pick a Live model in Settings → Brain.".into());
+    }
+    run_turn(Some(app), &key, model, input, live, Some(hands), on_line).await
+}
+
+#[cfg(test)]
+async fn ask<L, S>(key: &str, model: &str, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + Sync + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
+{
+    run_turn(None, key, model, input, live, hands, on_line).await
+}
+
+async fn run_turn<L, S>(app: Option<&AppHandle>, key: &str, model: &str, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, mut on_line: impl FnMut(Line)) -> Result<(), String>
+where
+    L: Fn() -> bool + Clone + Send + Sync + 'static,
+    S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
+{
+    let mut retried = false;
+    'attempt: loop {
+        let mut guard = acquire_session(key, model).await?;
+        let queue = {
+            let warm = guard.as_ref().ok_or("Gemini Live session is unavailable.")?;
+            warm.speaker.queue.clone()
         };
-        if frame.get("setupComplete").is_some() && !ready {
-            ready = true;
-            for message in question(&input) {
-                ws.send(send(message)).await.map_err(|e| e.to_string())?;
-            }
-        }
-        if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
-            let mut responses = Vec::new();
-            for call in calls {
-                let result = match (call["name"].as_str(), &hands) {
-                    (Some("draw"), _) => {
-                        held.push_back((pushed, Line { say: String::new(), draw: marks(&call["args"]), act: Vec::new() }));
-                        "shown".to_string()
-                    }
-                    (Some("act"), Some(hands)) => {
-                        let (report, photo) = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
-                        if let Some(jpeg) = photo {
-                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            ws.send(send(json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } }))).await.map_err(|e| e.to_string())?;
-                        }
-                        report
-                    }
-                    _ => "That tool is not available here.".to_string(),
-                };
-                responses.push(json!({ "id": call["id"], "name": call["name"], "response": { "result": result } }));
-            }
-            ws.send(send(json!({ "toolResponse": { "functionResponses": responses } }))).await.map_err(|e| e.to_string())?;
-            after_tool = true;
-        }
-        let content = &frame["serverContent"];
-        if content["modelTurn"].is_object() || content["outputTranscription"].is_object() {
-            after_tool = false;
-            ending = None;
-        }
-        for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
-            if let Some(data) = part["inlineData"]["data"].as_str() {
-                let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default();
-                queue(&mut |q| q.push_pcm(&bytes));
-            }
-        }
-        if let Some(text) = content["outputTranscription"]["text"].as_str() {
-            if transcript.trim().is_empty() {
-                sentence_at = played.max(pushed.saturating_sub(playback::RATE as u64 / 2));
-            }
-            transcript.push_str(text);
-            for say in take_sentences(&mut transcript) {
-                held.push_back((sentence_at, Line { say, draw: Vec::new(), act: Vec::new() }));
-                sentence_at = pushed;
-            }
-        }
-        if content["interrupted"] == true {
-            queue(&mut |q| q.clear());
-        }
-        if content["turnComplete"] == true {
-            if after_tool {
-                after_tool = false;
-                ending = Some(std::time::Instant::now() + AFTER_TOOL_WAIT);
+        let turn_started = Instant::now();
+        let prelude = async {
+            let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+            if input.streamed {
+                if let Some(text) = circled_line(&input) {
+                    send_json(&mut warm.ws, json!({ "realtimeInput": { "text": text } })).await?;
+                }
+                send_json(&mut warm.ws, json!({ "realtimeInput": { "activityEnd": {} } })).await?;
             } else {
+                for message in question(&input) {
+                    send_json(&mut warm.ws, message).await?;
+                }
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(error) = prelude {
+            if !retried && !input.streamed {
+                retried = true;
+                reconnect_guard(&mut guard, key, model).await?;
+                continue 'attempt;
+            }
+            return Err(error);
+        }
+        let mut held = Held::new();
+        let mut transcript = String::new();
+        let mut sentence_at = 0u64;
+        let mut after_tool = false;
+        let mut ending: Option<Instant> = None;
+        let mut quiet = Duration::ZERO;
+        let mut emitted = 0usize;
+        let mut heard_audio = false;
+        let mut first_logged = false;
+        loop {
+            if !live() {
+                stop_speaking(&queue, &mut held);
+                return Ok(());
+            }
+            let (pushed, played) = {
+                let q = crate::lock_recovering(&queue);
+                (q.pushed, q.played)
+            };
+            release(&mut held, played, &mut |line| {
+                emitted += 1;
+                on_line(line);
+            });
+            if ending.is_some_and(|at| Instant::now() >= at) {
                 break;
             }
+            let read = {
+                let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+                tokio::time::timeout(TICK, warm.ws.next()).await
+            };
+            let message = match read {
+                Err(_) if quiet >= QUIET_LIMIT => return Err("Gemini Live stopped answering.".into()),
+                Err(_) => {
+                    quiet += TICK;
+                    continue;
+                }
+                Ok(None) => {
+                    if !retried && !input.streamed && emitted == 0 && !heard_audio {
+                        retried = true;
+                        reconnect_guard(&mut guard, key, model).await?;
+                        continue 'attempt;
+                    }
+                    return Err("Gemini Live closed the connection.".into());
+                }
+                Ok(Some(Err(e))) => {
+                    if !retried && !input.streamed && emitted == 0 && !heard_audio {
+                        retried = true;
+                        reconnect_guard(&mut guard, key, model).await?;
+                        continue 'attempt;
+                    }
+                    return Err(format!("Gemini Live broke off: {e}"));
+                }
+                Ok(Some(Ok(message))) => message,
+            };
+            quiet = Duration::ZERO;
+            let Some(frame) = frame_of(message)? else { continue };
+            let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
+            absorb_control(warm, &frame);
+            if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
+                let mut responses = Vec::new();
+                for call in calls {
+                    let id = call["id"].as_str().unwrap_or_default();
+                    if let Some(cached) = warm.answered.get(id) {
+                        responses.push(cached);
+                        continue;
+                    }
+                    let result = match (call["name"].as_str(), &hands) {
+                        (Some("draw"), _) => {
+                            let valid = marks(&call["args"]);
+                            if valid.is_empty() {
+                                "That draw call had no valid marks.".to_string()
+                            } else {
+                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+                                "shown".to_string()
+                            }
+                        }
+                        (Some("draw3d"), _) => {
+                            let recipe = call["args"].get("scene").cloned().unwrap_or_else(|| call["args"].clone());
+                            match serde_json::from_value::<crate::draw::draw_ops::RawScene3d>(recipe).ok().and_then(|raw| crate::draw::draw_ops::validate_scene_3d(raw).ok()) {
+                                Some(scene) => {
+                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], next: Vec::new() });
+                                    "shown".to_string()
+                                }
+                                None => "That 3D figure recipe was not valid.".to_string(),
+                            }
+                        }
+                        (Some("act"), Some(hands)) => {
+                            let (report, photo) = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
+                            if let Some(jpeg) = photo {
+                                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                                send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+                            }
+                            report
+                        }
+                        (Some("delegate"), _) => {
+                            let task = call["args"]["task"].as_str().unwrap_or_default().trim().to_string();
+                            if task.is_empty() {
+                                "Delegate needs a task.".to_string()
+                            } else if crate::hermes::configured() {
+                                match crate::hermes::run_task(&task).await {
+                                    Ok(output) if output.trim().is_empty() => "Done.".to_string(),
+                                    Ok(output) => format!("Done. {}", output.trim()),
+                                    Err(error) => format!("Not done: {error}."),
+                                }
+                            } else if let (Some(app), Some(hands)) = (app, hands.clone()) {
+                                let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), streamed: false, read_only: false };
+                                let mut said = Vec::new();
+                                match crate::brain::turn(app, delegate_input, live.clone(), hands, |line| {
+                                    if !line.say.is_empty() {
+                                        said.push(line.say);
+                                    }
+                                })
+                                .await
+                                {
+                                    Ok(()) if said.is_empty() => "Done.".to_string(),
+                                    Ok(()) => format!("Done. {}", said.join(" ")),
+                                    Err(error) => format!("Not done: {error}."),
+                                }
+                            } else {
+                                "The Brain is not available here.".to_string()
+                            }
+                        }
+                        _ => "That tool is not available here.".to_string(),
+                    };
+                    let response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
+                    warm.answered.remember(id, response.clone());
+                    responses.push(response);
+                }
+                send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": responses } })).await?;
+                after_tool = true;
+            }
+            let content = &frame["serverContent"];
+            if content["modelTurn"].is_object() || content["outputTranscription"].is_object() {
+                after_tool = false;
+                ending = None;
+            }
+            for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                if let Some(data) = part["inlineData"]["data"].as_str() {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default();
+                    if !bytes.is_empty() && !first_logged {
+                        first_logged = true;
+                        eprintln!("charlie live: first audio in {} ms", turn_started.elapsed().as_millis());
+                    }
+                    if !bytes.is_empty() {
+                        heard_audio = true;
+                    }
+                    crate::lock_recovering(&queue).push_pcm(&bytes);
+                }
+            }
+            if let Some(text) = content["outputTranscription"]["text"].as_str() {
+                let (played_now, pushed_now) = {
+                    let q = crate::lock_recovering(&queue);
+                    (q.played, q.pushed)
+                };
+                if transcript.trim().is_empty() {
+                    sentence_at = played_now.max(pushed_now.saturating_sub(playback::RATE as u64 / 2));
+                }
+                transcript.push_str(text);
+                for say in take_sentences(&mut transcript) {
+                    hold(&mut held, sentence_at, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+                    sentence_at = pushed_now;
+                }
+            }
+            if content["interrupted"] == true {
+                stop_speaking(&queue, &mut held);
+                clear_graphics(app);
+            }
+            if content["turnComplete"] == true {
+                if after_tool {
+                    after_tool = false;
+                    ending = Some(Instant::now() + AFTER_TOOL_WAIT);
+                } else {
+                    break;
+                }
+            }
         }
-    }
-    let _ = ws.close(None).await;
-    let rest = transcript.trim().to_string();
-    if !rest.is_empty() {
-        held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new() }));
-    }
-    // The reply has arrived; the call ends once it has been heard, or once a speaker that stopped pulling audio has had time to.
-    let left = crate::lock_recovering(&speaker.queue).len();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + std::time::Duration::from_secs(1);
-    loop {
-        if !live() {
-            queue(&mut |q| q.clear());
-            return Ok(());
+        let rest = transcript.trim().to_string();
+        if !rest.is_empty() {
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
         }
-        let (empty, played) = { let q = crate::lock_recovering(&speaker.queue); (q.len() == 0, q.played) };
-        release(&mut held, played, &mut on_line);
-        if empty || std::time::Instant::now() >= deadline {
-            break;
+        let left = crate::lock_recovering(&queue).len();
+        let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
+        loop {
+            if !live() {
+                stop_speaking(&queue, &mut held);
+                return Ok(());
+            }
+            let (empty, played) = {
+                let q = crate::lock_recovering(&queue);
+                (q.len() == 0, q.played)
+            };
+            release(&mut held, played, &mut |line| {
+                emitted += 1;
+                on_line(line);
+            });
+            if empty || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release(&mut held, u64::MAX, &mut |line| {
+            emitted += 1;
+            on_line(line);
+        });
+        tokio::time::sleep(SPEAKER_TAIL).await;
+        if let Some(warm) = guard.as_mut() {
+            warm.last_used = Instant::now();
+        }
+        return Ok(());
     }
-    release(&mut held, u64::MAX, &mut on_line);
-    // Room for the device's own output delay (Bluetooth runs 200 to 300 ms) before the speaker closes.
-    tokio::time::sleep(SPEAKER_TAIL).await;
-    Ok(())
 }
 
 /// Live models that hold a spoken conversation; transcription, translation and robotics models cannot answer a question aloud.
@@ -300,10 +837,10 @@ fn conversational(id: &str) -> bool {
     !["transcribe", "translate", "robotics"].iter().any(|word| id.contains(word))
 }
 
-/// The Gemini models that can hold a Live session, for Settings.
+/// The Gemini models that can hold a Live session, for Settings and onboarding.
 #[tauri::command]
-pub async fn live_models(app: AppHandle) -> Result<Vec<String>, String> {
-    let key = crate::brain::google_key(&app).ok_or("Save the Gemini provider and its key first.")?;
+pub async fn live_models(app: AppHandle, key: Option<String>, base_url: Option<String>) -> Result<Vec<String>, String> {
+    let key = crate::brain::google_live_key_for(&app, base_url.as_deref(), key.as_deref())?;
     let body: Value = crate::brain::get_json(MODELS_URL, ("x-goog-api-key", key)).await?;
     let mut models: Vec<String> = body["models"]
         .as_array()
@@ -331,7 +868,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let model = std::env::var("CHARLIE_LIVE_MODEL").unwrap_or_else(|_| {
             let body = runtime.block_on(crate::brain::get_json(MODELS_URL, ("x-goog-api-key", key.clone()))).unwrap();
-            let names: Vec<String> = body["models"].as_array().unwrap().iter().filter(|m| m["supportedGenerationMethods"].as_array().is_some_and(|x| x.iter().any(|v| v == "bidiGenerateContent"))).map(|m| m["name"].as_str().unwrap().trim_start_matches("models/").to_string()).collect();
+            let names: Vec<String> = body["models"].as_array().unwrap().iter().filter(|m| m["supportedGenerationMethods"].as_array().is_some_and(|x| x.iter().any(|v| v == "bidiGenerateContent"))).map(|m| m["name"].as_str().unwrap().trim_start_matches("models/").to_string()).filter(|id| conversational(id)).collect();
             println!("live models: {names:?}");
             names[0].clone()
         });
@@ -345,14 +882,43 @@ mod tests {
         });
         let question = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Say hello in five words and circle the middle of the screen.".into());
         let text = wav.is_none().then_some(question);
-        // The real screen and its numbered items go along, as they do from the overlay.
         let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
         let (jpeg, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("screen capture");
-        let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref()))).unwrap();
-        let input = TurnInput { history: Vec::new(), text, wav, jpeg: Some(jpeg), circled: None, items: Some(items) };
+        let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default()))).unwrap();
+        let runs: usize = std::env::var("CHARLIE_LIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        let streamed_probe = std::env::var("CHARLIE_LIVE_STREAM").as_deref() == Ok("1") && wav.is_some();
         let mut lines = Vec::new();
-        let no_hands: Option<crate::act::Hands<fn(crate::act::Status)>> = None;
-        runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
+        for run in 1..=runs {
+            let no_hands: Option<crate::act::Hands<fn(crate::act::Status)>> = None;
+            let started = Instant::now();
+            lines.clear();
+            if streamed_probe {
+                let pcm = self::pcm(wav.as_deref().unwrap()).expect("wav pcm").0.to_vec();
+                let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), streamed: true, read_only: false };
+                runtime.block_on(async {
+                    let mut guard = acquire_session(&key, &model).await.unwrap();
+                    send_json(&mut guard.as_mut().unwrap().ws, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": items.as_str() }] }], "turnComplete": false } })).await.unwrap();
+                    if let Some(jpeg) = &input.jpeg {
+                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                        send_json(&mut guard.as_mut().unwrap().ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.unwrap();
+                    }
+                    send_json(&mut guard.as_mut().unwrap().ws, json!({ "realtimeInput": { "activityStart": {} } })).await.unwrap();
+                    for chunk in pcm.chunks(1280) {
+                        let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+                        send_json(&mut guard.as_mut().unwrap().ws, json!({ "realtimeInput": { "audio": { "mimeType": "audio/pcm;rate=16000", "data": data } } })).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    drop(guard);
+                    let released = Instant::now();
+                    ask(&key, &model, input, || true, no_hands, |line| lines.push(line)).await.unwrap();
+                    println!("release to reply {} ms", released.elapsed().as_millis());
+                });
+            } else {
+                let input = TurnInput { history: Vec::new(), text: text.clone(), wav: wav.clone(), jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), streamed: false, read_only: false };
+                runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
+            }
+            println!("run {run}: {} ms to reply", started.elapsed().as_millis());
+        }
         for line in &lines {
             let named = |id: Option<usize>| id.and_then(crate::act::item_line).unwrap_or_default();
             println!("said {} chars; marks {:?}", line.say.chars().count(), line.draw.iter().map(|op| (op.kind.clone(), op.id, named(op.id), op.x, op.y)).collect::<Vec<_>>());
@@ -368,12 +934,25 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let mut held: Held = [(0, Line { say: "a".into(), draw: Vec::new(), act: Vec::new() }), (100, Line { say: "b".into(), draw: Vec::new(), act: Vec::new() })].into();
+        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() };
+        let mut held: Held = [(0, line("a")), (100, line("b"))].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
         assert_eq!(out, ["a"]);
         release(&mut held, 100, &mut |line| out.push(line.say));
         assert_eq!(out, ["a", "b"]);
+    }
+
+    #[test]
+    fn barge_in_drops_queued_voice_and_held_lines_at_once() {
+        let queue = StdMutex::new(playback::Queue::default());
+        crate::lock_recovering(&queue).push_pcm(&[0x00, 0x40].repeat(1024));
+        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() })].into();
+        stop_speaking(&queue, &mut held);
+        let q = crate::lock_recovering(&queue);
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.played, q.pushed, "cleared audio counts as heard");
+        assert!(held.is_empty(), "held captions and marks are dropped with the voice");
     }
 
     #[test]
@@ -394,7 +973,7 @@ mod tests {
     #[test]
     fn a_spoken_question_is_one_bracketed_turn_after_its_context() {
         let wav = crate::companion::mic_wav(&[0.1; 72_000], 48_000);
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, streamed: false, read_only: false };
         let out = question(&input);
         assert_eq!(out[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
         assert!(out[1]["realtimeInput"]["activityStart"].is_object());
@@ -405,10 +984,66 @@ mod tests {
 
     #[test]
     fn a_typed_question_completes_its_turn() {
-        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None };
+        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None, streamed: false, read_only: false };
         let out = question(&input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["clientContent"]["turnComplete"], true);
         assert_eq!(out[0]["clientContent"]["turns"][0]["parts"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn warm_setup_asks_for_resumption_compression_and_delegate() {
+        let value = setup("gemini-4-live", Some("handle-1"), false);
+        let body = &value["setup"];
+        assert_eq!(body["sessionResumption"]["handle"], "handle-1");
+        assert!(body["contextWindowCompression"]["slidingWindow"].is_object());
+        assert_eq!(body["realtimeInputConfig"]["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
+        assert_eq!(body["realtimeInputConfig"]["automaticActivityDetection"]["disabled"], true);
+        assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
+        let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"delegate"), "{names:?}");
+        let draw = tools.iter().find(|tool| tool["name"] == "draw").unwrap();
+        let kinds = draw["parameters"]["properties"]["marks"]["items"]["properties"]["kind"]["enum"].as_array().unwrap();
+        for kind in ["circle", "frame", "path", "connect", "write", "clear"] {
+            assert!(kinds.iter().any(|value| value == kind), "draw schema missing {kind}");
+        }
+        let three = tools.iter().find(|tool| tool["name"] == "draw3d").unwrap();
+        let scene_props = &three["parameters"]["properties"]["scene"]["properties"];
+        assert!(scene_props["ttl_ms"].is_object() && scene_props["spin_y"].is_object() && scene_props["clear"].is_object());
+        assert!(setup("m", None, false)["setup"]["sessionResumption"].as_object().is_some_and(|map| map.is_empty()));
+    }
+
+    #[test]
+    fn held_lines_keep_playback_order_when_a_tool_graphic_precedes_the_first_sentence() {
+        let mut held = Held::new();
+        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+        let mut said = Vec::new();
+        release(&mut held, 499, &mut |line| said.push(line.say));
+        assert!(said.is_empty(), "the sentence must not jump ahead of the already queued graphic");
+        release(&mut held, 500, &mut |line| said.push(line.say));
+        assert_eq!(said, ["", "hi"]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_tool_call_id_returns_its_first_answer() {
+        let mut ledger = ToolLedger::default();
+        assert!(ledger.get("call-1").is_none());
+        ledger.remember("call-1", json!({ "id": "call-1", "response": { "result": "shown" } }));
+        assert_eq!(ledger.get("call-1").unwrap()["response"]["result"], "shown");
+        ledger.remember("call-1", json!({ "id": "call-1", "response": { "result": "twice" } }));
+        assert_eq!(ledger.get("call-1").unwrap()["response"]["result"], "shown");
+        for i in 0..70 {
+            ledger.remember(&format!("c{i}"), json!({ "id": i }));
+        }
+        assert!(ledger.get("call-1").is_none(), "ledger stays bounded");
+        assert!(ledger.get("c69").is_some());
+    }
+
+    #[test]
+    fn warm_session_closes_after_five_idle_minutes() {
+        assert_eq!(IDLE_CLOSE, Duration::from_secs(300));
     }
 }

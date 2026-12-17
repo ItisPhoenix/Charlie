@@ -22,13 +22,19 @@ impl Keys {
     fn chord(&self) -> bool {
         self.ctrl && self.alt && !self.shift && !self.win
     }
+
+    fn dictate_chord(&self) -> bool {
+        self.ctrl && self.win && !self.alt && !self.shift
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gesture {
     Idle,
     Pending { since_ms: u64 },
+    DictatePending { since_ms: u64 },
     Talking,
+    Dictating,
     Text,
     /// Ctrl+Alt held after Z; each new press of Z steps further back.
     Rewinding { z_held: bool },
@@ -45,6 +51,9 @@ pub(crate) enum GestureEvent {
     Cancel,
     Rewind,
     RewindEnd,
+    DictateStart,
+    DictateEnd,
+    DictateCancel,
 }
 
 /// Ctrl+Alt+<other key> belongs to another app's shortcut, so it never starts talking.
@@ -57,22 +66,31 @@ pub(crate) fn step(gesture: Gesture, keys: Keys, now_ms: u64) -> (Gesture, Optio
         Idle if keys.text_open => (Text, None),
         Idle | Pending { .. } if keys.chord() && keys.z => (Rewinding { z_held: true }, Some(Rewind)),
         Idle | Pending { .. } if keys.chord() && keys.other => (Suppressed, None),
+        Idle | Pending { .. } if keys.dictate_chord() && keys.other => (Suppressed, None),
         Idle if keys.chord() => (Pending { since_ms: now_ms }, None),
+        Idle if keys.dictate_chord() => (DictatePending { since_ms: now_ms }, None),
         Idle => (Idle, None),
         Pending { .. } if !keys.chord() => (Idle, None),
         Pending { since_ms } if now_ms.saturating_sub(since_ms) >= TALK_HOLD_MS => (Talking, Some(TalkStart)),
         Pending { .. } => (gesture, None),
+        DictatePending { .. } if !keys.dictate_chord() => (Idle, None),
+        DictatePending { .. } if keys.other => (Suppressed, None),
+        DictatePending { since_ms } if now_ms.saturating_sub(since_ms) >= TALK_HOLD_MS => (Dictating, Some(DictateStart)),
+        DictatePending { .. } => (gesture, None),
         Talking if keys.esc || keys.other => (Suppressed, Some(Cancel)),
         Talking if keys.chord() && keys.space => (Text, Some(TextOpen)),
         Talking if !keys.chord() => (Idle, Some(TalkEnd)),
         Talking => (Talking, None),
+        Dictating if keys.esc || keys.other => (Suppressed, Some(DictateCancel)),
+        Dictating if keys.dictate_chord() => (Dictating, None),
+        Dictating => (Idle, Some(DictateEnd)),
         Rewinding { .. } if keys.esc => (Suppressed, Some(RewindEnd)),
         Rewinding { .. } if !keys.chord() => if keys.ctrl || keys.alt { (Suppressed, None) } else { (Idle, None) },
         Rewinding { z_held: false } if keys.z => (Rewinding { z_held: true }, Some(Rewind)),
         Rewinding { .. } => (Rewinding { z_held: keys.z }, None),
         Text if keys.esc => (Suppressed, Some(Cancel)),
         Text if keys.text_open => (Text, None),
-        Text | Suppressed if keys.ctrl || keys.alt => (Suppressed, None),
+        Text | Suppressed if keys.ctrl || keys.alt || keys.win => (Suppressed, None),
         Text | Suppressed => (Idle, None),
     }
 }
@@ -96,8 +114,8 @@ pub(crate) fn read(text_open: bool) -> Keys {
         other: false,
         text_open,
     };
-    // Scanning every key only while the chord is held keeps idle polling to a handful of reads.
-    if ctrl && alt {
+    // Scanning every key only while a chord is held keeps idle polling to a handful of reads.
+    if (ctrl && alt) || (ctrl && keys.win) {
         keys.other = (0x08..=0xFE).filter(|vk| !is_ignored_vk(*vk)).any(down);
     }
     keys
@@ -120,6 +138,7 @@ mod tests {
     use GestureEvent::*;
 
     const CHORD: Keys = Keys { ctrl: true, alt: true, shift: false, win: false, space: false, z: false, esc: false, other: false, text_open: false };
+    const DICTATE: Keys = Keys { ctrl: true, alt: false, shift: false, win: true, space: false, z: false, esc: false, other: false, text_open: false };
     const NONE: Keys = Keys { ctrl: false, alt: false, shift: false, win: false, space: false, z: false, esc: false, other: false, text_open: false };
 
     fn run(frames: &[(Keys, u64)]) -> Vec<GestureEvent> {
@@ -198,5 +217,16 @@ mod tests {
         let held = Keys { text_open: true, ..CHORD };
         assert!(run(&[(open, 0), (held, 10), (held, 400)]).is_empty());
         assert_eq!(run(&[(open, 0), (Keys { esc: true, text_open: true, ..NONE }, 10)]), vec![Cancel]);
+    }
+
+    #[test]
+    fn holding_ctrl_win_dictates_and_release_ends() {
+        assert_eq!(run(&[(DICTATE, 0), (DICTATE, 100), (DICTATE, 160), (NONE, 900)]), vec![DictateStart, DictateEnd]);
+        assert!(run(&[(DICTATE, 0), (DICTATE, 80), (NONE, 120)]).is_empty());
+        let other = Keys { other: true, ..DICTATE };
+        assert!(run(&[(DICTATE, 0), (other, 50), (other, 400), (DICTATE, 600), (NONE, 700)]).is_empty());
+        let esc = Keys { esc: true, ..DICTATE };
+        assert_eq!(run(&[(DICTATE, 0), (DICTATE, 200), (esc, 300), (DICTATE, 400), (NONE, 600)]), vec![DictateStart, DictateCancel]);
+        assert!(run(&[(Keys { alt: true, ..DICTATE }, 0), (Keys { alt: true, ..DICTATE }, 400)]).is_empty());
     }
 }

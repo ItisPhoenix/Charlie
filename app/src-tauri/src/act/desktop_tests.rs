@@ -4,6 +4,10 @@ fn step(action: &str) -> Step {
     serde_json::from_value(json!({ "action": action })).unwrap()
 }
 
+fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i32)) -> Element {
+    Element { role, name: name.into(), value: value.into(), rect, window: 7, window_title: "App".into() }
+}
+
 #[test] fn validation_names_the_missing_piece() {
     assert!(validate(&step("look")).is_ok());
     assert!(validate(&step("click")).unwrap_err().contains("needs id"));
@@ -30,8 +34,8 @@ fn step(action: &str) -> Step {
 
 #[test] fn render_lists_ids_values_and_lessons() {
     let elements = vec![
-        Element { role: "edit", name: "Search".into(), value: "lofi".into(), rect: (0, 0, 10, 10) },
-        Element { role: "button", name: "Play".into(), value: String::new(), rect: (0, 0, 10, 10) },
+        element("edit", "Search", "lofi", (0, 0, 10, 10)),
+        element("button", "Play", "", (0, 0, 10, 10)),
     ];
     let text = render("YouTube", "msedge.exe", &elements, &["Search box is at the top".into()]);
     assert!(text.contains("[1] edit \"Search\" = \"lofi\""), "{text}");
@@ -42,7 +46,7 @@ fn step(action: &str) -> Step {
 
 #[test] fn render_bounds_the_list_and_states_omissions() {
     let elements: Vec<Element> = (0..200)
-        .map(|i| Element { role: "button", name: format!("Button number {i}"), value: String::new(), rect: (0, 0, 10, 10) })
+        .map(|i| element("button", &format!("Button number {i}"), "", (0, 0, 10, 10)))
         .collect();
     let (text, shown) = render_bounded("Busy", "msedge.exe", &elements, &[], 900, MAX_ELEMENTS);
     assert!(shown > 0 && shown < elements.len());
@@ -56,7 +60,7 @@ fn step(action: &str) -> Step {
     assert!(text.lines().filter(|line| line.starts_with('[')).all(|line| line.ends_with('"')), "{text}");
 
     let typical: Vec<Element> = (0..MAX_ELEMENTS)
-        .map(|i| Element { role: "button", name: format!("Button {}", i + 1), value: String::new(), rect: (0, 0, 1, 1) })
+        .map(|i| element("button", &format!("Button {}", i + 1), "", (0, 0, 1, 1)))
         .collect();
     let (full, full_shown) = render_bounded("Busy", "msedge.exe", &typical, &[], MAX_RENDER_CHARS, MAX_ELEMENTS);
     assert_eq!(full_shown, MAX_ELEMENTS);
@@ -95,9 +99,9 @@ fn step(action: &str) -> Step {
     assert!(validate(&focus).is_ok());
 
     let elements = vec![
-        Element { role: "button", name: "Save".into(), value: String::new(), rect: (0, 0, 10, 10) },
-        Element { role: "link", name: "save".into(), value: String::new(), rect: (0, 0, 20, 20) },
-        Element { role: "edit", name: "Search".into(), value: String::new(), rect: (0, 0, 30, 30) },
+        element("button", "Save", "", (0, 0, 10, 10)),
+        element("link", "save", "", (0, 0, 20, 20)),
+        element("edit", "Search", "", (0, 0, 30, 30)),
     ];
     assert_eq!(matching_element_indices(&elements, "Save", None), vec![0, 1]);
     assert_eq!(matching_element_indices(&elements, "save", Some("button")), vec![0]);
@@ -131,7 +135,7 @@ fn step(action: &str) -> Step {
 }
 
 #[test] fn same_view_ignores_positions_but_not_names() {
-    let el = |name: &str, x: i32| Element { role: "link", name: name.into(), value: String::new(), rect: (x, 0, x + 5, 5) };
+    let el = |name: &str, x: i32| element("link", name, "", (x, 0, x + 5, 5));
     let a = ("YouTube".to_string(), "msedge.exe".to_string(), vec![el("Home", 0), el("lofi", 10)]);
     let moved = ("YouTube".to_string(), "msedge.exe".to_string(), vec![el("Home", 3), el("lofi", 13)]);
     let loaded = ("YouTube".to_string(), "msedge.exe".to_string(), vec![el("Home", 0), el("lofi", 10), el("next", 20)]);
@@ -232,7 +236,7 @@ fn step(action: &str) -> Step {
 }
 
 #[test] fn browser_lessons_key_on_the_site() {
-    let bar = |value: &str| Element { role: "edit", name: "Address and search bar".into(), value: value.into(), rect: (0, 0, 1, 1) };
+    let bar = |value: &str| element("edit", "Address and search bar", value, (0, 0, 1, 1));
     assert_eq!(lesson_key("msedge.exe", &[bar("https://www.youtube.com/watch?v=1")]), "msedge.exe youtube.com");
     assert_eq!(lesson_key("chrome.exe", &[bar("github.com/user/repo")]), "chrome.exe github.com");
     assert_eq!(lesson_key("msedge.exe", &[bar("lofi music")]), "msedge.exe", "a search, not a site");
@@ -287,26 +291,207 @@ fn step(action: &str) -> Step {
 
 #[test]
 fn screen_items_keep_controls_on_the_monitor_and_add_text_no_control_names() {
-    let control = |name: &str, rect| Element { role: "button", name: name.into(), value: String::new(), rect };
+    let control = |name: &str, rect| element("button", name, "", rect);
     let line = |text: &str, rect| crate::platform::ocr::OcrWord { text: text.into(), rect };
     let controls = on_monitor(vec![control("Save", (10, 10, 90, 40)), control("Elsewhere", (2000, 10, 2100, 40))], (0, 0, 1920, 1080));
-    let items = with_screen_text(controls, vec![line("save", (20, 15, 60, 35)), line("Checkmate in 3", (500, 300, 700, 330)), line("  ", (0, 0, 5, 5))]);
-    let names: Vec<_> = items.iter().map(|e| (e.role, e.name.as_str())).collect();
+    let text = screen_text_elements(
+        vec![line("save", (20, 15, 60, 35)), line("Checkmate in 3", (500, 300, 700, 330)), line("  ", (0, 0, 5, 5))],
+        |_, _| Some((7, "App".into())),
+    );
+    let items = with_screen_text(&controls, text);
+    let names: Vec<_> = controls.iter().chain(items.iter()).map(|e| (e.role, e.name.as_str())).collect();
     assert_eq!(names, vec![("button", "Save"), ("text", "Checkmate in 3")]);
+}
+
+#[test]
+fn zero_area_and_covered_controls_are_dropped() {
+    let controls = vec![
+        element("button", "Keep", "", (10, 10, 90, 40)),
+        element("button", "Covered", "", (200, 10, 300, 40)),
+        element("button", "Zero", "", (500, 500, 500, 520)),
+        element("button", "Flat", "", (500, 500, 520, 500)),
+        element("button", "Unknown", "", (600, 600, 700, 640)),
+    ];
+    let kept = visible_controls(controls, |x, _| match x {
+        50 => Some(7),
+        250 => Some(9),
+        650 => None,
+        _ => Some(11),
+    });
+    let names: Vec<_> = kept.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["Keep", "Unknown"]);
+}
+
+#[test]
+fn ocr_lines_are_tagged_with_the_window_at_their_centre_and_other_windows_are_shown() {
+    let line = |text: &str, rect| crate::platform::ocr::OcrWord { text: text.into(), rect };
+    let lines = screen_text_elements(vec![line("Front text", (10, 10, 90, 30)), line("Behind text", (110, 10, 190, 30))], |x, _| {
+        if x == 50 { Some((7, "Front".into())) } else { Some((9, "Behind - Notepad".into())) }
+    });
+    assert_eq!(lines[0].window, 7);
+    assert_eq!(lines[0].window_title, "Front");
+    assert_eq!(lines[1].window, 9);
+    assert_eq!(lines[1].window_title, "Behind - Notepad");
+    let (text, listed) = render_items("Front", "app.exe", 7, &[], &lines, &[], &Focus::default(), 2_000, 20);
+    assert!(text.contains("(in \"Behind - Notepad\")"), "{text}");
+    assert!(!text.contains("(in \"Front\")"), "{text}");
+    assert_eq!(listed[1].window, 9);
+}
+
+#[test]
+fn relevance_ranks_interactive_named_and_near_items_first() {
+    let elements = vec![
+        element("text", "Far text", "", (900, 900, 1000, 920)),
+        element("button", "Far button", "", (900, 900, 1000, 940)),
+        element("edit", "", "", (40, 40, 160, 80)),
+        element("button", "Near button", "", (20, 20, 120, 60)),
+    ];
+    let order = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: None });
+    assert_eq!(order, vec![3, 2, 1, 0]);
+    let region = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: Some((880, 880, 1020, 960)) });
+    assert_eq!(region[0], 1, "the circled area outweighs the cursor");
+    assert!(relevance(&elements[3], &Focus { cursor: Some((80, 50)), region: None }) > relevance(&elements[1], &Focus { cursor: Some((80, 50)), region: None }));
+}
+
+#[test]
+fn ocr_text_keeps_at_least_a_third_of_the_budget() {
+    let controls: Vec<Element> = (0..200).map(|i| element("button", &format!("Control number {i} with a long label"), "", (0, 0, 10, 10))).collect();
+    let lines: Vec<Element> = (0..200).map(|i| element("text", &format!("Screen text line {i}"), "", (0, 0, 10, 10))).collect();
+    let (text, listed) = render_items("Busy", "msedge.exe", 7, &controls, &lines, &[], &Focus::default(), 4_000, 60);
+    let text_count = listed.iter().filter(|e| e.role == "text").count();
+    assert!(text_count >= 20, "text kept {text_count} of 60 items");
+    let fixed = "Front window: \"Busy\" (msedge.exe). Items (point at or act on by id):".chars().count() + OMITTED_NOTE_RESERVE;
+    let budget = 4_000 - fixed;
+    let listed_text_chars: usize = listed.iter().filter(|e| e.role == "text").map(|e| element_line(e, 999, 7).chars().count()).sum();
+    assert!(listed_text_chars >= budget / 3, "text chars {listed_text_chars} vs reserve {}", budget / 3);
+    assert!(text.chars().count() <= 4_000, "{} chars", text.chars().count());
+    assert!(listed.len() < controls.len() + lines.len());
+    assert!(text.contains("more elements not listed"), "{text}");
+}
+
+#[test]
+fn unnamed_icon_boxes_become_tagged_items_and_skip_existing_and_zero_area() {
+    let existing = vec![element("button", "Save", "", (100, 100, 180, 140))];
+    let icons = vec![
+        crate::icon_detect::IconBox { rect: (100, 100, 180, 140), confidence: 0.9 },
+        crate::icon_detect::IconBox { rect: (300, 300, 360, 360), confidence: 0.8 },
+        crate::icon_detect::IconBox { rect: (500, 500, 500, 560), confidence: 0.7 },
+    ];
+    let items = icon_elements(&icons, &existing, |x, _| Some((if x == 330 { 9 } else { 7 }, if x == 330 { "Other".into() } else { "App".into() })));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].role, "icon");
+    assert_eq!(items[0].rect, (300, 300, 360, 360));
+    assert_eq!(items[0].window, 9);
+    assert_eq!(items[0].window_title, "Other");
+}
+
+#[test]
+fn secondary_monitor_negative_coordinates_stay_on_that_monitor() {
+    let monitor = (-1920, -360, 1920, 1080);
+    let rect = (-1200, -180, -1000, -120);
+    let (left, top, width, height) = crate::draw::draw_ops::physical_rect_to_canvas(rect, monitor).expect("on secondary monitor");
+    assert!((left - (720.0 * 1280.0 / 1920.0)).abs() < 0.01);
+    assert!((top - (180.0 * 720.0 / 1080.0)).abs() < 0.01);
+    assert!((width - (200.0 * 1280.0 / 1920.0)).abs() < 0.01);
+    let mut ops = vec![crate::draw::draw_ops::RawDrawOp {
+        kind: crate::draw::draw_ops::DrawOpKind::Circle,
+        x: None,
+        y: None,
+        w: None,
+        h: None,
+        to_x: None,
+        to_y: None,
+        text: None,
+        element: None,
+        to_element: None,
+        id: Some(1),
+        to_id: None,
+        color: None,
+        fill: None,
+        closed: None,
+        points: None,
+        line_width: None,
+        delay_ms: None,
+        ttl_ms: None,
+    }];
+    crate::draw::draw_ops::place_on_items(&mut ops, monitor, |id| (id == 1).then_some(rect));
+    let validated = crate::draw::draw_ops::validate_draw_ops(ops).expect("valid mark");
+    assert!((validated[0].x - (left + width * 0.5)).abs() < 0.01, "mark centred on the negative-origin monitor item");
+    assert!((validated[0].y - (top + height * 0.5)).abs() < 0.01);
+    let vs = crate::act::input::VirtualScreen { x: -1920, y: -360, width: 3840, height: 1440 };
+    let (nx, ny) = crate::act::input::normalized_absolute(-1200, -180, vs);
+    assert!(nx < 32768 && ny < 32768, "negative desktop coordinates normalize inside the virtual desktop");
+    let (px, py) = crate::act::input::screen_fraction_to_pixel(f64::from(nx) / 65535.0, f64::from(ny) / 65535.0, vs);
+    assert!((px - (-1200)).abs() <= 1 && (py - (-180)).abs() <= 1, "{px},{py}");
+}
+
+#[test]
+fn item_windows_drive_focus_before_an_id_step() {
+    assert_eq!(focus_target(9, 7), Some(9));
+    assert_eq!(focus_target(7, 7), None);
+    assert_eq!(focus_target(0, 7), None);
+    assert!(item_window_ready(9, 9, false));
+    assert!(!item_window_ready(9, 7, false));
+    assert!(!item_window_ready(9, 9, true));
+    assert!(!item_window_ready(0, 0, false));
 }
 
 #[test]
 #[ignore = "reads the live desktop"]
 fn probe_screen_items() {
     let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+    let reading = start_items_read();
     let started = std::time::Instant::now();
     let (_, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
     let captured = started.elapsed();
-    let items = screen_items(monitor, frame.as_ref());
-    println!("capture {captured:?}, items {:?}, {} chars", started.elapsed() - captured, items.text.chars().count());
+    let before_items = std::time::Instant::now();
+    let items = reading.finish(monitor, frame.as_ref(), &Focus::default());
+    let added = before_items.elapsed();
+    println!("capture {captured:?}, items {added:?}, {} chars", items.text.chars().count());
+    println!("charlie items: {} in {} ms", items.snapshot.elements.len(), added.as_millis());
     let mut roles = std::collections::BTreeMap::new();
     for element in &items.snapshot.elements {
         *roles.entry(element.role).or_insert(0) += 1;
     }
     println!("{roles:?}");
+}
+
+#[test] #[ignore = "reads the live desktop; repeats capture + items + local decision"]
+fn probe_local_pipeline() {
+    let monitor = crate::platform::monitors::active_monitor_rect().expect("monitor");
+    let mut captures = Vec::new();
+    let mut item_reads = Vec::new();
+    let mut decisions = Vec::new();
+    let mut matched = 0usize;
+    for _ in 0..5 {
+        let reading = start_items_read();
+        let started = std::time::Instant::now();
+        let (_, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
+        let captured = started.elapsed();
+        let before_items = std::time::Instant::now();
+        let items = reading.finish(monitor, frame.as_ref(), &Focus::default());
+        let added = before_items.elapsed();
+        let elements = items.snapshot.elements.len();
+        let _ = crate::act::use_items(Some(items));
+        let candidates = crate::act::item_candidates();
+        let query = candidates.iter().find(|c| !c.name.trim().is_empty()).map(|c| c.name.clone()).unwrap_or_else(|| "Save".into());
+        let before_decide = std::time::Instant::now();
+        let decision = crate::fast_lane::decide("auto", &query, candidates);
+        let decided = before_decide.elapsed();
+        if decision.auto_click {
+            matched += 1;
+        }
+        println!("run capture {} ms, items {} ms ({} elements), decide {} ms -> {}", captured.as_millis(), added.as_millis(), elements, decided.as_millis(), decision.reason);
+        captures.push(captured.as_secs_f64() * 1000.0);
+        item_reads.push(added.as_secs_f64() * 1000.0);
+        decisions.push(decided.as_secs_f64() * 1000.0);
+    }
+    let summary = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        (v[0], v[v.len() / 2], *v.last().unwrap())
+    };
+    let (cmin, cmed, cmax) = summary(captures);
+    let (imin, imed, imax) = summary(item_reads);
+    let (dmin, dmed, dmax) = summary(decisions);
+    println!("benchmark 5 runs: capture min {cmin:.0} median {cmed:.0} max {cmax:.0} ms; items min {imin:.0} median {imed:.0} max {imax:.0} ms; decide min {dmin:.2} median {dmed:.2} max {dmax:.2} ms; auto {matched}/5");
 }

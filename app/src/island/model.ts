@@ -23,30 +23,34 @@ export function enabledTabs(optional: readonly string[]): Tab[] {
 export const POPUP_KINDS = ["volume", "brightness", "audio-device", "caps-lock", "mic", "battery", "wifi"] as const;
 export type PopupKind = (typeof POPUP_KINDS)[number];
 
-/** The closed island joins the top edge like a laptop notch; the open cards float this far below it. */
-export const FLOAT_GAP = 8;
+/** Each side of the window reserved for the curved shoulders that blend the hanging notch into the top edge. */
+export const SHOULDER = 12;
 
 /** What the closed island shows while nothing else owns it. */
 export type IdleStyle = "clock" | "pill" | "line";
 
 /** What the island is showing, most important first. */
-export type Mode = "hidden" | "scene" | "popup" | "open" | "live" | "idle";
+export type Mode = "hidden" | "scene" | "popup" | "open" | "live" | "idle" | "mini";
 
 export interface Size {
   width: number;
   height: number;
 }
 
-const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 168, height: 32 }, pill: { width: 84, height: 20 }, line: { width: 110, height: 6 } };
-/** Music playing while closed: art, title and bars. */
-export const LIVE_SIZE: Size = { width: 196, height: 32 };
+const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 176, height: 36 }, pill: { width: 92, height: 24 }, line: { width: 112, height: 6 } };
+/** Minimized: a very thin pill at the top centre, like a quiet notch at rest; hovering it opens Charlie. */
+export const MINI_SIZE: Size = { width: 120, height: 6 };
+/** Music playing while closed: art, title, time and date, and bars. */
+export const LIVE_SIZE: Size = { width: 344, height: 36 };
 /** A popup with a level bar (volume, brightness) and one without. */
-export const LEVEL_SIZE: Size = { width: 220, height: 36 };
-export const POPUP_SIZE: Size = { width: 300, height: 48 };
+export const LEVEL_SIZE: Size = { width: 236, height: 40 };
+export const POPUP_SIZE: Size = { width: 316, height: 48 };
 /** The closed island is at least this tall for hover, even as a line. */
 export const MIN_HIT_HEIGHT = 12;
-export const OPEN_WIDTH = 460;
-const OPEN_HEIGHT: Record<Tab, number> = { now: 196, dock: 206, shelf: 260, clip: 260, tasks: 300 };
+export const OPEN_WIDTH = 480;
+export const OPEN_WIDTH_EXPANDED = 560;
+const OPEN_HEIGHT: Record<Tab, number> = { now: 272, dock: 280, shelf: 340, clip: 340, tasks: 448 };
+const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 360, dock: 360, shelf: 420, clip: 420, tasks: 520 };
 
 /** How long a shelf drop keeps the island open. */
 export const ANNOUNCE_MS = 4000;
@@ -83,14 +87,20 @@ export interface SizeInput {
   idle: IdleStyle;
   /** The popup has a level bar. */
   level: boolean;
+  /** The open panel is expanded to a little wider, roomier view (showing the player larger when media plays). */
+  expanded?: boolean;
 }
 
 /** Width and height of the island in a mode (pure). */
-export function sizeFor(mode: Mode, { tab, viewportWidth, scene, idle, level }: SizeInput): Size {
+export function sizeFor(mode: Mode, { tab, viewportWidth, scene, idle, level, expanded = false }: SizeInput): Size {
   const room = Math.max(160, viewportWidth - 16);
   switch (mode) {
-    case "open":
-      return { width: Math.min(OPEN_WIDTH, room), height: OPEN_HEIGHT[tab] };
+    case "mini":
+      return MINI_SIZE;
+    case "open": {
+      const width = expanded ? OPEN_WIDTH_EXPANDED : OPEN_WIDTH;
+      return { width: Math.min(width, room), height: expanded ? OPEN_HEIGHT_EXPANDED[tab] : OPEN_HEIGHT[tab] };
+    }
     case "scene":
       return scene ? { width: Math.min(scene.width, room), height: scene.height } : IDLE_SIZES[idle];
     case "popup": {
@@ -116,6 +126,37 @@ export interface PerfHistory {
 }
 
 export const emptyHistory = (): PerfHistory => ({ cpu: [], gpu: [], ram: [], disk: [], net: [] });
+
+/** Horizontal distance between readings on the 0..100 graph scale. */
+export const GRAPH_STEP = 100 / (PERF_SAMPLES - 1);
+
+/** Points on the 0..100 by 0..40 graph canvas, newest at the right edge (pure). */
+export function graphPoints(values: readonly number[], max: number): { start: number; points: string; lastY: number } {
+  const safeMax = Math.max(1e-9, max);
+  const y = (v: number) => 40 - Math.min(1, Math.max(0, v) / safeMax) * 36;
+  const start = 100 - (values.length - 1) * GRAPH_STEP;
+  const points = values.map((v, i) => `${(start + i * GRAPH_STEP).toFixed(2)},${y(v).toFixed(2)}`).join(" ");
+  return { start, points, lastY: y(values.at(-1) ?? 0) };
+}
+
+/** Auto-scaled graphs (disk/network) hold their ceiling instead of re-scaling on every sample, so old points do not bounce. */
+export interface PerfScale {
+  disk: number;
+  net: number;
+}
+
+const PERF_BASELINE = 256 * 1024 * 1.15;
+
+export const emptyPerfScale = (): PerfScale => ({ disk: PERF_BASELINE, net: PERF_BASELINE });
+
+/** Grows at once to fit a spike, then decays slowly once traffic falls (pure). */
+export function nextPerfScale(scale: PerfScale, h: PerfHistory): PerfScale {
+  const grow = (current: number, values: readonly number[]) => {
+    const target = Math.max(PERF_BASELINE, ...values.map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0))) * 1.15;
+    return target > current ? target : Math.max(PERF_BASELINE, current * 0.98);
+  };
+  return { disk: grow(scale.disk, h.disk), net: grow(scale.net, h.net) };
+}
 
 /** The graphs after one more reading, oldest dropped past PERF_SAMPLES (pure). */
 export function addSample(history: PerfHistory, t: TaskSnapshot): PerfHistory {

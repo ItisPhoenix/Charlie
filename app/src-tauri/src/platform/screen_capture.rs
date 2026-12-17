@@ -1433,8 +1433,14 @@ fn capture_with_frame(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>,
                 crate::platform::capture_dxgi::jpeg_encode_bgra(&small_bgra, frame_width, frame_height)
             {
                 if jpeg.len() <= FRAME_MAX_PNG_BYTES {
+                    let ocr_frame = crate::platform::capture_dxgi::CapturedFrame {
+                        bgra: small_bgra.clone(),
+                        width: frame_width,
+                        height: frame_height,
+                        monitor: frame.monitor,
+                    };
                     store_recent_frame(frame.monitor, frame_width, frame_height, small_bgra);
-                    return Ok((jpeg, "image/jpeg", Some(frame)));
+                    return Ok((jpeg, "image/jpeg", Some(ocr_frame)));
                 }
             }
             match frame_retry_dims(dims.0, dims.1) {

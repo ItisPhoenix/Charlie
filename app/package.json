@@ -6,6 +6,9 @@
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "description": "Charlie cursor companion (Tauri 2 + React)",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite",
     "build": "node scripts/check-encoding.mjs && tsc --noEmit && vite build && node scripts/check-encoding.mjs --dist",
