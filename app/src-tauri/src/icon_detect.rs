@@ -118,16 +118,7 @@ fn load_detector(env: ort::environment::Environment) -> Result<Detector, String>
             path.display()
         ));
     }
-    let session = ort::session::Session::builder(&env)
-        .map_err(|error| format!("session builder failed: {error}"))?
-        .with_intra_threads(4)
-        .map_err(|error| format!("thread configuration failed: {error}"))?
-        .with_inter_threads(1)
-        .map_err(|error| format!("thread configuration failed: {error}"))?
-        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-        .map_err(|error| format!("optimization configuration failed: {error}"))?
-        .commit_from_file(&path)
-        .map_err(|error| format!("icon detector model load failed at {}: {error}", path.display()))?;
+    let session = crate::voice::ort_session_optimized(&env, &path, "icon detector")?;
     Ok(Detector { _env: env, session })
 }
 

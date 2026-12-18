@@ -302,16 +302,123 @@ pub(crate) fn verify_pinned_file(path: &Path, expected: &str) -> Result<(), Stri
     Ok(())
 }
 
-#[allow(dead_code)]
-pub(crate) fn ort_session(env: &ort::environment::Environment, path: &Path, label: &str) -> Result<ort::session::Session, String> {
-    ort::session::Session::builder(env)
+/// Opt-in switch for ONNX Runtime's DirectML execution provider on Windows.
+/// Set to `1` or `true` (case-insensitive) to enable; unset or any other value
+/// keeps the default CPU execution path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const ORT_DIRECTML_ENV: &str = "CHARLIE_ORT_DIRECTML";
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn directml_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
+fn directml_opt_in_from_env() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        directml_opt_in(std::env::var(ORT_DIRECTML_ENV).ok().as_deref())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Opens a session with the shared thread settings, falling back to CPU if
+/// DirectML was requested but cannot supply the session.
+fn open_with_directml_fallback<T>(
+    directml: bool,
+    directml_attempt: impl FnOnce() -> Result<T, String>,
+    cpu_fallback: impl FnOnce() -> Result<T, String>,
+    mut report: impl FnMut(&str),
+) -> Result<T, String> {
+    if directml {
+        match directml_attempt() {
+            Ok(session) => return Ok(session),
+            Err(error) => report(&format!(
+                "charlie ort: DirectML unavailable, using CPU: {error}"
+            )),
+        }
+    }
+    cpu_fallback()
+}
+
+fn configure_ort_session(
+    env: &ort::environment::Environment,
+    label: &str,
+    optimize: bool,
+) -> Result<ort::session::builder::SessionBuilder, String> {
+    let builder = ort::session::Session::builder(env)
         .map_err(|error| format!("{label} session builder failed: {error}"))?
         .with_intra_threads(4)
         .map_err(|error| format!("{label} thread configuration failed: {error}"))?
         .with_inter_threads(1)
-        .map_err(|error| format!("{label} thread configuration failed: {error}"))?
+        .map_err(|error| format!("{label} thread configuration failed: {error}"))?;
+    if optimize {
+        builder
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(|error| format!("{label} optimization configuration failed: {error}"))
+    } else {
+        Ok(builder)
+    }
+}
+
+fn commit_ort_session(
+    builder: &mut ort::session::builder::SessionBuilder,
+    path: &Path,
+    label: &str,
+) -> Result<ort::session::Session, String> {
+    builder
         .commit_from_file(path)
         .map_err(|error| format!("{label} model load failed at {}: {error}", path.display()))
+}
+
+fn register_directml(builder: &mut ort::session::builder::SessionBuilder) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use ort::ep::ExecutionProvider;
+        ort::ep::DirectML::default()
+            .register(builder)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = builder;
+        Err("DirectML is only available on Windows".into())
+    }
+}
+
+fn open_ort_session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    label: &str,
+    optimize: bool,
+) -> Result<ort::session::Session, String> {
+    let build = |use_directml: bool| -> Result<ort::session::Session, String> {
+        let mut builder = configure_ort_session(env, label, optimize)?;
+        if use_directml {
+            register_directml(&mut builder)?;
+        }
+        commit_ort_session(&mut builder, path, label)
+    };
+    open_with_directml_fallback(
+        directml_opt_in_from_env(),
+        || build(true),
+        || build(false),
+        |message| eprintln!("{message}"),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn ort_session(env: &ort::environment::Environment, path: &Path, label: &str) -> Result<ort::session::Session, String> {
+    open_ort_session(env, path, label, false)
+}
+
+pub(crate) fn ort_session_optimized(env: &ort::environment::Environment, path: &Path, label: &str) -> Result<ort::session::Session, String> {
+    open_ort_session(env, path, label, true)
 }
 
 /// Parses a mono or stereo 16-bit PCM WAV and resamples it to 16 kHz mono floats.
@@ -399,14 +506,7 @@ impl AsrEngine {
         };
         let session = |name: &str| -> Result<ort::session::Session, String> {
             let path = dir.join(name);
-            ort::session::Session::builder(env)
-                .map_err(|error| format!("ASR session builder failed: {error}"))?
-                .with_intra_threads(4)
-                .map_err(|error| format!("ASR thread configuration failed: {error}"))?
-                .with_inter_threads(1)
-                .map_err(|error| format!("ASR thread configuration failed: {error}"))?
-                .commit_from_file(&path)
-                .map_err(|error| format!("ASR model load failed at {}: {error}", path.display()))
+            ort_session(env, &path, "ASR")
         };
         Ok(Self {
             id: model_id.to_string(),
@@ -547,6 +647,65 @@ pub(crate) fn transcribe_wav(wav: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn directml_opt_in_parses_only_explicit_values() {
+        assert!(directml_opt_in(Some("1")));
+        assert!(directml_opt_in(Some("true")));
+        assert!(directml_opt_in(Some("TRUE")));
+        assert!(directml_opt_in(Some(" true ")));
+        for value in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("on"), Some("yes"), Some("2")] {
+            assert!(!directml_opt_in(value), "unexpected opt-in for {value:?}");
+        }
+    }
+
+    #[test]
+    fn directml_off_by_default() {
+        assert!(!directml_opt_in(None));
+        let mut attempted = false;
+        let mut reports = Vec::new();
+        let session = open_with_directml_fallback(
+            directml_opt_in(None),
+            || {
+                attempted = true;
+                Ok("directml session")
+            },
+            || Ok("cpu session"),
+            |message| reports.push(message.to_string()),
+        )
+        .expect("cpu session");
+        assert_eq!(session, "cpu session");
+        assert!(!attempted);
+        assert!(reports.is_empty());
+    }
+
+    #[test]
+    fn directml_falls_back_when_unavailable() {
+        let mut directml_attempts = 0;
+        let mut cpu_attempts = 0;
+        let mut reports = Vec::new();
+        let session = open_with_directml_fallback(
+            true,
+            || {
+                directml_attempts += 1;
+                Err::<&str, String>("DML device unavailable".into())
+            },
+            || {
+                cpu_attempts += 1;
+                Ok("cpu session")
+            },
+            |message| reports.push(message.to_string()),
+        )
+        .expect("CPU fallback");
+        assert_eq!(session, "cpu session");
+        assert_eq!(directml_attempts, 1);
+        assert_eq!(cpu_attempts, 1);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0],
+            "charlie ort: DirectML unavailable, using CPU: DML device unavailable"
+        );
+    }
 
     #[test]
     fn nemo128_filterbank_matches_pinned_table() {

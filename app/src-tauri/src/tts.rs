@@ -587,14 +587,7 @@ impl SupertonicEngine {
         }
         let session = |name: &str| -> Result<ort::session::Session, String> {
             let path = config.model_root.join("onnx").join(name);
-            ort::session::Session::builder(env)
-                .map_err(|error| format!("session builder failed: {error}"))?
-                .with_intra_threads(4)
-                .map_err(|error| format!("thread configuration failed: {error}"))?
-                .with_inter_threads(1)
-                .map_err(|error| format!("thread configuration failed: {error}"))?
-                .commit_from_file(&path)
-                .map_err(|error| format!("cannot load {}: {error}", path.display()))
+            crate::voice::ort_session(env, &path, "Supertonic")
         };
         let dp = session("duration_predictor.onnx")?;
         let text_encoder = session("text_encoder.onnx")?;

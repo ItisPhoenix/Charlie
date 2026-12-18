@@ -92,14 +92,7 @@ impl PiperEngine {
         let read_scale = |name: &str, default: f32| inference.and_then(|v| v.get(name)).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(default);
         let scales = [read_scale("noise_scale", 0.5), read_scale("length_scale", 1.0), read_scale("noise_w", 0.333)];
         let phonemizer = Phonemizer::load(&dict_path)?;
-        let session = ort::session::Session::builder(env)
-            .map_err(|error| format!("Piper session builder failed: {error}"))?
-            .with_intra_threads(4)
-            .map_err(|error| format!("Piper threads failed: {error}"))?
-            .with_inter_threads(1)
-            .map_err(|error| format!("Piper threads failed: {error}"))?
-            .commit_from_file(&model_path)
-            .map_err(|error| format!("cannot load Piper model: {error}"))?;
+        let session = crate::voice::ort_session(env, &model_path, "Piper")?;
         Ok(Self { session, phonemes, phonemizer, scales, sample_rate })
     }
 

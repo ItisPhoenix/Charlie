@@ -237,16 +237,7 @@ fn load_model(env: ort::environment::Environment, files: &ModelFiles) -> Result<
 
     let tokenizer = Tokenizer::from_file(&files.tokenizer)
         .map_err(|error| format!("Laya tokenizer load failed: {error}"))?;
-    let session = ort::session::Session::builder(&env)
-        .map_err(|error| format!("Laya session builder failed: {error}"))?
-        .with_intra_threads(4)
-        .map_err(|error| format!("Laya thread configuration failed: {error}"))?
-        .with_inter_threads(1)
-        .map_err(|error| format!("Laya thread configuration failed: {error}"))?
-        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-        .map_err(|error| format!("Laya optimization configuration failed: {error}"))?
-        .commit_from_file(&files.model)
-        .map_err(|error| format!("Laya model load failed at {}: {error}", files.model.display()))?;
+    let session = crate::voice::ort_session_optimized(&env, &files.model, "Laya")?;
     Ok(Model {
         _env: env,
         session,

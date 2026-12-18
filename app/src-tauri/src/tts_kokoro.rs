@@ -123,14 +123,7 @@ impl KokoroEngine {
         for chunk in voice_bytes.chunks_exact(4) {
             voice_data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
-        let session = ort::session::Session::builder(env)
-            .map_err(|error| format!("Kokoro session builder failed: {error}"))?
-            .with_intra_threads(4)
-            .map_err(|error| format!("Kokoro threads failed: {error}"))?
-            .with_inter_threads(1)
-            .map_err(|error| format!("Kokoro threads failed: {error}"))?
-            .commit_from_file(&model_path)
-            .map_err(|error| format!("cannot load Kokoro model: {error}"))?;
+        let session = crate::voice::ort_session(env, &model_path, "Kokoro")?;
         Ok(Self { session, tokens, phonemizer, voice: voice_data, voice_id: voice, sample_rate: SAMPLE_RATE })
     }
 
