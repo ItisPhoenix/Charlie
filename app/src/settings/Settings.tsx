@@ -605,14 +605,12 @@ function Brain() {
   );
 }
 
-type ControlMode = "dry_run" | "background" | "drive" | "guide";
-type BehaviorView = { mode: ControlMode; confirm_send: boolean; confirm_delete: boolean; confirm_pay: boolean; confirm_shell: boolean };
+type ControlMode = "background" | "drive";
+type BehaviorView = { mode: ControlMode; dry_run: boolean; confirm_send: boolean; confirm_delete: boolean; confirm_pay: boolean; confirm_shell: boolean };
 
 const CONTROL_MODES: ReadonlyArray<{ id: ControlMode; name: string; hint: string }> = [
-  { id: "dry_run", name: "Dry-run", hint: "Says what it would do; touches nothing." },
-  { id: "background", name: "Background", hint: "Activates buttons by name through UI Automation while Charlie's own cursor shows the click — your mouse and keyboard stay free. Typing, keys, scroll and drag need Drive." },
-  { id: "drive", name: "Drive", hint: "Uses the real mouse and keyboard; moving the mouse or Esc takes back control." },
-  { id: "guide", name: "Guide", hint: "Points and tells you what to do; you perform every action." },
+  { id: "drive", name: "Hands on", hint: "Uses the real mouse and keyboard; moving the mouse or Esc takes back control." },
+  { id: "background", name: "Background", hint: "Acts through controls without moving your mouse. Buttons, typing and scrolling work; keys and drag need Hands on." },
 ];
 
 function Control() {
@@ -628,6 +626,7 @@ function Control() {
   const save = (next: BehaviorView): void => {
     void invoke<BehaviorView>("behavior_save", {
       mode: next.mode,
+      dryRun: next.dry_run,
       confirmSend: next.confirm_send,
       confirmDelete: next.confirm_delete,
       confirmPay: next.confirm_pay,
@@ -647,7 +646,7 @@ function Control() {
       return next;
     });
   };
-  const mode = CONTROL_MODES.find((item) => item.id === view?.mode) ?? CONTROL_MODES[2];
+  const mode = CONTROL_MODES.find((item) => item.id === view?.mode) ?? CONTROL_MODES[0];
   return (
     <>
       <h2>Control</h2>
@@ -658,6 +657,9 @@ function Control() {
               <button type="button" key={item.id} role="radio" aria-checked={view?.mode === item.id} className={view?.mode === item.id ? "on" : ""} onClick={() => change({ mode: item.id })}>{item.name}</button>
             ))}
           </div>
+        </Row>
+        <Row label="Show the plan first" hint="Says what it would do and touches nothing until you say go.">
+          <Toggle label="Show the plan first" on={view?.dry_run ?? false} onChange={(dry_run) => change({ dry_run })} />
         </Row>
       </div>
       <div className="group">

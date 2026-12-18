@@ -15,6 +15,7 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
         window_title: "App".into(),
         source: ItemSource::Uia,
         runtime_id: Some("7,1".into()),
+        password: false,
         enabled: true,
         offscreen: false,
     }

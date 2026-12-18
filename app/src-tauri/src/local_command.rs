@@ -215,9 +215,13 @@ fn run_command(command: LocalCommand, mode: crate::behavior::ControlMode, starte
 
 /// Runs one explicit local command without a model, or returns None so the Brain or Live handles it.
 pub(crate) fn try_run(text: &str) -> Option<String> {
+    let behavior = crate::behavior::load();
+    if behavior.dry_run {
+        return None;
+    }
     let started = Instant::now();
     let command = parse_command(text)?;
-    run_command(command, crate::behavior::load().mode, started)
+    run_command(command, behavior.mode, started)
 }
 
 #[cfg(test)]

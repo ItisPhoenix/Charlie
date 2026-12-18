@@ -1,13 +1,15 @@
 //! Acting on the PC: the UI Automation step runner and SendInput layer, wrapped in Charlie's rules. Irreversible steps ask with a countdown pill; password, CAPTCHA, card typing and admin windows hand control back.
 
 mod desktop;
+pub(crate) mod background;
 pub(crate) mod input;
+pub(crate) mod plan;
 pub(crate) mod stops;
 
 #[cfg(test)]
 pub(crate) use desktop::item_line;
 pub(crate) use desktop::screen_items;
-pub(crate) use desktop::{current_foreground_window, current_summary, front_elements_for_fast_lane, front_window_text_in_rect, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
+pub(crate) use desktop::{current_foreground_window, current_summary, front_elements_for_fast_lane, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
 pub(crate) use desktop::note_frame_change;
@@ -42,6 +44,8 @@ pub(crate) enum Status {
     HandBack(HandBack),
     /// Asking Now/Cancel before an irreversible action, with a countdown.
     Confirm(crate::confirm::ConfirmRequest),
+    /// Dry run: the numbered plan shown on the notch, with points on grounded targets.
+    Plan(plan::PlanView),
 }
 
 /// Folder for the per-app lessons file, set once at startup.
@@ -192,6 +196,29 @@ where
     call_with_progress(steps, live, hands, |_| {}).await
 }
 
+pub(crate) fn plans_without_acting(behavior: &crate::behavior::Behavior, generation: u64) -> bool {
+    plan::plans_without_acting(behavior, generation)
+}
+
+fn plan_step_risky(step: &Step, behavior: &crate::behavior::Behavior, front: &stops::Front) -> bool {
+    let element = step.name.clone().or_else(|| step.id.and_then(desktop::listed_element_name));
+    let hard = stops::classify(front, &step.action, element.as_deref());
+    let kind = crate::confirm::classify(&step.action, element.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process);
+    let rules = crate::brain::judge::risk_from_rules(hard, kind);
+    let late = if behavior.judge_enabled {
+        let window = crate::brain::judge::WindowInfo::from_front(front, step.text.clone(), step.keys.clone());
+        crate::brain::judge::risky_configured(&step.action, element.as_deref(), &window)
+    } else {
+        None
+    };
+    if hard.is_some() {
+        return true;
+    }
+    let combined = crate::brain::judge::decide_risk(rules, late);
+    combined.kind != "none"
+        && crate::brain::judge::confirm_kind_for_risk(&combined.kind).is_some_and(|kind| crate::confirm::needs_confirm(kind, behavior))
+}
+
 /// Same as `call`, handing each completed or failed step line to `on_step` as soon as it finishes.
 pub(crate) async fn call_with_progress<L, S, P>(steps: &serde_json::Value, live: L, hands: &Hands<S>, mut on_step: P) -> ActResult
 where
@@ -206,6 +233,25 @@ where
         Some(Err(error)) => return ActResult::report_only(format!("a step was malformed: {error}")),
     };
     let steps = on_monitor(steps, hands.monitor);
+    let behavior = crate::behavior::load();
+    if plans_without_acting(&behavior, hands.generation) {
+        let status_sink = hands.status.clone();
+        let generation = hands.generation;
+        let report = tauri::async_runtime::spawn_blocking(move || {
+            let items = current_summary().map(|summary| summary.items).unwrap_or_default();
+            let front = stops::read_front(desktop::front_elements());
+            let risky = |step: &Step| plan_step_risky(step, &behavior, &front);
+            let resolve = |step: &Step, items: &[ItemSnapshot]| plan::rect_from_items(step, items);
+            let (_, report) = plan::show_preview(&steps, generation, &items, &resolve, &risky, |status| status_sink(status));
+            report
+        })
+        .await
+        .unwrap_or_else(|error| format!("Not done: {error}."));
+        for line in report.lines() {
+            on_step(line.to_string());
+        }
+        return ActResult::report_only(report);
+    }
     let (status, monitor) = (hands.status.clone(), hands.monitor);
     clear_resume();
     crate::companion::acting(hands.generation);
@@ -238,7 +284,7 @@ fn touches_window(step: &Step) -> bool {
     matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "type" | "key" | "drag" | "scroll")
 }
 
-fn describe(step: &Step) -> String {
+pub(crate) fn describe(step: &Step) -> String {
     let what = step.name.clone().or_else(|| step.text.clone().map(|t| format!("\"{}\"", t.chars().take(24).collect::<String>()))).or_else(|| step.app.clone()).or_else(|| step.window.clone()).or_else(|| (!step.keys.is_empty()).then(|| step.keys.join("+")));
     let verb = step.action.replace('_', " ");
     let verb = verb[..1].to_uppercase() + &verb[1..];
@@ -273,16 +319,14 @@ fn typed_history(steps_before: &[Step], name_of: impl Fn(usize) -> Option<String
         .collect()
 }
 
-fn confirm_label_for_step(
+fn confirm_label_from(
     kind: crate::confirm::ConfirmKind,
-    target: Option<&desktop::ResolvedTarget>,
+    element: Option<String>,
     front: &stops::Front,
     steps_before: &[Step],
     step: &Step,
 ) -> String {
-    let element = target
-        .map(desktop::ResolvedTarget::describe)
-        .unwrap_or_else(|| describe(step));
+    let element = element.unwrap_or_else(|| describe(step));
     let (text, recipient) = if kind == crate::confirm::ConfirmKind::Send {
         let fields: Vec<(String, String, String)> = front
             .controls
@@ -296,6 +340,16 @@ fn confirm_label_for_step(
         (None, None)
     };
     crate::confirm::confirm_label(kind, &element, &front.title, &front.process, text.as_deref(), recipient.as_deref())
+}
+
+fn confirm_label_for_step(
+    kind: crate::confirm::ConfirmKind,
+    target: Option<&desktop::ResolvedTarget>,
+    front: &stops::Front,
+    steps_before: &[Step],
+    step: &Step,
+) -> String {
+    confirm_label_from(kind, target.map(desktop::ResolvedTarget::describe), front, steps_before, step)
 }
 
 static PENDING_RESUME: std::sync::Mutex<Option<Vec<Step>>> = std::sync::Mutex::new(None);
@@ -392,10 +446,6 @@ pub(crate) fn has_left_work() -> bool {
     crate::lock_recovering(&LEFT_WORK).is_some()
 }
 
-pub(crate) fn take_left_work() -> Option<LeftWork> {
-    crate::lock_recovering(&LEFT_WORK).take()
-}
-
 fn stop_status(stop: stops::Stop, at: Option<Rect>, resume: bool) -> Status {
     Status::HandBack(HandBack { why: stop.say().to_string(), at, resume })
 }
@@ -462,11 +512,11 @@ fn pause_background(ms: u64, stop: &dyn Fn() -> bool) -> bool {
     stop()
 }
 
-fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status), on_step: &mut dyn FnMut(&str)) -> Result<String, String> {
+fn run_background(steps: &[Step], behavior: &crate::behavior::Behavior, stop: &dyn Fn() -> bool, status: &dyn Fn(Status), on_step: &mut dyn FnMut(&str)) -> Result<String, String> {
     for step in steps {
         desktop::validate(step)?;
     }
-    let outcome = run_background_steps(steps, stop, status, on_step);
+    let outcome = run_background_steps(steps, behavior, stop, status, on_step);
     // Always fade Charlie's own cursor when the run ends, including on failure or stop.
     status(Status::Pointer(PointerHint::Clear));
     outcome
@@ -509,13 +559,115 @@ fn raised_confirm_kind(
     crate::brain::judge::confirm_kind_for_risk(&combined.kind).filter(|raised| Some(*raised) != kind)
 }
 
+fn background_late_risk(
+    step: &Step,
+    target_name: Option<&str>,
+    front: &stops::Front,
+    behavior: &crate::behavior::Behavior,
+) -> Option<crate::brain::judge::Risk> {
+    if !behavior.judge_enabled {
+        return None;
+    }
+    let element = target_name.map(str::to_string).or_else(|| step.name.clone()).or_else(|| step.id.and_then(desktop::listed_element_name));
+    let window = crate::brain::judge::WindowInfo::from_front(front, step.text.clone(), step.keys.clone());
+    crate::brain::judge::risky_configured(&step.action, element.as_deref(), &window)
+}
+
+fn background_ask(
+    kind: crate::confirm::ConfirmKind,
+    target: Option<&background::ResolvedTarget>,
+    front: &stops::Front,
+    steps_before: &[Step],
+    step: &Step,
+    behavior: &crate::behavior::Behavior,
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+) -> Result<(), String> {
+    if !crate::confirm::needs_confirm(kind, behavior) {
+        return Ok(());
+    }
+    let label = confirm_label_from(kind, target.map(background::ResolvedTarget::describe), front, steps_before, step);
+    if crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+        Ok(())
+    } else {
+        status(Status::Doing("Not confirmed".into()));
+        Err(format!("{} needed confirmation and was not done.", describe(step)))
+    }
+}
+
+fn background_gate(
+    step: &Step,
+    target: Option<&background::ResolvedTarget>,
+    front: &stops::Front,
+    behavior: &crate::behavior::Behavior,
+    steps_before: &[Step],
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+) -> Result<(), String> {
+    let aimed = target.map(|target| target.name.clone()).or_else(|| step.name.clone());
+    let hard = stops::classify(front, &step.action, aimed.as_deref());
+    if let Some(hard) = hard {
+        return background_stop_status(hard, front, target, step, status);
+    }
+    let kind = crate::confirm::classify(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process);
+    if let Some(kind) = kind {
+        background_ask(kind, target, front, steps_before, step, behavior, stop, status)?;
+    }
+    let late_risk = background_late_risk(step, aimed.as_deref(), front, behavior);
+    if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
+        background_ask(raised, target, front, steps_before, step, behavior, stop, status)?;
+    }
+    Ok(())
+}
+
+fn background_stop_status(stop: stops::Stop, front: &stops::Front, target: Option<&background::ResolvedTarget>, step: &Step, status: &dyn Fn(Status)) -> Result<(), String> {
+    let aimed = target.map(|target| target.name.clone()).or_else(|| step.name.clone());
+    let at = stops::target(front, stop, &step.action, aimed.as_deref()).or_else(|| target.map(|target| target.rect));
+    status(stop_status(stop, at, false));
+    Err(stops::refusal(stop))
+}
+
+fn background_outcome(
+    step: &Step,
+    target_name: &str,
+    at: Option<Rect>,
+    outcome: desktop::VerifyOutcome,
+    status: &dyn Fn(Status),
+) -> Result<(), String> {
+    if outcome.is_changed() {
+        return Ok(());
+    }
+    match failure_policy(crate::behavior::ControlMode::Background, &step.action, target_name, outcome, 1, false) {
+        StepDecision::Continue | StepDecision::RetryViaUiaInvoke => Ok(()),
+        StepDecision::AskHandsOn { prompt } | StepDecision::StopAndAsk { prompt } => {
+            status(Status::HandBack(HandBack { why: prompt.clone(), at, resume: false }));
+            Err(prompt)
+        }
+        StepDecision::ReportTargetLost { message } => {
+            desktop::reread_after_target_lost();
+            Err(message)
+        }
+    }
+}
+
+fn background_resolve(step: &Step) -> Result<background::ResolvedTarget, String> {
+    let snapshot = desktop::background_snapshot_targets();
+    background::resolve_target(step, &snapshot, desktop::foreground_root(), desktop::background_uia()).map_err(|error| {
+        if error.starts_with("target_lost") {
+            desktop::reread_after_target_lost();
+        }
+        error
+    })
+}
+
 fn run_background_steps(
     steps: &[Step],
+    behavior: &crate::behavior::Behavior,
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
     on_step: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
-    let behavior = crate::behavior::load();
+    let uia = desktop::background_uia();
     let mut report: Vec<String> = Vec::new();
     let mut emit = |line: String| {
         on_step(&line);
@@ -538,86 +690,11 @@ fn run_background_steps(
             }
             "learn" => emit("Lesson noted.".into()),
             "click" | "double_click" | "right_click" => {
-                let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
-                let target = match target_result {
+                let target = match background_resolve(step) {
                     Ok(target) => target,
                     Err(error) => {
-                        if error.starts_with("target_lost") {
-                            desktop::reread_after_target_lost();
-                        }
-                        if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
-                            emit(route.offer());
-                            break 'steps;
-                        }
-                        return Err(error);
-                    }
-                };
-                let aimed = target
-                    .as_ref()
-                    .map(|target| target.name.clone())
-                    .ok_or("Background mode needs a button name or id; switch to Drive for pointer steps.")?;
-                let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
-                let (front, hard, kind) = match point {
-                    Some(point) => classify_at_point(
-                        point,
-                        &step.action,
-                        Some(&aimed),
-                        None,
-                        &[],
-                        desktop::root_window_under_point,
-                        stops::window_front,
-                    ),
-                    None => {
-                        let front = stops::Front::default();
-                        let hard = stops::classify(&front, &step.action, Some(&aimed));
-                        let kind = crate::confirm::classify(&step.action, Some(&aimed), None, &[], &front.title, &front.process);
-                        (front, hard, kind)
-                    }
-                };
-                if let Some(hard) = hard {
-                    status(stop_status(hard, stops::target(&front, hard, &step.action, Some(&aimed)), false));
-                    return Err(stops::refusal(hard));
-                }
-                if let Some(kind) = kind {
-                    if crate::confirm::needs_confirm(kind, &behavior) {
-                        let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
-                        if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                            status(Status::Doing("Not confirmed".into()));
-                            return Err(format!("{} needed confirmation and was not done.", describe(step)));
-                        }
-                    }
-                }
-                if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
-                    if crate::confirm::needs_confirm(raised, &behavior) {
-                        let label = confirm_label_for_step(raised, target.as_ref(), &front, &steps[..index], step);
-                        if !crate::confirm::ask(raised, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                            status(Status::Doing("Not confirmed".into()));
-                            return Err(format!("{} needed confirmation and was not done.", describe(step)));
-                        }
-                    }
-                }
-                // A target without UIA Invoke that advertises a shortcut uses the key route as the next step.
-                if !desktop::uia_invoke_supported(&aimed) {
-                    if let Some(route) = desktop::keyboard_route_for(&aimed) {
-                        emit(route.offer());
-                        break 'steps;
-                    }
-                }
-                // Background mode never moves the user's mouse: Charlie's own overlay cursor glides to the control,
-                // then UI Automation activates it while the user's pointer stays free.
-                let at = desktop::uia_target_rect(&aimed);
-                if let Some(at) = at {
-                    status(Status::Pointer(PointerHint::Move { at, action: step.action.clone() }));
-                    if pause_background(320, stop) {
-                        return Err("stopped".into());
-                    }
-                }
-                let result = desktop::verify_background_action(step, || desktop::uia_invoke(&aimed));
-                let (line, outcome) = match result {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        if error.contains("cannot be activated") {
-                            if let Some(route) = desktop::keyboard_route_for(&aimed) {
+                        if !error.starts_with("ambiguous") {
+                            if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
                                 emit(route.offer());
                                 break 'steps;
                             }
@@ -625,38 +702,82 @@ fn run_background_steps(
                         return Err(error);
                     }
                 };
-                if let Some(at) = at {
-                    status(Status::Pointer(PointerHint::Click { at, action: step.action.clone() }));
-                    if pause_background(180, stop) {
-                        return Err("stopped".into());
+                let front = stops::window_front(target.root);
+                background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
+                if !uia.invoke_supported(target.root, &target.runtime_id) {
+                    if let Some(route) = desktop::keyboard_route_for(&target.name) {
+                        emit(route.offer());
+                        break 'steps;
                     }
                 }
-                if outcome.is_changed() {
-                    emit(line);
-                } else {
-                    let decision = failure_policy(
-                        crate::behavior::ControlMode::Background,
-                        &step.action,
-                        &aimed,
-                        outcome,
-                        1,
-                        false,
-                    );
-                    match decision {
-                        StepDecision::Continue => emit(line),
-                        StepDecision::AskHandsOn { prompt } | StepDecision::StopAndAsk { prompt } => {
-                            status(Status::HandBack(HandBack { why: prompt.clone(), at, resume: false }));
-                            return Err(prompt);
-                        }
-                        StepDecision::ReportTargetLost { message } => {
-                            desktop::reread_after_target_lost();
-                            return Err(message);
-                        }
-                        StepDecision::RetryViaUiaInvoke => emit(line),
-                    }
+                status(Status::Pointer(PointerHint::Move { at: target.rect, action: step.action.clone() }));
+                if pause_background(320, stop) {
+                    return Err("stopped".into());
                 }
+                let result = desktop::verify_background_action(step, Some(&target), || background::invoke_target(&target, uia));
+                let (line, outcome) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if error.contains("cannot be activated") {
+                            if let Some(route) = desktop::keyboard_route_for(&target.name) {
+                                emit(route.offer());
+                                break 'steps;
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                status(Status::Pointer(PointerHint::Click { at: target.rect, action: step.action.clone() }));
+                if pause_background(180, stop) {
+                    return Err("stopped".into());
+                }
+                background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
+                emit(line);
             }
-            other => return Err(format!("Background mode cannot {}; switch to Drive.", other.replace('_', " "))),
+            "type" => {
+                let target = background_resolve(step)?;
+                let front = stops::window_front(target.root);
+                if let Some(stop) = background::type_stop(&target, &front) {
+                    background_stop_status(stop, &front, Some(&target), step, status)?;
+                }
+                background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
+                let result = desktop::verify_background_action(step, Some(&target), || {
+                    background::set_value_target(step, &target, uia).map_err(|failure| match failure {
+                        background::BackgroundFailure::Stop { stop, at } => {
+                            status(stop_status(stop, at, false));
+                            stops::refusal(stop)
+                        }
+                        background::BackgroundFailure::Failed(error) => error,
+                    })
+                });
+                let (line, outcome) = result?;
+                background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
+                emit(line);
+            }
+            "scroll" => {
+                let snapshot = desktop::background_snapshot_targets();
+                let target = match background::resolve_scroll_target(step, &snapshot, desktop::foreground_root(), uia) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if error.starts_with("target_lost") {
+                            desktop::reread_after_target_lost();
+                        }
+                        return Err(error);
+                    }
+                };
+                let front = target.as_ref().map_or_else(|| stops::read_front(desktop::front_elements()), |target| stops::window_front(target.root));
+                background_gate(step, target.as_ref(), &front, behavior, &steps[..index], stop, status)?;
+                let actions = background::scroll_actions(step.direction.as_deref().unwrap_or("down"), step.amount)?;
+                let result = desktop::verify_background_action(step, target.as_ref(), || {
+                    background::perform_scroll(uia, target.as_ref(), desktop::foreground_root(), &actions, &|| stop())
+                });
+                let (line, outcome) = result?;
+                let name = target.as_ref().map_or_else(|| "window".to_string(), |target| target.name.clone());
+                let at = target.as_ref().map(|target| target.rect);
+                background_outcome(step, &name, at, outcome, status)?;
+                emit(line);
+            }
+            other => return Err(format!("Background mode cannot {}; switch to Hands on.", other.replace('_', " "))),
         }
     }
     Ok(report.join("\n"))
@@ -681,8 +802,18 @@ pub(crate) fn run_with_progress(
     status: &dyn Fn(Status),
     on_step: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
-    let _acting = ACTING_LOCK.try_lock().map_err(|_| "Charlie is already doing something on the PC.".to_string())?;
     let behavior = crate::behavior::load();
+    run_with_behavior(steps, &behavior, stop, status, on_step)
+}
+
+fn run_with_behavior(
+    steps: &[Step],
+    behavior: &crate::behavior::Behavior,
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let _acting = ACTING_LOCK.try_lock().map_err(|_| "Charlie is already doing something on the PC.".to_string())?;
     match behavior.mode {
         crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => {
             let report = non_drive_report(steps, behavior.mode)?;
@@ -691,7 +822,7 @@ pub(crate) fn run_with_progress(
             }
             return Ok(report);
         }
-        crate::behavior::ControlMode::Background => return run_background(steps, stop, status, on_step),
+        crate::behavior::ControlMode::Background => return run_background(steps, behavior, stop, status, on_step),
         crate::behavior::ControlMode::Drive => {}
     }
     take_back::start();
@@ -709,7 +840,7 @@ pub(crate) fn run_with_progress(
         }
         if touches_window(step) {
             desktop::focus_item_window(step)?;
-            let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
+            let (target_result, late_risk) = ground_step_with_risk(step, behavior);
             let target = match target_result {
                 Ok(target) => target,
                 Err(error) => {
@@ -787,6 +918,53 @@ pub(crate) fn resume(stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Option
     Some(run(&steps, stop, status))
 }
 
+pub(crate) fn has_pending_plan() -> bool {
+    plan::has_pending()
+}
+
+pub(crate) fn take_pending_plan() -> Option<plan::PendingPlan> {
+    plan::take_pending()
+}
+
+pub(crate) fn clear_pending_plan() {
+    plan::clear_pending();
+}
+
+pub(crate) fn set_plan_request(generation: u64, plan_only: bool) {
+    plan::set_request(generation, plan_only);
+}
+
+pub(crate) fn clear_plan_request() {
+    plan::clear_request();
+}
+
+pub(crate) fn is_dry_run_phrase(text: &str) -> bool {
+    plan::is_dry_run_phrase(text)
+}
+
+pub(crate) fn is_go_phrase(text: &str) -> bool {
+    plan::is_go_phrase(text)
+}
+
+/// Runs a pending plan after a fresh snapshot read, bypassing only the dry-run setting for this confirmed run.
+pub(crate) fn go_pending_plan(
+    pending: plan::PendingPlan,
+    resnapshot: impl FnOnce() -> Result<Vec<ItemSnapshot>, String>,
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    plan::execute_pending(pending, resnapshot, |steps| {
+        let mut behavior = crate::behavior::load();
+        behavior.dry_run = false;
+        behavior.mode = match behavior.mode {
+            crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => crate::behavior::ControlMode::Drive,
+            mode => mode,
+        };
+        run_with_behavior(steps, &behavior, stop, status, on_step)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,12 +1039,12 @@ mod tests {
                 assert!(!hand.resume);
                 assert!(hand.why.contains("human check"), "{}", hand.why);
             }
-            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) | Status::Plan(_) => panic!("expected a hand-back"),
         }
         let password = stop_status(stops::Stop::Password, Some((1, 2, 3, 4)), false);
         match password {
             Status::HandBack(hand) => assert_eq!(hand.at, Some((1, 2, 3, 4))),
-            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) | Status::Plan(_) => panic!("expected a hand-back"),
         }
     }
 
@@ -939,7 +1117,7 @@ mod tests {
                 assert!(hand.why.contains("moved the mouse"));
                 assert_eq!(hand.at, None);
             }
-            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
+            Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) | Status::Plan(_) => panic!("expected a hand-back"),
         }
         let remaining = take_resume().expect("paused steps remembered");
         assert_eq!(remaining.len(), 2);

@@ -28,6 +28,21 @@ describe("brain kind settings", () => {
   });
 });
 
+describe("control settings", () => {
+  it("settings_lists_two_control_modes", () => {
+    const controlSource = settingsSource.slice(settingsSource.indexOf("type ControlMode"), settingsSource.indexOf("type DictationView"));
+    expect(controlSource).toContain('name: "Hands on"');
+    expect(controlSource).toContain('name: "Background"');
+    expect(controlSource).toContain('"Show the plan first"');
+    expect(controlSource).toContain("dryRun: next.dry_run");
+    expect(controlSource).not.toContain('id: "guide"');
+    expect(controlSource).not.toContain('id: "dry_run"');
+    expect(controlSource).not.toContain('name: "Guide"');
+    expect(controlSource).not.toContain('name: "Dry-run"');
+    expect(controlSource).not.toContain('name: "Drive"');
+  });
+});
+
 describe("listening style settings", () => {
   it("voice_page_saves_listening_style_with_brain_settings_preserved", () => {
     const voiceSource = settingsSource.slice(settingsSource.indexOf("function Voice()"), settingsSource.indexOf("function Island()"));

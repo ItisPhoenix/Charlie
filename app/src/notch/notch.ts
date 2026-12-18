@@ -368,10 +368,29 @@ export function startNotch(): void {
       void invoke("live_stop_now").catch(() => undefined);
       return;
     }
-    if (action === "plan-cancel" || action === "plan-go") {
-      // The plan preview is dismissed; running a plan is not wired to a backend command yet.
+    if (action === "plan-cancel") {
       state = { kind: "idle" };
       renderPill();
+      void invoke("plan_cancel").catch(() => undefined);
+      return;
+    }
+    if (action === "plan-go") {
+      state = { kind: "act", caption: "Running the plan" };
+      renderPill();
+      void invoke<boolean>("plan_go").then(
+        (started) => {
+          if (!started && state.kind === "act") {
+            state = { kind: "idle" };
+            renderPill();
+          }
+        },
+        () => {
+          if (state.kind === "act") {
+            state = { kind: "idle" };
+            renderPill();
+          }
+        },
+      );
     }
   });
 

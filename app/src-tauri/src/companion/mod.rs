@@ -361,6 +361,13 @@ fn input_loop(app: AppHandle) {
         if keys.esc && !esc_was && acting != 0 && acting == GENERATION.load(Ordering::Acquire) && !crate::act::sent_keys_lately() {
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
+        if keys.esc && !esc_was && !crate::act::sent_keys_lately() {
+            crate::act::clear_plan_request();
+            if crate::act::has_pending_plan() {
+                crate::act::clear_pending_plan();
+                crate::live::clear_graphics(Some(&app));
+            }
+        }
         if keys.esc && !esc_was && crate::live::continuous_active() && !crate::act::sent_keys_lately() {
             crate::live::interrupt_continuous();
         }
@@ -501,6 +508,8 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             mic::cancel();
             crate::live::cancel_hold();
             clear_pending_snapshot();
+            crate::act::clear_pending_plan();
+            crate::act::clear_plan_request();
             crate::listen_loop::set_hold(false);
             TEXT_OPEN.store(false, Ordering::Release);
             restore_foreground();
@@ -765,6 +774,61 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
                 "from": sink.from,
             }));
         }
+        crate::act::Status::Plan(view) => {
+            let steps: Vec<serde_json::Value> = view
+                .steps
+                .iter()
+                .map(|step| {
+                    let mut item = serde_json::json!({ "text": step.text, "risky": step.risky });
+                    if let Some(note) = &step.note {
+                        item["note"] = serde_json::Value::String(note.clone());
+                    }
+                    item
+                })
+                .collect();
+            let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "plan", "steps": steps, "from": sink.from }));
+            emit_plan_points(app, &view);
+        }
+    }
+}
+
+/// Draws a numbered point marker on each grounded plan target across the overlays that contain it.
+fn emit_plan_points(app: &AppHandle, view: &crate::act::plan::PlanView) {
+    use crate::draw::draw_ops::{build_draw_payload, validate_draw_ops, DrawOpKind, RawDrawOp};
+    for overlay in overlays() {
+        let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
+        let mut raw = Vec::new();
+        for (index, step) in view.steps.iter().enumerate() {
+            let Some(rect) = step.rect else { continue };
+            let Some((left, top, width, height)) = crate::draw::draw_ops::physical_rect_to_canvas(rect, monitor) else { continue };
+            raw.push(RawDrawOp {
+                kind: DrawOpKind::Point,
+                x: Some(left + width * 0.5),
+                y: Some(top + height * 0.5),
+                w: None,
+                h: None,
+                to_x: None,
+                to_y: None,
+                text: None,
+                element: None,
+                to_element: None,
+                id: None,
+                to_id: None,
+                color: Some("amber".into()),
+                fill: None,
+                closed: None,
+                points: None,
+                line_width: None,
+                delay_ms: Some((index as u32 * 120).min(5_000)),
+                ttl_ms: Some(30_000),
+            });
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(ops) = validate_draw_ops(raw) else { continue };
+        let payload = build_draw_payload(&ops, "plan");
+        let _ = app.emit_to(&overlay.label, "companion://point", payload);
     }
 }
 
@@ -881,11 +945,117 @@ pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> R
     Ok(resume_pending(&app))
 }
 
+fn plan_monitor() -> (i32, i32, u32, u32) {
+    if let Some((x, y)) = cursor_position() {
+        if let Some(overlay) = overlays().into_iter().find(|overlay| overlay.contains(x, y)) {
+            return (overlay.x, overlay.y, overlay.width, overlay.height + 1);
+        }
+    }
+    crate::platform::monitors::active_monitor_rect().unwrap_or((0, 0, 1920, 1080))
+}
+
+fn fresh_plan_snapshot(monitor: (i32, i32, u32, u32)) -> Result<Vec<crate::act::ItemSnapshot>, String> {
+    let shot = crate::platform::screen_capture::capture_question(monitor)
+        .ok()
+        .filter(|(_, mime, _)| *mime == "image/jpeg");
+    let frame = shot.and_then(|(_, _, frame)| frame);
+    let focus = crate::act::Focus { cursor: cursor_position(), region: None };
+    let items = crate::act::screen_items(monitor, frame.as_ref(), &focus);
+    let (_, summary) = crate::act::use_items_with_summary(Some(items));
+    summary
+        .map(|summary| summary.items)
+        .ok_or_else(|| "could not read the screen; ask again.".to_string())
+}
+
+/// Starts running the pending plan after a fresh snapshot read; false when there is no pending plan.
+fn start_plan_go(app: &AppHandle, from: &str, monitor: Option<(i32, i32, u32, u32)>) -> bool {
+    let Some(pending) = crate::act::take_pending_plan() else { return false };
+    let monitor = monitor.unwrap_or_else(plan_monitor);
+    let (generation, guard) = start_action();
+    let status_app = app.clone();
+    let status_from = from.to_string();
+    let ended_in_hand = Arc::new(AtomicBool::new(false));
+    let flag = ended_in_hand.clone();
+    let status = move |status: crate::act::Status| {
+        if matches!(status, crate::act::Status::HandBack(_)) {
+            flag.store(true, Ordering::Release);
+        }
+        let sink = StatusSink { from: status_from.clone(), overlay: None, monitor: Some(monitor) };
+        emit_status(&status_app, &sink, status);
+    };
+    let live = move || still_current(generation);
+    let finish_app = app.clone();
+    let finish_from = from.to_string();
+    tauri::async_runtime::spawn(async move {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            crate::act::go_pending_plan(pending, || fresh_plan_snapshot(monitor), &live, &status, &mut |_| {})
+        })
+        .await;
+        match outcome {
+            Ok(Err(error)) => eprintln!("charlie plan: {error}"),
+            Err(error) => eprintln!("charlie plan: {error}"),
+            Ok(Ok(_)) => {}
+        }
+        if !ended_in_hand.load(Ordering::Acquire) {
+            let _ = finish_app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": finish_from }));
+        }
+    });
+    true
+}
+
+/// Runs the pending plan from the notch Go button after re-reading the screen.
+#[tauri::command]
+pub fn plan_go(window: tauri::WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
+    Ok(start_plan_go(&app, "plan", None))
+}
+
+/// Drops the pending plan and its marks from the notch Cancel button.
+#[tauri::command]
+pub fn plan_cancel(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
+    crate::act::clear_pending_plan();
+    crate::act::clear_plan_request();
+    crate::live::clear_graphics(Some(&app));
+    Ok(())
+}
+
+fn handle_plan_go_text(app: &AppHandle, label: &str, turn: u32, text: Option<&str>) -> bool {
+    if !text.is_some_and(crate::act::is_go_phrase) || !crate::act::has_pending_plan() {
+        return false;
+    }
+    let monitor = overlays()
+        .into_iter()
+        .find(|overlay| overlay.label == label)
+        .map(|overlay| (overlay.x, overlay.y, overlay.width, overlay.height + 1));
+    if !start_plan_go(app, label, monitor) {
+        return false;
+    }
+    let _ = app.emit_to(
+        label,
+        "companion://say",
+        Say {
+            turn,
+            say: "Running the plan.".into(),
+            draw: None,
+            scene: Vec::new(),
+            next: Vec::new(),
+            voiced: false,
+            hands_free: false,
+        },
+    );
+    let _ = app.emit_to(label, "companion://say-end", turn);
+    true
+}
+
 /// Stops Charlie's speech, marks and acting runs without asking a brain; short voice commands run locally.
 pub(crate) fn stop_locally(app: &AppHandle) {
     let _ = cancel_generation();
     crate::live::interrupt_continuous();
     crate::act::clear_resume();
+    crate::act::clear_pending_plan();
+    crate::act::clear_plan_request();
     crate::live::clear_graphics(Some(app));
 }
 
@@ -893,6 +1063,7 @@ async fn answer_command(app: &AppHandle, label: &str, turn: u32, command: crate:
     match command {
         crate::listen::VoiceCommand::Stop => stop_locally(app),
         crate::listen::VoiceCommand::GoOn => {
+            crate::act::clear_pending_plan();
             resume_pending(app);
         }
     }
@@ -974,6 +1145,13 @@ pub(crate) async fn ask_inner(
         } else {
             return answer_command(&app, &label, turn, command).await;
         }
+    }
+    if handle_plan_go_text(&app, &label, turn, text.as_deref()) {
+        return Ok(());
+    }
+    if text.as_deref().is_some_and(|value| !value.trim().is_empty()) {
+        crate::act::clear_pending_plan();
+        crate::act::clear_plan_request();
     }
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
     // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
@@ -1065,13 +1243,30 @@ pub(crate) async fn ask_inner(
             return answer_command(&app, &label, turn, command).await;
         }
     }
+    if handle_plan_go_text(&app, &label, turn, text.as_deref()) {
+        return Ok(());
+    }
+    crate::act::clear_pending_plan();
+    let plan_phrase = text.as_deref().is_some_and(crate::act::is_dry_run_phrase);
+    let plan_only = crate::behavior::load().dry_run || plan_phrase;
+    crate::act::set_plan_request(generation, plan_phrase);
     crate::act::clear_resume();
-    if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {
-        let spoken = spoken.to_string();
-        if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
-            let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free });
-            let _ = app.emit_to(&label, "companion://say-end", turn);
-            return Ok(());
+    let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
+    if plan_only {
+        if let Some(original) = text.as_deref() {
+            text = Some(format!(
+                "{original}\n\nShow the plan only: return the steps this request needs as act steps. Charlie will show them as a plan and will not run them unless the user says go."
+            ));
+        }
+    }
+    if !plan_only {
+        if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {
+            let spoken = spoken.to_string();
+            if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
+                let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free });
+                let _ = app.emit_to(&label, "companion://say-end", turn);
+                return Ok(());
+            }
         }
     }
     let overlay = overlays().into_iter().find(|o| o.label == label).ok_or("Unknown overlay.")?;
@@ -1107,7 +1302,6 @@ pub(crate) async fn ask_inner(
     let mut look_gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     let look_bytes = jpeg.as_ref().map_or(0, Vec::len);
     let _ = look_gate.observe(look_mode, pixel_signature.as_ref(), screen_summary.as_ref(), true, look_bytes);
-    let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
     let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
     let mut sink = TurnSink::new(app.clone(), label.clone(), turn, monitor, using_live, !using_live && adapter.uses_local_tts(), hands_free);
@@ -1149,7 +1343,12 @@ pub(crate) async fn ask_inner(
                         return Err(error);
                     }
                     let local = if source == "voice" {
-                        if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, "voice", false, fallback.text.as_deref()) {
+                        let fallback_plan = plan_only
+                            || crate::behavior::load().dry_run
+                            || fallback.text.as_deref().is_some_and(crate::act::is_dry_run_phrase);
+                        if fallback_plan {
+                            None
+                        } else if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, "voice", false, fallback.text.as_deref()) {
                             let spoken = spoken.to_string();
                             tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten()
                         } else {

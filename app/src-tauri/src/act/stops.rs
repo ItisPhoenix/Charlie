@@ -42,7 +42,7 @@ pub(crate) struct Control {
 }
 
 /// What the front window shows, read before each step that clicks, types or presses keys.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Front {
     pub process: String,
     pub class: String,

@@ -123,6 +123,8 @@ pub fn run() {
             companion::overlay_pointer,
             companion::companion_open_chat,
             companion::companion_resume,
+            companion::plan_go,
+            companion::plan_cancel,
             confirm::confirm_answer,
             behavior::behavior_get,
             behavior::behavior_save,

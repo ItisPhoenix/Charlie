@@ -84,6 +84,7 @@ struct Element {
     window_title: String,
     source: ItemSource,
     runtime_id: Option<String>,
+    password: bool,
     enabled: bool,
     offscreen: bool,
 }
@@ -563,21 +564,49 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch)
 }
 
 /// Background-mode action verification: UIA Invoke/pattern action, then the same verify_step checks as Drive.
-pub(crate) fn verify_background_action(step: &Step, action: impl FnOnce() -> Result<String, String>) -> Result<(String, VerifyOutcome), String> {
+pub(crate) fn verify_background_action(
+    step: &Step,
+    target: Option<&super::background::ResolvedTarget>,
+    action: impl FnOnce() -> Result<String, String>,
+) -> Result<(String, VerifyOutcome), String> {
     if !verifiable_action(step) {
         return action().map(|line| (line, VerifyOutcome::Changed));
     }
     let watch = UiaEventWatch::start();
     watch.clear();
-    let before = observe_signals(step, false);
+    let before = observe_background_signals(step, target, false);
     let frame_before = capture_frame_probe();
     watch.clear();
     let line = action()?;
     let _ = watch.wait(Duration::from_millis(40));
-    let mut after = observe_signals(step, true);
+    let mut after = observe_background_signals(step, target, true);
     let frame_after = capture_frame_probe();
     let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), &watch);
     Ok((line, outcome))
+}
+
+fn observe_background_signals(step: &Step, target: Option<&super::background::ResolvedTarget>, after_action: bool) -> StepSignals {
+    let Some(target) = target else { return observe_signals(step, after_action) };
+    let mut signals = StepSignals {
+        focused: focused_descriptor(),
+        focused_value: focused_text().unwrap_or_default(),
+        ..Default::default()
+    };
+    match background_uia().state(target.root, &target.runtime_id) {
+        Some(state) => {
+            signals.target_present = true;
+            signals.target_name = Some(if state.name.trim().is_empty() { target.name.clone() } else { state.name });
+            signals.target_rect = Some(if has_area(state.rect) { state.rect } else { target.rect });
+            signals.target_value = state.value;
+            signals.target_selected = state.selected;
+            signals.target_toggled = state.toggled;
+            signals.scroll_percent = state.scroll_vertical;
+            signals.scroll_horizontal_percent = state.scroll_horizontal;
+            signals.target_focused = state.focused;
+        }
+        None => signals.target_lost = true,
+    }
+    signals
 }
 
 pub(crate) fn reread_after_target_lost() {
@@ -2440,6 +2469,7 @@ fn screen_text_elements(lines: Vec<crate::platform::ocr::OcrWord>, tag: impl Fn(
                 window_title,
                 source: ItemSource::Ocr,
                 runtime_id: None,
+                password: false,
                 enabled: true,
                 offscreen: false,
             })
@@ -2471,6 +2501,7 @@ fn icon_elements(icons: &[crate::icon_detect::IconBox], existing: &[Element], ta
                 window_title,
                 source: ItemSource::Icon,
                 runtime_id: None,
+                password: false,
                 enabled: true,
                 offscreen: false,
             })
@@ -2756,21 +2787,311 @@ fn title_of_window(_hwnd: isize) -> String {
     (unsafe { GetWindowRect(hwnd, &mut r) } != 0).then_some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
 }
 
-/// Background mode: finds the exact visible control by name and returns its bounding rectangle for Charlie's own overlay cursor.
-#[cfg(windows)]
-pub(crate) fn uia_target_rect(name: &str) -> Option<(i32, i32, i32, i32)> {
-    let wanted = name.trim();
-    if wanted.is_empty() {
-        return None;
+fn root_of(window: isize) -> isize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+        if window == 0 {
+            return 0;
+        }
+        let root = unsafe { GetAncestor(window as _, GA_ROOT) };
+        if root.is_null() { window } else { root as isize }
     }
-    let element = uia_element(wanted).ok()?;
-    let r = unsafe { element.CurrentBoundingRectangle().ok()? };
-    (r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+    #[cfg(not(windows))]
+    {
+        window
+    }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn uia_target_rect(_name: &str) -> Option<(i32, i32, i32, i32)> {
-    None
+pub(crate) fn foreground_root() -> isize {
+    #[cfg(windows)]
+    {
+        front_window().map(|window| root_of(window as isize)).unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub(crate) fn background_snapshot_targets() -> Vec<super::background::SnapshotItem> {
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref()
+        .map(|snapshot| {
+            snapshot
+                .elements
+                .iter()
+                .map(|element| super::background::SnapshotItem {
+                    id: element.id,
+                    root: root_of(element.window),
+                    role: element.role.to_string(),
+                    name: element.name.clone(),
+                    runtime_id: element.runtime_id.clone(),
+                    rect: element.rect,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn background_uia() -> &'static dyn super::background::Uia {
+    &SystemBackgroundUia
+}
+
+struct SystemBackgroundUia;
+
+fn element_to_background(element: Element) -> super::background::BgElement {
+    super::background::BgElement {
+        role: element.role.to_string(),
+        name: element.name,
+        value: element.value,
+        runtime_id: element.runtime_id,
+        rect: element.rect,
+        password: element.password,
+    }
+}
+
+impl super::background::Uia for SystemBackgroundUia {
+    fn read_root(&self, root: isize) -> Result<Vec<super::background::BgElement>, String> {
+        #[cfg(windows)]
+        {
+            read_window(root as windows_sys::Win32::Foundation::HWND).map(|(_, _, elements)| elements.into_iter().map(element_to_background).collect())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = root;
+            Err("desktop control is only implemented on Windows".into())
+        }
+    }
+
+    fn front(&self, root: isize) -> super::stops::Front {
+        super::stops::window_front(root)
+    }
+
+    fn invoke_supported(&self, root: isize, runtime_id: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Accessibility::*;
+            let Ok(element) = find_runtime_element(root, runtime_id) else { return false };
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok() }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id);
+            false
+        }
+    }
+
+    fn invoke(&self, root: isize, runtime_id: &str) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Accessibility::*;
+            let element = find_runtime_element(root, runtime_id)?;
+            let name = unsafe { element.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+            let wanted = if name.trim().is_empty() { runtime_id.to_string() } else { name };
+            unsafe {
+                if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    pattern.Invoke().map_err(|error| format!("The control refused the background action: {error}"))?;
+                    return Ok(format!("Activated {wanted}."));
+                }
+                if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                    pattern.Select().map_err(|error| format!("The control refused the background selection: {error}"))?;
+                    return Ok(format!("Selected {wanted}."));
+                }
+                if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                    pattern.Toggle().map_err(|error| format!("The control refused the background toggle: {error}"))?;
+                    return Ok(format!("Toggled {wanted}."));
+                }
+                if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                    if pattern.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed) {
+                        pattern.Expand().map_err(|error| format!("The control refused to open in the background: {error}"))?;
+                        return Ok(format!("Opened {wanted}."));
+                    }
+                }
+                if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+                    if let Ok(()) = pattern.DoDefaultAction() {
+                        return Ok(format!("Activated {wanted}."));
+                    }
+                }
+                Err(format!("\"{wanted}\" cannot be activated in the background; switch to Hands on."))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id);
+            Err("Background mode is available on Windows only.".into())
+        }
+    }
+
+    fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            use windows::core::BSTR;
+            use windows::Win32::UI::Accessibility::*;
+            let element = find_runtime_element(root, runtime_id)?;
+            let name = unsafe { element.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+            let label = if name.trim().is_empty() { runtime_id.to_string() } else { name };
+            unsafe {
+                if element.CurrentIsPassword().ok().is_some_and(|flag| flag.as_bool()) {
+                    return Err(super::stops::refusal(super::stops::Stop::Password));
+                }
+                let pattern = element
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .map_err(|_| format!("\"{label}\" does not accept typing in the background; switch to Hands on."))?;
+                if pattern.CurrentIsReadOnly().ok().is_some_and(|flag| flag.as_bool()) {
+                    return Err(format!("\"{label}\" is read-only; switch to Hands on."));
+                }
+                pattern
+                    .SetValue(&BSTR::from(text))
+                    .map_err(|error| format!("The field refused the text: {error}"))?;
+            }
+            Ok(format!("Typed {} characters into {label}.", text.chars().count()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id, text);
+            Err("Background mode is available on Windows only.".into())
+        }
+    }
+
+    fn scroll_once(&self, root: isize, runtime_id: Option<&str>, action: super::background::ScrollAction) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Accessibility::*;
+            let element = if let Some(runtime_id) = runtime_id {
+                find_runtime_element(root, runtime_id)?
+            } else {
+                unsafe {
+                    let automation = automation().map_err(|error| format!("UI Automation unavailable: {error}"))?;
+                    let focused = automation.GetFocusedElement().ok();
+                    let root_element = automation.ElementFromHandle(HWND(root as _)).ok();
+                    focused
+                        .into_iter()
+                        .chain(root_element)
+                        .find(|element| element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).is_ok())
+                        .ok_or_else(|| "no scrollable control in the background; switch to Hands on.".to_string())?
+                }
+            };
+            unsafe {
+                let pattern = element
+                    .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                    .map_err(|_| "the target cannot be scrolled in the background; switch to Hands on.".to_string())?;
+                let amount = |positive: bool| {
+                    if positive {
+                        if action.large { ScrollAmount_LargeIncrement } else { ScrollAmount_SmallIncrement }
+                    } else if action.large {
+                        ScrollAmount_LargeDecrement
+                    } else {
+                        ScrollAmount_SmallDecrement
+                    }
+                };
+                let (horizontal, vertical) = match action.axis {
+                    super::background::ScrollAxis::Up => (ScrollAmount_NoAmount, amount(false)),
+                    super::background::ScrollAxis::Down => (ScrollAmount_NoAmount, amount(true)),
+                    super::background::ScrollAxis::Left => (amount(false), ScrollAmount_NoAmount),
+                    super::background::ScrollAxis::Right => (amount(true), ScrollAmount_NoAmount),
+                };
+                pattern
+                    .Scroll(horizontal, vertical)
+                    .map_err(|error| format!("The control refused the background scroll: {error}"))?;
+            }
+            Ok(format!("Scrolled {}.", super::background::scroll_label(action.axis)))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id, action);
+            Err("Background mode is available on Windows only.".into())
+        }
+    }
+
+    fn state(&self, root: isize, runtime_id: &str) -> Option<super::background::TargetState> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Accessibility::*;
+            unsafe {
+                let element = find_runtime_element(root, runtime_id).ok()?;
+                let name = element.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let password = element.CurrentIsPassword().ok().is_some_and(|flag| flag.as_bool());
+                let value = if password {
+                    String::new()
+                } else {
+                    element
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok()
+                        .and_then(|pattern| pattern.CurrentValue().ok())
+                        .map(|value| value.to_string())
+                        .unwrap_or_default()
+                };
+                let r = element.CurrentBoundingRectangle().ok()?;
+                let selected = element
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                    .ok()
+                    .and_then(|pattern| pattern.CurrentIsSelected().ok().map(|flag| flag.as_bool()));
+                let toggled = element
+                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .ok()
+                    .and_then(|pattern| pattern.CurrentToggleState().ok().map(|state| state != ToggleState_Off));
+                let (scroll_vertical, scroll_horizontal) = element
+                    .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                    .ok()
+                    .map(|pattern| {
+                        let vertical = pattern.CurrentVerticalScrollPercent().ok().filter(|percent| percent.is_finite());
+                        let horizontal = pattern.CurrentHorizontalScrollPercent().ok().filter(|percent| percent.is_finite());
+                        (vertical, horizontal)
+                    })
+                    .unwrap_or((None, None));
+                let focused = element.CurrentHasKeyboardFocus().ok().is_some_and(|flag| flag.as_bool());
+                Some(super::background::TargetState {
+                    name,
+                    value,
+                    rect: (r.left, r.top, r.right, r.bottom),
+                    selected,
+                    toggled,
+                    scroll_vertical,
+                    scroll_horizontal,
+                    focused,
+                })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn find_runtime_element(root: isize, runtime_id: &str) -> Result<windows::Win32::UI::Accessibility::IUIAutomationElement, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::*;
+    if root == 0 {
+        return Err("no target window".into());
+    }
+    unsafe {
+        let automation = automation().map_err(|error| format!("UI Automation unavailable: {error}"))?;
+        let root_element = automation
+            .ElementFromHandle(HWND(root as _))
+            .map_err(|error| format!("Target window unavailable: {error}"))?;
+        if runtime_id_of(&root_element).as_deref() == Some(runtime_id) {
+            return Ok(root_element);
+        }
+        let condition = automation
+            .CreateTrueCondition()
+            .map_err(|error| format!("Control lookup failed: {error}"))?;
+        let found = root_element
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|error| format!("Control lookup failed: {error}"))?;
+        for index in 0..found.Length().map_err(|error| format!("Control lookup failed: {error}"))? {
+            if let Ok(element) = found.GetElement(index) {
+                if runtime_id_of(&element).as_deref() == Some(runtime_id) {
+                    return Ok(element);
+                }
+            }
+        }
+    }
+    Err("target_lost: the target is no longer in its window; look again before acting".into())
 }
 
 #[cfg(windows)]
@@ -2785,7 +3106,7 @@ fn uia_element(wanted: &str) -> Result<windows::Win32::UI::Accessibility::IUIAut
         let condition = automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(wanted)).map_err(|error| format!("Control lookup failed: {error}"))?;
         let element = root.FindFirst(TreeScope_Descendants, &condition).map_err(|error| format!("Control lookup failed: {error}"))?;
         if element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true) {
-            return Err(format!("\"{wanted}\" is not visible; switch to Drive."));
+            return Err(format!("\"{wanted}\" is not visible; switch to Hands on."));
         }
         Ok(element)
     }
@@ -2841,7 +3162,7 @@ pub(crate) fn uia_invoke(name: &str) -> Result<String, String> {
                 return Ok(format!("Activated {wanted}."));
             }
         }
-        Err(format!("\"{wanted}\" cannot be activated in the background; switch to Drive."))
+        Err(format!("\"{wanted}\" cannot be activated in the background; switch to Hands on."))
     }
 }
 
@@ -2957,6 +3278,7 @@ fn runtime_id_of(element: &windows::Win32::UI::Accessibility::IUIAutomationEleme
                 window_title: title.clone(),
                 source: ItemSource::Uia,
                 runtime_id,
+                password,
                 enabled,
                 offscreen,
             });
