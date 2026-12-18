@@ -1,14 +1,16 @@
-//! Windows system-control primitives for the Gemini Live tools
-//! (`windows_volume`, `windows_media`, `windows_brightness`,
-//! `windows_display`, `windows_appearance`, `windows_wallpaper`,
-//! `windows_audio_output`, `windows_wifi`).
+//! Windows system-control primitives: master and per-app volume, audio
+//! output switching, brightness, media keys, display lock and screen off,
+//! wallpaper, appearance, Wi-Fi, and the shared COM apartment guard.
 //!
-//! Pure helpers (percent tokens, SSID/wallpaper validation, volume and
-//! audio-target matching) are unit-tested here; live OS effects are only
-//! reachable through the router handlers' application-control gate and
-//! are verified by owner retest. Every failure returned from this module
-//! is one of the fixed `*_ERROR` strings below: raw OS errors, stderr,
-//! and device names are never forwarded to the model.
+//! Live registers only `draw`, `draw3d`, `act` and `delegate`; these system
+//! controls are not Live tools. The island's `volume_level` command calls
+//! `set_volume` and `default_render_snapshot`; `system_watch` reads the
+//! snapshot and shares the COM guard with app control, dock and shelf;
+//! `act::desktop` calls `tokenize`. The remaining actions are unit-tested
+//! helpers and Windows implementations with no tool handler yet. Failures
+//! return the fixed `*_ERROR` strings below (an unmatched app volume adds
+//! a bounded list of session names); raw OS errors and stderr never leave
+//! this module.
 
 use std::time::Duration;
 
