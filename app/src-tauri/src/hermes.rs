@@ -126,7 +126,8 @@ async fn probe(config: &Config) -> Result<(), String> {
 
 /// Saves the Hermes address and key; the Test action checks them with the server.
 #[tauri::command]
-pub fn hermes_save(url: String, key: String) -> Result<Status, String> {
+pub fn hermes_save(window: tauri::WebviewWindow, url: String, key: String) -> Result<Status, String> {
+    crate::require_window(&window, &["island"])?;
     let url = crate::brain::endpoint(&url)?;
     let key = key.trim().to_owned();
     if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
@@ -138,7 +139,8 @@ pub fn hermes_save(url: String, key: String) -> Result<Status, String> {
 }
 
 #[tauri::command]
-pub async fn hermes_test() -> Result<Status, String> {
+pub async fn hermes_test(window: tauri::WebviewWindow) -> Result<Status, String> {
+    crate::require_window(&window, &["island"])?;
     let config = load().ok_or_else(|| NOT_CONNECTED.to_string())?;
     probe(&config).await?;
     let mut status = hermes_status();
@@ -147,7 +149,8 @@ pub async fn hermes_test() -> Result<Status, String> {
 }
 
 #[tauri::command]
-pub fn hermes_disconnect() -> Result<Status, String> {
+pub fn hermes_disconnect(window: tauri::WebviewWindow) -> Result<Status, String> {
+    crate::require_window(&window, &["island"])?;
     match std::fs::remove_file(path()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -41,8 +41,8 @@ html[data-theme="light"] {
   --c-line: rgba(15, 23, 42, 0.1);
   --c-line-strong: rgba(15, 23, 42, 0.18);
   --c-text: #18181b;
-  --c-text-2: #52525b;
-  --c-text-3: #6b7280;
+  --c-text-2: #5b6070;
+  --c-text-3: #5b6070;
   --c-accent: #4f46e5;
   --c-accent-2: #0e7490;
   --c-accent-ink: #ffffff;
@@ -59,7 +59,7 @@ html[data-theme="light"] {
   --ink-pBg: #ffffff;
   --ink-pTop: #f3f4f6;
   --ink-pFg: #18181b;
-  --ink-pFg2: #52525b;
+  --ink-pFg2: #5b6070;
   --ink-pLine: rgba(15, 23, 42, 0.1);
   --ink-pSh: 0 18px 48px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
   --ink-nSh: 0 6px 18px rgba(15, 23, 42, 0.12);

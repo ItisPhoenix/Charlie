@@ -10,6 +10,7 @@ import type { Scene3dPainter } from "../annotate/scene3d";
 import { groupSteps, parseScript } from "../annotate/script";
 import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d } from "../annotate/types";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
+import { applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 import { debugBoxesEnabled, drawDebugBoxes, type DebugItem, type DebugItemsPayload } from "./debugBoxes";
@@ -216,7 +217,7 @@ export function startOverlay(): void {
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
     comet.showTrail = next.trail;
-    document.documentElement.dataset.theme = next.theme;
+    applyTheme(next.theme);
     if (!debugBoxesEnabled(next)) debugItems = [];
     dirty = true;
   };

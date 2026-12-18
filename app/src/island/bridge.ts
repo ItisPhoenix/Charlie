@@ -13,6 +13,10 @@ export interface TaskSnapshot {
   uptimeS: number;
   /** Busiest GPU engine type, 0-100; null when Windows has no GPU counters (or on the first reading). */
   gpu: number | null;
+  /** Optional plain labels supplied by previews; Windows reports the percentage only. */
+  gpuEngine?: string;
+  diskPercent?: number;
+  netPercent?: number;
   /** The three apps using the most CPU, then memory. */
   top: TopApp[];
 }

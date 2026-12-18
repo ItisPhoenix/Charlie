@@ -129,10 +129,11 @@ describe("Ink foundation", () => {
     expect(settingsClosesOn("x")).toBe(true);
     expect(settingsClosesOn("fold")).toBe(true);
     const source = read("src/notch/notch.ts");
-    expect(source).toContain('aria-label="Fold Settings back into the notch"');
-    expect(source).toContain('aria-label="Close Settings"');
-    expect(source).toContain('data-shell="fold"');
-    expect(source).toContain('data-shell="close"');
+    const settingsSource = read("src/settings/Settings.tsx");
+    expect(settingsSource).toContain('aria-label="Fold Settings back into the notch"');
+    expect(settingsSource).toContain('aria-label="Close Settings"');
+    expect(settingsSource).toContain('data-shell="fold"');
+    expect(settingsSource).toContain('data-shell="close"');
     expect(source).toContain('e.key === "Escape" && settings && settingsClosesOn("esc")');
     expect(source).toMatch(/shell\.dataset\.shell === "fold"[\s\S]{0,120}closeSettings\(true\)/);
   });

@@ -11,6 +11,7 @@ mod behavior;
 mod brain;
 mod companion;
 mod confirm;
+mod diagnostics;
 mod dictation;
 mod downloads;
 #[allow(dead_code)] mod fast_lane;
@@ -131,8 +132,23 @@ pub fn run() {
             onboarding::onboarding_open,
             onboarding::onboarding_finish,
             onboarding::onboarding_mic_level,
+            onboarding::onboarding_mic_name,
             onboarding::onboarding_screen_check,
             onboarding::onboarding_ask_count,
+            hermes::hermes_status,
+            hermes::hermes_save,
+            hermes::hermes_test,
+            hermes::hermes_disconnect,
+            jobs::jobs_list,
+            jobs::jobs_start,
+            jobs::jobs_cancel,
+            jobs::jobs_clear,
+            jobs::routines_list,
+            jobs::routines_add,
+            jobs::routines_toggle,
+            jobs::routines_remove,
+            diagnostics::diagnostics_copy_logs,
+            diagnostics::diagnostics_open_folder,
             updater::update_get,
             updater::update_save,
             updater::update_check,

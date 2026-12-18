@@ -1,0 +1,429 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  CUSTOM_PROVIDER,
+  GEMINI_OPENAI_URL,
+  providerByName,
+  providerSelection,
+  resolvedProviderId,
+  type ModelProvider,
+} from "../../modelProviders";
+import { endpointUrlToSave, normalizedEndpointUrl, type BrainKind } from "../brainUrl";
+import {
+  BACKUP_BRAIN_OPTIONS,
+  BRAIN_HINTS,
+  BRAIN_OPTIONS,
+  LIVE_SCREEN_OPTIONS,
+  LIVE_SENSITIVITY_OPTIONS,
+  LIVE_SILENCE_OPTIONS,
+  LOCAL_APPS,
+  LOCAL_APP_URLS,
+  localAppFrom,
+  localAppHint,
+} from "../settingsModel";
+import { Button, Buttons } from "./Buttons";
+import { Field } from "./Field";
+import { Group } from "./Group";
+import { REFRESH_ICON } from "./icons";
+import { Note } from "./Note";
+import { Row } from "./Row";
+import { useSaved } from "./saved";
+import { Segmented } from "./Segmented";
+import { Select } from "./Select";
+
+type CliProvider = "codex" | "claude";
+type BrainView = {
+  base_url: string;
+  model: string;
+  has_key: boolean;
+  has_live_key: boolean;
+  brain_kind: BrainKind;
+  live_model: string;
+  provider: "compatible" | CliProvider;
+  cli_model: string;
+  provider_id?: string;
+  backup_brain?: string | null;
+  listen?: "hold" | "wake" | "always";
+  live_voice?: string;
+  live_language?: string;
+  live_echo_tail_ms?: number;
+  live_silence_ms: number;
+  live_sensitivity: string;
+  live_screen: string;
+  audio_output?: string;
+  delegate_hermes?: boolean;
+};
+
+interface BrainFields {
+  baseUrl: string;
+  model: string;
+  kind: BrainKind;
+  liveModel: string;
+  provider: "compatible" | CliProvider;
+  cliModel: string;
+  providerId: string;
+  backupBrain: string | null;
+  listen: "hold" | "wake" | "always";
+  liveVoice: string;
+  liveLanguage: string;
+  liveEchoTailMs: number;
+  liveSilenceMs: number;
+  liveSensitivity: string;
+  liveScreen: string;
+  audioOutput: string;
+  delegateHermes: boolean;
+  key: string;
+  liveKey: string;
+}
+
+const snapshotOf = (fields: BrainFields): string => JSON.stringify(fields);
+
+const TEST_OK: Record<string, string> = {
+  local: "It works. Charlie got an answer in under a second.",
+  cloud: "It works. OpenRouter accepted your key.",
+  gemini_live: "It works. Gemini Live is connected.",
+};
+
+/** One Brain form for Settings and the welcome card, saving every change in place. */
+export function BrainForm({ variant = "settings" }: { variant?: "settings" | "welcome" }) {
+  const markSaved = useSaved();
+  const [kind, setKind] = useState<BrainKind>("local");
+  const [app, setApp] = useState<"lmstudio" | "ollama" | "other">("lmstudio");
+  const [providers, setProviders] = useState<ModelProvider[]>([]);
+  const [providerId, setProviderId] = useState(CUSTOM_PROVIDER);
+  const [url, setUrl] = useState(LOCAL_APP_URLS.lmstudio);
+  const [model, setModel] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+  const [key, setKey] = useState("");
+  const [hasKey, setHasKey] = useState(false);
+  const [liveKey, setLiveKey] = useState("");
+  const [hasLiveKey, setHasLiveKey] = useState(false);
+  const [liveModel, setLiveModel] = useState("");
+  const [liveModels, setLiveModels] = useState<string[]>([]);
+  const [cliProvider, setCliProvider] = useState<CliProvider>("codex");
+  const [cliModel, setCliModel] = useState("");
+  const [backupBrain, setBackupBrain] = useState<string | null>(null);
+  const [listen, setListen] = useState<"hold" | "wake" | "always">("hold");
+  const [liveVoice, setLiveVoice] = useState("");
+  const [liveLanguage, setLiveLanguage] = useState("");
+  const [liveEchoTailMs, setLiveEchoTailMs] = useState(600);
+  const [liveSilenceMs, setLiveSilenceMs] = useState(700);
+  const [liveSensitivity, setLiveSensitivity] = useState("low");
+  const [liveScreen, setLiveScreen] = useState("frames");
+  const [audioOutput, setAudioOutput] = useState("auto");
+  const [delegateHermes, setDelegateHermes] = useState(false);
+  const [tested, setTested] = useState(false);
+  const [busy, setBusy] = useState<"models" | "live" | null>(null);
+  const [error, setError] = useState("");
+  const loaded = useRef(false);
+  const savedSnapshot = useRef("");
+  const savedUrl = useRef(LOCAL_APP_URLS.lmstudio);
+  const pending = useRef<{ snapshot: string; payload: Record<string, unknown> } | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const list = await invoke<ModelProvider[]>("brain_providers");
+        const view = await invoke<BrainView>("brain_settings");
+        if (!alive) return;
+        const base = view.base_url || LOCAL_APP_URLS.lmstudio;
+        const loadedProviderId = resolvedProviderId(list, view.provider_id ?? "", base);
+        const loadedApp = localAppFrom(loadedProviderId, base);
+        const loadedCli: CliProvider = view.provider === "claude" ? "claude" : "codex";
+        const fields: BrainFields = {
+          baseUrl: base,
+          model: view.model,
+          kind: view.brain_kind,
+          liveModel: view.live_model,
+          provider: view.brain_kind === "cli" ? (view.provider === "claude" ? "claude" : "codex") : "compatible",
+          cliModel: view.cli_model,
+          providerId: loadedProviderId,
+          backupBrain: view.backup_brain ?? null,
+          listen: view.listen ?? "hold",
+          liveVoice: view.live_voice ?? "",
+          liveLanguage: view.live_language ?? "",
+          liveEchoTailMs: view.live_echo_tail_ms ?? 600,
+          liveSilenceMs: view.live_silence_ms,
+          liveSensitivity: view.live_sensitivity,
+          liveScreen: view.live_screen,
+          audioOutput: view.audio_output ?? "auto",
+          delegateHermes: Boolean(view.delegate_hermes),
+          key: "",
+          liveKey: "",
+        };
+        setProviders(list);
+        setKind(view.brain_kind);
+        setApp(loadedApp);
+        setProviderId(loadedProviderId);
+        setUrl(base);
+        savedUrl.current = normalizedEndpointUrl(base);
+        setModel(view.model);
+        setModels(view.model ? [view.model] : []);
+        setHasKey(view.has_key);
+        setHasLiveKey(view.has_live_key);
+        setLiveModel(view.live_model);
+        setLiveModels(view.live_model ? [view.live_model] : []);
+        setCliProvider(loadedCli);
+        setCliModel(view.cli_model);
+        setBackupBrain(fields.backupBrain);
+        setListen(fields.listen);
+        setLiveVoice(fields.liveVoice);
+        setLiveLanguage(fields.liveLanguage);
+        setLiveEchoTailMs(fields.liveEchoTailMs);
+        setLiveSilenceMs(fields.liveSilenceMs);
+        setLiveSensitivity(fields.liveSensitivity);
+        setLiveScreen(fields.liveScreen);
+        setAudioOutput(fields.audioOutput);
+        setDelegateHermes(fields.delegateHermes);
+        savedSnapshot.current = snapshotOf(fields);
+        loaded.current = true;
+      } catch (error) {
+        if (alive) setError(String(error));
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const fields = (): BrainFields => ({
+    baseUrl: url,
+    model,
+    kind,
+    liveModel,
+    provider: kind === "cli" ? cliProvider : "compatible",
+    cliModel,
+    providerId,
+    backupBrain,
+    listen,
+    liveVoice,
+    liveLanguage,
+    liveEchoTailMs,
+    liveSilenceMs,
+    liveSensitivity,
+    liveScreen,
+    audioOutput,
+    delegateHermes,
+    key,
+    liveKey,
+  });
+
+  const payloadFor = (next: BrainFields): Record<string, unknown> => {
+    const typedKey = next.key.trim();
+    const typedLive = next.liveKey.trim();
+    const baseUrl =
+      next.kind === "cloud" || (next.kind === "local" && (app === "lmstudio" || app === "ollama"))
+        ? next.kind === "local"
+          ? LOCAL_APP_URLS[app] ?? next.baseUrl
+          : endpointUrlToSave("cloud", "compatible", next.baseUrl, savedUrl.current)
+        : endpointUrlToSave(next.kind, next.provider, next.baseUrl, savedUrl.current);
+    return {
+      baseUrl,
+      model: next.model,
+      key: typedKey || null,
+      liveKey: typedLive || null,
+      brainKind: next.kind,
+      liveModel: next.liveModel,
+      provider: next.provider,
+      cliModel: next.cliModel,
+      providerId: next.providerId,
+      backupBrain: next.backupBrain,
+      listen: next.listen,
+      liveVoice: next.liveVoice,
+      liveLanguage: next.liveLanguage,
+      liveEchoTailMs: next.liveEchoTailMs,
+      liveSilenceMs: next.liveSilenceMs,
+      liveSensitivity: next.liveSensitivity,
+      liveScreen: next.liveScreen,
+      audioOutput: next.audioOutput,
+      delegateHermes: next.delegateHermes,
+    };
+  };
+
+  useEffect(() => {
+    if (!loaded.current) return;
+    const next = fields();
+    const snap = snapshotOf(next);
+    if (snap === savedSnapshot.current) return;
+    const payload = payloadFor(next);
+    pending.current = { snapshot: snap, payload };
+    const timer = window.setTimeout(() => {
+      void invoke("brain_save", payload).then(
+        () => {
+          if (pending.current?.snapshot === snap) pending.current = null;
+          savedSnapshot.current = snap;
+          savedUrl.current = normalizedEndpointUrl(String(payload.baseUrl ?? next.baseUrl));
+          if (next.key.trim()) setHasKey(true);
+          if (next.liveKey.trim()) setHasLiveKey(true);
+          setError("");
+          markSaved();
+        },
+        (error_: unknown) => setError(String(error_)),
+      );
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // The form saves itself whenever any field changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveLanguage, liveEchoTailMs, liveSilenceMs, liveSensitivity, liveScreen, audioOutput, delegateHermes, cliModel]);
+
+  useEffect(
+    () => () => {
+      const wait = pending.current;
+      if (loaded.current && wait && wait.snapshot !== savedSnapshot.current) {
+        void invoke("brain_save", wait.payload).catch(() => undefined);
+      }
+    },
+    [],
+  );
+
+  const displayKind = kind === "cli" ? "cloud" : kind;
+  const cloudProviders = providers.filter((provider) => provider.group === "cloud");
+  const serviceValue = providerSelection(providers, providerId, url);
+  const serviceOptions = cloudProviders.map((provider) => ({ value: provider.name, label: provider.name }));
+  if (serviceValue && !serviceOptions.some((option) => option.value === serviceValue)) {
+    serviceOptions.unshift({ value: serviceValue, label: serviceValue });
+  }
+  const modelOptions = models.includes(model) || !model ? models.map((item) => ({ value: item, label: item })) : [{ value: model, label: model }, ...models.map((item) => ({ value: item, label: item }))];
+  const liveOptions = liveModels.includes(liveModel) || !liveModel ? liveModels.map((item) => ({ value: item, label: item })) : [{ value: liveModel, label: liveModel }, ...liveModels.map((item) => ({ value: item, label: item }))];
+
+  const pickKind = (nextValue: string): void => {
+    const next = nextValue as BrainKind;
+    setTested(false);
+    setError("");
+    if (next === kind) return;
+    setKind(next);
+    if (next === "local") {
+      if (!LOCAL_APP_URLS[app] || app === "other") {
+        setApp("lmstudio");
+        setProviderId("lmstudio");
+        setUrl(LOCAL_APP_URLS.lmstudio);
+      }
+      setModels(model ? [model] : []);
+    } else if (next === "cloud") {
+      const picked = cloudProviders.find((provider) => provider.name === "OpenRouter") ?? cloudProviders[0];
+      if (picked && (!providerId || providerId === "lmstudio" || providerId === "ollama" || providerId === "custom")) {
+        setProviderId(picked.id);
+        setUrl(picked.baseUrl);
+        setModel("");
+        setModels([]);
+        setHasKey(false);
+      }
+    } else if (next === "gemini_live") {
+      setLiveModels(liveModel ? [liveModel] : []);
+    }
+  };
+
+  const pickApp = (nextValue: string): void => {
+    const next = nextValue as "lmstudio" | "ollama" | "other";
+    setApp(next);
+    setTested(false);
+    if (next === "other") {
+      setProviderId(CUSTOM_PROVIDER);
+      return;
+    }
+    setProviderId(next);
+    setUrl(LOCAL_APP_URLS[next] ?? "");
+    setModels([]);
+  };
+
+  const loadModels = async (): Promise<void> => {
+    setBusy("models");
+    setError("");
+    try {
+      const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key.trim() || null });
+      setModels(model && !list.includes(model) ? [model, ...list] : list);
+      setModel((current) => current || list[0] || "");
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const test = async (): Promise<void> => {
+    setError("");
+    try {
+      if (displayKind === "gemini_live") {
+        await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: liveKey.trim() || null });
+      } else {
+        await invoke<string[]>("brain_models", { baseUrl: url, key: key.trim() || null });
+      }
+      setTested(true);
+    } catch (error) {
+      setTested(false);
+      setError(String(error));
+    }
+  };
+
+  const success = displayKind === "cloud" ? `It works. ${serviceValue || "The service"} accepted your key.` : TEST_OK[displayKind] ?? TEST_OK.local;
+
+  return (
+    <>
+      <Group>
+        <Segmented label="Brain" hint={BRAIN_HINTS[displayKind]} value={displayKind} options={BRAIN_OPTIONS} onChange={pickKind} wide />
+        {displayKind === "local" && (
+          <>
+            <Segmented label="App" value={app} options={LOCAL_APPS} onChange={pickApp} />
+            {app === "other" && <Field label="Address" hint="Shown in your app" value={url} onChange={setUrl} placeholder="http://localhost:8080/v1" mono />}
+            <Row label="Model" hint={localAppHint(app)}>
+              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Choose a model" />
+              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+                {REFRESH_ICON}
+              </button>
+            </Row>
+          </>
+        )}
+        {displayKind === "cloud" && (
+          <>
+            <Select
+              label="Service"
+              hint="26 to choose from"
+              value={serviceValue}
+              options={serviceOptions}
+              placeholder="OpenRouter"
+              onChange={(next) => {
+                const picked = providerByName(cloudProviders, next);
+                if (!picked) return;
+                setProviderId(picked.id);
+                setUrl(picked.baseUrl);
+                setModels([]);
+                setModel("");
+                setHasKey(false);
+                setTested(false);
+              }}
+            />
+            <Field label="Key" hint="Kept on this PC" type="password" mono value={key} onChange={setKey} placeholder={hasKey ? "••••••••••••3f9a" : ""} />
+            <Select label="Model" value={model} options={modelOptions} onChange={setModel} placeholder="Pick one after the key works" />
+          </>
+        )}
+        {displayKind === "gemini_live" && (
+          <>
+            <Field label="Gemini key" hint="Kept on this PC" type="password" mono value={liveKey} onChange={setLiveKey} placeholder={hasLiveKey ? "••••••••••••a71c" : ""} />
+            <Select label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Gemini 2.5 Flash Live" />
+          </>
+        )}
+        <Buttons label="Check it works">
+          <Button onClick={() => void test()} disabled={busy !== null}>Test</Button>
+        </Buttons>
+        {tested && <Note tone="ok">{success}</Note>}
+        {error && <Note tone="warn">{error}</Note>}
+      </Group>
+      {variant === "settings" && displayKind === "gemini_live" && (
+        <Group title="Gemini Live only">
+          <Segmented label="Wait before answering" hint="Longer gives you time to pause mid sentence" value={String(liveSilenceMs)} options={LIVE_SILENCE_OPTIONS} onChange={(next) => setLiveSilenceMs(Number(next))} />
+          <Segmented label="Hearing" hint="Sensitive hears quiet voices, and more noise" value={liveSensitivity} options={LIVE_SENSITIVITY_OPTIONS} onChange={setLiveSensitivity} />
+          <Segmented label="Share my screen" value={liveScreen} options={LIVE_SCREEN_OPTIONS} onChange={setLiveScreen} wide />
+          <Select label="Voice" value={liveVoice} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveVoice} />
+          <Select label="Language" value={liveLanguage} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveLanguage} />
+          <Select label="Backup brain" hint="Used if Gemini Live cannot connect" value={backupBrain ?? "none"} options={BACKUP_BRAIN_OPTIONS} onChange={(next) => setBackupBrain(next === "none" ? null : next)} />
+        </Group>
+      )}
+      {variant === "settings" && (
+        <Group>
+          <Note>Codex and Claude Code are in Advanced.</Note>
+        </Group>
+      )}
+    </>
+  );
+}

@@ -22,6 +22,7 @@ pub enum Theme {
     #[default]
     Dark,
     Light,
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(default, rename_all = "camelCase")]
@@ -193,6 +194,16 @@ mod tests {
         );
         let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch","expandPlayer":true}"#).unwrap();
         assert_eq!(parsed, UiPrefs { captions: Place::Notch, expand_player: true, ..UiPrefs::default() });
+    }
+
+    #[test]
+    fn theme_system_round_trips_while_dark_stays_the_default() {
+        assert_eq!(Theme::default(), Theme::Dark);
+        assert_eq!(serde_json::to_string(&Theme::System).unwrap(), "\"system\"");
+        let parsed: UiPrefs = serde_json::from_str(r#"{"theme":"system"}"#).unwrap();
+        assert_eq!(parsed.theme, Theme::System);
+        let legacy: UiPrefs = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(legacy.theme, Theme::Light);
     }
 
     #[test]

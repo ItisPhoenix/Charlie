@@ -17,6 +17,25 @@ struct OnboardingState {
     done: bool,
 }
 
+#[cfg(windows)]
+fn mic_name() -> String {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    if let Some(device) = cpal::default_host().default_input_device() {
+        if let Ok(description) = device.description() {
+            let trimmed = description.name().trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(80).collect();
+            }
+        }
+    }
+    "Your microphone".into()
+}
+
+#[cfg(not(windows))]
+fn mic_name() -> String {
+    "Your microphone".into()
+}
+
 fn path() -> PathBuf {
     crate::downloads::app_data_dir().join(FILE)
 }
@@ -142,6 +161,12 @@ fn mic_peak(_ms: u64) -> Result<f32, String> {
 #[tauri::command]
 pub async fn onboarding_mic_level() -> Result<f32, String> {
     tauri::async_runtime::spawn_blocking(|| mic_peak(300)).await.map_err(|error| error.to_string())?
+}
+
+/// The default microphone's plain name for the onboarding card.
+#[tauri::command]
+pub fn onboarding_mic_name() -> String {
+    mic_name()
 }
 
 #[derive(Serialize)]

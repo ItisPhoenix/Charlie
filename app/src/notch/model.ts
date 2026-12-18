@@ -1,6 +1,6 @@
 /** Beside the cursor, or at the notch. */
 export type Place = "cursor" | "notch";
-export type Theme = "dark" | "light";
+export type Theme = "dark" | "light" | "system";
 export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean; debugBoxes: boolean };
 export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false, debugBoxes: false };
 

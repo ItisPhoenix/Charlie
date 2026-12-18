@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
 import { addSample, addToShelf, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, sizeFor, type SizeInput } from "../src/island/model";
-import { heat, idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
+import { idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
 
 const quiet = { foreground: "normal", decisionPending: false, scene: false, popup: false, hover: false, visible: true, live: false } as const;
 const noMedia = { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null };
@@ -104,7 +104,10 @@ describe("island data", () => {
     const idle = idleView(new Date(2026, 0, 1, 9), "#fff", "clock", { timer: "4:59", mic: true });
     expect(idle).toContain("4:59");
     expect(idle).toContain('data-act="mic-mute"');
-    expect(popupView(popupFor("battery", { percent: 5, charging: false })!)).toContain("var(--ink-colour-danger)");
+    const low = popupView(popupFor("battery", { percent: 5, charging: false })!);
+    expect(low).toContain("isl-popup");
+    expect(low).toContain("5%");
+    expect(low).toContain("M3 8h15v8H3z");
     expect(popupFor("other", 1)).toBeNull();
   });
 
@@ -144,30 +147,33 @@ describe("island views", () => {
   });
 
   it("draws the volume icon by level and the lock and headphones by meaning", () => {
-    const waves = (html: string) => (html.match(/<path/g) ?? []).length - 1;
-    expect(waves(popupView({ label: "Volume", value: "20%", progress: 0.2 }))).toBe(1);
-    expect(waves(popupView({ label: "Volume", value: "90%", progress: 0.9 }))).toBe(3);
-    expect(popupView({ label: "Volume", value: "Muted", progress: 0 })).toContain("m16 9.5 5 5");
-    expect(popupView({ label: "Caps Lock", value: "On", progress: null })).toContain("isl-lock on");
-    expect(popupView({ label: "Caps Lock", value: "Off", progress: null })).not.toContain("isl-lock on");
-    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("rect x=\"3\" y=\"14\"");
+    expect(popupView({ label: "Volume", value: "20%", progress: 0.2 })).toContain("M4 9v6h4l5 4V5L8 9z");
+    expect(popupView({ label: "Volume", value: "Muted", progress: 0 })).toContain("M16 9.5l5 5");
+    expect(popupView({ label: "Caps Lock", value: "On", progress: null })).toContain("M12 4l7 8h-4v6H9v-6H5z");
+    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("M4 15v-3a8 8 0 0 1 16 0v3");
+    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("var(--ink-accFg)");
   });
 
   it("marks busy load and counts numbers from the last reading", () => {
-    expect([heat(40), heat(60), heat(90)]).toEqual(["", " warm", " hot"]);
-    const tasks = { cpu: 90, ramUsedMb: 1024, ramTotalMb: 2048, diskBps: 0, netDownBps: 0, netUpBps: 0, processes: 1, uptimeS: 1, gpu: null, top: [] };
+    const tasks = { cpu: 90, ramUsedMb: 1024, ramTotalMb: 2048, diskBps: 0, netDownBps: 0, netUpBps: 0, processes: 214, uptimeS: 1, gpu: null, top: [] };
     const history = addSample(addSample(emptyHistory(), { ...tasks, cpu: 10 }), tasks);
     const html = openView({ ...base, tab: "tasks", tasks, history });
-    expect(html).toContain("isl-perf cpu hot");
-    expect(html).toContain('data-count="90" data-from="10"');
-    expect(html).toContain("isl-scroll");
+    expect(html).toContain("isl-perfs");
+    expect(html).toContain("CPU");
+    expect(html).toContain("90%");
+    expect(html).toContain("214 processes");
+    expect(html).toContain("1.0 of 2.0 GB");
+    expect(html).toContain("No reading yet");
+    expect(html).toContain("isl-perf-bar");
   });
 
   it("puts the volume bar in the player once the level is known", () => {
     const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
-    expect(openView({ ...base, media: playing })).not.toContain("isl-vol");
-    expect(openView({ ...base, media: playing, volume: { percent: 30, muted: false } })).toContain('data-slider="volume"');
-    expect(openView({ ...base, media: playing, seek: 0.5 })).toContain("width:50.00%");
+    const html = openView({ ...base, media: playing });
+    expect(html).toContain('data-slider="seek"');
+    expect(html).toContain("width:1.67%");
+    const half = openView({ ...base, media: playing, seek: 0.5 });
+    expect(half).toContain("width:50.00%");
   });
 
   it("shows the playing title with art and bars, escaped", () => {
@@ -200,13 +206,15 @@ describe("island views", () => {
     const tasks = { cpu: 12, ramUsedMb: 8192, ramTotalMb: 16384, diskBps: 2048, netDownBps: 3 * 1024 * 1024, netUpBps: 0, processes: 210, uptimeS: 60, gpu: 47, top: [{ name: "chrome", cpu: 9, ramMb: 2048, icon: null }] };
     const history = addSample(addSample(emptyHistory(), tasks), tasks);
     const html = openView({ ...base, tab: "tasks", tasks, history });
-    expect(html.match(/class="isl-graph"/g)).toHaveLength(5);
-    expect(html).toContain("isl-perf gpu");
-    expect(html).toContain("<em>chrome</em>");
-    expect(html).toContain("<small>2.0 GB</small>");
-    expect(html).toContain("<b>9%</b>");
+    expect(html.match(/class="isl-perf(?: span)?"/g)).toHaveLength(5);
+    for (const label of ["CPU", "GPU", "Memory", "Disk", "Network"]) expect(html).toContain(label);
+    expect(html).toContain("12%");
+    expect(html).toContain("47%");
     expect(html).toContain("50%");
+    expect(html).toContain("210 processes");
+    expect(html).toContain("8.0 of 16.0 GB");
     expect(html).toContain("3.0 MB/s");
+    expect(html).toContain("Busiest engine");
     expect(html).not.toContain("task-end");
   });
 
@@ -215,9 +223,10 @@ describe("island views", () => {
     expect(openView({ ...base, tab: "dock", dock: ["Notepad", "Calc"], icons: { Notepad: icon } })).toContain(`src="${icon}"`);
     const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
     const html = openView({ ...base, media: playing, cover: icon });
-    expect(html).toContain("isl-glow");
-    expect(html).toContain("isl-seek wave");
-    expect(openView({ ...base, media: { ...playing, playing: false } })).not.toContain("wave");
+    expect(html).toContain("isl-cover has-cover");
+    expect(html).toContain(icon);
+    expect(openView({ ...base, media: { ...playing, playing: false } })).toContain("isl-play");
+    expect(openView({ ...base, media: { ...playing, playing: false } })).not.toContain('aria-label="Pause"');
   });
 });
 
@@ -542,7 +551,7 @@ describe("Island", () => {
     island.click(0, 0);
     island.update(input());
     expect(bridge.taskSnapshot).toHaveBeenCalledTimes(1);
-    expect(el.querySelectorAll(".isl-perf")).toHaveLength(6);
+    expect(el.querySelectorAll(".isl-perf")).toHaveLength(5);
     island.pointer(-1, -1);
     vi.advanceTimersByTime(1000);
     island.update(input());

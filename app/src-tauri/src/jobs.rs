@@ -178,12 +178,14 @@ fn enqueue(app: &tauri::AppHandle, task: &str, trim_finished: bool) -> Result<Jo
 }
 
 #[tauri::command]
-pub fn jobs_start(app: tauri::AppHandle, task: String) -> Result<Job, String> {
+pub fn jobs_start(window: tauri::WebviewWindow, app: tauri::AppHandle, task: String) -> Result<Job, String> {
+    crate::require_window(&window, &["island"])?;
     enqueue(&app, &task, false)
 }
 
 #[tauri::command]
-pub fn jobs_cancel(id: String) -> Result<Vec<Job>, String> {
+pub fn jobs_cancel(window: tauri::WebviewWindow, id: String) -> Result<Vec<Job>, String> {
+    crate::require_window(&window, &["island"])?;
     let status = load().into_iter().find(|job| job.id == id).map(|job| job.status);
     if matches!(status.as_deref(), Some("queued" | "running")) {
         mark_cancelled(&id);
@@ -198,7 +200,8 @@ pub fn jobs_cancel(id: String) -> Result<Vec<Job>, String> {
 }
 
 #[tauri::command]
-pub fn jobs_clear() -> Result<Vec<Job>, String> {
+pub fn jobs_clear(window: tauri::WebviewWindow) -> Result<Vec<Job>, String> {
+    crate::require_window(&window, &["island"])?;
     let active: Vec<Job> = load().into_iter().filter(|job| job.status == "queued" || job.status == "running").collect();
     save(&active)?;
     Ok(active)
@@ -210,7 +213,8 @@ pub fn routines_list() -> Vec<Routine> {
 }
 
 #[tauri::command]
-pub fn routines_add(task: String, interval_minutes: u32) -> Result<Vec<Routine>, String> {
+pub fn routines_add(window: tauri::WebviewWindow, task: String, interval_minutes: u32) -> Result<Vec<Routine>, String> {
+    crate::require_window(&window, &["island"])?;
     let _guard = crate::lock_recovering(&ROUTINES_LOCK);
     let task = task.trim().to_string();
     if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
@@ -238,7 +242,8 @@ pub fn routines_add(task: String, interval_minutes: u32) -> Result<Vec<Routine>,
 }
 
 #[tauri::command]
-pub fn routines_toggle(id: String, enabled: bool) -> Result<Vec<Routine>, String> {
+pub fn routines_toggle(window: tauri::WebviewWindow, id: String, enabled: bool) -> Result<Vec<Routine>, String> {
+    crate::require_window(&window, &["island"])?;
     let _guard = crate::lock_recovering(&ROUTINES_LOCK);
     let mut routines = load_routines();
     if let Some(routine) = routines.iter_mut().find(|routine| routine.id == id) {
@@ -252,7 +257,8 @@ pub fn routines_toggle(id: String, enabled: bool) -> Result<Vec<Routine>, String
 }
 
 #[tauri::command]
-pub fn routines_remove(id: String) -> Result<Vec<Routine>, String> {
+pub fn routines_remove(window: tauri::WebviewWindow, id: String) -> Result<Vec<Routine>, String> {
+    crate::require_window(&window, &["island"])?;
     let _guard = crate::lock_recovering(&ROUTINES_LOCK);
     let mut routines = load_routines();
     routines.retain(|routine| routine.id != id);

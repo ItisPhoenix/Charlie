@@ -198,11 +198,12 @@ pub fn behavior_save(
     confirm_delete: bool,
     confirm_pay: bool,
     confirm_shell: bool,
+    judge_enabled: Option<bool>,
 ) -> Result<Behavior, String> {
     crate::require_window(&window, &["island"])?;
     let previous = load();
     let (mode, dry_run) = normalize_mode(mode, dry_run);
-    let behavior = Behavior { mode, dry_run, confirm_send, confirm_delete, confirm_pay, confirm_shell, ..previous };
+    let behavior = Behavior { mode, dry_run, confirm_send, confirm_delete, confirm_pay, confirm_shell, judge_enabled: judge_enabled.unwrap_or(previous.judge_enabled), ..previous };
     save(&behavior)?;
     Ok(behavior)
 }

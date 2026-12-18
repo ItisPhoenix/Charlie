@@ -8,6 +8,7 @@ import { Island, type IslandInput } from "../island/island";
 import { islandBridge, type MediaWidgetState, type SystemChange } from "../island/bridge";
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
+import { applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
 import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, confirmExpired, handClick, handLifetime, islandWindowSize, notchWindowSize, rewindStep, settingsClosesOn, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
@@ -21,27 +22,13 @@ const NO_MEDIA: MediaWidgetState = { available: false, title: null, artist: null
 /** Rewind folds away after this long without a step. */
 const REWIND_IDLE_MS = 8000;
 
-const MARK = `<svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="14" y="5" width="2" height="1" fill="var(--ink-acc)" opacity=".6"></rect><rect x="0" y="9" width="2" height="1" fill="var(--ink-acc)" opacity=".45"></rect></svg>`;
-const CHEVRON_UP = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"></path></svg>`;
-const CLOSE_X = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>`;
-
 export function startNotch(): void {
   const self = getCurrentWebviewWindow();
   const shape = Object.assign(document.createElement("div"), { className: "notch" });
   const surface = Object.assign(document.createElement("div"), { className: "notch-surface" });
   const content = Object.assign(document.createElement("div"), { className: "notch-pill" });
   const panel = Object.assign(document.createElement("div"), { className: "panel" });
-  panel.innerHTML =
-    `<div class="panel-shell">` +
-    `<header class="settings-bar">` +
-    `<span class="settings-mark" aria-hidden="true">${MARK}</span>` +
-    `<b class="settings-title">Settings</b>` +
-    `<span class="settings-esc">Esc closes <kbd>Esc</kbd></span>` +
-    `<button type="button" class="shell-btn cbtn" data-shell="fold" aria-label="Fold Settings back into the notch" title="Fold Settings back into the notch">${CHEVRON_UP}</button>` +
-    `<button type="button" class="shell-btn cbtn" data-shell="close" aria-label="Close Settings" title="Close Settings">${CLOSE_X}</button>` +
-    `</header>` +
-    `<div class="settings-host"></div>` +
-    `</div>`;
+  panel.innerHTML = `<div class="panel-shell"><div class="settings-host"></div></div>`;
   const settingsHost = panel.querySelector<HTMLElement>(".settings-host");
   if (!settingsHost) return;
   surface.append(content, panel);
@@ -73,6 +60,30 @@ export function startNotch(): void {
   let listeningStyle: ListenStyle = "wake";
   let audioOutput: string | undefined;
   let shownKey = "";
+  let tickTimer = 0;
+  /** A verified step with no question gets a quiet non-speech tick and a short visual pulse. */
+  const pulseTick = (): void => {
+    shape.classList.remove("tick");
+    void shape.offsetWidth;
+    shape.classList.add("tick");
+    window.clearTimeout(tickTimer);
+    tickTimer = window.setTimeout(() => shape.classList.remove("tick"), 240);
+    try {
+      const audio = new window.AudioContext();
+      const oscillator = audio.createOscillator();
+      const gain = audio.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(1100, audio.currentTime);
+      gain.gain.setValueAtTime(0.02, audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + 0.045);
+      oscillator.connect(gain).connect(audio.destination);
+      oscillator.start();
+      oscillator.stop(audio.currentTime + 0.05);
+      oscillator.onended = () => void audio.close().catch(() => undefined);
+    } catch {
+      // Audio can be unavailable when no output device is ready; the pulse still shows success.
+    }
+  };
 
   const sizeWindow = (next: Size): void => {
     windowSize = next;
@@ -396,12 +407,16 @@ export function startNotch(): void {
 
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
-    document.documentElement.dataset.theme = next.theme;
+    applyTheme(next.theme);
     renderPill();
   };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
   void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
   void self.listen<NotchMessage>("notch://state", ({ payload }) => {
+    if ((payload as { kind?: string }).kind === "tick") {
+      pulseTick();
+      return;
+    }
     const next = acceptMessage(owner, payload);
     owner = next.owner;
     if (!next.accept) return;

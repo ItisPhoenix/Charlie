@@ -23,8 +23,10 @@ import {
 const esc = (text: string) => text.replaceAll(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] ?? c);
 const attr = (text: string) => text.replaceAll(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 
-const mark = (size = 15) =>
-  `<svg class="pill-face" viewBox="0 0 16 16" width="${size}" height="${size}" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>`;
+const monitorFace = (wideEyes: boolean, size = 16, colour = "var(--ink-acc)") => {
+  const eyes = wideEyes ? "M8 8h2v2H8zM14 8h2v2h-2z" : "M8 7h2v3H8zM14 7h2v3h-2z";
+  return `<svg class="pill-face" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" style="flex:0 0 auto;color:${colour}"><path d="M4 6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z${eyes}" fill="currentColor"></path></svg>`;
+};
 
 const bars = (count = 4) => `<span class="cb" aria-hidden="true">${"<i></i>".repeat(count)}</span>`;
 
@@ -97,7 +99,7 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
   if (state.style === "wake") {
     return (
       `<div class="pill-card pill-wake" role="status" aria-label="${attr('Say "Hey Charlie"')}">` +
-      `<div class="pill-row">${mark(15)}<span class="pill-label">${esc('Say "Hey Charlie"')}</span><span class="pill-tag">This PC</span></div></div>`
+      `<div class="pill-row">${monitorFace(false)}<span class="pill-label">${esc('Say "Hey Charlie"')}</span><span class="pill-tag">This PC</span></div></div>`
     );
   }
   if (state.style === "hold" || state.style === "always" || state.style === undefined) {
@@ -123,7 +125,7 @@ function speakingHtml(state: Extract<NotchState, { kind: "speak" }>, opts: PillO
   const aria = state.caption ? `Speaking: ${state.caption}${output ? ` · Output: ${output}` : ""}` : `Speaking${output ? ` · Output: ${output}` : ""}`;
   return (
     `<div class="pill-card pill-speaking" role="status" aria-label="${attr(aria)}">` +
-    `<div class="pill-row">${mark(15)}${ticker}${icon.html}</div></div>`
+    `<div class="pill-row">${monitorFace(true)}${ticker}${icon.html}</div></div>`
   );
 }
 
@@ -201,10 +203,9 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
       width,
       height,
       html:
-        `<button type="button" class="pill-card pill-hand" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}">` +
-        `<span class="hand-glow cglow" aria-hidden="true"></span>` +
+        `<div class="pill-card pill-hand" role="button" tabindex="0" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}">` +
         `<span class="hand-badge" aria-hidden="true">${lockIcon}</span>` +
-        `<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></button>`,
+        `<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></div>`,
     };
   }
   if (state.kind === "paused") {
