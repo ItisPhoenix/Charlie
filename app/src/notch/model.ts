@@ -6,15 +6,19 @@ export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trai
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";
+export type PlanStep = { text?: string; label?: string; note?: string; risky?: boolean };
 export type NotchState =
   | { kind: "idle" }
-  | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
-  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
+  | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string; audio_output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
+  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string; audio_output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
   | { kind: "think" }
-  | { kind: "speak"; caption: string; output?: string }
-  | { kind: "act"; caption: string }
+  | { kind: "speak"; caption: string; output?: string; audio_output?: string }
+  | { kind: "act"; caption: string; sub?: string; progress?: string; step?: number; total?: number; output?: string; audio_output?: string }
   | { kind: "hand"; caption: string; resume?: boolean }
-  | { kind: "confirm"; id: number; prompt: string; label: string; seconds: number };
+  | { kind: "confirm"; id: number; prompt: string; label: string; seconds: number; action?: string }
+  | { kind: "plan"; steps?: PlanStep[]; plan?: PlanStep[]; title?: string; id?: number }
+  | { kind: "paused"; caption?: string }
+  | { kind: "reconnecting"; seconds?: number; caption?: string };
 /** A state as an overlay sends it, with the overlay's label so a late "idle" from a monitor that lost the turn is ignored. */
 export type NotchMessage = NotchState & { from: string };
 export type Size = { width: number; height: number };
@@ -31,20 +35,71 @@ export function acceptMessage(owner: string | null, message: NotchMessage): { ac
 }
 
 export const PILL_HEIGHT = 36;
-export const LIVE_CONTROLS_RESERVE = 200;
+/** Legacy spacing kept for callers that still read it; controls now live inside the pill itself. */
+export const LIVE_CONTROLS_RESERVE = 0;
+/** Shoulder cut-outs beside hanging panels and the notch. */
+export const SHOULDER = 14;
+/** Padding around the shape so the nSh shadow is never clipped by its transparent window. */
+export const NOTCH_SHADOW_PAD = { x: 22, bottom: 32 };
+export const NOTCH_SHADOW_BOTTOM = NOTCH_SHADOW_PAD.bottom;
+export const CLOSED_NOTCH_SIZE: Size = { width: 176, height: 36 };
+export const PAUSED_SIZE: Size = { width: 240, height: 36 };
+export const PLAN_SIZE: Size = { width: 420, height: 184 };
+export const REWIND_CARD_HEIGHT = 96;
 
-/** The pill's width: a little wider only while a sentence scrolls through it; more room for the Realtime pause/screen/stop controls. */
-export function pillWidth(state: NotchState, captions: Place, live = false): number {
-  const listenBase = state.kind === "listen" && (state.style !== undefined || state.cloud_audio) ? 320 : 208;
-  const base =
-    state.kind === "status"
-      ? 360
-      : state.kind === "act"
-        ? 320
-        : state.kind === "speak" && captions === "notch" && state.caption
-          ? 380
-          : listenBase;
-  return live ? Math.max(base, 296) + LIVE_CONTROLS_RESERVE : base;
+/** The full OS window around a shape: room for shoulders and shadow. */
+export function notchWindowSize(shape: Size): Size {
+  const side = Math.max(SHOULDER, NOTCH_SHADOW_PAD.x);
+  return { width: shape.width + side * 2, height: shape.height + NOTCH_SHADOW_PAD.bottom };
+}
+
+/** The island's hit rect already covers its shoulders; this adds the remaining shadow room. */
+export function islandWindowSize(rect: Size): Size {
+  return {
+    width: rect.width + Math.max(0, NOTCH_SHADOW_PAD.x - SHOULDER) * 2,
+    height: rect.height + NOTCH_SHADOW_PAD.bottom,
+  };
+}
+
+/** True when the payload is an always-listening Gemini Live pill with its own controls. */
+export function isLiveGeminiListen(state: NotchState): boolean {
+  if (state.kind !== "listen") return false;
+  return Boolean(state.cloud_audio) && (state.continuous !== false || state.style === "always");
+}
+
+/** True when a speak/listen/status payload is accompanied by an audio output label. */
+export function outputLabel(state: NotchState): string | undefined {
+  return state.kind === "idle" || state.kind === "think" || state.kind === "hand" || state.kind === "confirm" || state.kind === "plan" || state.kind === "paused" || state.kind === "reconnecting"
+    ? undefined
+    : state.output ?? state.audio_output;
+}
+
+/** The pill's width in Ink: fixed per state so controls never squeeze a label. */
+export function pillWidth(state: NotchState, captions: Place, _live = false): number {
+  switch (state.kind) {
+    case "think":
+      return 220;
+    case "act":
+      return 320;
+    case "speak":
+      return captions === "notch" && state.caption ? 380 : 208;
+    case "status":
+      return isReconnectingStatus(state) ? 290 : 360;
+    case "reconnecting":
+      return 290;
+    case "paused":
+      return PAUSED_SIZE.width;
+    case "plan":
+      return PLAN_SIZE.width;
+    case "hand":
+      return HAND_SIZE.width;
+    case "confirm":
+      return CONFIRM_SIZE.width;
+    case "listen":
+      return isLiveGeminiListen(state) ? 330 : 208;
+    default:
+      return 208;
+  }
 }
 
 /** Pill caption naming the active listening style. */
@@ -52,6 +107,13 @@ export function listenCaption(style?: ListenStyle): string {
   if (style === "hold") return "Hold Ctrl+Alt";
   if (style === "wake") return 'Say "Hey Charlie"';
   return "Listening";
+}
+
+/** The line the open island shows for each listening style. */
+export function listenLine(style?: ListenStyle): string {
+  if (style === "hold") return "Hold Ctrl+Alt to talk";
+  if (style === "always") return "Always listening";
+  return 'Listening for "Hey Charlie"';
 }
 
 /** Short tag shown when microphone audio leaves the PC to Gemini Live. */
@@ -103,13 +165,53 @@ export function tickerMs(text: string): number {
 /** The confirmation pill: prompt, countdown and Cancel/Now, never an approval card. */
 export const CONFIRM_SIZE = { width: 468, height: 44 };
 
+/** Text naming exactly what is being approved. */
+export function confirmText(state: Extract<NotchState, { kind: "confirm" }>): string {
+  const prompt = state.prompt.trim();
+  const label = state.label.trim();
+  if (!prompt) return label;
+  if (!label || prompt.includes(label)) return prompt;
+  return `${prompt} ${label}`;
+}
+
 /** Whole seconds left on a confirmation countdown, never negative. */
 export function confirmSecondsLeft(seconds: number, elapsedMs: number): number {
   return Math.max(0, Math.ceil(seconds - elapsedMs / 1000));
 }
 
-/** The notch grown into Settings. */
-export const SETTINGS_SIZE = { width: 900, height: 620 };
+/** The confirm timeout cancels: once the ring runs out the pill cancels the action. */
+export function confirmExpired(seconds: number, elapsedMs: number): boolean {
+  return elapsedMs >= Math.max(0, seconds) * 1000 || confirmSecondsLeft(seconds, elapsedMs) <= 0;
+}
+
+/** True when a status payload is the Gemini Live reconnect countdown. */
+export function isReconnectingStatus(state: NotchState): boolean {
+  if (state.kind === "reconnecting") return true;
+  if (state.kind !== "status") return false;
+  return state.retry_in_s !== undefined || state.caption.startsWith("Gemini Live: reconnecting");
+}
+
+/** Reconnect caption in the exact design wording. */
+export function reconnectCaption(seconds = 3): string {
+  return `Gemini Live: reconnecting in ${seconds} s`;
+}
+
+/** Default paused caption when Charlie hands control back after a mouse touch. */
+export const PAUSED_CAPTION = 'Paused. Say "go on"';
+
+/** The settings panel shape and the larger OS window that holds its shadow. */
+export const SETTINGS_PANEL: Size = { width: 900, height: 620 };
+export const SETTINGS_SHADOW_PAD = { x: 60, bottom: 84 };
+export const SETTINGS_SIZE: Size = {
+  width: SETTINGS_PANEL.width + SETTINGS_SHADOW_PAD.x * 2,
+  height: SETTINGS_PANEL.height + SETTINGS_SHADOW_PAD.bottom,
+};
+
+/** Settings stays open when focus leaves; only Esc, the close X or the fold button dismiss it. */
+export type SettingsTrigger = "esc" | "x" | "fold" | "blur";
+export function settingsClosesOn(trigger: SettingsTrigger): boolean {
+  return trigger === "esc" || trigger === "x" || trigger === "fold";
+}
 
 /** A kept answer as Rewind lists it, newest first. */
 export type RewindEntry = { ask: string; reply: string; at_ms: number };

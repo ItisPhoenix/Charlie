@@ -31,42 +31,47 @@ const ERROR_MS = 7000;
 const BLUR_GRACE_MS = 150;
 const DONE_MS = 900;
 
+const CHAT_MARK = `<svg class="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>`;
+
 const STYLE = `
-html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--c-font); }
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
 canvas { position: fixed; inset: 0; }
-.bubble { position: fixed; max-width: 300px; box-sizing: border-box; padding: 9px 13px; border-radius: 14px; color: var(--c-text); background: var(--c-glass); border: 1px solid var(--c-line); box-shadow: var(--c-shadow-sm); backdrop-filter: blur(18px); opacity: 0; transform: translateY(4px); transition: opacity .18s, transform .18s; pointer-events: none; font-size: 12.5px; line-height: 1.45; }
+button, input { font: inherit; }
+button { transition: transform .18s ease, filter .18s ease; }
+button:not(:disabled):hover { filter: brightness(1.07); }
+button:not(:disabled):active { transform: scale(.96); }
+.bubble { position: fixed; max-width: 300px; box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; }
 .bubble.show { opacity: 1; transform: none; }
-.chat { position: fixed; width: ${CHAT_WIDTH}px; box-sizing: border-box; padding: 11px 12px 12px; border-radius: 18px; color: var(--c-text); background: var(--c-glass); backdrop-filter: blur(24px); border: 1px solid var(--c-line); box-shadow: var(--c-shadow); display: none; }
-.chat.show { display: block; }
-.chat-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 1px 3px 9px; }
-.chat-title { display: inline-flex; align-items: center; gap: 7px; color: var(--c-text); font: 650 12px/1 var(--c-display); letter-spacing: .01em; }
-.chat-dot { width: 7px; height: 7px; border-radius: 50%; background: linear-gradient(135deg, var(--c-accent), var(--c-accent-2)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 16%, transparent); }
-.chat .pin { display: inline-flex; align-items: center; color: var(--c-text-3); }
-.chat .pin kbd { padding: 2px 6px; border: 1px solid var(--c-line); border-radius: 5px; background: var(--c-surface-2); color: var(--c-text-2); font: 500 10px/1.2 var(--c-font); }
-.chat .msgs { display: flex; flex-direction: column; gap: 8px; margin: 0 0 10px; max-height: 260px; overflow-y: auto; padding: 1px 2px 1px 1px; scrollbar-width: thin; scrollbar-color: var(--c-line-strong) transparent; }
-.chat .msgs::-webkit-scrollbar { width: 6px; }
-.chat .msgs::-webkit-scrollbar-thumb { background: var(--c-line-strong); border-radius: 999px; }
+.chat { position: fixed; width: ${CHAT_WIDTH}px; box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
+.chat.show { display: flex; }
+.chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
 .chat .msgs:empty { display: none; }
-.me, .them { max-width: 86%; padding: 8px 11px; border-radius: 14px; font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.me { align-self: flex-end; background: color-mix(in srgb, var(--c-accent) 20%, var(--c-surface)); border: 1px solid color-mix(in srgb, var(--c-accent) 26%, transparent); color: var(--c-text); border-bottom-right-radius: 5px; }
-.them { align-self: flex-start; background: var(--c-surface-2); border: 1px solid var(--c-line); color: var(--c-text); border-bottom-left-radius: 5px; }
-.them.wait { color: var(--c-text-3); animation: waitpulse 1.2s ease-in-out infinite; }
+.me, .them { font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: var(--ink-bubR); background: var(--ink-accSoft); color: var(--ink-pFg); }
+.them { display: flex; gap: 8px; align-items: flex-start; color: var(--ink-pFg); }
+.them .mark { flex: 0 0 auto; margin-top: 1px; width: 18px; height: 18px; }
+.them .text { flex: 1 1 auto; min-width: 0; }
+.them.wait .text { color: var(--ink-pFg2); animation: waitpulse 1.2s ease-in-out infinite; }
 @keyframes waitpulse { 50% { opacity: .55; } }
-.ask { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 4px 0 12px; box-sizing: border-box; border-radius: 11px; background: var(--c-surface-2); border: 1px solid var(--c-line); transition: border-color .14s ease, box-shadow .14s ease; }
-.ask:focus-within { border-color: color-mix(in srgb, var(--c-accent) 52%, var(--c-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 16%, transparent); }
-.ask input { flex: 1; min-width: 0; background: none; border: 0; color: var(--c-text); font: 12.5px/1.4 var(--c-font); outline: none; }
-.ask input::placeholder { color: var(--c-text-3); }
-.ask .send { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; flex: none; cursor: pointer; background: var(--c-surface); border: 1px solid var(--c-line); color: var(--c-text-2); transition: background .14s ease, color .14s ease, border-color .14s ease; }
-.ask .send:hover { background: color-mix(in srgb, var(--c-accent) 16%, var(--c-surface)); border-color: color-mix(in srgb, var(--c-accent) 32%, var(--c-line)); color: var(--c-text); }
-.ask .send:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 1px; }
-.ask .send svg { width: 13px; height: 13px; }
+.ask { display: flex; align-items: center; gap: 8px; }
+.ask input { flex: 1 1 auto; min-width: 0; height: 38px; box-sizing: border-box; padding: 0 12px; border: var(--ink-fBd); border-radius: var(--ink-fR); background: var(--ink-fBg); color: var(--ink-pFg); box-shadow: var(--ink-fSh); font-size: 13.5px; }
+.ask input::placeholder { color: var(--ink-pFg2); }
+.ask input:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.ask .send { display: grid; place-items: center; width: 38px; height: 38px; flex: none; cursor: pointer; border: var(--ink-bBd); border-radius: var(--ink-sendR); background: var(--ink-bBg); color: var(--ink-bFg); box-shadow: var(--ink-bSh); }
+.ask .send:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.ask .send svg { width: 16px; height: 16px; }
+.chat-hint { font-size: 11.5px; color: var(--ink-pFg2); }
 .next { position: fixed; display: none; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 420px; pointer-events: auto; }
 .next.show { display: flex; }
-.next::before { content: "Next"; margin-right: 1px; color: var(--c-text-3); font: 600 10px/1 var(--c-font); letter-spacing: .08em; text-transform: uppercase; text-shadow: 0 1px 6px rgba(0,0,0,.4); }
-.next button { border: 1px solid var(--c-line); border-radius: 999px; padding: 7px 12px; background: var(--c-glass); color: var(--c-text); font: 500 12px/1.2 var(--c-font); cursor: pointer; box-shadow: var(--c-shadow-sm); backdrop-filter: blur(14px); transition: background .14s ease, border-color .14s ease, transform 120ms ease; }
-.next button:hover { background: color-mix(in srgb, var(--c-accent) 16%, var(--c-glass)); border-color: color-mix(in srgb, var(--c-accent) 42%, var(--c-line)); }
-.next button:active { transform: scale(.97); }
-@media (prefers-reduced-motion: reduce) { .them.wait { animation: none; } .bubble { transition: none; } }
+.next::before { content: "Next"; margin-right: 1px; color: var(--ink-pFg2); font: 600 10px/1 var(--ink-font); letter-spacing: .08em; text-transform: uppercase; }
+.next button { border: var(--ink-b2Bd); border-radius: var(--ink-bR); padding: 7px 12px; background: var(--ink-b2Bg); color: var(--ink-b2Fg); font: 500 12px/1.2 var(--ink-font); cursor: pointer; box-shadow: var(--ink-b2Sh); transition: transform .18s ease, filter .18s ease; }
+.next button:hover { filter: brightness(1.07); }
+.next button:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: opacity .15s ease !important; }
+  .chat.show, .next button { animation: ink-reduced-fade .15s ease both !important; }
+  .them.wait .text { animation: none !important; }
+}
 `;
 
 /** Coalesces input-activity and scroll triggers into follow refreshes; an idle overlay never invokes it. */
@@ -103,7 +108,7 @@ export function startOverlay(): void {
   const canvas = document.createElement("canvas");
   const bubble = Object.assign(document.createElement("div"), { className: "bubble" });
   const card = Object.assign(document.createElement("div"), { className: "chat" });
-  card.innerHTML = `<div class="chat-head"><span class="chat-title"><i class="chat-dot"></i>Charlie</span><span class="pin"><kbd>Esc</kbd></span></div><div class="msgs"></div><div class="ask"><input placeholder="Ask Charlie" aria-label="Ask Charlie" /><button type="button" class="send" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>`;
+  card.innerHTML = `<div class="msgs"></div><div class="ask"><input type="text" placeholder="Ask about your screen" aria-label="Ask Charlie" autocomplete="off" /><button type="button" class="send cbtn" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div><span class="chat-hint">Ctrl+Alt+Space opens this. Esc closes it.</span>`;
   const nextBar = Object.assign(document.createElement("div"), { className: "next" });
   const msgs = card.querySelector<HTMLElement>(".msgs");
   const input = card.querySelector("input");
@@ -317,7 +322,9 @@ export function startOverlay(): void {
       ...chat.flatMap((exchange, index) => {
         const me = Object.assign(document.createElement("div"), { className: "me", textContent: exchange.ask });
         const waiting = !exchange.reply && index === chat.length - 1;
-        const them = Object.assign(document.createElement("div"), { className: waiting ? "them wait" : "them", textContent: exchange.reply || "…" });
+        const them = Object.assign(document.createElement("div"), { className: waiting ? "them wait" : "them" });
+        them.innerHTML = CHAT_MARK;
+        them.append(Object.assign(document.createElement("span"), { className: "text", textContent: exchange.reply || "…" }));
         return [me, them];
       }),
     );

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { HAND_MS, LIVE_CONTROLS_RESERVE, acceptMessage, cloudAudioTag, confirmSecondsLeft, handClick, handLifetime, listenCaption, pillWidth, rewindStep, screenControl, showsLiveControls, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel } from "../src/notch/model";
+import { HAND_MS, acceptMessage, cloudAudioTag, confirmSecondsLeft, handClick, handLifetime, listenCaption, pillWidth, rewindStep, screenControl, showsLiveControls, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
-    for (const kind of ["idle", "listen", "think"] as const) expect(pillWidth({ kind }, "notch")).toBe(208);
+    for (const kind of ["idle", "listen"] as const) expect(pillWidth({ kind }, "notch")).toBe(208);
+    expect(pillWidth({ kind: "think" }, "notch")).toBe(220);
     expect(pillWidth({ kind: "speak", caption: "Hi" }, "cursor")).toBe(208);
   });
 
@@ -25,8 +26,8 @@ describe("notch pill", () => {
     expect(cloudAudioTag(false)).toBe("");
     expect(withCloudAudioLabel("Listening", true)).toBe("Listening · To Gemini");
     expect(withCloudAudioLabel("Listening", false)).toBe("Listening");
-    expect(pillWidth({ kind: "listen", style: "wake" }, "notch")).toBe(320);
-    expect(pillWidth({ kind: "listen", style: "always", cloud_audio: true, output: "Earphones" }, "notch", true)).toBe(320 + LIVE_CONTROLS_RESERVE);
+    expect(pillWidth({ kind: "listen", style: "wake" }, "notch")).toBe(208);
+    expect(pillWidth({ kind: "listen", style: "always", cloud_audio: true, output: "Earphones" }, "notch", true)).toBe(330);
   });
 
   it("labels the screen pause and resume control", () => {
@@ -34,9 +35,9 @@ describe("notch pill", () => {
     expect(screenControl(true)).toEqual({ label: "Screen on", aria: "Resume screen sharing" });
   });
 
-  it("reserves room for Pause, Screen and Stop while the hands-free Realtime session owns the pill", () => {
-    expect(pillWidth({ kind: "listen", continuous: true }, "notch", true)).toBe(296 + LIVE_CONTROLS_RESERVE);
-    expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380 + LIVE_CONTROLS_RESERVE);
+  it("gives the Gemini Live pill room for Pause, Screen and Stop inside its 330 width", () => {
+    expect(pillWidth({ kind: "listen", continuous: true, style: "always", cloud_audio: true }, "notch", true)).toBe(330);
+    expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380);
   });
 
   it("hides Realtime controls while Settings or Rewind owns the notch", () => {
@@ -54,7 +55,7 @@ describe("notch pill", () => {
   it("shows the live reconnect/error status and effective output", () => {
     expect(acceptMessage(null, { kind: "status", caption: "Gemini Live: reconnecting in 2 s", retry_in_s: 2, output: "Earphones", style: "always", cloud_audio: true, screen_paused: false, from: "live" })).toEqual({ accept: true, owner: "live" });
     expect(acceptMessage("live", { kind: "status", caption: "Gemini Live: setup error", error: true, from: "live" }).accept).toBe(true);
-    expect(pillWidth({ kind: "status", caption: "Gemini Live: reconnecting in 20 s", output: "Speakers" }, "notch")).toBe(360);
+    expect(pillWidth({ kind: "status", caption: "Gemini Live: reconnecting in 20 s", output: "Speakers" }, "notch")).toBe(290);
     expect(withOutputLabel("Listening", "Earphones")).toBe("Listening · Output: Earphones");
     expect(withOutputLabel("Listening", undefined)).toBe("Listening");
   });

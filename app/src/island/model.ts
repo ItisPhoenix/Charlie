@@ -24,7 +24,7 @@ export const POPUP_KINDS = ["volume", "brightness", "audio-device", "caps-lock",
 export type PopupKind = (typeof POPUP_KINDS)[number];
 
 /** Each side of the window reserved for the curved shoulders that blend the hanging notch into the top edge. */
-export const SHOULDER = 12;
+export const SHOULDER = 14;
 
 /** What the closed island shows while nothing else owns it. */
 export type IdleStyle = "clock" | "pill" | "line";
@@ -39,17 +39,18 @@ export interface Size {
 
 const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 176, height: 36 }, pill: { width: 92, height: 24 }, line: { width: 112, height: 6 } };
 /** Minimized: a very thin pill at the top centre, like a quiet notch at rest; hovering it opens Charlie. */
-export const MINI_SIZE: Size = { width: 120, height: 6 };
-/** Music playing while closed: art, title, time and date, and bars. */
-export const LIVE_SIZE: Size = { width: 344, height: 36 };
-/** A popup with a level bar (volume, brightness) and one without. */
+export const MINI_SIZE: Size = { width: 112, height: 6 };
+/** Music playing while closed: art, title and bars. */
+export const LIVE_SIZE: Size = { width: 300, height: 36 };
+/** A popup with a level bar (volume, brightness, charging) and one without. */
 export const LEVEL_SIZE: Size = { width: 236, height: 40 };
 export const POPUP_SIZE: Size = { width: 316, height: 48 };
 /** The closed island is at least this tall for hover, even as a line. */
 export const MIN_HIT_HEIGHT = 12;
 export const OPEN_WIDTH = 480;
 export const OPEN_WIDTH_EXPANDED = 560;
-const OPEN_HEIGHT: Record<Tab, number> = { now: 272, dock: 280, shelf: 340, clip: 340, tasks: 448 };
+/** Open island heights per tab, from the Ink layout tokens. */
+export const OPEN_HEIGHT: Record<Tab, number> = { now: 272, dock: 280, shelf: 340, clip: 340, tasks: 448 };
 const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 360, dock: 360, shelf: 420, clip: 420, tasks: 520 };
 
 /** How long a shelf drop keeps the island open. */

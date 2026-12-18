@@ -3,7 +3,7 @@ import type { Place } from "../notch/model";
 /** One exchange in a cursor chat; `reply` fills in as Charlie speaks. */
 export type Exchange = { ask: string; reply: string };
 
-export const CHAT_WIDTH = 300;
+export const CHAT_WIDTH = 360;
 /** Room the card keeps from the screen edges and below the notch. */
 const EDGE = 12;
 const UNDER_NOTCH = 46;

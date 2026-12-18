@@ -45,7 +45,7 @@ describe("island size", () => {
     expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
     expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 92, height: 24 });
     expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 112, height: 6 });
-    expect(sizeFor("live", at)).toEqual({ width: 344, height: 36 });
+    expect(sizeFor("live", at)).toEqual({ width: 300, height: 36 });
   });
 
   it("makes level popups smaller than text popups", () => {
@@ -104,7 +104,7 @@ describe("island data", () => {
     const idle = idleView(new Date(2026, 0, 1, 9), "#fff", "clock", { timer: "4:59", mic: true });
     expect(idle).toContain("4:59");
     expect(idle).toContain('data-act="mic-mute"');
-    expect(popupView(popupFor("battery", { percent: 5, charging: false })!)).toContain("#ff5a5f");
+    expect(popupView(popupFor("battery", { percent: 5, charging: false })!)).toContain("var(--ink-colour-danger)");
     expect(popupFor("other", 1)).toBeNull();
   });
 
@@ -132,12 +132,15 @@ describe("island data", () => {
 describe("island views", () => {
   const base: OpenInput = { tab: "now", tabs: ["now", "dock", "shelf", "tasks"], media: noMedia, cover: null, dock: [], icons: {}, shelf: [], clips: [], tasks: null, history: emptyHistory(), volume: null, seek: null, now: new Date(2026, 11, 13, 14, 5) };
 
-  it("shows time, date and a dot at rest", () => {
-    const html = idleView(new Date(2026, 11, 13, 14, 5), "#8b93a1", "clock");
+  it("shows the face and time at rest, the small pill and the quiet line", () => {
+    const html = idleView(new Date(2026, 11, 13, 14, 5), "#5ee6f5", "clock");
     expect(html).toContain("isl-idle");
-    expect(html).toContain("#8b93a1");
-    expect(idleView(new Date(), "#8b93a1", "pill")).not.toContain("<b>");
-    expect(idleView(new Date(), "#8b93a1", "line")).toBe("");
+    expect(html).toContain("isl-mark");
+    expect(html).toContain("isl-time");
+    const pill = idleView(new Date(), "#5ee6f5", "pill");
+    expect(pill).toContain("isl-dot");
+    expect(pill).not.toContain("<b>");
+    expect(idleView(new Date(), "#5ee6f5", "line")).toBe("");
   });
 
   it("draws the volume icon by level and the lock and headphones by meaning", () => {
@@ -167,11 +170,10 @@ describe("island views", () => {
     expect(openView({ ...base, media: playing, seek: 0.5 })).toContain("width:50.00%");
   });
 
-  it("shows the playing title with bars, the time and the date, escaped", () => {
+  it("shows the playing title with art and bars, escaped", () => {
     const html = liveView({ ...noMedia, available: true, title: "<x>", playing: true }, null, new Date(2026, 11, 18, 14, 5));
+    expect(html).toContain("isl-live-art");
     expect(html).toContain("isl-bars");
-    expect(html).toContain("isl-live-clock");
-    expect(html).toContain("2:05");
     expect(html).not.toContain("<x>");
   });
 
@@ -276,9 +278,9 @@ describe("Island", () => {
   it("rests flat and centred, including room for the curved shoulders", () => {
     const { island, el } = make();
     expect(el.dataset.mode).toBe("idle");
-    expect(island.rect()).toEqual({ x: 860, width: 200, height: 36 });
+    expect(island.rect()).toEqual({ x: 858, width: 204, height: 36 });
     island.update(input({ idle: "line" }));
-    expect(island.rect()).toEqual({ x: 892, width: 136, height: 12 });
+    expect(island.rect()).toEqual({ x: 890, width: 140, height: 12 });
   });
 
   it("opens on click, stays open when the pointer leaves, and closes only with the close cross", () => {
@@ -378,7 +380,7 @@ describe("Island", () => {
     expect(el.dataset.minimized).toBe("true");
     expect(el.textContent?.trim()).toBe("");
     expect(el.querySelector("button, svg")).toBeNull();
-    expect(island.rect()).toMatchObject({ width: 120 + 24, height: 12 });
+    expect(island.rect()).toMatchObject({ width: 112 + 28, height: 12 });
     island.click(960, 10);
     island.update(input({ minimized: true }));
     expect(el.dataset.mode).toBe("open");
@@ -426,6 +428,8 @@ describe("Island", () => {
     expect(bridge.dockGet).toHaveBeenCalled();
     expect(click("dock-launch:Notepad")).toBe(true);
     expect(bridge.dockLaunch).toHaveBeenCalledWith("Notepad");
+    expect(click("tab:now")).toBe(true);
+    island.update(input());
     expect(click("ask")).toBe(true);
     expect(host.onAction).toHaveBeenCalledWith("ask");
     el.insertAdjacentHTML("beforeend", '<button data-ap-action="decision-approve"></button>');

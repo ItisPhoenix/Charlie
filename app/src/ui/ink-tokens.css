@@ -1,0 +1,139 @@
+/* Charlie Ink design tokens. Values mirror docs/design/ink/tokens.json exactly. */
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/geist-latin.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/geist-mono-latin.woff2") format("woff2");
+}
+
+:root {
+  --ink-font: 'Geist', system-ui, sans-serif;
+  --ink-mono: 'Geist Mono', ui-monospace, monospace;
+  --ink-desk: linear-gradient(165deg,#1d2331 0%,#2a2f45 55%,#4a3b52 100%);
+  --ink-deskFg: #d9dbe6;
+  --ink-pBg: #000000;
+  --ink-pTop: #000000;
+  --ink-nBgSolid: #000000;
+  --ink-pFg: #f5f5f7;
+  --ink-pFg2: #8f929d;
+  --ink-pLine: rgba(255,255,255,.09);
+  --ink-pBd: 1px solid transparent;
+  --ink-pSh: 0 24px 60px rgba(0,0,0,.55);
+  --ink-nSh: 0 8px 22px rgba(0,0,0,.35);
+  --ink-pR: 28px;
+  --ink-nR: 18px;
+  --ink-shN: 14px;
+  --ink-shSmN: 8px;
+  --ink-cBg: #121214;
+  --ink-cBd: 1px solid rgba(255,255,255,.05);
+  --ink-cR: 18px;
+  --ink-cSh: none;
+  --ink-navBg: rgba(255,255,255,.10);
+  --ink-navFg: #ffffff;
+  --ink-navFg0: #a3a6b1;
+  --ink-navR: 12px;
+  --ink-navBar: transparent;
+  --ink-navSh: none;
+  --ink-segBg: #1c1c1f;
+  --ink-segBd: 1px solid transparent;
+  --ink-segR: 12px;
+  --ink-segIn: none;
+  --ink-thBg: #f5f5f7;
+  --ink-thFg: #000000;
+  --ink-thSh: 0 2px 8px rgba(0,0,0,.45);
+  --ink-thR: 9px;
+  --ink-segFg: #c3c5ce;
+  --ink-thW8: 600;
+  --ink-tW: 46px;
+  --ink-tH: 28px;
+  --ink-kS: 22px;
+  --ink-kTop: 2px;
+  --ink-kL: 2px;
+  --ink-kX: 18px;
+  --ink-tOn: #5ee6f5;
+  --ink-tOff: #38383c;
+  --ink-tOnBd: 1px solid #5ee6f5;
+  --ink-tOffBd: 1px solid #38383c;
+  --ink-kOn: #ffffff;
+  --ink-kOff: #ffffff;
+  --ink-kSh: 0 2px 4px rgba(0,0,0,.35);
+  --ink-tIn: none;
+  --ink-bBg: #f5f5f7;
+  --ink-bFg: #000000;
+  --ink-bBd: 1px solid #f5f5f7;
+  --ink-bSh: none;
+  --ink-bR: 999px;
+  --ink-bH: 36px;
+  --ink-bW: 600;
+  --ink-b2Bg: #1f1f22;
+  --ink-b2Fg: #f5f5f7;
+  --ink-b2Bd: 1px solid #2c2c30;
+  --ink-b2Sh: none;
+  --ink-iconR: 12px;
+  --ink-fBg: #1c1c1f;
+  --ink-fBd: 1px solid #2a2a2e;
+  --ink-fR: 12px;
+  --ink-fSh: none;
+  --ink-chipR: 999px;
+  --ink-acc: #5ee6f5;
+  --ink-accSoft: rgba(94,230,245,.14);
+  --ink-accFg: #5ee6f5;
+  --ink-ok: #4ade80;
+  --ink-amberFg: #f5a524;
+  --ink-ease: cubic-bezier(.32,.72,0,1);
+  --ink-dur: .38s;
+  --ink-drop: .62s;
+  --ink-fadeDelay: .22s;
+  --ink-kbdBg: #1c1c1f;
+  --ink-kbdBd: 1px solid #333338;
+  --ink-kbdFg: #e6e6ea;
+  --ink-kbdR: 7px;
+  --ink-kbdSh: none;
+  --ink-pillBtn: #1f1f22;
+  --ink-artR: 12px;
+  --ink-chatBg: #000000;
+  --ink-chatR: 22px;
+  --ink-chatTail: false;
+  --ink-bubR: 16px;
+  --ink-sendR: 50%;
+
+  /* Named colours from tokens.json plus the one danger tone used by Stop/remove controls. */
+  --ink-colour-accent: #5ee6f5;
+  --ink-colour-accentSoft: rgba(94,230,245,.14);
+  --ink-colour-ok: #4ade80;
+  --ink-colour-amber: #f5a524;
+  --ink-colour-danger: #ff7b7b;
+  --ink-colour-hintOnDark: #8f929d;
+  --ink-colour-hintOnLight: #5b6070 (Light theme not designed yet);
+
+  /* Motion summary values. */
+  --ink-motion-ease: cubic-bezier(.32,.72,0,1);
+  --ink-motion-durationTabsAndSwitches: .38s;
+  --ink-motion-settingsDrop: .62s cdrop;
+  --ink-motion-contentFadeDelay: .22s;
+  --ink-motion-welcomeOpen: cpop .5s cubic-bezier(.32,.72,0,1);
+  --ink-motion-navFade: cfade .4s ease .22s both;
+  --ink-motion-navHover: brightness(1.18);
+  --ink-motion-voiceBars: cbar 1s ease-in-out infinite;
+  --ink-motion-spinner: cspin 1s linear infinite;
+  --ink-motion-confirmRing: cring 30s linear infinite;
+  --ink-motion-glow: cglow 2.4s ease-in-out infinite;
+  --ink-motion-captionTicker: ctick 12s linear infinite;
+}
+
+@keyframes cdrop { from{clip-path:inset(0 calc(50% - 88px) calc(100% - 36px) calc(50% - 88px) round 0 0 18px 18px)}to{clip-path:inset(0 0 0 0 round 0)} }
+@keyframes cfade { from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none} }
+@keyframes cpop { from{opacity:0;transform:translateY(12px) scale(.97)}to{opacity:1;transform:none} }
+@keyframes cbar { 0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)} }
+@keyframes ctick { 0%{transform:translateX(0)}100%{transform:translateX(-50%)} }
+@keyframes cspin { to{transform:rotate(360deg)} }
+@keyframes cring { from{stroke-dashoffset:0}to{stroke-dashoffset:75.4} }
+@keyframes cglow { 0%,100%{opacity:.55}50%{opacity:1} }

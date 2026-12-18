@@ -65,6 +65,11 @@ export interface IslandInput {
   minimized?: boolean;
   /** Settings → Island: show the roomier player while media is active on the Now tab. */
   expandPlayer?: boolean;
+  /** The listening line and audio output shown on the Now tab. */
+  listeningStyle?: "hold" | "wake" | "always";
+  audioOutput?: string;
+  micPaused?: boolean;
+  screenPaused?: boolean;
 }
 
 /** How often the next meeting is read from Windows Calendar. */
@@ -84,6 +89,7 @@ const WHEEL_VOLUME_STEP = 2;
 const COUNT_MS = 600;
 const COVER_RETRY_MS = [700, 1500, 3000, 6000];
 const canAnimate = typeof Element !== "undefined" && typeof Element.prototype.animate === "function";
+const prefersReducedMotion = (): boolean => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export interface IslandHost {
   bridge: Omit<IslandBridge, "mediaState" | "mediaControl">;
@@ -672,7 +678,7 @@ export class Island {
         return { key: `popup:${JSON.stringify(this.popup)}`, html: this.popup ? popupView(this.popup) : "" };
       case "open": {
         const expanded = this.expandsPlayer(input);
-        const state = { tab: this.tab, tabs: input.tabs, media: this.seekedMedia(input.media), cover: this.cover, dock: this.dock, icons: this.icons, shelf: this.shelf, clips: this.clips, tasks: this.tasks, history: this.history, perfScale: this.perfScale, volume: this.volume, seek: this.seek, now, expanded };
+        const state = { tab: this.tab, tabs: input.tabs, media: this.seekedMedia(input.media), cover: this.cover, dock: this.dock, icons: this.icons, shelf: this.shelf, clips: this.clips, tasks: this.tasks, history: this.history, perfScale: this.perfScale, volume: this.volume, seek: this.seek, now, expanded, listeningStyle: input.listeningStyle, audioOutput: input.audioOutput, micPaused: input.micPaused, screenPaused: input.screenPaused };
         if (this.tab === "tasks") {
           // Task samples update the DOM in place (patchTasks) so graphs, numbers and icons never rebuild or restart.
           return { key: `open:${JSON.stringify({ tab: this.tab, tabs: input.tabs, expanded })}`, html: openView(state) };
@@ -725,7 +731,9 @@ export class Island {
     const tabChanged = !modeChanged && this.mode === "open" && this.shownTab !== this.tab;
     const titleChanged = this.shownTitle !== (input.media.title ?? null);
     this.shownTitle = input.media.title ?? null;
-    if (modeChanged && canAnimate && this.box.childElementCount > 0) {
+    const reduced = prefersReducedMotion();
+    const motion = canAnimate && !reduced;
+    if (modeChanged && motion && this.box.childElementCount > 0) {
       // The old content fades out on top while the island springs to its new size.
       const old = this.box.cloneNode(true) as HTMLElement;
       old.classList.add("isl-out");
@@ -733,22 +741,24 @@ export class Island {
       void old.animate([{ opacity: 1 }, { opacity: 0 }], { duration: FADE_OUT_MS, fill: "forwards" }).finished.then(() => old.remove(), () => old.remove());
     }
     this.box.innerHTML = html;
-    if (canAnimate && modeChanged) {
+    if (motion && modeChanged) {
       // Content fades inside the same surface as it grows/shrinks; no separate-window slide or pop.
       const open = this.mode === "open";
       this.box.animate(
         [{ opacity: 0 }, { opacity: 1 }],
         { duration: open ? FADE_IN_MS + 40 : FADE_IN_MS, delay: open ? FADE_IN_DELAY_MS + 30 : FADE_IN_DELAY_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" },
       );
-    } else if (canAnimate && tabChanged && this.shownTab) {
+    } else if (motion && tabChanged && this.shownTab) {
       const order = input.tabs;
       const step = Math.sign(order.indexOf(this.tab) - order.indexOf(this.shownTab)) || 1;
       this.box.querySelector(".isl-body")?.animate(
         [{ opacity: 0, transform: `translateX(${step * 18}px)` }, { opacity: 1, transform: "none" }],
         { duration: SLIDE_MS, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
       );
+    } else if (reduced && canAnimate && (modeChanged || tabChanged)) {
+      this.box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: "linear" });
     }
-    if (canAnimate && (modeChanged || tabChanged || titleChanged)) this.rise(modeChanged ? FADE_IN_DELAY_MS : 0);
+    if (motion && (modeChanged || tabChanged || titleChanged)) this.rise(modeChanged ? FADE_IN_DELAY_MS : 0);
     if (this.mode === "open" && this.tab === "tasks") {
       this.patchTasks();
       this.startTaskGraphs();
@@ -763,7 +773,7 @@ export class Island {
 
   /** Numbers marked `data-count` run from their last reading to the new one. */
   private countUp(): void {
-    if (typeof requestAnimationFrame !== "function") return;
+    if (typeof requestAnimationFrame !== "function" || prefersReducedMotion()) return;
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-count]")) {
       const from = Number(el.dataset.from);
       const to = Number(el.dataset.count);
@@ -784,7 +794,7 @@ export class Island {
   private slideLevel(): void {
     const bar = this.mode === "popup" ? this.box.querySelector<HTMLElement>(".isl-level i") : null;
     const level = bar ? this.popup?.progress ?? null : null;
-    if (bar && level !== null && this.shownLevel !== null && canAnimate) {
+    if (bar && level !== null && this.shownLevel !== null && canAnimate && !prefersReducedMotion()) {
       bar.animate([{ width: `${Math.round(this.shownLevel * 100)}%` }, { width: `${Math.round(level * 100)}%` }], { duration: 220, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });
     }
     this.shownLevel = level;
