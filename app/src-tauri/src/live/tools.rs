@@ -2,8 +2,7 @@
 
 use base64::Engine;
 use super::continuous::{emit_line, listen_state, send_out, SessionView, Sink, OWNER, TURN_ID};
-use super::early::EarlyWatch;
-use super::guards::{delegate_result, steps_request_screen, verified_act_result, Activity, TurnGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, steps_request_screen, Activity, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{marks, LiveOptions, ToolLedger};
@@ -87,20 +86,6 @@ pub(super) fn check_tool_result(args: &Value) -> String {
     )
 }
 
-/// Sends one Live tool result immediately so the model can react before the remaining steps finish.
-async fn send_step_result(
-    sink: &Sink,
-    guard: &Arc<StdMutex<TurnGuard>>,
-    id: &str,
-    name: &str,
-    result: String,
-) -> Value {
-    let response = json!({ "id": id, "name": name, "response": { "result": result } });
-    let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
-    crate::lock_recovering(guard).tool_result();
-    response
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tool_calls(
     app: &AppHandle,
@@ -115,9 +100,7 @@ pub(super) async fn handle_tool_calls(
     tool_epoch: &Arc<AtomicU64>,
     tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     turn_active: &Arc<AtomicBool>,
-    early: &EarlyWatch,
     options: &LiveOptions,
-    guard: &Arc<StdMutex<TurnGuard>>,
     activity: &Arc<Activity>,
 ) {
     let mut responses = Vec::new();
@@ -181,12 +164,6 @@ pub(super) async fn handle_tool_calls(
                 if steps_request_screen(&steps) {
                     request_screen();
                 }
-                if early.already_done(&steps, Instant::now()) {
-                    let response = json!({ "id": id, "name": name, "response": { "result": "That was already done; do not repeat it." } });
-                    crate::lock_recovering(ledger).remember(&id, response.clone());
-                    responses.push(response);
-                    continue;
-                }
                 let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
                 let generation = crate::companion::current_generation();
@@ -201,7 +178,6 @@ pub(super) async fn handle_tool_calls(
                 let task_app = app.clone();
                 let task_id = id.clone();
                 let task_name = name.clone();
-                let task_guard = guard.clone();
                 let task_activity = activity.clone();
                 let handle = tokio::spawn(async move {
                     let _acting = task_activity.start_acting();
@@ -214,45 +190,7 @@ pub(super) async fn handle_tool_calls(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
-                    let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                    let mut call = Box::pin(crate::act::call_with_progress(&steps, live, &hands, move |line| {
-                        let _ = step_tx.send(line);
-                    }));
-                    let mut last_response: Option<Value> = None;
-                    let result = loop {
-                        while let Ok(line) = step_rx.try_recv() {
-                            if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
-                                return;
-                            }
-                            let response = send_step_result(
-                                &task_sink,
-                                &task_guard,
-                                &task_id,
-                                &task_name,
-                                compact_step_result(&line),
-                            )
-                            .await;
-                            last_response = Some(response);
-                        }
-                        match tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await {
-                            Ok(result) => break result,
-                            Err(_) => continue,
-                        }
-                    };
-                    while let Ok(line) = step_rx.try_recv() {
-                        if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
-                            return;
-                        }
-                        let response = send_step_result(
-                            &task_sink,
-                            &task_guard,
-                            &task_id,
-                            &task_name,
-                            compact_step_result(&line),
-                        )
-                        .await;
-                        last_response = Some(response);
-                    }
+                    let result = crate::act::call(&steps, live, &hands).await;
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
                         return;
                     }
@@ -271,20 +209,18 @@ pub(super) async fn handle_tool_calls(
                             timing.outcome = outcome;
                         }
                     }
+                    let body = if report.chars().count() > 9000 {
+                        report.chars().take(9000).collect::<String>()
+                    } else {
+                        report.clone()
+                    };
+                    let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
+                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
                     if let Some(jpeg) = photo {
                         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                         let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
                     }
-                    let list = screen_list_part(&report);
-                    if !list.is_empty() {
-                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, list).await);
-                    }
-                    if last_response.is_none() {
-                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, verified_act_result(&report, outcome)).await);
-                    }
-                    if let Some(response) = last_response {
-                        crate::lock_recovering(&task_ledger).remember(&task_id, response);
-                    }
+                    crate::lock_recovering(&task_ledger).remember(&task_id, response);
                     if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
                         let _ = task_app.emit_to("island", "notch://state", listen_state());
                     }
@@ -326,7 +262,6 @@ pub(super) async fn handle_tool_calls(
                 let task_app = app.clone();
                 let task_id = id.clone();
                 let task_name = name.clone();
-                let task_guard = guard.clone();
                 let task_activity = activity.clone();
                 let handle = tokio::spawn(async move {
                     let _acting = task_activity.start_acting();
@@ -382,7 +317,6 @@ pub(super) async fn handle_tool_calls(
                     };
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": report } });
                     crate::lock_recovering(&task_ledger).remember(&task_id, response.clone());
-                    crate::lock_recovering(&task_guard).tool_result();
                     let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
                 });
                 crate::lock_recovering(tasks).push(handle);
@@ -395,7 +329,6 @@ pub(super) async fn handle_tool_calls(
         }
     }
     if !responses.is_empty() {
-        crate::lock_recovering(guard).tool_result();
         let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": responses } })).await;
     }
 }

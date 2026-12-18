@@ -16,7 +16,7 @@ pub(super) fn window_binding(step: &Step) -> WindowBinding {
     let listed = match step.action.as_str() {
         "click" | "double_click" | "right_click" | "scroll" => step.id.is_some() || named,
         "drag" => step.id.is_some() || step.to_id.is_some() || named,
-        "type" => step.id.is_some() || named || !(step.x.is_some() && step.y.is_some()),
+        "type" => step.id.is_some() || named,
         "key" => true,
         _ => false,
     };

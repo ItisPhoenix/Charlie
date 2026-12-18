@@ -1,7 +1,7 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
-use crate::live::guards::{act_result, delegate_result, SpeechGuard};
+use crate::live::guards::{act_result, delegate_result, SpeechGuard, TurnGuard};
 
 #[test]
 fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
@@ -490,17 +490,19 @@ fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
 
 #[test]
 fn live_transcript_voice_commands_parse_before_the_model() {
-    let mut early = early::EarlyWatch::new();
-    early.push("please ");
-    early.push("stop.");
-    assert_eq!(crate::listen::parse_voice_command(early.transcript()), Some(VoiceCommand::Stop));
-    early.reset();
-    early.push("Go ");
-    early.push("on.");
-    assert_eq!(crate::listen::parse_voice_command(early.transcript()), Some(VoiceCommand::GoOn));
-    early.reset();
-    early.push("stop the download");
-    assert_eq!(crate::listen::parse_voice_command(early.transcript()), None);
+    let mut partial = String::new();
+    for chunk in ["please ", "stop."] {
+        crate::live::early::append_chunk(&mut partial, chunk);
+    }
+    assert_eq!(crate::listen::parse_voice_command(&partial), Some(VoiceCommand::Stop));
+    partial.clear();
+    for chunk in ["Go ", "on."] {
+        crate::live::early::append_chunk(&mut partial, chunk);
+    }
+    assert_eq!(crate::listen::parse_voice_command(&partial), Some(VoiceCommand::GoOn));
+    let mut other = String::new();
+    crate::live::early::append_chunk(&mut other, "stop the download");
+    assert_eq!(crate::listen::parse_voice_command(&other), None);
 }
 
 #[test]

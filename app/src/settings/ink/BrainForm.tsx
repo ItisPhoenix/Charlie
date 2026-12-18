@@ -78,6 +78,40 @@ interface BrainFields {
 
 const snapshotOf = (fields: BrainFields): string => JSON.stringify(fields);
 
+/** Voices offered by Gemini Live models. */
+export const LIVE_VOICES = [
+  "Zephyr",
+  "Puck",
+  "Charon",
+  "Kore",
+  "Fenrir",
+  "Aoede",
+  "Leda",
+  "Orus",
+  "Callirrhoe",
+  "Autonoe",
+  "Enceladus",
+  "Iapetus",
+  "Umbriel",
+  "Algieba",
+  "Despina",
+  "Erinome",
+  "Algenib",
+  "Rasalgethi",
+  "Laomedeia",
+  "Achernar",
+  "Alnilam",
+  "Schedar",
+  "Gacrux",
+  "Pulcherrima",
+  "Achird",
+  "Zubenelgenubi",
+  "Vindemiatrix",
+  "Sadachbia",
+  "Sadaltager",
+  "Sulafat",
+];
+
 const TEST_OK: Record<string, string> = {
   local: "It works. Charlie got an answer in under a second.",
   cloud: "It works. OpenRouter accepted your key.",
@@ -474,7 +508,12 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           <Segmented label="Wait before answering" hint="Longer gives you time to pause mid sentence" value={String(liveSilenceMs)} options={LIVE_SILENCE_OPTIONS} onChange={(next) => setLiveSilenceMs(Number(next))} />
           <Segmented label="Hearing" hint="Sensitive hears quiet voices, and more noise" value={liveSensitivity} options={LIVE_SENSITIVITY_OPTIONS} onChange={setLiveSensitivity} />
           <Segmented label="Share my screen" value={liveScreen} options={LIVE_SCREEN_OPTIONS} onChange={setLiveScreen} wide />
-          <Select label="Voice" value={liveVoice} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveVoice} />
+          <Select
+            label="Voice"
+            value={liveVoice}
+            options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
+            onChange={setLiveVoice}
+          />
           <Select label="Language" value={liveLanguage} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveLanguage} />
           <Select label="Backup brain" hint="Used if Gemini Live cannot connect" value={backupBrain ?? "none"} options={BACKUP_BRAIN_OPTIONS} onChange={(next) => setBackupBrain(next === "none" ? null : next)} />
         </Group>

@@ -197,8 +197,8 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert_eq!(binding(parsed(json!({"action":"click","id":3}))), WindowBinding::Listed);
     assert_eq!(binding(parsed(json!({"action":"type","x":10.0,"y":20.0,"text":"hi"}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"type","id":3,"text":"hi"}))), WindowBinding::Listed);
-    assert_eq!(binding(parsed(json!({"action":"type","text":"hi"}))), WindowBinding::Listed);
-    assert_eq!(binding(parsed(json!({"action":"type","y":20.0,"text":"hi"}))), WindowBinding::Listed);
+    assert_eq!(binding(parsed(json!({"action":"type","text":"hi"}))), WindowBinding::None);
+    assert_eq!(binding(parsed(json!({"action":"type","y":20.0,"text":"hi"}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"drag","x":1.0,"y":2.0,"to_x":3.0,"to_y":4.0}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"drag","id":1,"x":2.0,"y":3.0,"to_x":4.0,"to_y":5.0}))), WindowBinding::Listed);
     assert_eq!(binding(parsed(json!({"action":"scroll","x":10.0,"y":20.0}))), WindowBinding::None);
@@ -821,7 +821,7 @@ fn no_type_without_grounded_id() {
     let bare = typed(json!({ "action": "type", "text": "hello" }));
     let error = grounded_item_id(&bare, &elements, Some(vs)).unwrap_err();
     assert!(error.contains("grounded element id") && error.contains("look again"), "{error}");
-    assert!(validate(&bare).unwrap_err().contains("grounded element id"));
+    assert!(validate(&bare).is_ok(), "typing into the focused field needs no target");
     assert_eq!(
         grounded_item_id(&typed(json!({ "action": "type", "id": 2, "text": "hello" })), &elements, Some(vs)),
         Ok(2)

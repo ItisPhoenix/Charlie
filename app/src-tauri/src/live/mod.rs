@@ -27,7 +27,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::behavior::ControlMode;
 use crate::brain::{Line, TurnInput};
 use crate::draw::draw_ops::RawDrawOp;
-use guards::{act_result, delegate_result, log_live, SpeechGuard, DELEGATE_UNAVAILABLE};
+use guards::{delegate_result, log_live, DELEGATE_UNAVAILABLE};
 
 static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -42,7 +42,7 @@ pub(crate) fn settings_revision() -> u64 {
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
-pub(crate) const PROMPT: &str = concat!(include_str!("../brain/prompt_core.md"), "\n\n", include_str!("prompt.md"));
+pub(crate) const PROMPT: &str = include_str!("prompt.md");
 /// Longest silence from Live before the question is given up.
 const QUIET_LIMIT: Duration = Duration::from_secs(30);
 /// Longest wait for the connection to open.
@@ -575,7 +575,6 @@ where
             return Err(error);
         }
         let mut held = Held::new();
-        let mut speech = SpeechGuard::new();
         let mut transcript = String::new();
         let mut sentence_at = 0u64;
         let mut after_tool = false;
@@ -662,39 +661,16 @@ where
                         }
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
-                            let call_id = call["id"].as_str().unwrap_or_default().to_string();
-                            let call_name = call["name"].as_str().unwrap_or_default().to_string();
-                            let (step_tx, mut step_rx) = mpsc::unbounded_channel::<String>();
-                            let mut call_future = Box::pin(crate::act::call_with_progress(&steps, live.clone(), hands, move |line| {
-                                let _ = step_tx.send(line);
-                            }));
-                            let report = loop {
-                                while let Ok(line) = step_rx.try_recv() {
-                                    let response = json!({
-                                        "id": call_id,
-                                        "name": call_name,
-                                        "response": { "result": tools::compact_step_result(&line) },
-                                    });
-                                    send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": [response] } })).await?;
-                                }
-                                match tokio::time::timeout(Duration::from_millis(25), call_future.as_mut()).await {
-                                    Ok(result) => {
-                                        let crate::act::ActResult { report: act_report, photo, .. } = result;
-                                        if let Some(jpeg) = photo {
-                                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                                            send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
-                                        }
-                                        break act_report;
-                                    }
-                                    Err(_) => continue,
-                                }
-                            };
-                            let list = tools::screen_list_part(&report);
-                            if !list.is_empty() {
-                                let response = json!({ "id": call_id, "name": call_name, "response": { "result": list } });
-                                send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": [response] } })).await?;
+                            let crate::act::ActResult { report: act_report, photo, .. } = crate::act::call(&steps, live.clone(), hands).await;
+                            if let Some(jpeg) = photo {
+                                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                                send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
                             }
-                            act_result(&report)
+                            if act_report.chars().count() > 9000 {
+                                act_report.chars().take(9000).collect::<String>()
+                            } else {
+                                act_report
+                            }
                         }
                         (Some("check"), _) => {
                             let args = call["args"].clone();
@@ -767,12 +743,7 @@ where
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    if speech.accepts(&say, Instant::now()) {
-                        hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
-                    } else {
-                        log_live("sentence_dropped", "near_duplicate");
-                        crate::lock_recovering(&queue).drop_from(mark);
-                    }
+                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
                     sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
@@ -795,12 +766,7 @@ where
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            if speech.accepts(&rest, Instant::now()) {
-                hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
-            } else {
-                log_live("sentence_dropped", "near_duplicate");
-                crate::lock_recovering(&queue).drop_from(sentence_at);
-            }
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -1056,7 +1022,7 @@ mod tests {
     #[test]
     fn live_prompt_says_canvas() {
         assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
-        assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
+        assert!(PROMPT.contains("click that exact point"));
         assert!(!PROMPT.contains("0..1000 across the desktop"));
     }
 

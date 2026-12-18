@@ -1465,15 +1465,15 @@ mod tests {
             "up to 10 steps",
             "Draw or point only when the user asks",
             "1280x720 canvas over the screenshot",
-            "never invent x,y coordinates for clicks",
             "item id",
         ];
         for phrase in shared {
             assert!(PROMPT.contains(phrase), "brain prompt missing shared rule: {phrase}");
             assert!(crate::live::PROMPT.contains(phrase), "live prompt missing shared rule: {phrase}");
         }
+        assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
         assert!(PROMPT.starts_with(include_str!("prompt_core.md").trim()));
-        assert!(crate::live::PROMPT.starts_with(include_str!("prompt_core.md").trim()));
+        assert!(crate::live::PROMPT.contains("click that exact point"));
     }
 
     #[test]

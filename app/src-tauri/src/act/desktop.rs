@@ -260,15 +260,10 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         },
         "click" | "double_click" | "right_click" if target => Ok(()),
         "click" | "double_click" | "right_click" => Err(format!("{} needs id, name, or x and y", step.action)),
-        "type" => {
-            if !target {
-                return Err("type needs a grounded element id from the current list (id, exact name, or x and y inside a listed item); look again before acting".into());
-            }
-            match step.text.as_deref() {
-                Some(text) if !text.is_empty() && text.chars().count() <= TYPE_LIMIT => Ok(()),
-                _ => Err(format!("type needs text of 1 to {TYPE_LIMIT} characters")),
-            }
-        }
+        "type" => match step.text.as_deref() {
+            Some(text) if !text.is_empty() && text.chars().count() <= TYPE_LIMIT => Ok(()),
+            _ => Err(format!("type needs text of 1 to {TYPE_LIMIT} characters")),
+        },
         "key" => super::input::global_hotkey_vks(&step.keys).map(|_| ()),
         "scroll" => match step.direction.as_deref() {
             Some("up" | "down" | "left" | "right") => Ok(()),
@@ -715,28 +710,31 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         }
         "type" => {
             let text = step.text.as_deref().unwrap_or_default();
-            let target = resolve_target(step)?
-                .ok_or_else(|| "type needs a grounded element id from the current list; look again before acting".to_string())?;
-            let (px, py) = target.point;
-            let coordinate_click = step.id.is_none() && step.name.is_none();
-            let before = foreground();
-            let root = if coordinate_click { root_window_at_point(px, py) } else { None };
-            super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
-            if coordinate_click {
-                sync_snapshot_to_foreground(before, root);
-                let fg = foreground();
-                click_target_verdict(root, fg, is_charlie(fg)).map_err(str::to_owned)?;
-            } else if step.id.is_some() {
-                sync_after_item_action();
-            }
-            std::thread::sleep(Duration::from_millis(120));
-            let clicked_point = Some((px, py));
-            super::stops::password_guard()?;
-            if let Some(point) = clicked_point {
-                let front = super::stops::front_at_point(point);
-                if let Some(stop) = super::stops::post_focus_click_stop(&front, "type", false) {
-                    return Err(super::stops::refusal(stop));
+            let target = resolve_target(step)?;
+            if let Some(target) = target {
+                let (px, py) = target.point;
+                let coordinate_click = step.id.is_none() && step.name.is_none();
+                let before = foreground();
+                let root = if coordinate_click { root_window_at_point(px, py) } else { None };
+                super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
+                if coordinate_click {
+                    sync_snapshot_to_foreground(before, root);
+                    let fg = foreground();
+                    click_target_verdict(root, fg, is_charlie(fg)).map_err(str::to_owned)?;
+                } else if step.id.is_some() {
+                    sync_after_item_action();
                 }
+                std::thread::sleep(Duration::from_millis(120));
+                let clicked_point = Some((px, py));
+                super::stops::password_guard()?;
+                if let Some(point) = clicked_point {
+                    let front = super::stops::front_at_point(point);
+                    if let Some(stop) = super::stops::post_focus_click_stop(&front, "type", false) {
+                        return Err(super::stops::refusal(stop));
+                    }
+                }
+            } else {
+                super::stops::password_guard()?;
             }
             type_verified_inner(text, false, &|| stop() || super::take_back::check().is_err(), false)
         }
@@ -862,7 +860,11 @@ impl ResolvedTarget {
     }
 
     pub(crate) fn describe(&self) -> String {
-        format!("{} \"{}\"", self.role, self.name)
+        if self.name.trim().is_empty() {
+            format!("at {},{}", self.point.0, self.point.1)
+        } else {
+            format!("{} \"{}\"", self.role, self.name)
+        }
     }
 }
 
@@ -1876,8 +1878,7 @@ fn xy_target(x: f64, y: f64) -> Result<(usize, Element), String> {
     Ok((index + 1, grounded))
 }
 
-/// Resolve a step's target: listed id, exact snapshot name, or raw x,y inside a listed item.
-/// Click and type steps never resolve without a grounded element id from the current list.
+/// Resolve a step's target: listed id, exact snapshot name, or a screen point given as x,y.
 pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, String> {
     if let Some(id) = step.id {
         let element = ground_id(id)?;
@@ -1888,11 +1889,23 @@ pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, Stri
         return Ok(Some(ResolvedTarget::from_element(&element)));
     }
     if let (Some(x), Some(y)) = (step.x, step.y) {
-        let (_, element) = xy_target(x, y)?;
-        return Ok(Some(ResolvedTarget::from_element(&element)));
-    }
-    if matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "type") {
-        return Err(format!("{} needs a grounded element id from the current list; look again before acting", step.action));
+        let point = free_point(Some(x), Some(y))?;
+        let hit = crate::lock_recovering(&LAST)
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .elements
+                    .iter()
+                    .find(|element| has_area(element.rect) && point_inside_rect(point, element.rect))
+                    .filter(|element| !element.name.trim().is_empty())
+                    .map(|element| format!("{} \"{}\"", element.role, element.name))
+            });
+        return Ok(Some(ResolvedTarget {
+            role: "point".to_string(),
+            name: hit.unwrap_or_default(),
+            point,
+            ground: false,
+        }));
     }
     Ok(None)
 }

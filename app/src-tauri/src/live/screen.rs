@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::continuous::{send_out, SessionView, Sink};
 use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
 
-const SCREEN_EVERY: Duration = Duration::from_millis(500);
+const SCREEN_EVERY: Duration = Duration::from_millis(300);
 
 type Monitor = (i32, i32, u32, u32);
 
