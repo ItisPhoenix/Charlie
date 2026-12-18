@@ -7,9 +7,10 @@ export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trai
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type NotchState =
   | { kind: "idle" }
-  | { kind: "listen"; continuous?: boolean; paused?: boolean }
+  | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string }
+  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string }
   | { kind: "think" }
-  | { kind: "speak"; caption: string }
+  | { kind: "speak"; caption: string; output?: string }
   | { kind: "act"; caption: string }
   | { kind: "hand"; caption: string; resume?: boolean }
   | { kind: "confirm"; id: number; prompt: string; label: string; seconds: number };
@@ -32,8 +33,20 @@ export const PILL_HEIGHT = 36;
 
 /** The pill's width: a little wider only while a sentence scrolls through it; more room for the Realtime pause/stop controls. */
 export function pillWidth(state: NotchState, captions: Place, live = false): number {
-  const base = state.kind === "act" ? 320 : state.kind === "speak" && captions === "notch" && state.caption ? 380 : 208;
+  const base =
+    state.kind === "status"
+      ? 360
+      : state.kind === "act"
+        ? 320
+        : state.kind === "speak" && captions === "notch" && state.caption
+          ? 380
+          : 208;
   return live ? Math.max(base, 296) + 104 : base;
+}
+
+/** Readable output label for the pill's aria/title, e.g. "Earphones" or "Speakers". */
+export function withOutputLabel(base: string, output?: string): string {
+  return output ? `${base} · Output: ${output}` : base;
 }
 
 /** Realtime pill controls stay hidden while Settings or Rewind owns the notch, so they never float over another panel. */

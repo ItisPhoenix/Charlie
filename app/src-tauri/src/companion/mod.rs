@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
+use crate::brain::adapter;
 use keys::{Gesture, GestureEvent};
 
 /// Cursor and key poll period; about 120 Hz so the comet follows without visible lag.
@@ -84,6 +85,8 @@ static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static POINTER_CAPTURE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
 static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
+/// Once per Gemini Live disconnect period, the backup notice is spoken.
+static BACKUP_NOTICE: Mutex<crate::brain::adapter::DisconnectNotice> = Mutex::new(crate::brain::adapter::DisconnectNotice::new());
 /// Bumped by every new gesture and by Esc, so a reply still streaming for an older ask stops.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The overlay a Rewind reopen gave the chat to, picked up by the input loop as the gesture owner.
@@ -354,7 +357,8 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             remember_foreground();
             let mut stream = None;
             let settings = crate::brain::load_settings(app);
-            if settings.mode == crate::brain::Mode::Realtime {
+            let live_path = crate::brain::adapter::select(&settings).live_path();
+            if live_path {
                 if let Some(overlay) = overlays().into_iter().find(|o| o.label == owner) {
                     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
                     let focus = crate::act::Focus { cursor: cursor_position(), region: None };
@@ -370,7 +374,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
                     }
                 }
             }
-            if !crate::live::continuous_active() || settings.mode != crate::brain::Mode::Realtime {
+            if !crate::live::continuous_active() || !live_path {
                 mic::start_with_stream(stream);
             }
         }
@@ -520,6 +524,87 @@ impl LocalVoice {
     fn cancel(&self) {
         self.player.stop();
     }
+}
+
+/// Routes each reply line to marks, captions, local voice and the answer log for one ask.
+struct TurnSink {
+    app: AppHandle,
+    label: String,
+    turn: u32,
+    monitor: (i32, i32, u32, u32),
+    voiced: bool,
+    said: Vec<crate::rewind::Said>,
+    index: usize,
+    local_voice: Option<LocalVoice>,
+}
+
+impl TurnSink {
+    fn new(app: AppHandle, label: String, turn: u32, monitor: (i32, i32, u32, u32), voiced: bool, local_tts: bool) -> Self {
+        let mut sink = Self { app, label, turn, monitor, voiced, said: Vec::new(), index: 0, local_voice: None };
+        if local_tts {
+            sink.enable_local_voice();
+        }
+        sink
+    }
+
+    fn enable_local_voice(&mut self) {
+        if self.local_voice.is_some() || !crate::tts::ready() {
+            return;
+        }
+        let configured = crate::dictation::configured_language();
+        let lang = if crate::tts::is_valid_lang(&configured) { configured } else { "en".into() };
+        self.local_voice = LocalVoice::start(self.app.clone(), self.label.clone(), self.turn).map(|mut voice| {
+            voice.lang = lang;
+            voice
+        });
+    }
+
+    fn handle(&mut self, mut line: crate::brain::Line) {
+        self.index += 1;
+        let raw_draw = line.draw.clone();
+        crate::draw::draw_ops::place_on_items(&mut line.draw, self.monitor, crate::act::item_rect);
+        let group = format!("turn-{}-{}", self.turn, self.index);
+        let draw = crate::brain::draw_payload(line.draw.clone(), &group);
+        if let Some(payload) = &draw {
+            crate::draw::follow::remember(&group, &raw_draw, self.monitor, payload);
+        }
+        let scene: Vec<serde_json::Value> = line.scene.iter().enumerate().map(|(i, item)| crate::draw::draw_ops::build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
+        let next = line.next.clone();
+        self.said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
+        if let Some(voice) = self.local_voice.as_mut() {
+            if voice.speak_line(&line.say, draw.clone(), scene.clone(), next.clone()) {
+                return;
+            }
+        }
+        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: line.say, draw, scene, next, voiced: self.voiced });
+    }
+
+    fn announce(&mut self, say: &str) {
+        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+    }
+
+    fn spoke(&self) -> bool {
+        self.said.iter().any(|line| !line.say.trim().is_empty())
+    }
+
+    fn finish_voice(&mut self, ok: bool, alive: bool) {
+        if let Some(mut voice) = self.local_voice.take() {
+            if ok && alive {
+                voice.finish();
+            } else {
+                voice.cancel();
+            }
+        }
+    }
+}
+
+/// Turns a held recording into WAV bytes off the async runtime threads.
+async fn finish_take(take: Option<mic::Take>) -> Result<Option<Vec<u8>>, String> {
+    let Some(take) = take else {
+        return Ok(None);
+    };
+    let wav = tauri::async_runtime::spawn_blocking(move || take.wav()).await.map_err(|error| error.to_string())??;
+    Ok(Some(wav))
 }
 
 /// How long a question waits for its numbered items before going without them.
@@ -707,7 +792,19 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     crate::act::clear_resume();
     crate::onboarding::note_ask();
     let settings = crate::brain::load_settings(&app);
-    if settings.mode == crate::brain::Mode::Realtime && crate::live::continuous_active() {
+    let selected = adapter::select(&settings);
+    let live_ready = selected.live_path() && adapter::live_ready(&settings, crate::brain::google_key(&app).is_some()) && crate::live::live_ready();
+    let backup = adapter::configured_backup(&settings);
+    let live_down = adapter::backup_on_live_down(&settings, live_ready);
+    let mut adapter = selected;
+    let mut using_live = selected.live_path();
+    if using_live {
+        if let Some(choice) = &live_down {
+            adapter = adapter::for_kind(choice.kind);
+            using_live = false;
+        }
+    }
+    if using_live && crate::live::continuous_active() {
         // Hands-free Live already owns the mic and session: typed text and circles join it as context instead of opening a second session.
         if let Some(region) = region {
             let _ = send_circle_note(&window, region);
@@ -724,35 +821,62 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let _acting = ActingEnds(generation);
     let mut hold_info: Option<crate::live::HoldInfo> = None;
-    let wav = match source.as_str() {
-        "voice" => {
-            let take = crate::lock_recovering(&LAST_AUDIO).take();
-            let hold = (settings.mode == crate::brain::Mode::Realtime).then(|| crate::live::take_hold(hold_generation)).flatten();
-            if let Some(done) = hold {
-                hold_info = Some(done.await.map_err(|_| "The voice session ended before the question was ready.".to_string())??);
-                None
-            } else {
-                let take = take.ok_or("Nothing was recorded.")?;
-                Some(tauri::async_runtime::spawn_blocking(move || take.wav()).await.map_err(|e| e.to_string())??)
+    let mut backup_wav: Option<Vec<u8>> = None;
+    let mut wav: Option<Vec<u8>> = None;
+    if source == "voice" {
+        let take = crate::lock_recovering(&LAST_AUDIO).take();
+        let hold = using_live.then(|| crate::live::take_hold(hold_generation)).flatten();
+        if let Some(done) = hold {
+            match done.await {
+                Ok(Ok(info)) => {
+                    hold_info = Some(info);
+                    if backup.is_some() {
+                        // Kept only so a failed Live turn can still be answered by the backup text brain.
+                        backup_wav = finish_take(take).await.ok().flatten();
+                    }
+                }
+                Ok(Err(error)) if backup.is_some() => {
+                    let choice = backup.as_ref().expect("checked");
+                    let Some(taken) = finish_take(take).await? else {
+                        return Err(error);
+                    };
+                    wav = Some(taken);
+                    adapter = adapter::for_kind(choice.kind);
+                    using_live = false;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) if backup.is_some() => {
+                    let choice = backup.as_ref().expect("checked");
+                    let Some(taken) = finish_take(take).await? else {
+                        return Err("The voice session ended before the question was ready.".into());
+                    };
+                    wav = Some(taken);
+                    adapter = adapter::for_kind(choice.kind);
+                    using_live = false;
+                }
+                Err(_) => return Err("The voice session ended before the question was ready.".into()),
             }
+        } else {
+            if selected.live_path() && !using_live {
+                crate::live::cancel_hold();
+            }
+            let take = take.ok_or("Nothing was recorded.")?;
+            wav = finish_take(Some(take)).await?;
         }
-        _ => None,
-    };
+    }
     let mut text = text;
-    let mut wav = wav;
-    if settings.mode == crate::brain::Mode::Classic && text.is_none() && wav.is_some() {
-        // Classic voice is transcribed locally once, before the fast lane and the Brain.
+    let streamed = hold_info.is_some();
+    if !using_live && text.is_none() && wav.is_some() {
+        // Every text brain (including a Live backup) transcribes voice locally once, before the fast lane and the brain.
         text = Some(crate::brain::transcribe_wav(wav.take().unwrap_or_default()).await?);
     }
-    let streamed = hold_info.is_some();
-    if !streamed && matches!(source.as_str(), "text" | "voice") {
-        if let Some(spoken) = text.clone() {
-            if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
-                let label = window.label().to_string();
-                let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false });
-                let _ = app.emit_to(&label, "companion://say-end", turn);
-                return Ok(());
-            }
+    if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {
+        let spoken = spoken.to_string();
+        if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
+            let label = window.label().to_string();
+            let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false });
+            let _ = app.emit_to(&label, "companion://say-end", turn);
+            return Ok(());
         }
     }
     let overlay = overlays().into_iter().find(|o| o.label == window.label()).ok_or("Unknown overlay.")?;
@@ -784,70 +908,94 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
             (jpeg, items, pixel_signature, screen)
         }
     };
-    let look_mode = if settings.mode == crate::brain::Mode::Realtime { crate::frame_gate::GateMode::Live } else { crate::frame_gate::GateMode::Text };
+    let look_mode = if using_live { crate::frame_gate::GateMode::Live } else { crate::frame_gate::GateMode::Text };
     let mut look_gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     let look_bytes = jpeg.as_ref().map_or(0, Vec::len);
     let _ = look_gate.observe(look_mode, pixel_signature.as_ref(), screen_summary.as_ref(), true, look_bytes);
     let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
     let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
-    let mut said = Vec::new();
-    let label = window.label().to_string();
-    let mut index = 0;
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
-    let voiced = settings.mode == crate::brain::Mode::Realtime;
-    let mut local_voice = if !voiced && crate::tts::ready() {
-        let configured = crate::dictation::configured_language();
-        let lang = if crate::tts::is_valid_lang(&configured) { configured } else { "en".into() };
-        LocalVoice::start(app.clone(), label.clone(), turn).map(|mut voice| {
-            voice.lang = lang;
-            voice
-        })
-    } else {
-        None
-    };
-    let on_line = |mut line: crate::brain::Line| {
-        index += 1;
-        let raw_draw = line.draw.clone();
-        crate::draw::draw_ops::place_on_items(&mut line.draw, monitor, crate::act::item_rect);
-        let group = format!("turn-{turn}-{index}");
-        let draw = crate::brain::draw_payload(line.draw.clone(), &group);
-        if let Some(payload) = &draw {
-            crate::draw::follow::remember(&group, &raw_draw, monitor, payload);
-        }
-        let scene: Vec<serde_json::Value> = line.scene.iter().enumerate().map(|(i, item)| crate::draw::draw_ops::build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
-        let next = line.next.clone();
-        said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
-        if let Some(voice) = local_voice.as_mut() {
-            if voice.speak_line(&line.say, draw.clone(), scene.clone(), next.clone()) {
-                return;
-            }
-        }
-        let _ = app.emit_to(&label, "companion://say", Say { turn, say: line.say, draw, scene, next, voiced });
-    };
-    let (notch_app, from) = (app.clone(), label.clone());
+    let mut sink = TurnSink::new(app.clone(), window.label().to_string(), turn, monitor, using_live, !using_live && adapter.uses_local_tts());
+    let (notch_app, from) = (app.clone(), window.label().to_string());
     let status = move |status: crate::act::Status| {
         let sink = StatusSink { from: from.clone(), overlay: Some(from.clone()), monitor: Some(monitor) };
         emit_status(&notch_app, &sink, status);
     };
     let hands = crate::act::Hands { monitor, generation, status };
-    let result = if voiced { crate::live::turn(&app, &settings.live_model, input, live, hands, on_line).await } else { crate::brain::turn(&app, input, live, hands, on_line).await };
-    if let Some(mut voice) = local_voice {
-        if result.is_ok() && live() {
-            voice.finish();
-        } else {
-            voice.cancel();
+    let result = if using_live {
+        let fallback_input = backup.as_ref().map(|_| input.clone());
+        let live_result = crate::live::turn(&app, &settings.live_model, input, live.clone(), hands.clone(), |line| sink.handle(line)).await;
+        match live_result {
+            Ok(()) => {
+                if live() {
+                    crate::lock_recovering(&BACKUP_NOTICE).live_worked();
+                }
+                Ok(())
+            }
+            Err(error) if !sink.spoke() && live() => {
+                if let (Some(choice), Some(mut fallback)) = (backup.as_ref(), fallback_input) {
+                    eprintln!("charlie ask: {error}");
+                    adapter = adapter::for_kind(choice.kind);
+                    sink.voiced = false;
+                    sink.enable_local_voice();
+                    if let Some(notice) = crate::lock_recovering(&BACKUP_NOTICE).take(choice) {
+                        sink.announce(notice);
+                    }
+                    if fallback.text.is_none() {
+                        let recorded = fallback.wav.take().or_else(|| backup_wav.take());
+                        if let Some(recorded) = recorded {
+                            match crate::brain::transcribe_wav(recorded).await {
+                                Ok(transcribed) => fallback.text = Some(transcribed),
+                                Err(transcribe_error) => return Err(transcribe_error),
+                            }
+                        }
+                    }
+                    if fallback.text.is_none() && fallback.wav.is_none() {
+                        return Err(error);
+                    }
+                    let local = if source == "voice" {
+                        if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, "voice", false, fallback.text.as_deref()) {
+                            let spoken = spoken.to_string();
+                            tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(local) = local {
+                        sink.announce(&local);
+                        Ok(())
+                    } else {
+                        crate::brain::turn(&app, fallback, live.clone(), hands.clone(), |line| sink.handle(line)).await
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
         }
-    }
+    } else {
+        if let Some(choice) = backup.as_ref() {
+            if let Some(notice) = crate::lock_recovering(&BACKUP_NOTICE).take(choice) {
+                sink.announce(notice);
+            }
+        }
+        crate::brain::turn(&app, input, live.clone(), hands, |line| sink.handle(line)).await
+    };
+    let alive = live();
+    sink.finish_voice(result.is_ok() && alive, alive);
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
+    let label = window.label().to_string();
     let _ = app.emit_to(&label, "companion://say-end", turn);
     if let Err(error) = &result {
         eprintln!("charlie ask: {error}");
     }
-    if result.is_ok() && live() {
-        let reply = said.iter().map(|line| line.say.as_str()).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+    if result.is_ok() && alive {
+        let reply = sink.said.iter().map(|line| line.say.as_str()).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
         crate::memory::remember_chat(&asked, &reply);
         let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        crate::rewind::remember(&app, crate::rewind::Answer { at_ms, overlay: label.clone(), ask: asked, lines: said });
+        crate::rewind::remember(&app, crate::rewind::Answer { at_ms, overlay: label.clone(), ask: asked, lines: sink.said });
     }
     result
 }

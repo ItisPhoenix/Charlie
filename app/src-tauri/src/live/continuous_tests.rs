@@ -1,6 +1,7 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
+use crate::live::guards::{act_result, delegate_result};
 
 #[test]
 fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
@@ -107,7 +108,7 @@ fn continuous_smoke() {
     let runs: usize = std::env::var("CHARLIE_LIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     runtime.block_on(async {
         for run in 1..=runs {
-            let warm = open_warm(&key, &model, None, true).await.unwrap();
+            let warm = open_warm(&key, &model, None, true, &LiveOptions::default()).await.unwrap();
             let Warm { ws, speaker, .. } = warm;
             let queue = speaker.queue.clone();
             let (mut sink, mut stream) = ws.split();
@@ -202,11 +203,13 @@ fn live_task_panic_clears_handle() {
     *crate::lock_recovering(handle_slot()) = Some(Handle {
         key: String::new(),
         model: String::new(),
+        options: LiveOptions::default(),
         session,
         stop: Arc::new(AtomicBool::new(false)),
         interrupt: Arc::new(AtomicBool::new(false)),
         ready: ready.clone(),
         paused: Arc::new(AtomicBool::new(false)),
+        activity: Arc::new(Activity::default()),
         focus,
         note,
     });
@@ -221,6 +224,7 @@ fn live_task_panic_clears_handle() {
     assert!(slot.as_ref().is_none_or(|handle| handle.session != session), "the slot must not keep the ended session");
     drop(slot);
     assert!(!continuous_active());
+    assert!(!live_ready(), "live_ready is false after the session task fails");
     *crate::lock_recovering(handle_slot()) = None;
 }
 
@@ -266,4 +270,160 @@ fn live_has_no_timed_frame() {
     assert_eq!((stats.considered, stats.sent, stats.skipped), (2, 1, 1));
     assert_eq!(stats.bytes_not_sent, 900);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn notch_shows_live_error() {
+    let secret = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+    let status = failure_status(&format!("Gemini Live setup error: {secret} invalid"), backoff(1), "Speakers");
+    assert_eq!(status["kind"], "status");
+    assert_eq!(status["from"], "live");
+    assert_eq!(status["error"], true);
+    assert_eq!(status["retry_in_s"], 2);
+    let caption = status["caption"].as_str().unwrap();
+    assert!(caption.starts_with("Gemini Live: "), "{caption}");
+    assert!(caption.contains("•••"), "secret must be redacted: {caption}");
+    assert!(!caption.contains(secret));
+    assert!(caption.contains("invalid"));
+    let retry = reconnecting_status(Duration::from_millis(1500), "Earphones");
+    assert_eq!(retry["kind"], "status");
+    assert_eq!(retry["caption"], "Gemini Live: reconnecting in 2 s");
+    assert_eq!(retry["output"], "Earphones");
+    assert_eq!(crate::live::guards::status_message(Some("bad key"), None), "Gemini Live: bad key");
+    assert!(crate::live::guards::status_message(None, Some(Duration::from_secs(5))).contains("reconnecting in 5 s"));
+    assert_ne!(status["kind"], "idle");
+}
+
+#[test]
+fn supervisor_reads_key_once() {
+    let mut cache = LiveKeyCache::default();
+    let mut reads = 0;
+    let tick = |cache: &mut LiveKeyCache, revision: u64, model: &str, reads: &mut usize| {
+        cache.get(revision, model, || {
+            *reads += 1;
+            Some(format!("key-{model}"))
+        })
+    };
+    let revision = 1;
+    for _ in 0..5 {
+        assert_eq!(tick(&mut cache, revision, "gemini-4-live", &mut reads).as_deref(), Some("key-gemini-4-live"));
+    }
+    assert_eq!(reads, 1, "unchanged ticks must reuse the key");
+    assert_eq!(tick(&mut cache, 2, "gemini-4-live", &mut reads).as_deref(), Some("key-gemini-4-live"));
+    assert_eq!(reads, 2, "a settings change re-reads the key");
+    assert_eq!(tick(&mut cache, 2, "gemini-3-live", &mut reads).as_deref(), Some("key-gemini-3-live"));
+    assert_eq!(reads, 3, "a model change re-reads the key");
+    cache.end_session();
+    assert_eq!(tick(&mut cache, 2, "gemini-3-live", &mut reads).as_deref(), Some("key-gemini-3-live"));
+    assert_eq!(reads, 4, "a new session re-reads the key");
+    for _ in 0..3 {
+        tick(&mut cache, 2, "gemini-3-live", &mut reads);
+    }
+    assert_eq!(reads, 4);
+}
+
+#[test]
+fn mic_stays_closed_until_drained_plus_tail() {
+    let t0 = Instant::now();
+    let mut gate = EchoGate::new(OutputKind::Speakers, 600, false);
+    assert!(gate.check(t0, 0));
+    gate.model_audio(t0);
+    assert!(!gate.check(t0, 1000), "mic closes on the first model audio");
+    gate.turn_complete();
+    assert!(!gate.check(t0, 1000), "still playing");
+    assert!(!gate.check(t0 + Duration::from_millis(100), 0), "queue drained starts the echo tail");
+    assert!(!gate.check(t0 + Duration::from_millis(699), 0), "tail not passed yet");
+    assert!(gate.check(t0 + Duration::from_millis(700), 0), "tail passed 600 ms after draining");
+    let mut earphones = EchoGate::new(OutputKind::Earphones, 0, false);
+    earphones.model_audio(t0);
+    assert!(earphones.check(t0, 1000), "earphones keep mic open for voice barge-in");
+}
+
+#[test]
+fn underrun_does_not_reopen_mic() {
+    let t0 = Instant::now();
+    let mut gate = EchoGate::new(OutputKind::Speakers, 600, false);
+    gate.model_audio(t0);
+    assert!(!gate.check(t0, 1000));
+    assert!(!gate.check(t0 + Duration::from_secs(2), 0), "a mid-reply queue underrun stays closed");
+    assert!(!gate.check(t0 + Duration::from_secs(30), 0), "even a long network gap stays closed");
+    gate.model_audio(t0 + Duration::from_secs(31));
+    assert!(!gate.check(t0 + Duration::from_secs(31), 500));
+    gate.turn_complete();
+    assert!(!gate.check(t0 + Duration::from_secs(32), 0));
+    assert!(gate.check(t0 + Duration::from_secs(32) + Duration::from_millis(600), 0));
+}
+
+#[test]
+fn delegate_result_not_restated() {
+    let said = vec!["I opened Notepad and typed the whole long answer.".to_string()];
+    assert_eq!(delegate_result(&said, Ok(())), "Done.");
+    assert!(!delegate_result(&said, Ok(())).contains("Notepad"));
+    assert_eq!(delegate_result(&said, Err("offline".into())), "Not done: offline.");
+    assert!(!delegate_result(&said, Err("offline".into())).contains("Notepad"));
+}
+
+#[test]
+fn act_success_requests_silence() {
+    let done = "Done; do not speak unless it failed or the user asked a question";
+    assert_eq!(act_result("Clicked Save."), done);
+    assert_eq!(act_result("Clicked Save.\n[1] button \"Save\""), done);
+    assert_eq!(act_result("Not done: input blocked."), "Not done: input blocked.");
+    assert_eq!(act_result("Step 1 (click) failed: target lost. Later steps were not run."), "Step 1 (click) failed: target lost. Later steps were not run.");
+    assert_eq!(act_result("Stopped before step 2 (type): refused"), "Stopped before step 2 (type): refused");
+    assert_eq!(act_result("Dry run, nothing touched: would click Save."), "Dry run, nothing touched: would click Save.");
+}
+
+#[test]
+fn unprompted_turn_is_muted() {
+    let mut guard = TurnGuard::new();
+    assert!(!guard.begin_model_turn(), "a turn with no user request is muted");
+    guard.turn_complete();
+    guard.user_spoke();
+    assert!(guard.begin_model_turn(), "a voiced request is allowed");
+    guard.turn_complete();
+    assert!(!guard.begin_model_turn(), "the next unprompted turn is muted again");
+    guard.interrupt();
+    guard.note_sent();
+    assert!(guard.begin_model_turn());
+    guard.turn_complete();
+    guard.tool_result();
+    assert!(guard.begin_model_turn());
+    let path = std::env::temp_dir().join(format!("charlie-live-log-{}.jsonl", uuid::Uuid::new_v4()));
+    crate::live::guards::log_live_to(&path, "turn_muted", "unprompted").unwrap();
+    let line = std::fs::read_to_string(&path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["kind"], "turn_muted");
+    assert_eq!(parsed["reason"], "unprompted");
+    assert!(parsed["at_ms"].as_u64().is_some());
+    assert!(parsed.get("text").is_none() && parsed.get("jpeg").is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn near_duplicate_sentence_dropped() {
+    let t0 = Instant::now();
+    let mut guard = SpeechGuard::new();
+    assert!(guard.accepts("The Save button is top left.", t0));
+    assert!(!guard.accepts("the save button is top left!", t0 + Duration::from_secs(1)), "case and punctuation are ignored");
+    assert!(!guard.accepts("The Save button is at top left.", t0 + Duration::from_secs(2)), "six of seven words shared reaches 0.8");
+    assert!(guard.accepts("Open Notepad from the Start menu.", t0 + Duration::from_secs(3)));
+    assert!(guard.accepts("The Save button is top left.", t0 + Duration::from_secs(21)), "the 20 s window expired");
+    let words = crate::live::guards::normalized_words("The Save button is top left.");
+    let close = crate::live::guards::normalized_words("The Save button is at top left.");
+    assert!(crate::live::guards::word_overlap(&words, &close) >= 0.8);
+}
+
+#[test]
+fn frames_paused_while_speaking() {
+    let activity = Arc::new(Activity::default());
+    assert!(!activity.paused_for_screen());
+    activity.set_speaking(true);
+    assert!(activity.paused_for_screen());
+    activity.set_speaking(false);
+    {
+        let _acting = activity.start_acting();
+        assert!(activity.paused_for_screen());
+    }
+    assert!(!activity.paused_for_screen());
 }

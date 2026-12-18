@@ -35,6 +35,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .pill .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--c-text); font-weight: 600; }
 .pill > span:not(.grow):not(.handback):not(.ticker) { color: var(--c-text-2); overflow: hidden; text-overflow: ellipsis; }
 .pill .ask { color: var(--c-text); font-weight: 550; overflow: hidden; text-overflow: ellipsis; }
+.pill .output { flex: none; color: var(--c-text-2); font-size: 11px; font-weight: 600; }
+.pill[data-kind="status"] .grow { color: var(--c-amber); }
 .pill[data-kind="rewind"] { cursor: pointer; }
 .pill .rw { color: var(--c-accent); font-size: 15px; line-height: 1; }
 .pill .count { color: var(--c-text-2); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }

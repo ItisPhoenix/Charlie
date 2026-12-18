@@ -1,3 +1,4 @@
+pub mod audio_output;
 pub mod capture_dxgi;
 #[cfg(windows)]
 pub mod foreground;

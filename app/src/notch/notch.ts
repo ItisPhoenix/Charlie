@@ -10,7 +10,7 @@ import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import "../ui/theme.css";
 import "../island/island.css";
-import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, showsLiveControls, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, showsLiveControls, tickerMs, windowDuring, withOutputLabel, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -193,7 +193,10 @@ export function startNotch(): void {
     }
     shape.classList.remove("confirm");
     const handAction = handClick(state);
-    pill.setAttribute("aria-label", rewind ? "Reopen this answer as a chat" : handAction === "resume" ? "Resume paused steps" : handAction === "dismiss" ? "Dismiss" : "Open Charlie settings");
+    const output = "output" in state ? state.output : undefined;
+    const baseLabel = rewind ? "Reopen this answer as a chat" : handAction === "resume" ? "Resume paused steps" : handAction === "dismiss" ? "Dismiss" : "Open Charlie settings";
+    pill.setAttribute("aria-label", withOutputLabel(baseLabel, output));
+    pill.title = output ? `Output: ${output}` : "";
     if (rewind && state.kind === "idle") {
       const entry = rewind.entries[rewind.index];
       const total = rewind.entries.length;
@@ -214,8 +217,18 @@ export function startNotch(): void {
       return;
     }
     if (state.kind === "idle") pill.innerHTML = "";
-    else if (state.kind === "listen") pill.innerHTML = state.continuous && livePaused ? `<span class="grow">Paused</span>` : `<span class="grow">Listening</span>${BARS}`;
-    else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
+    else if (state.kind === "status") {
+      const caption = Object.assign(document.createElement("span"), { className: "grow", textContent: state.caption });
+      pill.replaceChildren(caption);
+      if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
+      pill.setAttribute("aria-label", withOutputLabel(state.caption, state.output));
+      pill.title = state.caption;
+    } else if (state.kind === "listen") {
+      const paused = Boolean(state.continuous && livePaused);
+      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "grow", textContent: paused ? "Paused" : "Listening" }));
+      if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
+      if (!paused) pill.insertAdjacentHTML("beforeend", BARS);
+    } else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
     else if (state.kind === "act") {
       const doing = Object.assign(document.createElement("span"), { className: "grow ask", textContent: state.caption });
       pill.replaceChildren(Object.assign(document.createElement("i"), { className: "dot busy" }), doing);
@@ -234,7 +247,12 @@ export function startNotch(): void {
       ticker.append(line);
       pill.innerHTML = BARS;
       pill.append(ticker);
-    } else pill.innerHTML = `<span class="grow">Speaking</span>${BARS}`;
+      if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
+    } else {
+      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "grow", textContent: "Speaking" }));
+      if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
+      pill.insertAdjacentHTML("beforeend", BARS);
+    }
     shape.classList.toggle("hand", state.kind === "hand");
     const hand = state.kind === "hand";
     if (!settings) resize(hand ? HAND_SIZE.width : pillWidth(state, prefs.captions, live), hand ? HAND_SIZE.height : PILL_HEIGHT);

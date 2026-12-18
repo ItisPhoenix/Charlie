@@ -47,6 +47,16 @@ impl Queue {
         *self = Self { pushed, played: pushed, ..Self::default() };
     }
 
+    /// Drops queued audio from absolute sample mark onward and keeps played/pushed consistent.
+    pub(crate) fn drop_from(&mut self, mark: u64) {
+        let base = self.pushed.saturating_sub(self.samples.len() as u64);
+        let keep = mark.saturating_sub(base).min(self.samples.len() as u64) as usize;
+        if keep < self.samples.len() {
+            self.samples.truncate(keep);
+            self.pushed = base + keep as u64;
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.samples.len()
     }
@@ -162,6 +172,21 @@ mod tests {
         assert_eq!((queue.pushed, queue.played), (REFILL as u64, 2));
         queue.clear();
         assert_eq!(queue.played, queue.pushed, "cleared audio counts as heard");
+    }
+
+    #[test]
+    fn drop_from_trims_only_unplayed_audio_after_the_mark() {
+        let mut queue = Queue::default();
+        queue.push_pcm(&[0x00, 0x40].repeat(10));
+        assert_eq!((queue.pushed, queue.played, queue.len()), (10, 0, 10));
+        queue.drop_from(6);
+        assert_eq!((queue.pushed, queue.played, queue.len()), (6, 0, 6));
+        queue.drop_from(0);
+        assert_eq!((queue.pushed, queue.played, queue.len()), (0, 0, 0));
+        queue.push_pcm(&[0x00, 0x40].repeat(3));
+        assert_eq!((queue.pushed, queue.len()), (3, 3));
+        queue.drop_from(100);
+        assert_eq!(queue.len(), 3);
     }
 
     #[test]

@@ -3,6 +3,11 @@
 mod playback;
 mod continuous;
 mod early;
+mod guards;
+mod setup;
+mod tools;
+use setup::{setup, setup_with, SetupOptions};
+pub(crate) use setup::LiveOptions;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -17,12 +22,25 @@ use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::behavior::ControlMode;
 use crate::brain::{Line, TurnInput};
 use crate::draw::draw_ops::RawDrawOp;
+use guards::{act_result, delegate_result, log_live, SpeechGuard, DELEGATE_UNAVAILABLE};
+
+static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Tells the Live supervisor that settings changed so it re-reads the protected key once.
+pub(crate) fn notify_settings_changed() {
+    SETTINGS_REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn settings_revision() -> u64 {
+    SETTINGS_REVISION.load(Ordering::Acquire)
+}
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
-const PROMPT: &str = include_str!("prompt.md");
+pub(crate) const PROMPT: &str = concat!(include_str!("../brain/prompt_core.md"), "\n\n", include_str!("prompt.md"));
 /// Longest silence from Live before the question is given up.
 const QUIET_LIMIT: Duration = Duration::from_secs(30);
 /// Longest wait for the connection to open.
@@ -42,7 +60,7 @@ const ITEMS_WAIT: Duration = Duration::from_millis(1500);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_continuous, note_continuous, pause_continuous};
+pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_continuous, live_ready, note_continuous, pause_continuous};
 
 /// Island pill controls for the always-listening Realtime session: pause/resume the microphone, or stop the current reply and action.
 #[tauri::command]
@@ -89,96 +107,6 @@ fn pcm(wav: &[u8]) -> Option<(&[u8], u32)> {
 
 fn circled_line(input: &TurnInput) -> Option<String> {
     input.circled.map(|(x, y, w, h)| format!("I circled the area x={x:.0} y={y:.0} w={w:.0} h={h:.0} on the canvas."))
-}
-
-fn setup(model: &str, resumption: Option<&str>, continuous: bool) -> Value {
-    let number = json!({ "type": "NUMBER" });
-    let mark = json!({
-        "type": "OBJECT",
-        "properties": {
-            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "check", "cross", "path", "connect", "write", "clear"] },
-            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" },
-            "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
-            "text": { "type": "STRING" },
-            "color": { "type": "STRING" },
-            "points": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
-            "element": { "type": "STRING" }, "to_element": { "type": "STRING" },
-            "ttl_ms": { "type": "INTEGER" }, "delay_ms": { "type": "INTEGER" },
-            "line_width": { "type": "NUMBER" }, "closed": { "type": "BOOLEAN" },
-        },
-        "required": ["kind"],
-    });
-    let text = json!({ "type": "STRING" });
-    let step = json!({
-        "type": "OBJECT",
-        "properties": {
-            "action": { "type": "STRING", "enum": ["look", "photo", "open", "focus", "click", "double_click", "right_click", "type", "key", "scroll", "drag", "wait", "learn"] },
-            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "amount": { "type": "INTEGER" },
-            "name": text, "role": text, "text": text, "app": text, "window": text,
-            "direction": { "type": "STRING", "enum": ["up", "down", "left", "right"] },
-            "keys": { "type": "ARRAY", "items": text },
-            "x": number, "y": number, "to_x": number, "to_y": number,
-        },
-        "required": ["action"],
-    });
-    let mut session_resumption = json!({});
-    if let Some(handle) = resumption {
-        session_resumption["handle"] = json!(handle);
-    }
-    // Hands-free uses the server's voice activity detection so one warm session listens and acts while the user keeps talking.
-    let activity = if continuous {
-        json!({
-            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH", "silenceDurationMs": 350 },
-            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
-        })
-    } else {
-        json!({ "automaticActivityDetection": { "disabled": true }, "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" })
-    };
-    let mut body = json!({ "setup": {
-        "model": format!("models/{model}"),
-        "generationConfig": { "responseModalities": ["AUDIO"] },
-        "systemInstruction": { "parts": [{ "text": PROMPT }] },
-        "tools": [{ "functionDeclarations": [{
-            "name": "draw",
-            "description": "Shows marks on the user's screen while you talk about them.",
-            "parameters": { "type": "OBJECT", "properties": { "marks": { "type": "ARRAY", "items": mark } }, "required": ["marks"] },
-        }, {
-            "name": "draw3d",
-            "description": "Shows a labelled 3D figure on the user's screen while you talk about it.",
-            "parameters": { "type": "OBJECT", "properties": { "scene": { "type": "OBJECT", "properties": {
-                "parts": { "type": "ARRAY", "items": { "type": "OBJECT", "properties": {
-                    "shape": { "type": "STRING", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube"] },
-                    "pos": { "type": "ARRAY", "items": { "type": "NUMBER" } },
-                    "rot": { "type": "ARRAY", "items": { "type": "NUMBER" } },
-                    "scale": { "type": "ARRAY", "items": { "type": "NUMBER" } },
-                    "color": { "type": "STRING" }, "outline": { "type": "BOOLEAN" },
-                    "profile": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
-                    "path": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } }
-                }, "required": ["shape"] } },
-                "labels": { "type": "ARRAY", "items": { "type": "OBJECT", "properties": { "pos": { "type": "ARRAY", "items": { "type": "NUMBER" } }, "text": { "type": "STRING" } } } },
-                "title": { "type": "STRING" }, "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
-                "x": { "type": "NUMBER" }, "y": { "type": "NUMBER" }, "w": { "type": "NUMBER" }, "h": { "type": "NUMBER" },
-                "spin_y": { "type": "NUMBER" }, "ttl_ms": { "type": "INTEGER" }, "clear": { "type": "BOOLEAN" }
-            }, "required": ["parts"] } }, "required": ["scene"] },
-        }, {
-            "name": "act",
-            "description": "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the front window's controls afterwards.",
-            "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
-        }, {
-            "name": "delegate",
-            "description": "Hands a long or multi-step task to Charlie's Brain, which can look at the screen, use the mouse and keyboard in verified rounds, and report back.",
-            "parameters": { "type": "OBJECT", "properties": { "task": { "type": "STRING", "description": "The task to finish, in the user's words." } }, "required": ["task"] },
-        }] }],
-        "outputAudioTranscription": {},
-        "realtimeInputConfig": activity,
-        "contextWindowCompression": { "slidingWindow": {} },
-        "sessionResumption": session_resumption,
-    } });
-    if continuous {
-        // Hands-free input transcription lets the local early lane act on a settled explicit command while the user is still talking.
-        body["setup"]["inputAudioTranscription"] = json!({});
-    }
-    body
 }
 
 /// A typed question as one complete turn, or a whole WAV as context then one bracketed spoken turn.
@@ -297,6 +225,7 @@ struct Warm {
     id: u64,
     key: String,
     model: String,
+    options: LiveOptions,
     ws: Ws,
     speaker: playback::Speaker,
     resumption: Option<String>,
@@ -337,7 +266,7 @@ async fn send_json(ws: &mut Ws, value: Value) -> Result<(), String> {
 }
 
 /// Sends one message, reconnecting once when the warm socket dropped between questions.
-async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str, value: Value) -> Result<(), String> {
+async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str, options: &LiveOptions, value: Value) -> Result<(), String> {
     let first = {
         let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
         send_json(&mut warm.ws, value.clone()).await
@@ -345,19 +274,19 @@ async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &
     if first.is_ok() {
         return Ok(());
     }
-    reconnect_guard(guard, key, model).await?;
+    reconnect_guard(guard, key, model, options).await?;
     let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
     send_json(&mut warm.ws, value).await
 }
 
-async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool) -> Result<Ws, String> {
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<Ws, String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
         .await
         .map_err(|_| "Gemini Live did not answer.".to_string())?
         .map_err(|e| format!("Could not reach Gemini Live: {e}"))?;
-    send_json(&mut ws, setup(model, resumption, continuous)).await?;
+    send_json(&mut ws, setup_with(model, resumption, continuous, &SetupOptions::from_live(options))).await?;
     let deadline = Instant::now() + CONNECT_LIMIT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -381,15 +310,15 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     }
 }
 
-async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool) -> Result<Warm, String> {
-    let ws = match open_socket(key, model, resumption.as_deref(), continuous).await {
+async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool, options: &LiveOptions) -> Result<Warm, String> {
+    let ws = match open_socket(key, model, resumption.as_deref(), continuous, options).await {
         Ok(ws) => ws,
-        Err(first) if resumption.is_some() => open_socket(key, model, None, continuous).await.map_err(|error| format!("{first}; {error}"))?,
+        Err(first) if resumption.is_some() => open_socket(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?,
         Err(error) => return Err(error),
     };
     let speaker = tauri::async_runtime::spawn_blocking(playback::Speaker::open).await.map_err(|e| e.to_string())??;
     let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
-    Ok(Warm { id, key: key.to_string(), model: model.to_string(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now() })
+    Ok(Warm { id, key: key.to_string(), model: model.to_string(), options: options.clone(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now() })
 }
 
 fn spawn_idle_closer(id: u64) {
@@ -419,10 +348,10 @@ fn spawn_idle_closer(id: u64) {
     });
 }
 
-async fn acquire_session(key: &str, model: &str) -> Result<MutexGuard<'static, Option<Warm>>, String> {
+async fn acquire_session(key: &str, model: &str, options: &LiveOptions) -> Result<MutexGuard<'static, Option<Warm>>, String> {
     let mut guard = session().lock().await;
-    let same = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model);
-    let reusable = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model && !warm.rotate && warm.last_used.elapsed() < IDLE_CLOSE);
+    let same = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model && warm.options == *options);
+    let reusable = guard.as_ref().is_some_and(|warm| warm.key == key && warm.model == model && warm.options == *options && !warm.rotate && warm.last_used.elapsed() < IDLE_CLOSE);
     if !reusable {
         let resumption = if same { guard.as_ref().and_then(|warm| warm.resumption.clone()) } else { None };
         let mut answered = ToolLedger::default();
@@ -432,7 +361,7 @@ async fn acquire_session(key: &str, model: &str) -> Result<MutexGuard<'static, O
             }
             let _ = old.ws.close(None).await;
         }
-        let mut warm = open_warm(key, model, resumption, false).await?;
+        let mut warm = open_warm(key, model, resumption, false, options).await?;
         warm.answered = answered;
         let id = warm.id;
         *guard = Some(warm);
@@ -444,14 +373,14 @@ async fn acquire_session(key: &str, model: &str) -> Result<MutexGuard<'static, O
     Ok(guard)
 }
 
-async fn reconnect_guard(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str) -> Result<(), String> {
+async fn reconnect_guard(guard: &mut MutexGuard<'static, Option<Warm>>, key: &str, model: &str, options: &LiveOptions) -> Result<(), String> {
     let resumption = guard.as_ref().and_then(|warm| warm.resumption.clone());
     let mut answered = ToolLedger::default();
     if let Some(mut old) = guard.take() {
         answered = std::mem::take(&mut old.answered);
         let _ = old.ws.close(None).await;
     }
-    let mut warm = open_warm(key, model, resumption, false).await?;
+    let mut warm = open_warm(key, model, resumption, false, options).await?;
     warm.answered = answered;
     let id = warm.id;
     **guard = Some(warm);
@@ -526,6 +455,7 @@ pub(crate) fn cancel_hold() {
 
 async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, mut rx: mpsc::UnboundedReceiver<Vec<i16>>) -> Result<HoldInfo, String> {
     let settings = crate::brain::load_settings(app);
+    let options = LiveOptions::from_settings(&settings);
     let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
     let model = settings.live_model;
     if model.is_empty() {
@@ -547,15 +477,15 @@ async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::
         _ => None,
     });
     eprintln!("charlie items: {} in {} ms", items.as_deref().map_or(0, |t| t.lines().count()), started.elapsed().as_millis());
-    let mut guard = acquire_session(&key, &model).await?;
+    let mut guard = acquire_session(&key, &model, &options).await?;
     if let Some(text) = items.as_deref() {
-        send_reconnecting(&mut guard, &key, &model, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": false } })).await?;
+        send_reconnecting(&mut guard, &key, &model, &options, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": false } })).await?;
     }
     if let Some(jpeg) = &jpeg {
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-        send_reconnecting(&mut guard, &key, &model, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+        send_reconnecting(&mut guard, &key, &model, &options, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
     }
-    send_reconnecting(&mut guard, &key, &model, json!({ "realtimeInput": { "activityStart": {} } })).await?;
+    send_reconnecting(&mut guard, &key, &model, &options, json!({ "realtimeInput": { "activityStart": {} } })).await?;
     let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
     let mut chunks = 0usize;
     while let Some(chunk) = rx.recv().await {
@@ -581,11 +511,13 @@ where
     L: Fn() -> bool + Clone + Send + Sync + 'static,
     S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
 {
+    let settings = crate::brain::load_settings(app);
     let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
     if model.is_empty() {
         return Err("Pick a Live model in Settings → Brain.".into());
     }
-    run_turn(Some(app), &key, model, input, live, Some(hands), on_line).await
+    let options = LiveOptions::from_settings(&settings);
+    run_turn(Some(app), &key, model, &options, input, live, Some(hands), on_line).await
 }
 
 #[cfg(test)]
@@ -594,17 +526,17 @@ where
     L: Fn() -> bool + Clone + Send + Sync + 'static,
     S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
 {
-    run_turn(None, key, model, input, live, hands, on_line).await
+    run_turn(None, key, model, &LiveOptions::default(), input, live, hands, on_line).await
 }
 
-async fn run_turn<L, S>(app: Option<&AppHandle>, key: &str, model: &str, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, mut on_line: impl FnMut(Line)) -> Result<(), String>
+async fn run_turn<L, S>(app: Option<&AppHandle>, key: &str, model: &str, options: &LiveOptions, input: TurnInput, live: L, hands: Option<crate::act::Hands<S>>, mut on_line: impl FnMut(Line)) -> Result<(), String>
 where
     L: Fn() -> bool + Clone + Send + Sync + 'static,
     S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
 {
     let mut retried = false;
     'attempt: loop {
-        let mut guard = acquire_session(key, model).await?;
+        let mut guard = acquire_session(key, model, options).await?;
         let queue = {
             let warm = guard.as_ref().ok_or("Gemini Live session is unavailable.")?;
             warm.speaker.queue.clone()
@@ -628,12 +560,13 @@ where
         if let Err(error) = prelude {
             if !retried && !input.streamed {
                 retried = true;
-                reconnect_guard(&mut guard, key, model).await?;
+                reconnect_guard(&mut guard, key, model, options).await?;
                 continue 'attempt;
             }
             return Err(error);
         }
         let mut held = Held::new();
+        let mut speech = SpeechGuard::new();
         let mut transcript = String::new();
         let mut sentence_at = 0u64;
         let mut after_tool = false;
@@ -671,7 +604,7 @@ where
                 Ok(None) => {
                     if !retried && !input.streamed && emitted == 0 && !heard_audio {
                         retried = true;
-                        reconnect_guard(&mut guard, key, model).await?;
+                        reconnect_guard(&mut guard, key, model, options).await?;
                         continue 'attempt;
                     }
                     return Err("Gemini Live closed the connection.".into());
@@ -679,7 +612,7 @@ where
                 Ok(Some(Err(e))) => {
                     if !retried && !input.streamed && emitted == 0 && !heard_audio {
                         retried = true;
-                        reconnect_guard(&mut guard, key, model).await?;
+                        reconnect_guard(&mut guard, key, model, options).await?;
                         continue 'attempt;
                     }
                     return Err(format!("Gemini Live broke off: {e}"));
@@ -724,17 +657,17 @@ where
                                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                                 send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
                             }
-                            report
+                            act_result(&report)
                         }
+                        (Some("delegate"), _) if !options.delegate_hermes => DELEGATE_UNAVAILABLE.to_string(),
                         (Some("delegate"), _) => {
                             let task = call["args"]["task"].as_str().unwrap_or_default().trim().to_string();
                             if task.is_empty() {
                                 "Delegate needs a task.".to_string()
                             } else if crate::hermes::configured() {
                                 match crate::hermes::run_task(&task).await {
-                                    Ok(output) if output.trim().is_empty() => "Done.".to_string(),
-                                    Ok(output) => format!("Done. {}", output.trim()),
-                                    Err(error) => format!("Not done: {error}."),
+                                    Ok(output) => delegate_result(&[output.trim().to_string()], Ok(())),
+                                    Err(error) => delegate_result(&[], Err(error)),
                                 }
                             } else if let (Some(app), Some(hands)) = (app, hands.clone()) {
                                 let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false };
@@ -746,9 +679,8 @@ where
                                 })
                                 .await
                                 {
-                                    Ok(()) if said.is_empty() => "Done.".to_string(),
-                                    Ok(()) => format!("Done. {}", said.join(" ")),
-                                    Err(error) => format!("Not done: {error}."),
+                                    Ok(()) => delegate_result(&said, Ok(())),
+                                    Err(error) => delegate_result(&said, Err(error)),
                                 }
                             } else {
                                 "The Brain is not available here.".to_string()
@@ -791,8 +723,14 @@ where
                 }
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
-                    hold(&mut held, sentence_at, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
-                    sentence_at = pushed_now;
+                    let mark = sentence_at;
+                    if speech.accepts(&say, Instant::now()) {
+                        hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+                    } else {
+                        log_live("sentence_dropped", "near_duplicate");
+                        crate::lock_recovering(&queue).drop_from(mark);
+                    }
+                    sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
             if content["interrupted"] == true {
@@ -814,7 +752,12 @@ where
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+            if speech.accepts(&rest, Instant::now()) {
+                hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+            } else {
+                log_live("sentence_dropped", "near_duplicate");
+                crate::lock_recovering(&queue).drop_from(sentence_at);
+            }
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -912,7 +855,7 @@ mod tests {
                 let pcm = self::pcm(wav.as_deref().unwrap()).expect("wav pcm").0.to_vec();
                 let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: true, read_only: false };
                 runtime.block_on(async {
-                    let mut guard = acquire_session(&key, &model).await.unwrap();
+                    let mut guard = acquire_session(&key, &model, &LiveOptions::default()).await.unwrap();
                     send_json(&mut guard.as_mut().unwrap().ws, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": items.as_str() }] }], "turnComplete": false } })).await.unwrap();
                     if let Some(jpeg) = &input.jpeg {
                         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -1072,5 +1015,54 @@ mod tests {
         assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
         assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
         assert!(!PROMPT.contains("0..1000 across the desktop"));
+    }
+
+    #[test]
+    fn setup_sends_speech_config() {
+        let both = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Puck", language: "en-US", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let speech = &both["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
+        assert_eq!(speech["languageCode"], "en-US");
+        let voice_only = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Kore", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let speech = &voice_only["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore");
+        assert!(speech.get("languageCode").is_none(), "empty language stays Gemini's default");
+        let language_only = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "fr-FR", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let speech = &language_only["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(speech["languageCode"], "fr-FR");
+        assert!(speech.get("voiceConfig").is_none(), "empty voice stays Gemini's default");
+        let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        assert!(empty["setup"]["generationConfig"].get("speechConfig").is_none());
+    }
+
+    #[test]
+    fn act_tool_text_follows_control_mode() {
+        let cases = [
+            (ControlMode::Drive, vec!["real mouse and keyboard"]),
+            (ControlMode::Background, vec!["ui automation", "without moving the user's mouse", "clicks only"]),
+            (ControlMode::DryRun, vec!["reports only", "touches nothing"]),
+            (ControlMode::Guide, vec!["tells the user what to do"]),
+        ];
+        for (mode, needles) in cases {
+            let value = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: mode });
+            let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+            let act = tools.iter().find(|tool| tool["name"] == "act").unwrap();
+            let description = act["description"].as_str().unwrap().to_lowercase();
+            for needle in needles {
+                assert!(description.contains(needle), "{mode:?} description missing {needle:?}: {description}");
+            }
+        }
+    }
+
+    #[test]
+    fn delegate_hidden_unless_advanced_on() {
+        let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let names: Vec<_> = hidden["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"act") && names.contains(&"draw") && names.contains(&"draw3d"), "{names:?}");
+        assert!(!names.contains(&"delegate"), "delegate must stay hidden unless advanced delegation is on");
+        let shown = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: true, control_mode: ControlMode::Drive });
+        let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"delegate"), "{names:?}");
+        assert!(DELEGATE_UNAVAILABLE.to_lowercase().contains("not available"));
     }
 }

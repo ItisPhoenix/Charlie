@@ -7,18 +7,17 @@ import "../ui/theme.css";
 import { Select } from "../ui/Select";
 import { invalidateRequest, isLatestRequest, startRequest } from "../ui/latestRequest";
 import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, providerByName, providerById, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
+import type { BrainKind } from "../settings/brainUrl";
 import "./onboarding.css";
 
-type Mode = "classic" | "realtime";
 type Provider = "compatible" | "codex" | "claude";
-type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; mode: Mode; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
+type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type ScreenCheck = { width: number; height: number; ms: number; image: string };
 type CatalogEntry = { id: string; title: string; installed: boolean };
 
 const GEMINI_URL = GEMINI_OPENAI_URL;
-const BRAINS: ReadonlyArray<{ id: Provider; name: string }> = [
-  { id: "compatible", name: "Endpoint" },
+const CLI_BRAINS: ReadonlyArray<{ id: Provider; name: string }> = [
   { id: "codex", name: "ChatGPT" },
   { id: "claude", name: "Claude" },
 ];
@@ -30,7 +29,7 @@ const PAGES = [
 ] as const;
 
 function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
-  const [mode, setMode] = useState<Mode>("classic");
+  const [kind, setKind] = useState<BrainKind>("cloud");
   const [provider, setProvider] = useState<Provider>("compatible");
   const [providers, setProviders] = useState<ModelProvider[]>([]);
   const [providerId, setProviderId] = useState(CUSTOM_PROVIDER);
@@ -56,7 +55,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
         setProviders(list);
         const view = await invoke<BrainView>("brain_settings");
         const base = view.base_url || GEMINI_URL;
-        setMode(view.mode);
+        setKind(view.brain_kind);
         setProvider(view.provider);
         setUrl(base);
         setProviderId(resolvedProviderId(list, view.provider_id ?? "", base));
@@ -130,16 +129,23 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
       setStatus(String(error));
     }
   };
-  const cli = provider !== "compatible" && mode === "classic";
+  const cli = kind === "cli";
+  const live = kind === "gemini_live";
+  const brainName = CLI_BRAINS.find((item) => item.id === provider)?.name ?? "CLI";
   const activeProvider = providerSelection(providers, providerId, url) === CUSTOM_PROVIDER_LABEL ? undefined : providerByUrl(providers, url);
-  const changeMode = (next: Mode): void => {
+  const changeKind = (next: BrainKind): void => {
     invalidateRequest(modelsRequest);
     invalidateRequest(liveModelsRequest);
-    setMode(next);
+    setKind(next);
     setStatus("");
+    if (next === "cli") {
+      setProvider(provider === "claude" ? "claude" : "codex");
+    } else if (next === "cloud" || next === "local") {
+      setProvider("compatible");
+    }
   };
   const persist = async (): Promise<void> => {
-    await invoke("brain_save", { baseUrl: url, model, key: key || null, liveKey: liveKey || null, mode, liveModel, provider, cliModel, providerId });
+    await invoke("brain_save", { baseUrl: url, model, key: key || null, liveKey: liveKey || null, brainKind: kind, liveModel, provider, cliModel, providerId });
   };
   const save = async (): Promise<void> => {
     try {
@@ -155,7 +161,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
   };
   // Skipping keeps any complete brain setup already on the page, so Settings inside the island shows it too.
   const skip = async (): Promise<void> => {
-    const ready = mode === "realtime" ? Boolean(liveModel) : cli ? Boolean(account?.connected) : Boolean(url && model);
+    const ready = live ? Boolean(liveModel) : cli ? Boolean(account?.connected) : Boolean(url && model);
     if (ready) {
       try {
         await persist();
@@ -167,28 +173,34 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
   };
   return (
     <>
-      <p className="ob-lead">Pick a mode and the brain Charlie should use.</p>
+      <p className="ob-lead">Pick the brain Charlie should use.</p>
       <div className="ob-group">
         <div className="ob-field">
-          <span>Mode</span>
+          <span>Brain</span>
           <Select
-            ariaLabel="Mode"
-            value={mode}
+            ariaLabel="Brain"
+            value={kind}
             options={[
-              { value: "classic", label: "Classic — text replies with a Classic model or CLI" },
-              { value: "realtime", label: "Realtime — Gemini Live, uses only the Live model" },
+              { value: "local", label: "On this PC — a local model on this PC or local network" },
+              { value: "cloud", label: "Online — a hosted endpoint with an API key" },
+              { value: "gemini_live", label: "Gemini Live — hands-free realtime voice" },
+              { value: "cli", label: "CLI — ChatGPT via Codex or Claude via Claude Code" },
             ]}
-            onChange={(next) => changeMode(next === "realtime" ? "realtime" : "classic")}
+            onChange={(next) => changeKind(next as BrainKind)}
           />
         </div>
         <p className="ob-note">
-          {mode === "realtime"
-            ? "Realtime uses Gemini Live with the Gemini API key and Live model below only — no Classic model is needed."
-            : "Classic uses the provider, endpoint, key and Classic model below. Gemini Live and the Live model aren't used in Classic mode."}
+          {live
+            ? "Gemini Live hears, sees, answers and acts with the Gemini API key and Live model below."
+            : cli
+              ? `${brainName} uses its own sign-in on this PC; no API key is needed.`
+              : kind === "local"
+                ? "Answers use a local OpenAI-compatible model on this PC or your local network."
+                : "Answers use a hosted OpenAI-compatible endpoint, key and model below."}
         </p>
-        {mode === "classic" && (
-          <div className="ob-brains" role="radiogroup" aria-label="Brain">
-            {BRAINS.map((brain) => (
+        {cli && (
+          <div className="ob-brains" role="radiogroup" aria-label="CLI brain">
+            {CLI_BRAINS.map((brain) => (
               <button key={brain.id} type="button" role="radio" aria-checked={provider === brain.id} className={provider === brain.id ? "on" : ""} onClick={() => { invalidateRequest(modelsRequest); setProvider(brain.id); setAccount(null); }}>
                 {brain.name}
               </button>
@@ -201,7 +213,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
             {account?.installed && !account.connected && <button type="button" className="ob-btn" onClick={() => void connect()}>Connect</button>}
           </div>
         )}
-        {!cli && mode === "classic" && (
+        {!cli && !live && (
           <>
             <div className="ob-field">
               <span>Provider</span>
@@ -252,16 +264,15 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
             </label>
             <div className="ob-row">
               {models.length > 0 ? (
-                <Select ariaLabel="Classic model" value={model} placeholder="Choose a Classic model" options={models.map((item) => ({ value: item, label: item }))} onChange={setModel} />
+                <Select ariaLabel="Model" value={model} placeholder="Choose a model" options={models.map((item) => ({ value: item, label: item }))} onChange={setModel} />
               ) : (
-                <input aria-label="Classic model" placeholder="Type a model ID" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
+                <input aria-label="Model" placeholder="Type a model ID" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
               )}
               <button type="button" className="ob-btn" disabled={!url} onClick={() => void loadModels()}>Load models</button>
             </div>
-            <p className="ob-note">The Classic model answers push-to-talk questions; it is separate from the Gemini Live model.</p>
           </>
         )}
-        {!cli && mode === "realtime" && (
+        {live && (
           <>
             <label>
               <span>Gemini API key</span>
@@ -271,7 +282,6 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
               <Select ariaLabel="Live model" value={liveModel} placeholder="Choose a Live model" options={liveModels.map((item) => ({ value: item, label: item }))} onChange={setLiveModel} />
               <button type="button" className="ob-btn" onClick={() => void loadLiveModels()}>Load Live models</button>
             </div>
-            <p className="ob-note">The Live model hears, sees, answers and acts in Realtime; no Classic model is needed.</p>
           </>
         )}
       </div>
@@ -282,7 +292,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
           type="button"
           className="ob-primary"
           onClick={() => void save()}
-          disabled={mode === "realtime" ? !liveModel : cli ? !account?.connected : !url || !model}
+          disabled={live ? !liveModel : cli ? !account?.connected : !url || !model}
         >
           Next
         </button>

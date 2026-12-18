@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, showsLiveControls, tickerMs, windowDuring } from "../src/notch/model";
+import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, showsLiveControls, tickerMs, windowDuring, withOutputLabel } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
@@ -31,6 +31,14 @@ describe("notch pill", () => {
     expect(showsLiveControls(true, false, false, "idle")).toBe(false);
     expect(showsLiveControls(true, false, false, "hand")).toBe(false);
     expect(showsLiveControls(true, false, false, "confirm")).toBe(false);
+  });
+
+  it("shows the live reconnect/error status and effective output", () => {
+    expect(acceptMessage(null, { kind: "status", caption: "Gemini Live: reconnecting in 2 s", retry_in_s: 2, output: "Earphones", from: "live" })).toEqual({ accept: true, owner: "live" });
+    expect(acceptMessage("live", { kind: "status", caption: "Gemini Live: setup error", error: true, from: "live" }).accept).toBe(true);
+    expect(pillWidth({ kind: "status", caption: "Gemini Live: reconnecting in 20 s", output: "Speakers" }, "notch")).toBe(360);
+    expect(withOutputLabel("Listening", "Earphones")).toBe("Listening · Output: Earphones");
+    expect(withOutputLabel("Listening", undefined)).toBe("Listening");
   });
 });
 

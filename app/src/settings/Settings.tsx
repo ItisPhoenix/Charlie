@@ -6,16 +6,19 @@ import "../ui/theme.css";
 import { Select } from "../ui/Select";
 import { invalidateRequest, isLatestRequest, startRequest } from "../ui/latestRequest";
 import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, isGeminiUrl, isLocalUrl, providerById, providerByName, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
-import { endpointUrlToSave, endpointUrlVisible, normalizedEndpointUrl } from "./brainUrl";
+import { endpointUrlToSave, endpointUrlVisible, normalizedEndpointUrl, type BrainKind } from "./brainUrl";
 import "./settings.css";
 
-type Mode = "classic" | "realtime";
 type Provider = "compatible" | "codex" | "claude";
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type ModelChoice = { id: string; name: string; note: string };
-type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; mode: Mode; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
-const BRAINS: { id: Provider; name: string }[] = [
-  { id: "compatible", name: "Endpoint" },
+type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
+const TEXT_BRAINS: ReadonlyArray<{ id: BrainKind; name: string }> = [
+  { id: "local", name: "On this PC" },
+  { id: "cloud", name: "Online" },
+  { id: "gemini_live", name: "Gemini Live" },
+];
+const CLI_BRAINS: ReadonlyArray<{ id: Provider; name: string }> = [
   { id: "codex", name: "ChatGPT" },
   { id: "claude", name: "Claude" },
 ];
@@ -74,7 +77,7 @@ function Brain() {
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [status, setStatus] = useState("");
-  const [mode, setMode] = useState<Mode>("classic");
+  const [brainKind, setBrainKind] = useState<BrainKind>("cloud");
   const [liveModel, setLiveModel] = useState("");
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [provider, setProvider] = useState<Provider>("compatible");
@@ -115,7 +118,7 @@ function Brain() {
       // A slower answer for a brain the user has since switched away from is dropped.
       if (!isLatestRequest(cliModelsRequest, request)) return;
       setCliModels(list);
-      // Never replace a saved or chosen Classic model just because a refresh returned a different list.
+      // Never replace a saved or chosen text model just because a refresh returned a different list.
       setCliModel((current) => current || list[0]?.id || "");
       setStatus("");
     } catch (error) {
@@ -137,7 +140,7 @@ function Brain() {
         setUrl(loadedUrl);
         savedUrl.current = loadedUrl;
         setModel(view.model);
-        setMode(view.mode);
+        setBrainKind(view.brain_kind);
         setLiveModel(view.live_model);
         setProvider(view.provider);
         setProviderId(resolvedProviderId(list, view.provider_id ?? "", loadedUrl));
@@ -147,7 +150,7 @@ function Brain() {
         setHasKey(view.has_key);
         setHasLiveKey(view.has_live_key);
         if (view.model) setModels([view.model]);
-        savedSnapshot.current = JSON.stringify([loadedUrl, view.model, view.mode, view.live_model, view.provider, view.cli_model, resolvedProviderId(list, view.provider_id ?? "", loadedUrl)]);
+        savedSnapshot.current = JSON.stringify([loadedUrl, view.model, view.brain_kind, view.live_model, view.provider, view.cli_model, resolvedProviderId(list, view.provider_id ?? "", loadedUrl)]);
         loaded.current = true;
         if (view.provider !== "compatible") void loadCliModels(view.provider);
       } catch (error) {
@@ -160,11 +163,11 @@ function Brain() {
     if (!loaded.current) return;
     const typed = key.trim();
     const typedLive = liveKey.trim();
-    const baseUrl = endpointUrlToSave(mode, provider, url, savedUrl.current);
-    const snapshot = JSON.stringify([baseUrl, model, mode, liveModel, provider, cliModel, providerId]);
+    const baseUrl = endpointUrlToSave(brainKind, provider, url, savedUrl.current);
+    const snapshot = JSON.stringify([baseUrl, model, brainKind, liveModel, provider, cliModel, providerId]);
     try {
-      // Classic endpoint/model/key and Realtime's Gemini key/model are saved side by side; switching modes never overwrites either side.
-      await invoke("brain_save", { baseUrl, model, key: typed || null, liveKey: typedLive || null, mode, liveModel, provider, cliModel, providerId });
+      // The brain kind and the text/Live connection settings are saved side by side; switching brains never overwrites either side.
+      await invoke("brain_save", { baseUrl, model, key: typed || null, liveKey: typedLive || null, brainKind, liveModel, provider, cliModel, providerId });
       if (typed) {
         setHasKey(true);
         setKey("");
@@ -176,7 +179,7 @@ function Brain() {
       const stored = normalizedEndpointUrl(baseUrl);
       savedUrl.current = stored;
       setUrl((current) => (current === stored ? current : stored));
-      savedSnapshot.current = JSON.stringify([stored, model, mode, liveModel, provider, cliModel, providerId]);
+      savedSnapshot.current = JSON.stringify([stored, model, brainKind, liveModel, provider, cliModel, providerId]);
       if (pendingSave.current?.snapshot === snapshot) pendingSave.current = null;
       if (!quiet) setStatus("Saved.");
     } catch (error) {
@@ -187,11 +190,11 @@ function Brain() {
   // Discrete settings save themselves instead of depending on the owner finding the Save button or losing edits on close.
   useEffect(() => {
     if (!loaded.current) return;
-    if (endpointUrlVisible(mode, provider) && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
-    const baseUrl = endpointUrlToSave(mode, provider, url, savedUrl.current);
-    const snapshot = JSON.stringify([baseUrl, model, mode, liveModel, provider, cliModel, providerId]);
+    if (endpointUrlVisible(brainKind, provider) && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
+    const baseUrl = endpointUrlToSave(brainKind, provider, url, savedUrl.current);
+    const snapshot = JSON.stringify([baseUrl, model, brainKind, liveModel, provider, cliModel, providerId]);
     if (snapshot === savedSnapshot.current) return;
-    const payload = { baseUrl, model, key: null, liveKey: null, mode, liveModel, provider, cliModel, providerId };
+    const payload = { baseUrl, model, key: null, liveKey: null, brainKind, liveModel, provider, cliModel, providerId };
     pendingSave.current = { snapshot, payload };
     const timer = window.setTimeout(() => {
       void invoke("brain_save", payload).then(
@@ -201,7 +204,7 @@ function Brain() {
             const stored = normalizedEndpointUrl(baseUrl);
             savedUrl.current = stored;
             setUrl((current) => (current === stored ? current : stored));
-            savedSnapshot.current = JSON.stringify([stored, model, mode, liveModel, provider, cliModel, providerId]);
+            savedSnapshot.current = JSON.stringify([stored, model, brainKind, liveModel, provider, cliModel, providerId]);
             pendingSave.current = null;
           }
           setStatus("Saved.");
@@ -210,13 +213,13 @@ function Brain() {
       );
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [url, model, mode, liveModel, provider, cliModel, providerId]);
+  }, [url, model, brainKind, liveModel, provider, cliModel, providerId]);
 
   // While the endpoint field is hidden, keep the last URL the backend kept instead of an unsaved invalid input.
   useEffect(() => {
-    if (!loaded.current || endpointUrlVisible(mode, provider)) return;
+    if (!loaded.current || endpointUrlVisible(brainKind, provider)) return;
     if (url !== savedUrl.current) setUrl(savedUrl.current);
-  }, [mode, provider, url]);
+  }, [brainKind, provider, url]);
 
   // Switching Settings tabs unmounts Brain: flush a debounced edit instead of dropping it with the timer.
   useEffect(
@@ -302,18 +305,25 @@ function Brain() {
     }
   };
 
-  const cli = provider !== "compatible";
-  const brainName = BRAINS.find((b) => b.id === provider)?.name ?? "";
+  const cli = brainKind === "cli";
+  const live = brainKind === "gemini_live";
+  const brainName = CLI_BRAINS.find((b) => b.id === provider)?.name ?? "CLI";
 
   const save = async (): Promise<void> => {
     await persist(false);
   };
-  const changeMode = (next: Mode): void => {
+  const changeKind = (next: BrainKind): void => {
     invalidateRequest(modelsRequest);
     invalidateRequest(liveModelsRequest);
     invalidateRequest(cliModelsRequest);
     setBusy(null);
-    setMode(next);
+    setBrainKind(next);
+    if (next === "cli") {
+      pickBrain(provider === "claude" ? "claude" : "codex");
+    } else if (next === "cloud" || next === "local") {
+      pickBrain("compatible");
+    }
+    setStatus("");
   };
 
   return (
@@ -322,35 +332,55 @@ function Brain() {
       <div className="group brain-card">
         <div className="brain-mode">
           <div className="brain-mode-copy">
-            <span className="kicker">Mode</span>
-            <b>{mode === "realtime" ? "Realtime · Gemini Live" : cli ? `Classic · ${brainName}` : "Classic · Endpoint"}</b>
+            <span className="kicker">Brain</span>
+            <b>{live ? "Gemini Live" : cli ? `CLI · ${brainName}` : brainKind === "local" ? "On this PC" : "Online"}</b>
             <p>
-              {mode === "realtime"
-                ? "Hands-free voice, screen questions and acting use Gemini Live with its own voice and hearing. Your Classic endpoint, model and local voice settings are kept for Classic mode, not overwritten."
-                : `Push-to-talk answers use ${cli ? `your ${brainName} account and Classic model` : "the endpoint, API key and Classic model"} below with local speech-to-text and the chosen local voice. Gemini Live and the Live model are ignored in this mode.`}
+              {live
+                ? "Hands-free Gemini Live hears, sees, answers and acts in Gemini's own voice. Your text brain settings are kept as a backup."
+                : cli
+                  ? `Answers use your signed-in ${brainName} CLI with local speech-to-text and the chosen local voice.`
+                  : brainKind === "local"
+                    ? "Answers use a local OpenAI-compatible model on this PC or local network, with local speech-to-text and the chosen local voice."
+                    : "Answers use a hosted OpenAI-compatible endpoint and API key, with local speech-to-text and the chosen local voice."}
             </p>
           </div>
-          <div className="segmented brain-mode-seg" role="radiogroup" aria-label="Mode">
-            <button type="button" role="radio" aria-checked={mode === "classic"} className={mode === "classic" ? "on" : ""} onClick={() => changeMode("classic")}>Classic</button>
-            <button type="button" role="radio" aria-checked={mode === "realtime"} className={mode === "realtime" ? "on" : ""} onClick={() => changeMode("realtime")}>Realtime</button>
+          <div className="segmented brain-mode-seg" role="radiogroup" aria-label="Brain">
+            {TEXT_BRAINS.map((item) => (
+              <button key={item.id} type="button" role="radio" aria-checked={brainKind === item.id} className={brainKind === item.id ? "on" : ""} onClick={() => changeKind(item.id)}>
+                {item.name}
+              </button>
+            ))}
           </div>
         </div>
-        <div className="brain-section-head">
-          <span>{mode === "realtime" ? "Realtime connection" : "Classic connection"}</span>
-          <em>{mode === "realtime" ? "Used in Realtime only" : "Used in Classic only"}</em>
-        </div>
-        {mode === "classic" && (
-          <Row label="Brain" hint={cli ? `${brainName} uses its own sign-in on this PC` : "An API you configure below"}>
-            <div className="segmented" role="radiogroup" aria-label="Brain">
-              {BRAINS.map((brain) => (
-                <button key={brain.id} type="button" role="radio" aria-checked={provider === brain.id} className={provider === brain.id ? "on" : ""} onClick={() => pickBrain(brain.id)}>
+        <details className="brain-advanced">
+          <summary>Advanced</summary>
+          <Row label="CLI brains" hint="Use a signed-in ChatGPT (Codex) or Claude Code CLI as the text brain">
+            <div className="segmented" role="radiogroup" aria-label="CLI brain">
+              {CLI_BRAINS.map((brain) => (
+                <button
+                  key={brain.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={cli && provider === brain.id}
+                  className={cli && provider === brain.id ? "on" : ""}
+                  onClick={() => {
+                    invalidateRequest(modelsRequest);
+                    clearBusy("models");
+                    setBrainKind("cli");
+                    pickBrain(brain.id);
+                  }}
+                >
                   {brain.name}
                 </button>
               ))}
             </div>
           </Row>
-        )}
-        {mode === "classic" && cli && (
+        </details>
+        <div className="brain-section-head">
+          <span>{live ? "Gemini Live connection" : cli ? `${brainName} connection` : "Text brain connection"}</span>
+          <em>{live ? "Gemini Live only" : cli ? "CLI sign-in only" : "Endpoint and local voice"}</em>
+        </div>
+        {cli && (
           <Row label="Account" hint={account?.connected ? account.who : "Sign in once; no API key needed"}>
             <span className={account?.connected ? "state on" : "state"}>
               {account === null ? "Checking…" : !account.installed ? (provider === "codex" ? "Install the Codex CLI" : "Install Claude Code") : account.connected ? "Connected" : "Not connected"}
@@ -367,21 +397,21 @@ function Brain() {
             )}
           </Row>
         )}
-        {mode === "classic" && cli && account?.connected && (
-          <Row label="Classic model" hint="Used for Classic answers, screen reading and acting">
+        {cli && account?.connected && (
+          <Row label="Model" hint="Used for text answers, screen reading and acting">
             <Select
-              ariaLabel="Classic model"
+              ariaLabel="Model"
               value={cliModel}
               placeholder="Choose a model"
               options={cliModels.map((m) => ({ value: m.id, label: m.note ? `${m.name} — ${m.note}` : m.name }))}
               onChange={setCliModel}
             />
-            <button type="button" className={`btn icon${busy === "cli" ? " busy" : ""}`} aria-label="Refresh Classic models" onClick={() => void loadCliModels(provider)} disabled={busy !== null}>
+            <button type="button" className={`btn icon${busy === "cli" ? " busy" : ""}`} aria-label="Refresh models" onClick={() => void loadCliModels(provider)} disabled={busy !== null}>
               {REFRESH}
             </button>
           </Row>
         )}
-        {mode === "classic" && !cli && (
+        {!cli && !live && (
           <>
             <Row
               label="Provider"
@@ -457,24 +487,24 @@ function Brain() {
                 placeholder={hasKey ? "••••••••" : ""}
               />
             </Row>
-            <Row label="Classic model" hint="Vision chat model, e.g. lfm3-omni-2b, gemma-4 or gpt-4o; type an ID if listing is unavailable">
+            <Row label="Model" hint="Vision chat model, e.g. lfm3-omni-2b, gemma-4 or gpt-4o; type an ID if listing is unavailable">
               {models.length > 0 ? (
-                <Select ariaLabel="Classic model" value={model} placeholder="Choose a model" options={models.map((m) => ({ value: m, label: m }))} onChange={setModel} />
+                <Select ariaLabel="Model" value={model} placeholder="Choose a model" options={models.map((m) => ({ value: m, label: m }))} onChange={setModel} />
               ) : (
-                <input className="input" aria-label="Classic model" placeholder="Type a model ID" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
+                <input className="input" aria-label="Model" placeholder="Type a model ID" value={model} onChange={(e) => setModel(e.target.value)} spellCheck={false} />
               )}
-              <button type="button" className={`btn icon${busy === "models" ? " busy" : ""}`} aria-label="Refresh Classic models" onClick={() => void loadModels()} disabled={!url || busy !== null}>
+              <button type="button" className={`btn icon${busy === "models" ? " busy" : ""}`} aria-label="Refresh models" onClick={() => void loadModels()} disabled={!url || busy !== null}>
                 {REFRESH}
               </button>
             </Row>
           </>
         )}
-        {mode === "realtime" && (
+        {live && (
           <>
-            <Row label="Provider" hint="Built into Realtime — no separate provider">
+            <Row label="Provider" hint="Built into Gemini Live — no separate provider">
               <span className="state on">Gemini Live</span>
             </Row>
-            <Row label="Gemini API key" hint={hasLiveKey ? "Saved, encrypted on this PC; used by Gemini Live only" : "Required for Gemini Live; saved separately from the Classic key"}>
+            <Row label="Gemini API key" hint={hasLiveKey ? "Saved, encrypted on this PC; used by Gemini Live only" : "Required for Gemini Live; saved separately from the text brain key"}>
               <input
                 className="input"
                 type="password"
@@ -489,13 +519,13 @@ function Brain() {
                 placeholder={hasLiveKey ? "••••••••" : ""}
               />
             </Row>
-            <Row label="Live model" hint="The AI model that hears, sees, answers and acts in Realtime">
+            <Row label="Live model" hint="The AI model that hears, sees, answers and acts in Gemini Live">
               <Select ariaLabel="Live model" value={liveModel} placeholder="Choose a Live model" options={liveModels.map((m) => ({ value: m, label: m }))} onChange={setLiveModel} />
               <button type="button" className={`btn icon${busy === "live" ? " busy" : ""}`} aria-label="Refresh Live models" onClick={() => void loadLiveModels()} disabled={busy !== null}>
                 {REFRESH}
               </button>
             </Row>
-            <Row label="Hands-free listening" hint="Always listening while Realtime is on. Pause or stop from the notch pill; Ctrl+Alt interrupts, Esc stops speaking and acting. Local STT/TTS models under Voice are not used in Realtime.">
+            <Row label="Hands-free listening" hint="Always listening while Gemini Live is on. Pause or stop from the notch pill; Ctrl+Alt interrupts, Esc stops speaking and acting. Local STT/TTS models under Voice are not used by Gemini Live.">
               <span className="state on">On</span>
             </Row>
           </>
@@ -505,7 +535,7 @@ function Brain() {
         <span className="status" role="status">
           {status}
         </span>
-        <button type="button" className="btn primary" onClick={() => void save()} disabled={mode === "realtime" ? !liveModel : cli ? !account?.connected : !url || !model}>
+        <button type="button" className="btn primary" onClick={() => void save()} disabled={live ? !liveModel : cli ? !account?.connected : !url || !model}>
           Save
         </button>
       </div>
@@ -634,7 +664,7 @@ function parseDictionary(text: string): [string, string][] {
 function Voice() {
   const [view, setView] = useState<DictationView | null>(null);
   const [models, setModels] = useState<VoiceModelsView | null>(null);
-  const [mode, setMode] = useState<Mode | null>(null);
+  const [brainKind, setBrainKind] = useState<BrainKind>("cloud");
   const [language, setLanguage] = useState("auto");
   const [dictionary, setDictionary] = useState("");
   const [status, setStatus] = useState("");
@@ -648,7 +678,7 @@ function Voice() {
   useEffect(() => {
     void invoke<DictationView>("dictation_view").then((next) => apply(next), (error_: unknown) => setStatus(String(error_)));
     void invoke<VoiceModelsView>("voice_models_get").then(setModels, (error_: unknown) => setStatus(String(error_)));
-    void invoke<{ mode: Mode }>("brain_settings").then((settings) => setMode(settings.mode), () => setMode("classic"));
+    void invoke<{ brain_kind: BrainKind }>("brain_settings").then((settings) => setBrainKind(settings.brain_kind), () => setBrainKind("cloud"));
   }, []);
   const saveModels = (patch: Partial<VoiceModelsView>): void => {
     if (!models) return;
@@ -683,18 +713,18 @@ function Voice() {
   return (
     <>
       <h2>Voice</h2>
-      {mode === "realtime" && (
+      {brainKind === "gemini_live" && (
         <div className="group">
-          <Row label="Realtime voice" hint="Gemini Live hears and speaks with its own native audio in Realtime mode. The local speech-to-text and voice models below are used only in Classic mode (and dictation).">
+          <Row label="Gemini Live voice" hint="Gemini Live hears and speaks with its own native audio. The local speech-to-text and voice models below are used by text brains (and dictation).">
             <span className="state on">Gemini Live</span>
           </Row>
         </div>
       )}
-      {mode === "classic" && (
+      {brainKind !== "gemini_live" && (
         <div className="group">
           <Row
             label="Speech-to-text"
-            hint={installedStt.length === 0 ? "Not installed — download a model in Downloads" : "Transcribes Classic voice questions and Ctrl+Win dictation on this PC"}
+            hint={installedStt.length === 0 ? "Not installed — download a model in Downloads" : "Transcribes voice questions and Ctrl+Win dictation on this PC"}
           >
             {installedStt.length > 0 ? (
               <Select
@@ -714,7 +744,7 @@ function Voice() {
           )}
           <Row
             label="Local voice"
-            hint={installedTts.length === 0 ? "Not installed — download a voice model in Downloads" : "Speaks Classic answers on this PC"}
+            hint={installedTts.length === 0 ? "Not installed — download a voice model in Downloads" : "Speaks text-brain answers on this PC"}
           >
             {installedTts.length > 0 ? (
               <Select
@@ -728,7 +758,7 @@ function Voice() {
             )}
           </Row>
           {models?.tts_installed && (models.voices.length > 0) && (
-            <Row label="Voice" hint="Used for every Classic answer">
+            <Row label="Voice" hint="Used for every text-brain answer">
               <Select
                 ariaLabel="Voice"
                 value={models.tts_voice}

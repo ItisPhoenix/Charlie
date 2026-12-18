@@ -1,14 +1,14 @@
-export type BrainMode = "classic" | "realtime";
+export type BrainKind = "gemini_live" | "cloud" | "local" | "cli";
 export type BrainProvider = "compatible" | "codex" | "claude";
 
-/** Classic's OpenAI-compatible endpoint URL is editable only while its field is shown. */
-export function endpointUrlVisible(mode: BrainMode, provider: BrainProvider): boolean {
-  return mode === "classic" && provider === "compatible";
+/** The endpoint URL is editable for cloud and local text brains, not Gemini Live or CLI brains. */
+export function endpointUrlVisible(kind: BrainKind, provider: BrainProvider): boolean {
+  return (kind === "cloud" || kind === "local") && provider === "compatible";
 }
 
 /** The URL sent to brain_save: the visible input, or the last URL kept by the backend while hidden. */
-export function endpointUrlToSave(mode: BrainMode, provider: BrainProvider, typedUrl: string, savedUrl: string): string {
-  return endpointUrlVisible(mode, provider) ? typedUrl : savedUrl;
+export function endpointUrlToSave(kind: BrainKind, provider: BrainProvider, typedUrl: string, savedUrl: string): string {
+  return endpointUrlVisible(kind, provider) ? typedUrl : savedUrl;
 }
 
 /** Matches the backend endpoint() normalization applied before brain_save stores a URL. */

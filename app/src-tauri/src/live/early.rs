@@ -22,6 +22,11 @@ const EARLY_DEDUPE: Duration = Duration::from_secs(3);
 
 type Completed = Arc<StdMutex<Vec<(String, Instant)>>>;
 
+/// A fast-lane note is context for the current turn, never a user turn of its own.
+fn note_message(note: &str) -> Value {
+    json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": note }] }], "turnComplete": false } })
+}
+
 /// Normalizes a command phrase or target name for case-insensitive matching.
 fn normalize(text: &str) -> String {
     text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
@@ -171,7 +176,7 @@ impl EarlyWatch {
                 record_completed(&completed, phrase, Instant::now());
                 if !stop.load(Ordering::Acquire) {
                     let note = format!("System note: the local fast lane already handled this (\"{done}\"). Do not repeat that action; reply with one short confirmation or stay silent.");
-                    let value = json!({ "realtimeInput": { "text": note } });
+                    let value = note_message(&note);
                     let mut guard = sink.lock().await;
                     let _ = guard.send(Message::Text(value.to_string().into())).await;
                 }
@@ -185,6 +190,15 @@ impl EarlyWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_note_is_context_not_turn() {
+        let value = note_message("System note: handled.");
+        assert!(value.get("realtimeInput").is_none());
+        assert_eq!(value["clientContent"]["turnComplete"], false);
+        assert_eq!(value["clientContent"]["turns"][0]["role"], "user");
+        assert_eq!(value["clientContent"]["turns"][0]["parts"][0]["text"], "System note: handled.");
+    }
 
     #[test]
     fn transcription_chunks_merge_deltas_and_cumulative_updates() {
