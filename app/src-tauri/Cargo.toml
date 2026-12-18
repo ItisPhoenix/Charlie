@@ -32,6 +32,7 @@ flate2 = "1"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "native-tls"] }
 cpal = "=0.18.2"
 ort = { version = "=2.0.0-rc.15", features = ["load-dynamic"] }
+sherpa-onnx = "=2.0.4"
 tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"] }
 unicode-normalization = "=0.1.25"
 rusqlite = { version = "=0.42.0", features = ["bundled"] }

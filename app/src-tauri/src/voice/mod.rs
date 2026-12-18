@@ -7,8 +7,12 @@ use std::path::Path;
 mod nemo128_fb;
 use nemo128_fb::NEMO128_FB;
 
+use speech_model::{ModelSource, SpeechToText};
+
 #[allow(dead_code)] pub(crate) mod vad;
 #[allow(dead_code)] pub(crate) mod wake;
+pub(crate) mod speech_model;
+mod whisper;
 
 pub(crate) const SAMPLE_RATE: usize = 16_000;
 pub(crate) const FEATURE_SIZE: usize = 128;
@@ -360,10 +364,12 @@ pub(crate) fn wav_to_mono_16k(bytes: &[u8]) -> Result<Vec<f32>, String> {
 }
 
 pub(crate) fn stt_installed() -> bool {
-    crate::downloads::installed_any("stt")
+    crate::voice_models::stt_installed()
 }
 
 struct AsrEngine {
+    id: String,
+    source: ModelSource,
     encoder: ort::session::Session,
     decoder_joint: ort::session::Session,
     vocab: Vec<String>,
@@ -375,8 +381,10 @@ struct AsrEngine {
 }
 
 impl AsrEngine {
-    fn load(env: &ort::environment::Environment, dir: &Path, model_id: &str, clean: bool) -> Result<Self, String> {
-        crate::downloads::verify_installed(model_id)?;
+    fn load(env: &ort::environment::Environment, dir: &Path, model_id: &str, clean: bool, source: ModelSource) -> Result<Self, String> {
+        if source == ModelSource::Builtin {
+            crate::downloads::verify_installed(model_id)?;
+        }
         let vocab_text = std::fs::read_to_string(dir.join("vocab.txt")).map_err(|error| format!("cannot read ASR vocabulary: {error}"))?;
         let vocab = parse_vocab(&vocab_text)?;
         if vocab.is_empty() {
@@ -401,6 +409,8 @@ impl AsrEngine {
                 .map_err(|error| format!("ASR model load failed at {}: {error}", path.display()))
         };
         Ok(Self {
+            id: model_id.to_string(),
+            source,
             encoder: session(encoder_name)?,
             decoder_joint: session(decoder_name)?,
             vocab,
@@ -435,7 +445,7 @@ impl AsrEngine {
         Ok((read("outputs")?, read("output_states_1")?, read("output_states_2")?))
     }
 
-    fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+    fn run(&mut self, samples: &[f32]) -> Result<String, String> {
         if samples.is_empty() {
             return Ok(String::new());
         }
@@ -484,20 +494,46 @@ impl AsrEngine {
     }
 }
 
-static ENGINE: std::sync::Mutex<Option<(String, AsrEngine)>> = std::sync::Mutex::new(None);
+impl SpeechToText for AsrEngine {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
+
+    fn source(&self) -> ModelSource {
+        self.source
+    }
+
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+        self.run(samples)
+    }
+}
+
+static ENGINE: std::sync::Mutex<Option<(String, Box<dyn SpeechToText>)>> = std::sync::Mutex::new(None);
 
 pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
     if !stt_installed() {
         return Err("Local speech-to-text is not installed. Download it in Settings → Downloads.".into());
     }
-    let (model_id, clean) = crate::voice_models::active_stt();
-    let dir = crate::downloads::model_dir(&model_id).ok_or("Unknown speech-to-text model.")?;
-    let key = format!("{model_id}:{clean}:{}", dir.display());
+    let spec = crate::voice_models::active_stt_spec().ok_or("Unknown speech-to-text model.")?;
+    let key = format!("{}|{:?}|{}|{}", spec.id, spec.source, spec.clean, spec.root.display());
     let mut guard = crate::lock_recovering(&ENGINE);
     let reload = guard.as_ref().is_none_or(|(current, _)| current != &key);
     if reload {
-        let env = crate::downloads::ort_environment()?;
-        *guard = Some((key, AsrEngine::load(&env, &dir, &model_id, clean)?));
+        if spec.source == ModelSource::User {
+            speech_model::validate_user_model("stt", &spec.root, &spec.hashes)?;
+        }
+        let engine: Box<dyn SpeechToText> = match spec.family {
+            speech_model::ModelFamily::Parakeet => {
+                let env = crate::downloads::ort_environment()?;
+                Box::new(AsrEngine::load(&env, &spec.root, &spec.id, spec.clean, spec.source)?)
+            }
+            speech_model::ModelFamily::Whisper => Box::new(whisper::WhisperEngine::load(&spec)?),
+            other => return Err(format!("Unknown speech-to-text model family {}.", other.label())),
+        };
+        if engine.model_id() != spec.id.as_str() || engine.source() != spec.source {
+            return Err("Speech engine does not match the chosen model.".into());
+        }
+        *guard = Some((key, engine));
     }
     guard.as_mut().expect("engine loaded").1.transcribe(samples)
 }

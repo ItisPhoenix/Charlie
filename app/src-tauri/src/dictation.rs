@@ -322,8 +322,8 @@ pub fn dictation_view() -> DictationView {
         language: settings.language,
         dictionary: settings.dictionary,
         learned: load_learned(),
-        stt_installed: crate::downloads::installed_any("stt"),
-        tts_installed: crate::downloads::installed_any("tts"),
+        stt_installed: crate::voice_models::stt_installed(),
+        tts_installed: crate::voice_models::tts_installed(),
     }
 }
 
@@ -343,7 +343,7 @@ pub fn dictation_clear_learned() -> Result<DictationView, String> {
 }
 
 pub(crate) fn dictate_installed() -> bool {
-    crate::downloads::installed_any("stt")
+    crate::voice_models::stt_installed()
 }
 
 #[derive(Debug, Clone)]

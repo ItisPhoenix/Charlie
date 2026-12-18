@@ -1,8 +1,9 @@
 //! One-click model downloads: license shown first, SHA-256 pinned, fail closed, progress events.
 
+use crate::voice::speech_model::{ModelFamily, WHISPER_LOADER_AVAILABLE};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -36,8 +37,12 @@ const fn file_from(
 pub(crate) struct ModelEntry {
     pub id: &'static str,
     pub kind: &'static str,
+    pub family: Option<ModelFamily>,
     pub title: &'static str,
     pub description: &'static str,
+    pub languages: &'static str,
+    pub speed: &'static str,
+    pub quality: &'static str,
     pub license: &'static str,
     pub license_note: &'static str,
     pub repository: &'static str,
@@ -159,12 +164,24 @@ const PIPER_AMY_FILES: &[ModelFile] = &[
     file_from("README.md", "OPENPHONEMIZER-README.md", "de441393683c337d3440c5fb85b54f5d973890b42aa04ad01898bd1077207830", 604, OPENPHONEMIZER_REPO, OPENPHONEMIZER_REV),
 ];
 
+const WHISPER_TURBO_ID: &str = "stt-whisper-large-v3-turbo";
+
+const WHISPER_TURBO_FILES: &[ModelFile] = &[
+    file("turbo-encoder.int8.onnx", "turbo-encoder.int8.onnx", "b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b", 674716297),
+    file("turbo-decoder.int8.onnx", "turbo-decoder.int8.onnx", "20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547", 361080764),
+    file("turbo-tokens.txt", "turbo-tokens.txt", "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126", 816730),
+];
+
 const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "stt",
         kind: "stt",
+        family: Some(ModelFamily::Parakeet),
         title: "Fluid Speech Pro — 25 European languages",
         description: "Transcribes voice questions and dictation on this PC, with an optional Clean mode that removes filler and repeated words.",
+        languages: "25 European languages",
+        speed: "Fast",
+        quality: "High",
         license: "CC-BY-4.0",
         license_note: "Model card license; the ONNX int8 conversion runs locally with ONNX Runtime.",
         repository: "FluidVoice-Labs/fluid-speech-pro-onnx",
@@ -175,8 +192,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "stt-parakeet-v2",
         kind: "stt",
+        family: Some(ModelFamily::Parakeet),
         title: "Parakeet TDT v2 — English",
         description: "Transcribes English with automatic punctuation and capitalization using NVIDIA Parakeet TDT 0.6B v2 (int8).",
+        languages: "English",
+        speed: "Fast",
+        quality: "High",
         license: "CC-BY-4.0",
         license_note: "Model card license (CC-BY-4.0); int8 ONNX export for CPU inference.",
         repository: "istupakov/parakeet-tdt-0.6b-v2-onnx",
@@ -185,10 +206,30 @@ const CATALOG: &[ModelEntry] = &[
         files: PARAKEET_V2_FILES,
     },
     ModelEntry {
+        id: WHISPER_TURBO_ID,
+        kind: "stt",
+        family: Some(ModelFamily::Whisper),
+        title: "Whisper Large v3 Turbo — 99 languages",
+        description: "Transcribes voice questions and dictation on this PC with OpenAI's multilingual Whisper Large v3 Turbo (int8).",
+        languages: "99 languages",
+        speed: "Fast",
+        quality: "High",
+        license: "MIT",
+        license_note: "Whisper Large v3 Turbo weights are MIT (OpenAI); the int8 ONNX export is by k2-fsa / sherpa-onnx.",
+        repository: "csukuangfj/sherpa-onnx-whisper-turbo",
+        revision: "2ca6ff69fc878651b770880507669577ac41c2ff",
+        folder: "sherpa-onnx-whisper-turbo",
+        files: WHISPER_TURBO_FILES,
+    },
+    ModelEntry {
         id: "tts",
         kind: "tts",
+        family: Some(ModelFamily::Supertonic),
         title: "Supertonic 3 — 31 languages",
         description: "Speaks Classic answers on this PC with Supertonic 3; includes ten selectable female and male voices.",
+        languages: "31 languages",
+        speed: "Fast",
+        quality: "High",
         license: "OpenRAIL-M",
         license_note: "Model weights license; the reference SDK is MIT. License travels with the model files.",
         repository: "Supertone/supertonic-3",
@@ -199,8 +240,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "tts-2",
         kind: "tts",
+        family: Some(ModelFamily::Supertonic),
         title: "Supertonic 2 — compact",
         description: "Smaller 66M-parameter voice model for English, Korean, Spanish, Portuguese and French; includes ten voices.",
+        languages: "English, Korean, Spanish, Portuguese, French",
+        speed: "Fast",
+        quality: "Good",
         license: "OpenRAIL-M",
         license_note: "Model weights license; the reference SDK is MIT. License travels with the model files.",
         repository: "Supertone/supertonic-2",
@@ -211,8 +256,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "tts-kokoro",
         kind: "tts",
+        family: Some(ModelFamily::Kokoro),
         title: "Kokoro 82M — English",
         description: "Natural English voices with the quantized Kokoro 82M model and the OpenPhonemizer pronunciation dictionary.",
+        languages: "English",
+        speed: "Fast",
+        quality: "High",
         license: "Apache-2.0",
         license_note: "Kokoro 82M model (Apache-2.0); OpenPhonemizer dictionary (BSD-3-Clause-Clear).",
         repository: "onnx-community/Kokoro-82M-v1.0-ONNX",
@@ -223,8 +272,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "tts-piper-amy",
         kind: "tts",
+        family: Some(ModelFamily::Piper),
         title: "Piper English — Amy",
         description: "Offline Piper voice (medium quality, 22 kHz) with OpenPhonemizer pronunciations.",
+        languages: "English",
+        speed: "Fast",
+        quality: "Medium",
         license: "See model card",
         license_note: "Piper voice model card links the mimic3-voices dataset license; Piper is MIT; weights from rhasspy/piper-voices.",
         repository: "rhasspy/piper-voices",
@@ -235,8 +288,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "laya",
         kind: "vision",
+        family: None,
         title: "Quick-decision reranker",
         description: "Reranks on-screen controls when the first local guess is not confident.",
+        languages: "Screen labels",
+        speed: "Fast",
+        quality: "High",
         license: "Apache-2.0",
         license_note: "Model card license (Apache-2.0); an ONNX conversion of a ModernBERT decision model.",
         repository: "onnx-community/laya-ONNX",
@@ -247,8 +304,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "icons",
         kind: "vision",
+        family: None,
         title: "Icon detector",
         description: "Finds unnamed icons on screen so they can be numbered and clicked.",
+        languages: "Screen icons",
+        speed: "Fast",
+        quality: "High",
         license: "AGPL-3.0",
         license_note: "The icon_detect weights are AGPL-3.0 (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card).",
         repository: "onnx-community/OmniParser-icon_detect",
@@ -259,8 +320,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "silero-vad",
         kind: "listen",
+        family: None,
         title: "Silero VAD — voice activity detection",
         description: "Ends your spoken turns when you pause on this PC.",
+        languages: "Speech detection",
+        speed: "Fast",
+        quality: "High",
         license: "MIT",
         license_note: "Silero VAD model (MIT, Silero Team); runs locally with ONNX Runtime.",
         repository: "onnx-community/silero-vad",
@@ -271,8 +336,12 @@ const CATALOG: &[ModelEntry] = &[
     ModelEntry {
         id: "wake",
         kind: "listen",
+        family: None,
         title: "Wake word — Hey Charlie",
         description: "Listens for your voice saying “Hey Charlie” on this PC.",
+        languages: "English (\"Hey Charlie\")",
+        speed: "Fast",
+        quality: "Custom",
         license: "Custom model (trained by the owner)",
         license_note: "Charlie V3 wake model trained by the owner; runs through the openWakeWord ONNX pipeline (mel + embedding + classifier).",
         repository: "local/charlie-wake",
@@ -285,6 +354,42 @@ const CATALOG: &[ModelEntry] = &[
 #[allow(dead_code)]
 pub(crate) fn catalog() -> &'static [ModelEntry] {
     CATALOG
+}
+
+/// Pure visibility rule: an entry is hidden while its loader is unavailable.
+pub(crate) fn visible_in_catalog(entry: &ModelEntry, loader_available: bool) -> bool {
+    entry.id != WHISPER_TURBO_ID || loader_available
+}
+
+pub(crate) fn visible_catalog() -> impl Iterator<Item = &'static ModelEntry> {
+    CATALOG.iter().filter(|entry| visible_in_catalog(entry, WHISPER_LOADER_AVAILABLE))
+}
+
+pub(crate) fn is_needed(id: &str) -> bool {
+    matches!(id, "silero-vad" | "wake" | "laya")
+}
+
+pub(crate) fn removal_refusal(id: &str, in_use: bool) -> Result<(), String> {
+    if is_needed(id) {
+        let title = entry(id).map(|entry| entry.title).unwrap_or(id);
+        return Err(format!("{title} is needed by Charlie and cannot be removed."));
+    }
+    if in_use {
+        return Err("That model is in use. Choose another model before removing it.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_downloaded_under(models_root: &Path, id: &str, in_use: bool) -> Result<(), String> {
+    let entry = entry(id).ok_or("Unknown model.")?;
+    removal_refusal(id, in_use)?;
+    let dir = models_root.join(entry.folder);
+    if !dir.is_dir() {
+        return Err("That model is not downloaded.".into());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|error| format!("Could not remove {}: {error}", dir.display()))?;
+    crate::lock_recovering(states()).remove(id);
+    Ok(())
 }
 
 pub(crate) fn app_data_dir() -> PathBuf {
@@ -370,15 +475,12 @@ fn states() -> &'static Mutex<HashMap<String, DownloadState>> {
 }
 
 pub(crate) fn entry(id: &str) -> Option<&'static ModelEntry> {
-    CATALOG.iter().find(|entry| entry.id == id)
+    visible_catalog().find(|entry| entry.id == id)
 }
 
 /// Whether every pinned file for catalog entry `id` is present with its listed size.
 pub(crate) fn is_installed(id: &str) -> bool {
     entry(id).is_some_and(installed)
-}
-pub(crate) fn installed_any(kind: &str) -> bool {
-    CATALOG.iter().any(|entry| entry.kind == kind && installed(entry))
 }
 
 pub(crate) fn verify_installed(id: &str) -> Result<(), String> {
@@ -417,8 +519,7 @@ fn installed(entry: &ModelEntry) -> bool {
 
 #[tauri::command]
 pub fn downloads_catalog() -> Vec<CatalogView> {
-    CATALOG
-        .iter()
+    visible_catalog()
         .map(|entry| CatalogView {
             id: entry.id.into(),
             kind: entry.kind.into(),
@@ -452,34 +553,113 @@ pub fn downloads_state(id: String) -> DownloadState {
     }
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModelProgress {
+    pub id: String,
+    pub state: String,
+    pub pct: Option<u8>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+pub(crate) fn percent(downloaded: u64, total: u64) -> u8 {
+    if total == 0 {
+        0
+    } else {
+        ((downloaded.min(total) as u128 * 100) / total as u128) as u8
+    }
+}
+
+pub(crate) fn progress_payload(id: &str, state_name: &str, downloaded: u64, total: u64, error: Option<String>) -> ModelProgress {
+    let (state, pct) = match state_name {
+        "downloading" => ("downloading".to_string(), Some(percent(downloaded, total))),
+        "installed" => ("downloaded".to_string(), None),
+        _ => ("not_downloaded".to_string(), None),
+    };
+    ModelProgress { id: id.into(), state, pct, downloaded, total, error }
+}
+
+pub(crate) fn emit_download_event(sink: &mut dyn FnMut(ModelProgress), event: ModelProgress) -> ModelProgress {
+    sink(event.clone());
+    event
+}
+
+pub(crate) fn download_percent(id: &str) -> Option<u8> {
+    let map = crate::lock_recovering(states());
+    let state = map.get(id)?;
+    (state.state == "downloading").then(|| percent(state.downloaded, state.total))
+}
+
+static CANCELLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn cancelled() -> &'static Mutex<HashSet<String>> {
+    CANCELLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_cancelled(id: &str) -> bool {
+    crate::lock_recovering(cancelled()).contains(id)
+}
+
+fn clear_cancel(id: &str) {
+    crate::lock_recovering(cancelled()).remove(id);
+}
+
+pub(crate) fn stop_download(id: &str) -> Result<(), String> {
+    entry(id).ok_or("Unknown model.")?;
+    let downloading = crate::lock_recovering(states()).get(id).is_some_and(|state| state.state == "downloading");
+    if downloading {
+        crate::lock_recovering(cancelled()).insert(id.to_string());
+    }
+    Ok(())
+}
+
 fn set_state(app: &tauri::AppHandle, state: DownloadState) {
     crate::lock_recovering(states()).insert(state.id.clone(), state.clone());
     use tauri::Emitter;
+    let progress = progress_payload(&state.id, &state.state, state.downloaded, state.total, state.error.clone());
     let _ = app.emit("downloads://progress", state);
+    let mut sink = |event: ModelProgress| {
+        let _ = app.emit("models://progress", event);
+    };
+    emit_download_event(&mut sink, progress);
+}
+
+pub(crate) fn start_download(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    let entry = entry(id).ok_or("Unknown download.")?;
+    if installed(entry) {
+        let total = entry.files.iter().map(|file| file.size).sum();
+        set_state(app, DownloadState { id: id.to_string(), state: "installed".into(), downloaded: total, total, error: None });
+        return Ok(());
+    }
+    if crate::lock_recovering(states()).get(id).is_some_and(|state| state.state == "downloading") {
+        return Err("That download is already running.".into());
+    }
+    clear_cancel(id);
+    let entry = entry.clone();
+    let total: u64 = entry.files.iter().map(|file| file.size).sum();
+    set_state(app, DownloadState { id: id.to_string(), state: "downloading".into(), downloaded: 0, total, error: None });
+    let app = app.clone();
+    let id = id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let result = download_entry(&app, &entry).await;
+        if is_cancelled(&id) {
+            clear_cancel(&id);
+            set_state(&app, DownloadState { id, state: "idle".into(), downloaded: 0, total, error: None });
+            return;
+        }
+        match result {
+            Ok(()) => set_state(&app, DownloadState { id, state: "installed".into(), downloaded: total, total, error: None }),
+            Err(error) => set_state(&app, DownloadState { id, state: "failed".into(), downloaded: 0, total, error: Some(error) }),
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn downloads_start(window: tauri::WebviewWindow, app: tauri::AppHandle, id: String) -> Result<(), String> {
     crate::require_window(&window, &["island"])?;
-    let entry = entry(&id).ok_or("Unknown download.")?;
-    if installed(entry) {
-        let total = entry.files.iter().map(|file| file.size).sum();
-        set_state(&app, DownloadState { id, state: "installed".into(), downloaded: total, total, error: None });
-        return Ok(());
-    }
-    if crate::lock_recovering(states()).get(&id).is_some_and(|state| state.state == "downloading") {
-        return Err("That download is already running.".into());
-    }
-    let entry = entry.clone();
-    let total: u64 = entry.files.iter().map(|file| file.size).sum();
-    set_state(&app, DownloadState { id: id.clone(), state: "downloading".into(), downloaded: 0, total, error: None });
-    tauri::async_runtime::spawn(async move {
-        match download_entry(&app, &entry).await {
-            Ok(()) => set_state(&app, DownloadState { id: id.clone(), state: "installed".into(), downloaded: total, total, error: None }),
-            Err(error) => set_state(&app, DownloadState { id: id.clone(), state: "failed".into(), downloaded: 0, total, error: Some(error) }),
-        }
-    });
-    Ok(())
+    start_download(&app, &id)
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
@@ -530,6 +710,9 @@ fn install_local_wake(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), 
     let total: u64 = entry.files.iter().map(|file| file.size).sum();
     let mut done = 0u64;
     for file in entry.files {
+        if is_cancelled(entry.id) {
+            return Err("Stopped.".into());
+        }
         let dest = file_path(entry, file);
         if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|meta| meta.len() == file.size) && hash_file(&dest)? == file.sha256 {
             done += file.size;
@@ -555,6 +738,9 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
     let total: u64 = entry.files.iter().map(|file| file.size).sum();
     let mut last_emit = std::time::Instant::now();
     for file in entry.files {
+        if is_cancelled(entry.id) {
+            return Err("Stopped.".into());
+        }
         let dest = file_path(entry, file);
         if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|meta| meta.len() == file.size) {
             if hash_file(&dest)? == file.sha256 {
@@ -578,6 +764,11 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
         let mut received = 0u64;
         use std::io::Write;
         while let Some(chunk) = response.chunk().await.map_err(|e| format!("Download broke off: {}", crate::brain::redact(&e.to_string())))? {
+            if is_cancelled(entry.id) {
+                drop(output);
+                let _ = std::fs::remove_file(&temp);
+                return Err("Stopped.".into());
+            }
             output.write_all(&chunk).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
             hasher.update(&chunk);
             received += chunk.len() as u64;
@@ -588,6 +779,10 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
         }
         output.flush().map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
         drop(output);
+        if is_cancelled(entry.id) {
+            let _ = std::fs::remove_file(&temp);
+            return Err("Stopped.".into());
+        }
         let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         if actual != file.sha256 || received != file.size {
             let _ = std::fs::remove_file(&temp);
@@ -615,12 +810,92 @@ mod tests {
             assert!(!entry.kind.is_empty() && !entry.license.is_empty());
             assert!(entry.files.iter().all(|file| file.sha256.len() == 64 && file.size > 0));
         }
-        for id in ["stt", "stt-parakeet-v2", "tts", "tts-2", "tts-kokoro", "tts-piper-amy", "silero-vad", "wake"] {
+        for id in ["stt", "stt-parakeet-v2", WHISPER_TURBO_ID, "tts", "tts-2", "tts-kokoro", "tts-piper-amy", "silero-vad", "wake"] {
             assert!(CATALOG.iter().any(|entry| entry.id == id), "missing catalog entry {id}");
         }
-        assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "stt").count(), 2);
+        assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "stt").count(), 3);
+        assert_eq!(visible_catalog().filter(|entry| entry.kind == "stt").count(), 2 + usize::from(WHISPER_LOADER_AVAILABLE));
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "tts").count(), 4);
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "listen").count(), 2);
+    }
+
+    #[test]
+    fn whisper_hidden_without_loader() {
+        let whisper = CATALOG.iter().find(|entry| entry.id == WHISPER_TURBO_ID).expect("whisper catalogue entry");
+        assert!(!visible_in_catalog(whisper, false), "Whisper must be hidden when its loader is unavailable");
+        assert!(visible_in_catalog(whisper, true));
+        let stt = CATALOG.iter().find(|entry| entry.id == "stt").expect("fluid stt entry");
+        assert!(visible_in_catalog(stt, false), "ordinary catalogue entries stay visible");
+        assert_eq!(visible_catalog().any(|entry| entry.id == WHISPER_TURBO_ID), WHISPER_LOADER_AVAILABLE);
+        if WHISPER_LOADER_AVAILABLE {
+            let row = visible_catalog().find(|entry| entry.id == WHISPER_TURBO_ID).expect("Whisper row appears when its loader is available");
+            assert_eq!((row.license, row.family), ("MIT", Some(ModelFamily::Whisper)));
+            assert_eq!((row.repository, row.revision), ("csukuangfj/sherpa-onnx-whisper-turbo", "2ca6ff69fc878651b770880507669577ac41c2ff"));
+            assert_eq!(row.files.len(), 3);
+            assert!(row.files.iter().all(|file| file.sha256.len() == 64 && file.size > 0));
+        }
+    }
+
+    #[test]
+    fn download_progress_events_emitted() {
+        let total = 8192u64;
+        let mut events = Vec::new();
+        let mut sink = |event: ModelProgress| events.push(event);
+        for downloaded in [0u64, 2048, 4096, 8192] {
+            let event = progress_payload("tts-kokoro", "downloading", downloaded, total, None);
+            emit_download_event(&mut sink, event);
+        }
+        let done = progress_payload("tts-kokoro", "installed", total, total, None);
+        emit_download_event(&mut sink, done);
+        drop(sink);
+        assert_eq!(
+            events.iter().map(|event| event.state.as_str()).collect::<Vec<_>>(),
+            vec!["downloading", "downloading", "downloading", "downloading", "downloaded"]
+        );
+        assert_eq!(events.iter().map(|event| event.pct).collect::<Vec<_>>(), vec![Some(0), Some(25), Some(50), Some(100), None]);
+        assert!(events.iter().take(4).all(|event| event.downloaded <= event.total));
+        assert!(events.windows(2).all(|pair| pair[0].pct.unwrap_or(100) <= pair[1].pct.unwrap_or(100)));
+        let stopped = progress_payload("tts-kokoro", "idle", 2048, total, None);
+        assert_eq!((stopped.state.as_str(), stopped.pct), ("not_downloaded", None));
+        assert_eq!(percent(1, 3), 33);
+    }
+
+    fn temp_models_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("charlie-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn needed_model_cannot_be_removed() {
+        let root = temp_models_root("needed-remove");
+        let vad = root.join("silero-vad");
+        std::fs::create_dir_all(&vad).unwrap();
+        let error = remove_downloaded_under(&root, "silero-vad", false).unwrap_err();
+        assert!(error.contains("needed"), "{error}");
+        assert!(vad.is_dir(), "a needed model's files stay on disk");
+        let error = remove_downloaded_under(&root, "laya", false).unwrap_err();
+        assert!(error.contains("needed"), "{error}");
+
+        let optional = root.join("omniparser-icon-detect");
+        std::fs::create_dir_all(&optional).unwrap();
+        remove_downloaded_under(&root, "icons", false).unwrap();
+        assert!(!optional.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_use_model_cannot_be_removed() {
+        let root = temp_models_root("in-use-remove");
+        let dir = root.join("kokoro-82m");
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = remove_downloaded_under(&root, "tts-kokoro", true).unwrap_err();
+        assert!(error.contains("in use"), "{error}");
+        assert!(dir.is_dir(), "an in-use model's files stay on disk");
+        remove_downloaded_under(&root, "tts-kokoro", false).unwrap();
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

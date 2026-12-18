@@ -31,6 +31,7 @@ mod rewind;
 #[allow(dead_code)] mod scroll_follow;
 #[allow(dead_code)] mod speech;
 #[allow(dead_code)] mod tts;
+mod tts_text;
 mod tts_kokoro;
 mod tts_phonemes;
 mod tts_piper;
@@ -163,6 +164,14 @@ pub fn run() {
             dictation::dictation_clear_learned,
             voice_models::voice_models_get,
             voice_models::voice_models_set,
+            voice_models::models_list,
+            voice_models::models_download,
+            voice_models::models_stop,
+            voice_models::models_use,
+            voice_models::models_remove,
+            voice_models::models_add_user,
+            voice_models::models_choose_file,
+            voice_models::voice_groups,
             lessons::lessons_progress,
             lessons::lesson_wait,
             notch::ui_prefs,

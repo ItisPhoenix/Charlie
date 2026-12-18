@@ -8,7 +8,10 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
+
+pub use crate::tts_text::{caption_text, preprocess_text, speech_units};
+
+use crate::voice::speech_model::{self, ModelFamily, ModelSource, TextToSpeech};
 
 pub const SAMPLE_RATE: usize = 44_100;
 /// More denoising steps and natural (1.0) speed than the reference CLI demo.
@@ -256,7 +259,7 @@ pub fn model_root() -> PathBuf {
 }
 
 pub(crate) fn ready() -> bool {
-    crate::voice_models::active_tts().is_some()
+    crate::voice_models::active_tts_spec().is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -289,38 +292,78 @@ impl Engine {
     }
 }
 
-static ENGINE: std::sync::Mutex<Option<(String, Engine)>> = std::sync::Mutex::new(None);
+struct LoadedVoice {
+    model_id: String,
+    source: ModelSource,
+    engine: Engine,
+}
+
+impl TextToSpeech for LoadedVoice {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn source(&self) -> ModelSource {
+        self.source
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.engine.rate()
+    }
+
+    fn synthesize_units(&mut self, text: &str, lang: &str) -> Result<Vec<SpokenUnit>, String> {
+        self.engine.synthesize_units(text, lang)
+    }
+}
+
+static ENGINE: std::sync::Mutex<Option<(String, LoadedVoice)>> = std::sync::Mutex::new(None);
 
 /// Loads the chosen verified engine once per process and synthesizes one reply's units.
 pub(crate) fn synthesize_units(text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
-    let (model_id, voice) = crate::voice_models::active_tts().ok_or("Local voice is not installed. Download a voice model in Settings → Downloads.")?;
-    let legacy_root = std::env::var_os("CHARLIE_TTS_MODEL_ROOT").map(PathBuf::from).filter(|root| root.join("LICENSE").is_file());
-    let root = match (&legacy_root, model_id.as_str()) {
-        (Some(root), "tts") => root.clone(),
-        _ => crate::downloads::model_dir(&model_id).ok_or("Unknown local voice model.")?,
-    };
-    let key = format!("{model_id}|{voice}|{}|{}", root.display(), legacy_root.is_some());
+    let spec = crate::voice_models::active_tts_spec().ok_or("Local voice is not installed. Download a voice model in Settings → Downloads.")?;
+    let voice = crate::voice_models::active_voice_for_spec(&spec);
+    let key = format!("{}|{:?}|{}|{}", spec.id, spec.source, voice, spec.root.display());
     let mut guard = crate::lock_recovering(&ENGINE);
     let reload = guard.as_ref().is_none_or(|(current, _)| current != &key);
     if reload {
+        if spec.source == ModelSource::User {
+            speech_model::validate_user_model("tts", &spec.root, &spec.hashes)?;
+        }
         let env = crate::downloads::ort_environment()?;
-        let engine = match model_id.as_str() {
-            "tts" | "tts-2" => {
-                let family = if model_id == "tts-2" { SupertonicFamily::V2 } else { SupertonicFamily::V3 };
+        let engine = match spec.family {
+            ModelFamily::Supertonic => {
+                let family = if spec.id == "tts-2" { SupertonicFamily::V2 } else { SupertonicFamily::V3 };
                 let preset = VoicePreset::parse(&voice)?;
-                let mut config = TtsConfig::new(root, preset);
+                let mut config = TtsConfig::new(spec.root.clone(), preset);
                 config.family = family;
-                Engine::Supertonic(SupertonicEngine::load(&env, config)?)
+                Engine::Supertonic(if spec.source == ModelSource::Builtin {
+                    SupertonicEngine::load(&env, config)?
+                } else {
+                    SupertonicEngine::load_user(&env, config)?
+                })
             }
-            "tts-kokoro" => Engine::Kokoro(crate::tts_kokoro::KokoroEngine::load(&env, &root, &voice)?),
-            "tts-piper-amy" => Engine::Piper(crate::tts_piper::PiperEngine::load(&env, &root)?),
-            other => return Err(format!("Unknown local voice model {other}.")),
+            ModelFamily::Kokoro => Engine::Kokoro(if spec.source == ModelSource::Builtin {
+                crate::tts_kokoro::KokoroEngine::load(&env, &spec.root, &voice)?
+            } else {
+                crate::tts_kokoro::KokoroEngine::load_user(&env, &spec.root, &voice)?
+            }),
+            ModelFamily::Piper => Engine::Piper(if spec.source == ModelSource::Builtin {
+                crate::tts_piper::PiperEngine::load(&env, &spec.root)?
+            } else {
+                crate::tts_piper::PiperEngine::load_user(&env, &spec.root)?
+            }),
+            _ => return Err(format!("Unknown local voice model {}.", spec.id)),
         };
-        *guard = Some((key, engine));
+        let loaded = LoadedVoice { model_id: spec.id.clone(), source: spec.source, engine };
+        if loaded.model_id() != spec.id.as_str() || loaded.source() != spec.source {
+            return Err("Voice engine does not match the chosen model.".into());
+        }
+        *guard = Some((key, loaded));
     }
-    let (_, engine) = guard.as_mut().expect("engine loaded");
-    let units = engine.synthesize_units(text, lang)?;
-    Ok(SynthesizedSpeech { rate: engine.rate(), units })
+    let (_, loaded) = guard.as_mut().expect("engine loaded");
+    let rate = loaded.sample_rate();
+    let units = loaded.synthesize_units(text, lang)?;
+    Ok(SynthesizedSpeech { rate, units })
 }
 
 // ---------------------------------------------------------------------------
@@ -486,185 +529,6 @@ fn sample_latent(
     }
 }
 
-/// Fold documented experimental tags into natural caption text. The model may
-/// ignore them; captions never expose raw tags.
-pub fn caption_text(text: &str) -> String {
-    let mut cleaned = text.to_string();
-    for tag in EXPERIMENTAL_TAGS {
-        let label = match tag {
-            "<laugh>" => "laughing",
-            "<sigh>" => "sighing",
-            _ => "taking a breath",
-        };
-        cleaned = cleaned.replace(tag, &format!(" ({label}) "));
-    }
-    collapse_whitespace(&cleaned)
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::new();
-    let mut pending_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// Official reference preprocessing, ported without the regex dependency.
-pub fn preprocess_text(text: &str, lang: &str) -> Result<String, String> {
-    if !is_valid_lang(lang) {
-        return Err(format!("invalid language: {lang}"));
-    }
-    let normalized: String = text.nfkd().collect();
-    let mut out = String::new();
-    for ch in normalized.chars() {
-        let code = ch as u32;
-        let emoji = (0x1F600..=0x1F64F).contains(&code)
-            || (0x1F300..=0x1F5FF).contains(&code)
-            || (0x1F680..=0x1F6FF).contains(&code)
-            || (0x1F700..=0x1F77F).contains(&code)
-            || (0x1F780..=0x1F7FF).contains(&code)
-            || (0x1F800..=0x1F8FF).contains(&code)
-            || (0x1F900..=0x1F9FF).contains(&code)
-            || (0x1FA00..=0x1FA6F).contains(&code)
-            || (0x1FA70..=0x1FAFF).contains(&code)
-            || (0x2600..=0x26FF).contains(&code)
-            || (0x2700..=0x27BF).contains(&code)
-            || (0x1F1E6..=0x1F1FF).contains(&code)
-            || matches!(ch, '♥' | '☆' | '♡' | '©' | '\\');
-        if emoji {
-            continue;
-        }
-        let mapped = match ch {
-            '–' | '‑' | '—' => '-',
-            '_' | '[' | ']' | '|' | '/' | '#' | '→' | '←' => ' ',
-            '\u{201C}' | '\u{201D}' | '\u{2018}' | '\u{2019}' | '´' | '`' => '\'',
-            _ => ch,
-        };
-        out.push(mapped);
-    }
-    let replacements = [
-        ("@", " at "),
-        ("e.g.,", "for example, "),
-        ("i.e.,", "that is, "),
-    ];
-    for (from, to) in replacements {
-        out = out.replace(from, to);
-    }
-    for punctuation in [',', '.', '!', '?', ';', ':', '\''] {
-        out = out.replace(&format!(" {punctuation}"), &punctuation.to_string());
-    }
-    while out.contains("''") {
-        out = out.replace("''", "'");
-    }
-    out = collapse_whitespace(&out);
-    if !out.is_empty() {
-        let last = out.chars().last().unwrap_or(' ');
-        if !matches!(
-            last,
-            '.' | '!' | '?' | ';' | ':' | ',' | '\'' | '"' | ')' | ']' | '}' | '…' | '»'
-        ) {
-            out.push('.');
-        }
-    }
-    Ok(format!("<{lang}>{out}</{lang}>"))
-}
-
-fn is_abbreviation(candidate: &str) -> bool {
-    const ABBREVIATIONS: [&str; 21] = [
-        "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.", "Sr.", "Jr.", "St.", "Ave.", "Rd.", "Blvd.", "Dept.",
-        "Inc.", "Ltd.", "Co.", "Corp.", "etc.", "vs.", "i.e.", "e.g.", "Ph.D.",
-    ];
-    ABBREVIATIONS
-        .iter()
-        .any(|abbrev| candidate.trim_end().ends_with(abbrev))
-}
-
-/// Split one paragraph into spoken units at real sentence boundaries. Every
-/// character is preserved, in order; abbreviations do not split.
-pub fn split_sentences(paragraph: &str) -> Vec<String> {
-    let chars: Vec<char> = paragraph.chars().collect();
-    let mut units = Vec::new();
-    let mut start = 0usize;
-    let mut index = 0usize;
-    while index < chars.len() {
-        if matches!(chars[index], '.' | '!' | '?') {
-            let mut boundary = index + 1;
-            while boundary < chars.len() && chars[boundary].is_whitespace() {
-                boundary += 1;
-            }
-            let candidate: String = chars[start..=index].iter().collect();
-            if boundary < chars.len() && !is_abbreviation(&candidate) {
-                units.push(candidate.trim().to_string());
-                start = boundary;
-            }
-            index = boundary;
-        } else {
-            index += 1;
-        }
-    }
-    let tail: String = chars[start..].iter().collect();
-    if !tail.trim().is_empty() {
-        units.push(tail.trim().to_string());
-    }
-    if units.is_empty() && !paragraph.trim().is_empty() {
-        units.push(paragraph.trim().to_string());
-    }
-    units
-}
-
-/// Speech units are exactly what will be synthesized and captioned, one at a
-/// time. Long units are split on commas then spaces; no text is dropped.
-pub fn speech_units(text: &str, lang: &str) -> Vec<String> {
-    let max_len = if lang == "ko" || lang == "ja" {
-        120
-    } else {
-        MAX_UNIT_CHARS
-    };
-    let mut units = Vec::new();
-    for paragraph in text.split("\n\n") {
-        let paragraph = paragraph.trim();
-        if paragraph.is_empty() {
-            continue;
-        }
-        for sentence in split_sentences(paragraph) {
-            if sentence.chars().count() <= max_len {
-                units.push(sentence);
-                continue;
-            }
-            let mut current = String::new();
-            for word in sentence.split_whitespace() {
-                let candidate = if current.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{current} {word}")
-                };
-                if !current.is_empty() && candidate.chars().count() > max_len {
-                    units.push(std::mem::take(&mut current));
-                    current = word.to_string();
-                } else {
-                    current = candidate;
-                }
-            }
-            if !current.is_empty() {
-                units.push(current);
-            }
-        }
-    }
-    if units.is_empty() && !text.trim().is_empty() {
-        units.push(text.trim().to_string());
-    }
-    units
-}
-
 // ---------------------------------------------------------------------------
 // ONNX engine
 // ---------------------------------------------------------------------------
@@ -710,7 +574,17 @@ impl SupertonicEngine {
     /// Load into an existing ORT environment (one per process). Assets are
     /// verified first; failure returns an error and creates no session.
     pub fn load(env: &ort::environment::Environment, config: TtsConfig) -> Result<Self, String> {
-        verify_assets_for(config.family.model_id(), &config.model_root, config.voice)?;
+        Self::load_with(env, config, true)
+    }
+
+    pub(crate) fn load_user(env: &ort::environment::Environment, config: TtsConfig) -> Result<Self, String> {
+        Self::load_with(env, config, false)
+    }
+
+    fn load_with(env: &ort::environment::Environment, config: TtsConfig, verify_pinned: bool) -> Result<Self, String> {
+        if verify_pinned {
+            verify_assets_for(config.family.model_id(), &config.model_root, config.voice)?;
+        }
         let session = |name: &str| -> Result<ort::session::Session, String> {
             let path = config.model_root.join("onnx").join(name);
             ort::session::Session::builder(env)

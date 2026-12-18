@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::tts::{caption_text, speech_units, SpokenUnit};
 use crate::tts_phonemes::Phonemizer;
+use crate::voice::speech_model;
 
 const MODEL_HASH: &str = "cf9ccdec59f05adee47173f6fb4d89e8b0c5f30c178748d2572fe4efd1d2724c";
 const CONFIG_HASH: &str = "27490c2197e3e7b566b051fc0b1dae21200e72b44c209731419effdbbe0789e5";
@@ -46,12 +47,31 @@ pub(crate) struct PiperEngine {
 
 impl PiperEngine {
     pub(crate) fn load(env: &ort::environment::Environment, root: &Path) -> Result<Self, String> {
-        let model_path = root.join(MODEL_FILE);
-        let config_path = root.join(CONFIG_FILE);
-        let dict_path = root.join("phoneme_dict.json");
-        verify(&model_path, MODEL_HASH)?;
-        verify(&config_path, CONFIG_HASH)?;
-        verify(&dict_path, DICT_HASH)?;
+        Self::load_with(env, root, true)
+    }
+
+    pub(crate) fn load_user(env: &ort::environment::Environment, root: &Path) -> Result<Self, String> {
+        Self::load_with(env, root, false)
+    }
+
+    fn load_with(env: &ort::environment::Environment, root: &Path, verify_pinned: bool) -> Result<Self, String> {
+        let (model_path, config_path, dict_path) = if verify_pinned {
+            (root.join(MODEL_FILE), root.join(CONFIG_FILE), root.join("phoneme_dict.json"))
+        } else {
+            let pair = speech_model::piper_model_pairs(root).into_iter().next().ok_or("No Piper voice file was found in that model folder.")?;
+            (pair.onnx, pair.config, speech_model::auxiliary_dict(root))
+        };
+        if verify_pinned {
+            verify(&model_path, MODEL_HASH)?;
+            verify(&config_path, CONFIG_HASH)?;
+            verify(&dict_path, DICT_HASH)?;
+        } else {
+            for path in [&model_path, &config_path, &dict_path] {
+                if !path.is_file() {
+                    return Err(format!("missing Piper file {}", path.display()));
+                }
+            }
+        }
         let config_text = std::fs::read_to_string(&config_path).map_err(|error| format!("cannot read Piper config: {error}"))?;
         let config: serde_json::Value = serde_json::from_str(&config_text).map_err(|error| format!("invalid Piper config: {error}"))?;
         let mut phonemes = HashMap::new();
@@ -132,7 +152,7 @@ impl PiperEngine {
             }
             spoken.push(SpokenUnit { caption: caption_text(unit), pcm });
         }
-        eprintln!("Piper amy synthesized {} unit(s)", spoken.len());
+        eprintln!("Piper synthesized {} unit(s)", spoken.len());
         Ok(spoken)
     }
 }

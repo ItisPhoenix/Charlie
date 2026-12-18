@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::tts::{caption_text, speech_units, SpokenUnit};
 use crate::tts_phonemes::Phonemizer;
+use crate::voice::speech_model;
 
 pub(crate) const SAMPLE_RATE: usize = 24_000;
 const MODEL_HASH: &str = "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478";
@@ -82,16 +83,35 @@ pub(crate) struct KokoroEngine {
 
 impl KokoroEngine {
     pub(crate) fn load(env: &ort::environment::Environment, root: &Path, voice: &str) -> Result<Self, String> {
+        Self::load_with(env, root, voice, true)
+    }
+
+    pub(crate) fn load_user(env: &ort::environment::Environment, root: &Path, voice: &str) -> Result<Self, String> {
+        Self::load_with(env, root, voice, false)
+    }
+
+    fn load_with(env: &ort::environment::Environment, root: &Path, voice: &str, verify_pinned: bool) -> Result<Self, String> {
         let voice = voice.to_ascii_lowercase();
-        let hash = voice_hash(&voice).ok_or_else(|| format!("unknown Kokoro voice {voice}"))?;
         let model_path = root.join("onnx/model_quantized.onnx");
         let tokenizer_path = root.join("tokenizer.json");
-        let dict_path = root.join("phoneme_dict.json");
+        let dict_path = if verify_pinned { root.join("phoneme_dict.json") } else { speech_model::auxiliary_dict(root) };
         let voice_path = root.join("voices").join(format!("{voice}.bin"));
-        verify(&model_path, MODEL_HASH)?;
-        verify(&tokenizer_path, TOKENIZER_HASH)?;
-        verify(&dict_path, DICT_HASH)?;
-        verify(&voice_path, hash)?;
+        if !voice_path.is_file() {
+            return Err(format!("unknown Kokoro voice {voice}"));
+        }
+        if verify_pinned {
+            let hash = voice_hash(&voice).ok_or_else(|| format!("unknown Kokoro voice {voice}"))?;
+            verify(&model_path, MODEL_HASH)?;
+            verify(&tokenizer_path, TOKENIZER_HASH)?;
+            verify(&dict_path, DICT_HASH)?;
+            verify(&voice_path, hash)?;
+        } else {
+            for path in [&model_path, &tokenizer_path, &dict_path, &voice_path] {
+                if !path.is_file() {
+                    return Err(format!("missing Kokoro file {}", path.display()));
+                }
+            }
+        }
         let tokenizer_text = std::fs::read_to_string(&tokenizer_path).map_err(|error| format!("cannot read Kokoro tokenizer: {error}"))?;
         let tokens = tokenizer_from_json(&tokenizer_text)?;
         let phonemizer = Phonemizer::load(&dict_path)?;
