@@ -10,6 +10,7 @@ pub(crate) use desktop::screen_items;
 pub(crate) use desktop::{current_foreground_window, current_summary, front_elements_for_fast_lane, front_window_text_in_rect, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
+pub(crate) use desktop::note_frame_change;
 
 use std::sync::OnceLock;
 
@@ -234,6 +235,59 @@ fn describe(step: &Step) -> String {
     what.map_or(verb.clone(), |what| format!("{verb} {what}"))
 }
 
+/// Classify a step from the root window under its target point, through injectable lookup/read seams.
+fn classify_at_point(
+    point: (i32, i32),
+    action: &str,
+    target: Option<&str>,
+    text: Option<&str>,
+    keys: &[String],
+    lookup: impl FnOnce((i32, i32)) -> Option<isize>,
+    read: impl FnOnce(isize) -> stops::Front,
+) -> (stops::Front, Option<stops::Stop>, Option<crate::confirm::ConfirmKind>) {
+    let front = stops::front_under_point(point, lookup, read);
+    let hard = stops::classify(&front, action, target);
+    let kind = crate::confirm::classify(action, target, text, keys, &front.title, &front.process);
+    (front, hard, kind)
+}
+
+fn typed_history(steps_before: &[Step], name_of: impl Fn(usize) -> Option<String>) -> Vec<(Option<String>, String)> {
+    steps_before
+        .iter()
+        .filter(|step| step.action == "type")
+        .filter_map(|step| {
+            let text = step.text.clone()?;
+            let field = step.name.clone().or_else(|| step.id.and_then(|id| name_of(id)));
+            Some((field, text))
+        })
+        .collect()
+}
+
+fn confirm_label_for_step(
+    kind: crate::confirm::ConfirmKind,
+    target: Option<&desktop::ResolvedTarget>,
+    front: &stops::Front,
+    steps_before: &[Step],
+    step: &Step,
+) -> String {
+    let element = target
+        .map(desktop::ResolvedTarget::describe)
+        .unwrap_or_else(|| describe(step));
+    let (text, recipient) = if kind == crate::confirm::ConfirmKind::Send {
+        let fields: Vec<(String, String, String)> = front
+            .controls
+            .iter()
+            .map(|control| (control.role.to_string(), control.name.clone(), control.value.clone()))
+            .collect();
+        let typed = typed_history(steps_before, desktop::listed_element_name);
+        let details = crate::confirm::send_details(step.text.as_deref(), &typed, &fields);
+        (details.text, details.recipient)
+    } else {
+        (None, None)
+    };
+    crate::confirm::confirm_label(kind, &element, &front.title, &front.process, text.as_deref(), recipient.as_deref())
+}
+
 static PENDING_RESUME: std::sync::Mutex<Option<Vec<Step>>> = std::sync::Mutex::new(None);
 
 fn stop_status(stop: stops::Stop, at: Option<Rect>, resume: bool) -> Status {
@@ -307,7 +361,7 @@ fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
 fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
     let behavior = crate::behavior::load();
     let mut report = Vec::new();
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         if stop() {
             return Err("stopped".into());
         }
@@ -323,16 +377,40 @@ fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn
             }
             "learn" => report.push("Lesson noted.".into()),
             "click" | "double_click" | "right_click" => {
-                let aimed = desktop::target_name(step).ok_or("Background mode needs a button name or id; switch to Drive for pointer steps.")?;
-                let front = stops::read_front(desktop::front_elements());
-                if let Some(hard) = stops::classify(&front, &step.action, Some(&aimed)) {
+                let target = desktop::resolve_target(step)?;
+                let aimed = target
+                    .as_ref()
+                    .map(|target| target.name.clone())
+                    .ok_or("Background mode needs a button name or id; switch to Drive for pointer steps.")?;
+                let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
+                let (front, hard, kind) = match point {
+                    Some(point) => classify_at_point(
+                        point,
+                        &step.action,
+                        Some(&aimed),
+                        None,
+                        &[],
+                        desktop::root_window_under_point,
+                        stops::window_front,
+                    ),
+                    None => {
+                        let front = stops::Front::default();
+                        let hard = stops::classify(&front, &step.action, Some(&aimed));
+                        let kind = crate::confirm::classify(&step.action, Some(&aimed), None, &[], &front.title, &front.process);
+                        (front, hard, kind)
+                    }
+                };
+                if let Some(hard) = hard {
                     status(stop_status(hard, stops::target(&front, hard, &step.action, Some(&aimed)), false));
                     return Err(stops::refusal(hard));
                 }
-                if let Some(kind) = crate::confirm::classify(&step.action, Some(&aimed), None, &[], &front.title, &front.process) {
-                    if crate::confirm::needs_confirm(kind, &behavior) && !crate::confirm::ask(kind, &describe(step), crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                        status(Status::Doing("Not confirmed".into()));
-                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                if let Some(kind) = kind {
+                    if crate::confirm::needs_confirm(kind, &behavior) {
+                        let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
+                        if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                            status(Status::Doing("Not confirmed".into()));
+                            return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                        }
                     }
                 }
                 // Background mode never moves the user's mouse: Charlie's own overlay cursor glides to the control,
@@ -390,16 +468,37 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
         }
         if touches_window(step) {
             desktop::focus_item_window(step)?;
-            let front = stops::read_front(desktop::front_elements());
-            let aimed = desktop::target_name(step);
-            if let Some(hard) = stops::classify(&front, &step.action, aimed.as_deref()) {
+            let target = desktop::resolve_target(step)?;
+            let aimed = target.as_ref().map(|target| target.name.clone());
+            let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
+            let (front, hard, kind) = match point {
+                Some(point) => classify_at_point(
+                    point,
+                    &step.action,
+                    aimed.as_deref(),
+                    step.text.as_deref(),
+                    &step.keys,
+                    desktop::root_window_under_point,
+                    stops::window_front,
+                ),
+                None => {
+                    let front = stops::Front::default();
+                    let hard = stops::classify(&front, &step.action, aimed.as_deref());
+                    let kind = crate::confirm::classify(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process);
+                    (front, hard, kind)
+                }
+            };
+            if let Some(hard) = hard {
                 handed_back = Some(stop_status(hard, stops::target(&front, hard, &step.action, aimed.as_deref()), false));
                 return Err(stops::refusal(hard));
             }
-            if let Some(kind) = crate::confirm::classify(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
-                if crate::confirm::needs_confirm(kind, &behavior) && !crate::confirm::ask(kind, &describe(step), crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                    status(Status::Doing("Not confirmed".into()));
-                    return Err(format!("{} needed confirmation and was not done.", describe(step)));
+            if let Some(kind) = kind {
+                if crate::confirm::needs_confirm(kind, &behavior) {
+                    let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
+                    if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                        status(Status::Doing("Not confirmed".into()));
+                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                    }
                 }
             }
         }
@@ -487,7 +586,7 @@ mod tests {
     fn hard_stops_hand_back_with_the_field_marked() {
         let front = stops::Front {
             process: "chrome.exe".into(),
-            controls: vec![stops::Control { role: "checkbox", name: "i'm not a robot".into(), rect: (40, 60, 80, 100) }],
+            controls: vec![stops::Control { role: "checkbox", name: "i'm not a robot".into(), value: String::new(), rect: (40, 60, 80, 100) }],
             ..Default::default()
         };
         let hard = stops::classify(&front, "click", None).expect("captcha stop");
@@ -505,6 +604,46 @@ mod tests {
             Status::HandBack(hand) => assert_eq!(hand.at, Some((1, 2, 3, 4))),
             Status::Doing(_) | Status::Pointer(_) | Status::Confirm(_) => panic!("expected a hand-back"),
         }
+    }
+
+    #[test]
+    fn confirm_uses_window_under_point() {
+        let notepad = stops::Front { title: "Notes".into(), process: "notepad.exe".into(), ..Default::default() };
+        assert_eq!(
+            crate::confirm::classify("type", None, Some("Get-ChildItem"), &[], &notepad.title, &notepad.process),
+            None,
+            "the foreground window alone would not see a shell"
+        );
+        let (front, hard, kind) = classify_at_point(
+            (400, 300),
+            "type",
+            None,
+            Some("Get-ChildItem"),
+            &[],
+            |point| {
+                assert_eq!(point, (400, 300));
+                Some(99)
+            },
+            |hwnd| {
+                assert_eq!(hwnd, 99);
+                stops::Front { title: "Windows PowerShell".into(), process: "powershell.exe".into(), ..Default::default() }
+            },
+        );
+        assert_eq!(front.title, "Windows PowerShell");
+        assert_eq!(front.process, "powershell.exe");
+        assert_eq!(hard, None);
+        assert_eq!(kind, Some(crate::confirm::ConfirmKind::Shell));
+
+        let (_, hard_captcha, _) = classify_at_point(
+            (10, 20),
+            "click",
+            Some("Send"),
+            None,
+            &[],
+            |_| Some(100),
+            |_| stops::Front { title: "Just a CAPTCHA".into(), process: "chrome.exe".into(), ..Default::default() },
+        );
+        assert_eq!(hard_captcha, Some(stops::Stop::Captcha), "stops::classify uses the same root window under the point");
     }
 
     #[test]

@@ -1069,7 +1069,8 @@ mod tests {
 
     #[test]
     fn live_prompt_says_canvas() {
-        assert!(PROMPT.contains("Use x,y on the 1280x720 canvas over the screenshot only when nothing in the list names the target."));
+        assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
+        assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
         assert!(!PROMPT.contains("0..1000 across the desktop"));
     }
 }

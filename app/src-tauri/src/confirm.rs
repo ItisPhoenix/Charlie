@@ -98,6 +98,148 @@ pub(crate) fn classify(action: &str, target: Option<&str>, text: Option<&str>, k
     None
 }
 
+fn clip_label(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+/// Pure: the pill label names the grounded element, the window/app it is in, and for a send the exact text and recipient.
+pub(crate) fn confirm_label(
+    kind: ConfirmKind,
+    element_desc: &str,
+    window_title: &str,
+    process: &str,
+    text: Option<&str>,
+    recipient: Option<&str>,
+) -> String {
+    let window_title = clip_label(window_title, 80);
+    let process = process.trim();
+    let place = match (window_title.is_empty(), process.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!(" in \"{window_title}\""),
+        (true, false) => format!(" in {process}"),
+        (false, false) => format!(" in \"{window_title}\" ({process})"),
+    };
+    let element = element_desc.trim();
+    let element = if element.is_empty() { "that control" } else { element };
+    match kind {
+        ConfirmKind::Send => {
+            let mut label = String::from("Send");
+            if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                label.push_str(&format!(" \"{}\"", clip_label(text, 80)));
+            }
+            if let Some(recipient) = recipient.map(str::trim).filter(|recipient| !recipient.is_empty()) {
+                label.push_str(&format!(" to {}", clip_label(recipient, 40)));
+            }
+            label.push_str(&place);
+            label.push_str(&format!(" via {element}"));
+            label
+        }
+        ConfirmKind::Shell => format!("Run {element}{place}"),
+        ConfirmKind::Delete | ConfirmKind::Pay | ConfirmKind::Credential | ConfirmKind::CloseQuit => {
+            format!("Click {element}{place}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SendDetails {
+    pub(crate) text: Option<String>,
+    pub(crate) recipient: Option<String>,
+}
+
+fn sensitive_field(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    ["password", "passcode", "passkey", "secret", "api key", "token", "card number", "cvv", "cvc", "security code"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+fn recipient_field(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    name == "to"
+        || name.starts_with("to:")
+        || name.starts_with("to ")
+        || name == "recipient"
+        || name.contains("recipient")
+        || name.starts_with("send to")
+}
+
+fn message_field(name: &str) -> bool {
+    if recipient_field(name) {
+        return false;
+    }
+    let name = name.trim().to_lowercase();
+    ["message", "reply", "compose", "chat", "body"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+fn non_input_role(role: &str) -> bool {
+    matches!(role, "button" | "link" | "menuitem" | "checkbox" | "radio" | "tab")
+}
+
+/// Pure: derive the message text and recipient shown on screen, from on-screen field values and typed steps in the same batch.
+pub(crate) fn send_details(
+    step_text: Option<&str>,
+    typed: &[(Option<String>, String)],
+    controls: &[(String, String, String)],
+) -> SendDetails {
+    let mut recipient: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut fallback_text: Option<String> = None;
+    for (role, name, value) in controls {
+        let value = value.trim();
+        if value.is_empty() || sensitive_field(name) {
+            continue;
+        }
+        if recipient_field(name) && !non_input_role(role) {
+            if recipient.is_none() {
+                recipient = Some(value.to_string());
+            }
+        } else if message_field(name) {
+            if text.is_none() {
+                text = Some(value.to_string());
+            }
+        } else if fallback_text.is_none() && matches!(role.as_str(), "edit" | "document" | "combobox") {
+            fallback_text = Some(value.to_string());
+        }
+    }
+    if text.is_none() {
+        text = fallback_text;
+    }
+    let mut typed_message: Option<String> = None;
+    let mut typed_recipient: Option<String> = None;
+    for (field, typed_text) in typed {
+        let value = typed_text.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match field.as_deref() {
+            Some(name) if sensitive_field(name) => continue,
+            Some(name) if recipient_field(name) => typed_recipient = Some(value.to_string()),
+            _ => typed_message = Some(value.to_string()),
+        }
+    }
+    if let Some(typed_recipient) = typed_recipient {
+        recipient = Some(typed_recipient);
+    }
+    if let Some(typed_message) = typed_message {
+        text = Some(typed_message);
+    }
+    if let Some(step_text) = step_text.map(str::trim).filter(|value| !value.is_empty()) {
+        text = Some(step_text.to_string());
+    }
+    SendDetails {
+        text: text.map(|value| clip_label(&value, 120)),
+        recipient: recipient.map(|value| clip_label(&value, 60)),
+    }
+}
+
 /// Whether this kind asks under the current behaviour settings; close/quit and credential-adjacent actions always ask.
 pub(crate) fn needs_confirm(kind: ConfirmKind, behavior: &crate::behavior::Behavior) -> bool {
     if !kind.relaxable() {
@@ -170,6 +312,16 @@ mod tests {
     use super::*;
     use crate::behavior::Behavior;
 
+    static ASK_LOCK: Mutex<()> = Mutex::new(());
+
+    fn ask_times_out(kind: ConfirmKind) -> bool {
+        let _guard = crate::lock_recovering(&ASK_LOCK);
+        let status = |_state: crate::act::Status| {};
+        let accepted = ask(kind, "Test label", Duration::from_millis(30), &|| false, &status);
+        assert!(crate::lock_recovering(&PENDING).is_none(), "no pending decision is left after timeout");
+        accepted
+    }
+
     #[test]
     fn irreversible_actions_are_classified_and_close_quit_cannot_be_relaxed() {
         assert_eq!(classify("click", Some("Send"), None, &[], "New message", "slack.exe"), Some(ConfirmKind::Send));
@@ -197,6 +349,7 @@ mod tests {
 
     #[test]
     fn asking_shows_the_pill_and_resolves_on_now_cancel_or_timeout() {
+        let _guard = crate::lock_recovering(&ASK_LOCK);
         let seen = Arc::new(Mutex::new(None::<u64>));
         let seen_status = seen.clone();
         let status = move |state: crate::act::Status| {
@@ -208,5 +361,70 @@ mod tests {
         assert!(ask(ConfirmKind::Delete, "Click Delete", Duration::from_secs(2), &|| false, &status));
         let status = |_state: crate::act::Status| {};
         assert!(!ask(ConfirmKind::Delete, "Click Delete", Duration::from_millis(40), &|| false, &status));
+        assert!(crate::lock_recovering(&PENDING).is_none());
+    }
+
+    #[test]
+    fn confirm_timeout_cancels_send() {
+        assert!(!ask_times_out(ConfirmKind::Send));
+    }
+
+    #[test]
+    fn confirm_timeout_cancels_delete() {
+        assert!(!ask_times_out(ConfirmKind::Delete));
+    }
+
+    #[test]
+    fn confirm_timeout_cancels_pay() {
+        assert!(!ask_times_out(ConfirmKind::Pay));
+    }
+
+    #[test]
+    fn confirm_timeout_cancels_shell() {
+        assert!(!ask_times_out(ConfirmKind::Shell));
+    }
+
+    #[test]
+    fn pill_label_names_element_window_and_text() {
+        let controls = vec![
+            ("edit".to_string(), "To".to_string(), "Alex".to_string()),
+            ("edit".to_string(), "Message".to_string(), "hello".to_string()),
+            ("edit".to_string(), "Password".to_string(), "hunter2".to_string()),
+        ];
+        let typed = vec![(None::<String>, "hello".to_string())];
+        let details = send_details(None, &typed, &controls);
+        assert_eq!(details.text.as_deref(), Some("hello"));
+        assert_eq!(details.recipient.as_deref(), Some("Alex"));
+        let send = confirm_label(
+            ConfirmKind::Send,
+            "button \"Send\"",
+            "New message - Slack",
+            "slack.exe",
+            details.text.as_deref(),
+            details.recipient.as_deref(),
+        );
+        assert_eq!(send, "Send \"hello\" to Alex in \"New message - Slack\" (slack.exe) via button \"Send\"");
+        assert!(!send.contains("hunter2"), "{send}");
+        let delete = confirm_label(ConfirmKind::Delete, "button \"Delete\"", "Explorer", "explorer.exe", None, None);
+        assert_eq!(delete, "Click button \"Delete\" in \"Explorer\" (explorer.exe)");
+        assert!(delete.contains("button \"Delete\"") && delete.contains("Explorer") && delete.contains("explorer.exe"));
+    }
+
+    #[test]
+    fn send_details_uses_typed_recipient_and_message_fields() {
+        let typed = vec![
+            (Some("To".to_string()), "Alex".to_string()),
+            (Some("Message".to_string()), "hello".to_string()),
+        ];
+        let details = send_details(None, &typed, &[]);
+        assert_eq!(details.recipient.as_deref(), Some("Alex"));
+        assert_eq!(details.text.as_deref(), Some("hello"));
+        let controls = vec![
+            ("edit".to_string(), "Recipient".to_string(), "Sam".to_string()),
+            ("edit".to_string(), "Message".to_string(), "from screen".to_string()),
+        ];
+        let details = send_details(Some("step text"), &[], &controls);
+        assert_eq!(details.recipient.as_deref(), Some("Sam"));
+        assert_eq!(details.text.as_deref(), Some("step text"));
     }
 }

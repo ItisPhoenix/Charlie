@@ -675,3 +675,110 @@ fn item_pages_advance_and_wrap_to_first() {
     let look_with_amount: Step = serde_json::from_value(json!({ "action": "look", "amount": 2 })).unwrap();
     assert_eq!(look_with_amount.amount, Some(2));
 }
+
+#[test]
+fn raw_xy_outside_items_is_refused() {
+    let elements = vec![element("button", "Save", "", (100, 100, 200, 200))];
+    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
+    let error = resolve_xy_target(&elements, vs, 20.0, 20.0).unwrap_err();
+    assert!(error.contains("target_not_in_list"), "{error}");
+    assert!(error.contains("look again"), "{error}");
+    assert!(resolve_xy_target(&[], vs, 150.0, 150.0).unwrap_err().contains("target_not_in_list"));
+    assert!(resolve_xy_target(&elements, vs, 100.0, 100.0).is_ok(), "the top-left corner is inside");
+    assert!(
+        resolve_xy_target(&elements, vs, 200.0, 150.0).unwrap_err().contains("target_not_in_list"),
+        "the right edge is outside"
+    );
+}
+
+#[test]
+fn raw_xy_inside_item_uses_item_centre() {
+    let elements = vec![
+        element("button", "Other", "", (0, 0, 50, 50)),
+        element("button", "Save", "", (100, 100, 200, 200)),
+    ];
+    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
+    let (hit, point) = resolve_xy_target(&elements, vs, 115.0, 130.0).expect("inside Save");
+    assert_eq!(hit.name, "Save");
+    assert_eq!(point, (150, 150), "acts on the listed item's centre instead of the raw point");
+    assert_ne!(point, (115, 130));
+    let scaled = crate::act::input::VirtualScreen { x: 0, y: 0, width: 2000, height: 1000 };
+    let elements = vec![element("button", "Wide", "", (1000, 500, 1200, 700))];
+    let (hit, point) = resolve_xy_target(&elements, scaled, 550.0, 600.0).expect("scaled hit");
+    assert_eq!(hit.name, "Wide");
+    assert_eq!(point, (1100, 600));
+}
+
+fn snapshot_of(elements: Vec<Element>) -> Snapshot {
+    snapshot_with("app.exe".into(), 7, 1, elements)
+}
+
+#[test]
+fn stale_id_rematch_by_runtime_id() {
+    let mut stale = element("button", "Send", "", (10, 10, 110, 50));
+    stale.runtime_id = Some("7,1".into());
+    let snapshot = snapshot_of(vec![stale]);
+    let mut decoy = element("button", "Send", "", (10, 10, 110, 50));
+    decoy.runtime_id = Some("8,2".into());
+    let mut moved = element("link", "Send now", "", (400, 300, 520, 360));
+    moved.runtime_id = Some("7,1".into());
+    let fresh = vec![decoy, moved];
+    let grounded = ground_element_with(&snapshot, 1, true, |window| {
+        assert_eq!(window, 7);
+        Ok(fresh)
+    })
+    .expect("runtime id rematch");
+    assert_eq!(grounded.name, "Send now", "runtime id wins over a same-name decoy even when moved and renamed");
+    assert_eq!(grounded.rect, (400, 300, 520, 360));
+    assert_eq!(grounded.runtime_id.as_deref(), Some("7,1"));
+
+    assert!(
+        !snapshot_is_stale_at(&snapshot, snapshot.read_at + Duration::from_millis(1_499), snapshot.frame_seq),
+        "fresh before 1.5 s"
+    );
+    assert!(
+        snapshot_is_stale_at(&snapshot, snapshot.read_at + Duration::from_millis(1_500), snapshot.frame_seq),
+        "stale at 1.5 s"
+    );
+    assert!(
+        snapshot_is_stale_at(&snapshot, snapshot.read_at, snapshot.frame_seq + 1),
+        "stale after a frame change"
+    );
+}
+
+#[test]
+fn stale_id_no_match_is_target_lost() {
+    let mut stale = element("button", "Save", "", (10, 10, 110, 50));
+    stale.runtime_id = None;
+    let snapshot = snapshot_of(vec![stale]);
+    let fresh = vec![element("button", "Save", "", (400, 300, 520, 360))];
+    let error = ground_element_with(&snapshot, 1, true, |_| Ok(fresh)).unwrap_err();
+    assert!(error.contains("target_lost"), "{error}");
+    assert!(error.contains("look again"), "{error}");
+
+    let mut stale = element("button", "Save", "", (10, 10, 110, 50));
+    stale.runtime_id = Some("7,1".into());
+    let snapshot = snapshot_of(vec![stale]);
+    let mut other = element("button", "Save", "", (10, 10, 110, 50));
+    other.runtime_id = Some("7,9".into());
+    let error = ground_element_with(&snapshot, 1, true, |_| Ok(vec![other])).unwrap_err();
+    assert!(error.contains("target_lost") && error.contains("look again"), "{error}");
+
+    let mut stale = element("button", "Save", "", (0, 0, 100, 100));
+    stale.runtime_id = None;
+    let snapshot = snapshot_of(vec![stale]);
+    let fresh = vec![element("button", "Save", "", (60, 0, 160, 100))];
+    assert!(
+        ground_element_with(&snapshot, 1, true, |_| Ok(fresh)).is_err(),
+        "a partial overlap below IoU 0.5 is not a match"
+    );
+    let missing = ground_element_with(&snapshot, 2, false, |_| Ok(Vec::new())).unwrap_err();
+    assert!(missing.contains("target_lost") && missing.contains("look again"), "{missing}");
+
+    let mut old = element("button", "Save", "", (0, 0, 100, 100));
+    old.runtime_id = None;
+    let mut overlapping = element("button", "Save", "", (0, 0, 80, 100));
+    overlapping.runtime_id = None;
+    let matched = rematch_element(&old, &[overlapping]).expect("same role+name with IoU >= 0.5");
+    assert_eq!(matched.rect, (0, 0, 80, 100));
+}

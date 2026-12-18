@@ -37,6 +37,7 @@ pub(crate) type Rect = (i32, i32, i32, i32);
 pub(crate) struct Control {
     pub role: &'static str,
     pub name: String,
+    pub value: String,
     pub rect: Rect,
 }
 
@@ -95,15 +96,42 @@ pub(crate) fn target(front: &Front, stop: Stop, action: &str, aimed: Option<&str
     rect.and_then(usable)
 }
 
-pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, String, Vec<(&'static str, String, Rect)>)) -> Front {
+pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, String, Vec<(&'static str, String, String, Rect)>)) -> Front {
     Front {
         class: class_of(hwnd),
         elevated: elevated_above_us(hwnd),
         process,
         title,
-        controls: controls.into_iter().map(|(role, name, rect)| Control { role, name: name.to_lowercase(), rect }).collect(),
+        controls: controls.into_iter().map(|(role, name, value, rect)| Control { role, name: name.to_lowercase(), value, rect }).collect(),
         window: window_rect(hwnd),
     }
+}
+
+/// Pure/injectable seam: the window a screen point belongs to, found by lookup (point -> root window) and read (root -> Front).
+pub(crate) fn front_under_point(
+    point: (i32, i32),
+    lookup: impl FnOnce((i32, i32)) -> Option<isize>,
+    read: impl FnOnce(isize) -> Front,
+) -> Front {
+    lookup(point).map(read).unwrap_or_default()
+}
+
+/// Real read of one root window as the hard-stop checks see it.
+pub(crate) fn window_front(hwnd: isize) -> Front {
+    read_front(super::desktop::window_front_elements(hwnd))
+}
+
+/// Real seam: the root window under the point, not whichever window happens to be foreground.
+pub(crate) fn front_at_point(point: (i32, i32)) -> Front {
+    front_under_point(point, super::desktop::root_window_under_point, window_front)
+}
+
+/// Pure: hard stop to re-check right after a click may have moved focus, before typing into the focused field.
+pub(crate) fn post_focus_click_stop(front: &Front, action: &str, focused_is_password: bool) -> Option<Stop> {
+    if focused_is_password {
+        return Some(Stop::Password);
+    }
+    classify(front, action, None)
 }
 
 static PASSWORD_STOP: Mutex<Option<Option<Rect>>> = Mutex::new(None);
@@ -219,7 +247,10 @@ mod tests {
     fn front(controls: &[(&'static str, &str)]) -> Front {
         Front {
             process: "chrome.exe".into(),
-            controls: controls.iter().map(|(r, n)| Control { role: r, name: n.to_string(), rect: (0, 0, 0, 0) }).collect(),
+            controls: controls
+                .iter()
+                .map(|(r, n)| Control { role: r, name: n.to_string(), value: String::new(), rect: (0, 0, 0, 0) })
+                .collect(),
             ..Front::default()
         }
     }
@@ -262,5 +293,20 @@ mod tests {
         let window = Front { window: Some((5, 5, 505, 405)), ..Front::default() };
         assert_eq!(target(&window, Stop::Captcha, "click", None), Some((5, 5, 505, 405)));
         assert_eq!(target(&window, Stop::Password, "type", None), None);
+    }
+
+    #[test]
+    fn stops_rechecked_after_focus_click() {
+        let card = front(&[("edit", "card number")]);
+        assert_eq!(post_focus_click_stop(&card, "type", false), Some(Stop::Payment));
+        let captcha = front(&[("checkbox", "i'm not a robot")]);
+        assert_eq!(post_focus_click_stop(&captcha, "type", false), Some(Stop::Captcha));
+        let elevated = Front { elevated: true, ..front(&[]) };
+        assert_eq!(post_focus_click_stop(&elevated, "type", false), Some(Stop::Elevated));
+        let consent = Front { process: "consent.exe".into(), ..front(&[]) };
+        assert_eq!(post_focus_click_stop(&consent, "type", false), Some(Stop::Elevated));
+        let benign = front(&[("edit", "message")]);
+        assert_eq!(post_focus_click_stop(&benign, "type", true), Some(Stop::Password));
+        assert_eq!(post_focus_click_stop(&benign, "type", false), None);
     }
 }

@@ -470,6 +470,9 @@ impl FrameGate {
                 }
             }
         };
+        if pixels_changed && self.last_pixel.is_some() {
+            crate::act::note_frame_change();
+        }
         if (forced || pixels_changed) && pixels.is_some() {
             self.last_pixel = pixels.cloned();
         }

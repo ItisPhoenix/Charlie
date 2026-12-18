@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "desktop_focus.rs"]
 mod desktop_focus;
@@ -13,7 +13,7 @@ use desktop_focus::*;
 mod desktop_windows;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)] #[serde(deny_unknown_fields)] pub(crate) struct Step {
-    pub action: String, // targets are element id, exact visible name, or desktop x/y on a 0..1000 scale
+    pub action: String, // targets are element id, exact visible name, or x/y inside a listed item on the 0..1000 desktop scale
     #[serde(default)]
     pub id: Option<usize>,
     #[serde(default)]
@@ -87,6 +87,7 @@ struct Element {
     offscreen: bool,
 }
 
+#[derive(Clone)]
 struct Snapshot {
     /// Lesson key: the app's exe, plus the site for a browser.
     key: String,
@@ -97,6 +98,8 @@ struct Snapshot {
     focused: String,
     foreground: isize,
     page: u32,
+    read_at: Instant,
+    frame_seq: u64,
 }
 
 /// Read-only view of a listed item for the frame gate.
@@ -132,12 +135,25 @@ static LAST_TARGET: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 const LAST_TARGET_BOOST: i32 = 1000;
 const TARGET_POINT_RADIUS: i32 = 8;
 const ICON_REFERENCE_NAME_CHARS: usize = 24;
+const SNAPSHOT_STALE_AFTER: Duration = Duration::from_millis(1500);
+static FRAME_CHANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A captured frame's pixels changed, so an earlier snapshot's ids must be grounded again before acting.
+pub(crate) fn note_frame_change() {
+    FRAME_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+fn frame_change_seq() -> u64 {
+    FRAME_CHANGE_SEQ.load(Ordering::Acquire)
+}
 
 fn next_snapshot_generation() -> u64 {
     SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel)
 }
 
 fn snapshot_with(key: String, window: isize, page: u32, elements: Vec<Element>) -> Snapshot {
+    let read_at = Instant::now();
+    let frame_seq = frame_change_seq();
     Snapshot {
         key,
         window,
@@ -146,7 +162,17 @@ fn snapshot_with(key: String, window: isize, page: u32, elements: Vec<Element>) 
         focused: focused_descriptor(),
         foreground: foreground(),
         page,
+        read_at,
+        frame_seq,
     }
+}
+
+fn snapshot_is_stale_at(snapshot: &Snapshot, now: Instant, change_seq: u64) -> bool {
+    now.saturating_duration_since(snapshot.read_at) >= SNAPSHOT_STALE_AFTER || change_seq > snapshot.frame_seq
+}
+
+fn snapshot_is_stale(snapshot: &Snapshot) -> bool {
+    snapshot_is_stale_at(snapshot, Instant::now(), frame_change_seq())
 }
 
 impl Snapshot {
@@ -247,13 +273,35 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
     }
 }
 
-/// The front window as the hard-stop check reads it, fresh before each step: handle, title, process and controls as (role, name, rect).
-pub(crate) fn front_elements() -> (isize, String, String, Vec<(&'static str, String, super::stops::Rect)>) {
+/// The front window as the hard-stop check reads it, fresh before each step: handle, title, process and controls as (role, name, value, rect).
+pub(crate) fn front_elements() -> (isize, String, String, Vec<(&'static str, String, String, super::stops::Rect)>) {
     let hwnd = front_window().map_or(0, |h| h as isize);
-    match read_front_window() {
-        Ok((title, process, elements)) => (hwnd, title, process, elements.into_iter().map(|e| (e.role, e.name, e.rect)).collect()),
-        Err(_) => (hwnd, String::new(), String::new(), Vec::new()),
+    window_front_elements(hwnd)
+}
+
+/// The given top-level window as the hard-stop check reads it: handle, title, process and controls as (role, name, value, rect).
+pub(crate) fn window_front_elements(hwnd: isize) -> (isize, String, String, Vec<(&'static str, String, String, super::stops::Rect)>) {
+    if hwnd == 0 {
+        return (0, String::new(), String::new(), Vec::new());
     }
+    window_read_elements(hwnd).map_or((hwnd, String::new(), String::new(), Vec::new()), |(title, process, elements)| {
+        (
+            hwnd,
+            title,
+            process,
+            elements.into_iter().map(|element| (element.role, element.name, element.value, element.rect)).collect(),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn window_read_elements(hwnd: isize) -> Result<(String, String, Vec<Element>), String> {
+    read_window(hwnd as windows_sys::Win32::Foundation::HWND)
+}
+
+#[cfg(not(windows))]
+fn window_read_elements(_hwnd: isize) -> Result<(String, String, Vec<Element>), String> {
+    Err("desktop control is only implemented on Windows".into())
 }
 
 /// Foreground window handle used by the local fast lane to detect app switches.
@@ -285,14 +333,6 @@ pub(crate) fn front_window_text_in_rect(rect: (i32, i32, i32, i32)) -> String {
         }
     }
     lines.join("; ").chars().take(1200).collect()
-}
-
-/// The name of the control a step aims at, when it names one or points at one by id.
-pub(crate) fn target_name(step: &Step) -> Option<String> {
-    step.name.clone().or_else(|| {
-        let last = crate::lock_recovering(&LAST);
-        step.id.and_then(|id| last.as_ref()?.elements.get(id.checked_sub(1)?).map(|e| e.name.clone()))
-    })
 }
 
 /// Run steps in order, stop at the first failure, when the owner says stop or when `before` refuses a step, then return what happened plus the fresh element list.
@@ -365,7 +405,8 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             Ok(line)
         }
         "click" | "double_click" | "right_click" => {
-            let (px, py) = target_point(step)?;
+            let target = resolve_target(step)?.ok_or_else(|| format!("{} needs id, name, or x and y", step.action))?;
+            let (px, py) = target.point;
             let coordinate = step.id.is_none() && step.name.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(px, py) } else { None };
@@ -380,13 +421,14 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             } else if step.id.is_some() {
                 sync_after_item_action();
             }
-            Ok(format!("{} {}.", step.action.replace('_', "-"), describe_target(step)))
+            Ok(format!("{} {}.", step.action.replace('_', "-"), target.describe()))
         }
         "type" => {
             let text = step.text.as_deref().unwrap_or_default();
             let has_click_target = step.id.is_some() || step.name.is_some() || (step.x.is_some() && step.y.is_some());
-            if has_click_target {
-                let (px, py) = target_point(step)?;
+            let clicked_point = if has_click_target {
+                let target = resolve_target(step)?.ok_or_else(|| "type needs a target".to_string())?;
+                let (px, py) = target.point;
                 let coordinate_click = step.id.is_none() && step.name.is_none() && step.x.is_some() && step.y.is_some();
                 let before = foreground();
                 let root = if coordinate_click { root_window_at_point(px, py) } else { None };
@@ -399,8 +441,17 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
                     sync_after_item_action();
                 }
                 std::thread::sleep(Duration::from_millis(120));
-            }
+                Some((px, py))
+            } else {
+                None
+            };
             super::stops::password_guard()?;
+            if let Some(point) = clicked_point {
+                let front = super::stops::front_at_point(point);
+                if let Some(stop) = super::stops::post_focus_click_stop(&front, "type", false) {
+                    return Err(super::stops::refusal(stop));
+                }
+            }
             type_verified_inner(text, false, stop, false)
         }
         "key" => {
@@ -409,8 +460,10 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             Ok(format!("Pressed {}.", step.keys.join("+")))
         }
         "scroll" => {
-            let (px, py) = if step.id.is_some() || step.name.is_some() || step.x.is_some() {
-                target_point(step)?
+            let (px, py) = if step.id.is_some() || step.name.is_some() {
+                resolve_target(step)?.map(|target| target.point).ok_or("no target")?
+            } else if step.x.is_some() && step.y.is_some() {
+                free_point(step.x, step.y)?
             } else {
                 foreground_center().ok_or("no window to scroll")?
             };
@@ -422,8 +475,13 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             Ok(format!("Scrolled {direction}."))
         }
         "drag" => {
-            let from = target_point(step)?;
-            let to = point(step.to_id, step.to_x, step.to_y)?;
+            let start = resolve_target(step)?.ok_or("drag needs a start")?;
+            let from = start.point;
+            let to = if let Some(id) = step.to_id {
+                id_point(id)?
+            } else {
+                free_point(step.to_x, step.to_y)?
+            };
             let coordinate = step.id.is_none() && step.name.is_none() && step.to_id.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(from.0, from.1) } else { None };
@@ -433,7 +491,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             } else if step.id.is_some() {
                 sync_after_item_action();
             }
-            Ok(format!("Dragged {} to {}.", describe_target(step), describe(step.to_id)))
+            Ok(format!("Dragged {} to {}.", start.describe(), describe(step.to_id)))
         }
         "wait" => {
             std::thread::sleep(Duration::from_millis(u64::from(step.amount.unwrap_or(1000).min(5000))));
@@ -486,8 +544,30 @@ fn matching_element_indices(elements: &[Element], name: &str, role: Option<&str>
         .collect()
 }
 
-/// Resolve an exact visible label against a fresh read of the front window, never a stale id or coordinate.
-fn named_target_point(step: &Step) -> Result<(i32, i32), String> {
+/// A grounded target for an action: the listed/matched element when there is one, and its physical action point.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedTarget {
+    pub(crate) role: String,
+    pub(crate) name: String,
+    pub(crate) point: (i32, i32),
+}
+
+impl ResolvedTarget {
+    fn from_element(element: &Element) -> Self {
+        Self {
+            role: element.role.to_string(),
+            name: element.name.clone(),
+            point: centre(element.rect),
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!("{} \"{}\"", self.role, self.name)
+    }
+}
+
+/// Exact visible label matched against a fresh read of the front window.
+fn named_target(step: &Step) -> Result<Element, String> {
     let name = step.name.as_deref().unwrap_or_default().trim();
     let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
     let (_, _, elements) = read_front_window()
@@ -495,12 +575,11 @@ fn named_target_point(step: &Step) -> Result<(i32, i32), String> {
     let matches = matching_element_indices(&elements, name, role);
     let role_label = role.map(str::to_ascii_lowercase).unwrap_or_else(|| "element".into());
     match matches.as_slice() {
-        [] => Err(format!("no {role_label} named \"{name}\" in the front window; look again or use a photo and x,y")),
+        [] => Err(format!("no {role_label} named \"{name}\" in the front window; look again")),
         [index] => {
-            let rect = elements[*index].rect;
-            record_last_target(rect);
-            let (left, top, right, bottom) = rect;
-            Ok(((left + right) / 2, (top + bottom) / 2))
+            let element = elements[*index].clone();
+            record_last_target(element.rect);
+            Ok(element)
         }
         many => Err(format!(
             "{} elements match {role_label} \"{name}\"; use an id from the last list or add a role to narrow",
@@ -509,25 +588,159 @@ fn named_target_point(step: &Step) -> Result<(i32, i32), String> {
     }
 }
 
-/// Start target for any action: id from the last list, exact live name, or desktop x/y.
-fn target_point(step: &Step) -> Result<(i32, i32), String> {
-    if step.id.is_some() {
-        point(step.id, None, None)
-    } else if step.name.is_some() {
-        named_target_point(step)
+fn target_lost_message(subject: &str) -> String {
+    format!("target_lost: {subject} is no longer on screen; look again before acting")
+}
+
+fn rect_iou(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> f64 {
+    let intersection_w = i64::from(a.2.min(b.2)) - i64::from(a.0.max(b.0));
+    let intersection_h = i64::from(a.3.min(b.3)) - i64::from(a.1.max(b.1));
+    let intersection = intersection_w.max(0) as f64 * intersection_h.max(0) as f64;
+    let area = |rect: (i32, i32, i32, i32)| {
+        (i64::from(rect.2) - i64::from(rect.0)).max(0) as f64 * (i64::from(rect.3) - i64::from(rect.1)).max(0) as f64
+    };
+    let union = area(a) + area(b) - intersection;
+    if union > 0.0 {
+        intersection / union
     } else {
-        point(None, step.x, step.y)
+        0.0
     }
 }
 
-fn describe_target(step: &Step) -> String {
-    match step.name.as_deref() {
-        Some(name) => {
-            let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty()).unwrap_or("element");
-            format!("{role} \"{}\"", name.trim())
-        }
-        None => describe(step.id),
+/// Re-match a stale listed element against a fresh read: runtime id when present, otherwise same role+name with IoU >= 0.5.
+fn rematch_element(stale: &Element, fresh: &[Element]) -> Option<Element> {
+    if let Some(runtime_id) = stale.runtime_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        return fresh
+            .iter()
+            .filter(|element| element.runtime_id.as_deref() == Some(runtime_id))
+            .max_by(|a, b| rect_iou(a.rect, stale.rect).total_cmp(&rect_iou(b.rect, stale.rect)))
+            .cloned();
     }
+    fresh
+        .iter()
+        .filter(|element| {
+            element.role == stale.role
+                && element.name == stale.name
+                && rect_iou(element.rect, stale.rect) >= 0.5
+        })
+        .max_by(|a, b| rect_iou(a.rect, stale.rect).total_cmp(&rect_iou(b.rect, stale.rect)))
+        .cloned()
+}
+
+fn reacquire_element(
+    element: &Element,
+    stale: bool,
+    fresh_reader: impl FnOnce(isize) -> Result<Vec<Element>, String>,
+) -> Result<Element, String> {
+    if !stale {
+        return Ok(element.clone());
+    }
+    let subject = format!("{} \"{}\"", element.role, element.name);
+    if element.window == 0 {
+        return Err(target_lost_message(&subject));
+    }
+    let fresh = fresh_reader(element.window).map_err(|_| target_lost_message(&subject))?;
+    rematch_element(element, &fresh).ok_or_else(|| target_lost_message(&subject))
+}
+
+fn ground_element_with(
+    snapshot: &Snapshot,
+    id: usize,
+    stale: bool,
+    fresh_reader: impl FnOnce(isize) -> Result<Vec<Element>, String>,
+) -> Result<Element, String> {
+    let element = id
+        .checked_sub(1)
+        .and_then(|index| snapshot.elements.get(index))
+        .cloned()
+        .ok_or_else(|| format!("target_lost: element {id} is not in the last list; look again before acting"))?;
+    reacquire_element(&element, stale, fresh_reader)
+        .map_err(|_| format!("target_lost: element {id} \"{}\" is no longer on screen; look again before acting", element.name))
+}
+
+#[cfg(windows)]
+fn read_root_window_elements(window: isize) -> Result<Vec<Element>, String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    if window == 0 {
+        return Err("no window handle".into());
+    }
+    let root = unsafe { GetAncestor(window as _, GA_ROOT) };
+    let hwnd = if root.is_null() { window as _ } else { root };
+    read_window(hwnd).map(|(_, _, elements)| elements)
+}
+
+#[cfg(not(windows))]
+fn read_root_window_elements(_window: isize) -> Result<Vec<Element>, String> {
+    Err("desktop control is only implemented on Windows".into())
+}
+
+/// Ground a listed id: fresh snapshots use the listed element; stale ones re-read its root window UI Automation and re-match.
+fn ground_id(id: usize) -> Result<Element, String> {
+    let snapshot = crate::lock_recovering(&LAST)
+        .clone()
+        .ok_or_else(|| format!("target_lost: there is no element list yet; look again before acting on item {id}"))?;
+    let stale = snapshot_is_stale(&snapshot);
+    let element = ground_element_with(&snapshot, id, stale, read_root_window_elements)?;
+    record_last_target(element.rect);
+    Ok(element)
+}
+
+fn point_inside_rect((x, y): (i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
+}
+
+/// Pure: a raw desktop x,y (0..1000 scale) is accepted only when its physical point lands inside a listed item's rect;
+/// the action point is that item's centre.
+fn resolve_xy_target(
+    elements: &[Element],
+    virtual_screen: super::input::VirtualScreen,
+    x: f64,
+    y: f64,
+) -> Result<(Element, (i32, i32)), String> {
+    let (px, py) = super::input::screen_fraction_to_pixel(x / 1000.0, y / 1000.0, virtual_screen);
+    let hit = elements
+        .iter()
+        .find(|element| has_area(element.rect) && point_inside_rect((px, py), element.rect))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "target_not_in_list: x {x:.0}, y {y:.0} is not inside any listed item; call look again and target an item by id or exact name"
+            )
+        })?;
+    let point = centre(hit.rect);
+    Ok((hit, point))
+}
+
+fn xy_target(x: f64, y: f64) -> Result<(Element, (i32, i32)), String> {
+    let virtual_screen = super::input::virtual_screen().ok_or("screen metrics unavailable")?;
+    let snapshot = crate::lock_recovering(&LAST).clone();
+    let elements = snapshot.as_ref().map(|snapshot| snapshot.elements.as_slice()).unwrap_or(&[]);
+    let (element, _) = resolve_xy_target(elements, virtual_screen, x, y)?;
+    let stale = snapshot.as_ref().is_some_and(snapshot_is_stale);
+    let grounded = reacquire_element(&element, stale, read_root_window_elements)?;
+    let point = centre(grounded.rect);
+    record_last_target(grounded.rect);
+    Ok((grounded, point))
+}
+
+/// Resolve a step's target: listed id, exact live name, or raw x,y inside a listed item.
+pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, String> {
+    if let Some(id) = step.id {
+        return ground_id(id).map(|element| Some(ResolvedTarget::from_element(&element)));
+    }
+    if step.name.is_some() {
+        return named_target(step).map(|element| Some(ResolvedTarget::from_element(&element)));
+    }
+    if let (Some(x), Some(y)) = (step.x, step.y) {
+        return xy_target(x, y).map(|(element, _)| Some(ResolvedTarget::from_element(&element)));
+    }
+    Ok(None)
+}
+
+/// The listed label of item `id`, without grounding (used for confirmation labels from earlier steps).
+pub(crate) fn listed_element_name(id: usize) -> Option<String> {
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref()?.elements.get(id.checked_sub(1)?).map(|element| element.name.clone())
 }
 
 /// Before an id click or keyboard input: the window the list came from must still be in front.
@@ -694,21 +907,13 @@ fn foreground_is_notepad() -> bool {
     false
 }
 
-/// Physical pixel for an element id (its centre) or a 0..1000 desktop position.
-fn point(id: Option<usize>, x: Option<f64>, y: Option<f64>) -> Result<(i32, i32), String> {
-    if let Some(id) = id {
-        let rect = {
-            let last = crate::lock_recovering(&LAST);
-            let element = last
-                .as_ref()
-                .and_then(|s| id.checked_sub(1).and_then(|i| s.elements.get(i)))
-                .ok_or_else(|| format!("element {id} is not in the last list; look again"))?;
-            element.rect
-        };
-        record_last_target(rect);
-        let (l, t, r, b) = rect;
-        return Ok(((l + r) / 2, (t + b) / 2));
-    }
+/// Physical pixel at a listed element's grounded centre.
+fn id_point(id: usize) -> Result<(i32, i32), String> {
+    Ok(ResolvedTarget::from_element(&ground_id(id)?).point)
+}
+
+/// Physical pixel for a free 0..1000 desktop position (drag end or scroll spot).
+fn free_point(x: Option<f64>, y: Option<f64>) -> Result<(i32, i32), String> {
     let (Some(x), Some(y)) = (x, y) else {
         return Err("no target given".into());
     };
@@ -1668,6 +1873,27 @@ fn window_at_point(_x: i32, _y: i32) -> Option<isize> {
     None
 }
 
+/// Root top-level window under a physical screen point via WindowFromPoint + GetAncestor(GA_ROOT), skipping Charlie's own windows.
+#[cfg(windows)]
+pub(crate) fn root_window_under_point((x, y): (i32, i32)) -> Option<isize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if !hwnd.is_null() {
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let root = if root.is_null() { hwnd } else { root } as isize;
+        if root != 0 && !is_charlie(root) {
+            return Some(root);
+        }
+    }
+    root_window_at_point(x, y)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn root_window_under_point(_point: (i32, i32)) -> Option<isize> {
+    None
+}
+
 #[cfg(windows)]
 fn title_of_window(hwnd: isize) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
@@ -1717,7 +1943,7 @@ fn title_of_window(_hwnd: isize) -> String {
     }
 }
 
-#[cfg(windows)] fn foreground_center() -> Option<(i32, i32)> {
+#[cfg(windows)] pub(crate) fn foreground_center() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let hwnd = front_window()?;
@@ -2004,7 +2230,7 @@ fn focused_descriptor() -> String {
     None
 }
 
-#[cfg(not(windows))] fn foreground_center() -> Option<(i32, i32)> {
+#[cfg(not(windows))] pub(crate) fn foreground_center() -> Option<(i32, i32)> {
     None
 }
 
