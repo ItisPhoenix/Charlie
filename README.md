@@ -1,11 +1,11 @@
 # Charlie
 
-An open-source cursor companion for Windows: a comet that rides beside your pointer, sees your screen, talks, draws and animates 3D figures in time with its voice, and operates the PC under your control. Realtime mode listens hands-free with pause/stop controls in the notch; Classic mode works with any OpenAI-compatible brain or the ChatGPT/Claude CLIs. Local memory is always on; local speech-to-text and voice models are optional one-click downloads.
+An open-source cursor companion for Windows: a comet that rides beside the pointer, sees the screen, talks, draws in time with its speech, and operates the PC under your control. One Charlie loop works with four brain kinds (**On this PC**, **Online**, **Gemini Live**, or the **Codex/Claude Code CLI** under Advanced), three listening styles (**Hold key only**, **Wake word**, **Always listening**), two control modes (**Hands on** and **Background**) plus a plan-first dry run, local speech models, and local memory. Zero telemetry. Optional model downloads are SHA-256 pinned and stay under their own licences; no model weights are bundled.
 
 - **License:** MIT
 - **Version:** 0.1.0
 - **Platform:** Windows 10/11 (x64), WebView2 runtime
-- **Privacy:** zero telemetry, DPAPI-protected secrets on this device, local SQLite memory
+- **Privacy:** zero telemetry, DPAPI-protected secrets on this PC, local SQLite memory
 
 ## Install
 
@@ -15,66 +15,99 @@ An open-source cursor companion for Windows: a comet that rides beside your poin
    Get-FileHash .\Charlie_0.1.0_x64-setup.exe -Algorithm SHA256
    ```
    Compare with the published `SHA256SUMS.txt`.
-3. Launch Charlie. The four-page welcome opens once: pick a mode and brain, check your microphone and screen, try holding `Ctrl+Alt`, and choose extras.
-4. Open Settings from the notch pill or tray to add your model key (saved with Windows DPAPI, never shown again).
+3. Launch Charlie. The four-step welcome picks a brain, checks your microphone and screen, tries `Ctrl+Alt`, and sets extras.
+4. Open Settings from the notch gear or tray to choose the listening style, add a model or key (keys are saved with Windows DPAPI and never shown again), and add optional models in **Voice** or **Downloads**.
 
 ### Bring your own brain
 
-Settings → Brain:
+Settings → Brain picks the one brain that thinks and answers. Every brain shares the same loop: stable numbered screen items, fast lane, local decision judge, frame gate, safety gates and verified steps. The brain only chooses the next step.
 
-- **Realtime** — Gemini Live (`gemini-4-live` by default). Realtime is **hands-free**: one warm session listens continuously through server voice detection, receives changed screen frames every 500 ms, refreshes numbered items locally without sending them as user turns, streams input transcription, answers in one short sentence only when addressed, and calls drawing, 3D and acting tools itself rather than telling you to click. Explicit short commands (`click Save`, `open Notepad`) can be acted on by the guarded local fast lane while you are still speaking. The notch pill shows **Pause/Resume** (microphone) and **Stop** (speech and acting) while listening. Pressing `Ctrl+Alt` still focuses the next reply at the screen under your cursor; `Esc` stops a reply or acting run. Uses Gemini Live's native voice and hearing; local STT/TTS models are not used in Realtime. Requires its own Gemini key.
-- **Classic** - local speech-to-text -> Brain -> local voice. Pick an OpenAI-compatible endpoint from the built-in **26-provider catalog** (OpenAI, Google Gemini, OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, Fireworks, Cerebras, DeepInfra, Hugging Face, NVIDIA NIM, Z.AI, Moonshot, MiniMax, OpenCode Zen, OpenCode Go, Vercel AI Gateway, DashScope, plus local LM Studio, Ollama, llama.cpp, vLLM, Jan and GPT4All) or Custom; or connect **ChatGPT** through the installed Codex CLI or **Claude** through Claude Code. The provider dropdown fills a known base URL, shows an environment-variable hint (keys are still stored encrypted in Charlie), keeps the URL editable, and falls back to a typed model ID when `/models` is unavailable. Voice questions are transcribed locally for every Classic provider, so local vision models that reject raw audio (for example LM Studio `lfm3-omni-2b`, `lfm3-vl-2b`, `google/gemma-4-e2b/e4b`) work as the Classic brain; a local voice download speaks answers, otherwise Windows voices. Classic endpoint/model/key and Realtime's Gemini key/Live model are stored separately and switching modes never overwrites either side; Settings -> Voice shows the local speech pickers only in Classic mode.
+- **On this PC** (`local`) — a local OpenAI-compatible server on this PC or your local network: **LM Studio**, **Ollama**, or **Other** (address). Local servers get a JSON-schema reply grammar when they support `response_format`, falling back to the line grammar when refused. Uses local speech models: local speech-to-text for voice questions and a local voice for answers.
+- **Online** (`cloud`) — a hosted OpenAI-compatible endpoint from the built-in catalog of 26 services (OpenAI, Google Gemini, OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, Fireworks, Cerebras, DeepInfra, Hugging Face, NVIDIA NIM, Z.AI, Moonshot, MiniMax, OpenCode Zen, OpenCode Go, Vercel AI Gateway, DashScope and more) or **Custom**. Plain HTTP is allowed only for local or private-network hosts. Text brains send text, the screenshot and numbered items; the key is DPAPI-encrypted and tied to its host.
+- **Gemini Live** (`gemini_live`) — Gemini Live's own hearing and voice. Needs a Gemini key and a Live model. In hands-free listening it keeps one warm session, hears you, sees changed screen frames, and calls its draw, 3D, act and check tools itself. Local speech models are used for Ctrl+Win dictation and the backup brain, not by Gemini Live itself.
+- **Codex / Claude Code** (`cli`) — under **Advanced → Coding apps** (currently under Brain's Advanced details). Connect a signed-in ChatGPT (Codex CLI) or Claude Code account; no API key is stored. The CLIs run with their tools off in a job object, and replies use the same line grammar, marks and verified act rounds. Uses local speech models.
+
+`brain.key` (text brain) and `live.key` (Gemini Live) are stored separately with DPAPI, so switching brains never overwrites either. A legacy saved mode migrates on load to the matching brain kind.
+
+**Backup brain.** For Gemini Live, choose a configured text brain (`local`, `cloud`, `cli`, or none). When Gemini Live is not connected or ready, the backup answers and says once "Gemini Live isn't connected; answering with <brain>." Gemini Live's reconnect countdown stays in the notch.
+
+**Shared prompt core.** The rules shared by every brain (numbered item ids, the 1280x720 canvas, safety, short tasks, graphics only on request) live in one prompt core, so the adapters cannot drift.
+
+### Listening styles
+
+Settings → Voice → Listening style works for every brain:
+
+- **Hold key only** (`hold`) — push-to-talk with `Ctrl+Alt`. The default when no wake model is installed.
+- **Wake word** (`wake`) — say **"Hey Charlie"** from the owner-trained Charlie V3 wake model (openWakeWord-style ONNX pipeline). The default when the wake model is installed. The wake word opens the microphone; Silero VAD ends text-brain turns, while Gemini Live ends turns with its server voice detection. Audio only leaves the PC after the wake word.
+- **Always listening** (`always`) — hands-free with VAD-cut turns. A saved hands-free Gemini Live install keeps this style. Text brains decide whether speech is addressed to Charlie (or heard the wake word); Gemini Live keeps its continuous session.
+
+Holding `Ctrl+Alt` talks in all three styles. Starting a hold or hearing the wake word begins the screen-snapshot read early so items are ready when speech ends. **Say "stop", "wait" or "cancel"** to stop Charlie locally in every style without asking the brain; **say "go on"** to resume. Moving the mouse in Hands on pauses acting.
+
+**Local voices.** Text brains, the Gemini Live backup and Ctrl+Win dictation use the chosen local speech-to-text and voice engines (Windows voices are the fallback when no local voice is installed). Speech models come from two sources only: **Built-in** (the pinned catalogue) or **Model you add** (your own files for a supported family). Voices are read from the voice model's own files, never a fixed list, and the chosen voice is remembered per model. The defaults are Fluid Speech Pro for speech-to-text and Supertonic 3 for voice when installed.
 
 ## Hotkeys and gestures
 
 | Gesture | Action |
 |---|---|
-| Hold `Ctrl+Alt` | Talk (push-to-talk; in Realtime hands-free it focuses that screen for the next reply) |
+| Hold `Ctrl+Alt` | Talk (push-to-talk in every listening style; in hands-free Gemini Live it stops Charlie's speech and points the next reply at that screen) |
 | Hold `Ctrl+Alt` + drag | Circle an area and ask about it |
-| `Ctrl+Alt+Space` | Open the chat box at the cursor |
-| `Ctrl+Alt+Z` | Rewind through recent answers (repeat or wheel to step) |
-| Hold `Ctrl+Win` | Dictate into the focused field (local STT) |
-| `Esc` | Stop the current reply, close the chat, pause acting, or dismiss the current run |
+| `Ctrl+Alt+Space` | Open the chat bubble at the cursor (or at the top of the screen) |
+| `Ctrl+Alt+Z` | Rewind through recent answers (press again or use the wheel to step) |
+| Hold `Ctrl+Win` | Dictate into the focused field with local speech-to-text |
+| `Esc` | Stop speech and acting, close the chat, dismiss hand-back or paused states |
+| Say "Hey Charlie" (Wake word style) | Open the microphone after the local wake word starts a turn |
+| Say "stop", "wait" or "cancel" | Stop Charlie locally in every listening style without asking the brain |
+| Say "go on" | Resume after a mouse pause, or continue the work left by a capped turn |
+| Move the mouse (Hands on) | Pause acting (more than 4 px); say "go on" to resume |
+| Say "just show me what you'd do" | Show a numbered judged plan with point graphics and touch nothing; say "go" to run it from the start after a fresh snapshot |
 
-Keys are polled with `GetAsyncKeyState`; Charlie installs no low-level hooks and never swallows your input. Moving the mouse more than 4 pixels during Drive acting pauses it. In Background mode Charlie uses its own overlay cursor and UI Automation, so your real pointer is never moved.
+Keys are polled with `GetAsyncKeyState`; Charlie installs no low-level hooks and never swallows your input. The Raw Input watcher only notes input activity and never consumes input. In Background mode Charlie uses its own overlay cursor and UI Automation, so your real pointer is never moved.
 
 ## What it does
 
-- **See and ask** — every question gets a ranked, window-tagged list of UI Automation controls and OCR lines (at least a third of the budget kept for text), with exact item ids so marks and clicks land on the real control. Marks follow items when the page scrolls or the window moves.
-- **Draw and explain in 3D** — validated 2D marks (circle, arrow, underline, frame, label, target, connect, check, cross, path, write) and Three.js 3D scenes (box, sphere, cylinder, cone, torus, lathe, extrude, tube) with animated build-in, spin, float, labels and fade-out.
-- **Operate the PC safely** — four control modes in Settings → Control: Dry-run (report only), Background (UI Automation invoke shown by Charlie's own overlay cursor, never moving your mouse), Drive (default; real mouse and keyboard), Guide (instructions only). Irreversible actions (send, delete, pay, credential-adjacent, risky shell, close/quit) show a 30-second Cancel/Now pill; close/quit and credential actions always ask. Password fields, CAPTCHA, card typing and UAC/elevated windows hand control back with an amber "Your turn" mark on the field. After a take-back, a Resume pill continues the remaining steps.
-- **Type by voice** — hold `Ctrl+Win`: local STT, field-aware cleanup, custom dictionary, learned single-word corrections, UI Automation insertion with clipboard restore, and in-place revisions ("change that to…", "scratch that").
-- **Remember locally** — SQLite memory of facts, preferences and recent chats with keyword plus small deterministic embeddings.
-- **Calm top-centre island** — one flat graphite or light surface for the clock, music, system popups, Charlie's listening/speaking/acting states and Settings, with curved shoulders and no outer borders or drop shadows. The notch re-asserts topmost after foreground changes and on a slow tick, so other apps (including topmost/fullscreen windows) no longer cover it, while still stepping under taskbar/tray flyouts so they stay clickable. Click the closed notch to expand it (hover never opens it); it stays open until you press the cross at the top right. The gear opens Settings, where the sidebar keeps only the working sections: **Brain, Voice, Control, Island, Downloads, Shortcuts, About**. Theme, minimized pill, expanded media player, captions, chat placement, comet trail, Rewind and dock apps live under **Island**; mode, provider/key/model and what Charlie listens to live under **Brain**. Tasks graphs update in place with smooth animation and held auto-scale ceilings instead of rebuilding every poll. Both themes extend to onboarding and the cursor chat.
+- **See the screen with a frame gate** — every snapshot has a generation and numbered items with id, source (UI Automation, OCR or detected icon), role, name, value, rectangle, root window, UIA RuntimeId when available, enabled and offscreen flags. Icons get position labels such as `icon right of #39 Search`. Items are ranked near the cursor, the circled area and the last target, capped at 160 items and 9,000 characters; a `look` step can fetch the next page. A frame is sent only when pixels change (32x18 average-luma cells past the configurable threshold) or items change. An unchanged screen sends the text "Screen unchanged since your last look (generation N)" and no image; an item-only change sends a diff; every fifth detected change or a request sends the full list. Decisions are counted in `frames.jsonl` and shown in Diagnostics. There is no periodic frame while the screen is still.
+- **Click only what it can name** — clicks, double-clicks, right-clicks, drags and typing take a numbered item id (preferred) or an exact visible name. A raw x,y is accepted only when it falls inside a listed item's rectangle, and then uses that item's centre; free coordinates are for marks. A stale snapshot is re-read: the item is re-matched by UIA RuntimeId, else by role, name and rectangle overlap (IoU 0.5 or more), else the step fails as `target_lost` instead of clicking nearby. Safety checks run on the real root window under the target point, not just the foreground window, and hard stops are checked again after any click that changes focus. The 30-second Cancel/Now pill names the grounded element, its window and app, and for a send the message text and recipient; when the countdown runs out it **cancels**. Password, CAPTCHA, card-typing and elevated/UAC windows hand control back with the amber "Your turn" pill and a mark on the field; passwords are never read into items or logs.
+- **Check every click locally** — the local decision judge runs heuristics, then the optional Laya reranker, then the configured brain's structured JSON provider (never a CLI; Gemini Live uses only a configured local backup brain and never sends judge calls to a cloud, and with no local backup only heuristics and Laya run). Rules decide risk first and the judge may only raise risk, never lower it and never add an action. Default gates: pick only when the top score is at least 0.85 with a 0.05 margin over the runner-up including "none"; `absent` of 0.5 or more means not on screen; `done` at 0.8. All thresholds live in `behavior.json`. Step questions are batched, risk runs alongside grounding, and picks are cached per window, generation and goal. Every decision is logged to `judge.jsonl` with question kind, backend, scores and timing, never goals, typed text or screenshots. **Advanced → Click check** turns the optional backends on or off.
+- **Verify every step and handle failure** — one verification path checks UI Automation events and states (Invoke, focus, structure, selection/toggle, scroll percent), focused-value read-back, and whether the frame gate's changed cells overlap the target's box; a change only elsewhere is `changed_elsewhere` and counts as not changed. Charlie says "done" only after verification returns `changed`; the fast lane reports "nothing changed" instead of claiming a click worked. On failure: `target_lost` re-reads once; absent targets scroll the container up to three times or expand a named menu, then ask; no change in Hands on retries once through UI Automation Invoke when supported, while Background asks whether to do this step Hands on (never switches by itself); the same step failing twice stops and asks. If an item advertises a shortcut (`Save Ctrl+S` or `&Save`), a key chord can be offered instead of clicking. Short tasks stop after 6 brain rounds and 10 steps per act, say what was done and what is left in one line, and keep that line for `go on`. A stop halts the act loop and releases held keys and buttons.
+- **Hands on, Background, and the plan first** — **Hands on** is the default (`mode: drive` in `behavior.json`): real mouse and keyboard, take-back when you move the mouse or press `Esc`. **Background** resolves targets by snapshot id to RuntimeId inside the target root window, refuses duplicate names as ambiguous instead of picking one, activates controls through UI Automation Invoke, types through `ValuePattern.SetValue` (refusing password fields), scrolls through `ScrollPattern`, and shows the press with Charlie's own overlay cursor and click ring without moving your pointer; pointer-only steps need Hands on. A saved Guide setting loads as Hands on. **Show the plan first** (Settings → Control, or say "just show me what you'd do") puts a numbered plan card in the notch, judges each step, marks risky steps "Asks you first" and shows point graphics on the targets, touching nothing. Say "go" and Charlie re-snapshots the screen and runs the same plan from the beginning.
+- **Graphics only when asked** — no rings, marks or highlights appear for clicks (only the amber hand-back frame; Background's own cursor and click ring show what it pressed). "Show me", "where is" or "how do I" requests are answered with pointing or drawing and a short explanation, never an action. A `point` op takes an item id or canvas x,y plus a monitor index, and the comet flies a lifted quadratic Bezier with ease in/out and a slight scale-up. 3D scenes can anchor to an item or a screen region and Three.js loads lazily on the first 3D scene. "Show what Charlie sees" in Diagnostics draws every snapshot item box coloured by source with its id (off by default). Marks re-anchor on input activity or scroll, not on an idle timer, and reduced motion turns flights and 3D spin into a short fade.
+- **Speech engines you choose** — speech-to-text and text-to-speech are plug-ins with two sources, **Built-in** and **Model you add**. Supported families are Parakeet-style and Whisper for speech-to-text, and Supertonic, Kokoro and Piper for voices; unknown families are refused, and hashes supplied for a model you add fail closed. A model you add is labelled "Added by you, not checked by Charlie." Built-in rows show licence, size, speed and quality before download, then Download, Stop, Use, Remove and Details/Play sample as available. The model state API tracks `not_downloaded`, `downloading`, `downloaded` and `in_use`; needed models (Silero VAD, wake word, Laya) have no remove button, and the model in use cannot be removed. Voices are discovered from the model files (Supertonic F1–F5/M1–M5, Kokoro voices grouped by language and gender, Piper's single voice), the picker hides when a model has one voice, and the choice is remembered per model.
+- **Gemini Live without repeats or loops** — in hands-free modes Gemini Live keeps one session with configurable end-of-speech silence (350/700/1000 ms, default 700) and hearing sensitivity (Normal/Sensitive), optional voice and language, and screen sharing set to **When it changes**, **Only when I ask** or **Never**. The notch pill shows Listening with mic pause, screen pause and Stop; **To Gemini** marks audio leaving the PC. Guards allow one spoken answer per request, mute an unprompted model turn, drop near-duplicate sentences within 20 seconds, and pause screen frames while Charlie speaks or acts. `act` returns one short result per step and a successful result asks the model to stay silent; the `check` tool answers `done` and `stale`; `delegate` is available only when Advanced → Hand long tasks to Hermes is on. An echo gate keeps the mic closed from the first model audio until `turnComplete`, playback drained and the echo tail; output detection reads the Windows default endpoint form factor (earphones/headset vs speakers) and the notch shows which one is in use. No echo cancellation is wired, so with speakers voice barge-in is unavailable — use `Ctrl+Alt`, `Esc` or the stop words; with earphones it is available. A failed session shows "Gemini Live: reconnecting in N s" with backoff and uses the backup brain when configured. Tool-call ids stay idempotent across reconnects, and session cleanup runs even if a task panics.
+- **Remember locally** — local SQLite memory always on: facts, preferences and recent chats with keyword plus small deterministic local embeddings. Hindsight can become the primary memory when connected (with a first-connect sync and offline queue); Hermes is an optional backend connector for long tasks. Jobs, routines, lessons and learned notes are kept locally. Keys and service settings are DPAPI-protected; nothing is sent for telemetry.
+- **Ink notch, island and Settings** — exact Ink tokens in `src/ui/ink-tokens.css`, bundled Geist and Geist Mono fonts (SIL OFL 1.1, served locally, no network fonts), a 176x36 closed notch, 900x620 hanging Settings panel that stays open when it loses focus (Esc, the X or the fold button closes it), island tabs Now/Dock/Shelf/Clipboard/Tasks with heights 272/280/340/340/448, idle clock/pill/line forms, level popups (236x40) and info popups (316x48), 11 status pills (including the 30-second countdown confirmation that cancels, the amber hand-back frame, the numbered plan card, paused-by-mouse and reconnect countdown), the Ink Rewind card and cursor chat bubble. The nine Ink Settings pages are Brain, Voice, Control, Island, Downloads, Shortcuts, Advanced, Diagnostics, About; rebuilding the Settings page content into those pages is the next UI task, so until then the panel still shows the earlier page layout (see `docs/SETTINGS-MAP.md` for what is stored and where).
+- **Dictate, Rewind and the rest** — hold `Ctrl+Win` to dictate with local speech-to-text, field-aware cleanup, custom dictionary and learned single-word corrections, inserting with UI Automation and refusing password fields. Rewind keeps the last 50 answers locally (and clears them when turned off) and replays their marks on the right screen. The island also carries media controls, a Dock of up to eight pinned apps, a Shelf for dropped files, clipboard history, live task graphs, and system popups for volume, brightness, audio device, Caps Lock, microphone, battery and Wi-Fi.
 
 ## Optional model downloads
 
-Settings → Downloads groups models under **Speech-to-text**, **Text-to-speech** and **Screen helpers**. Each card shows the license before downloading; every file is SHA-256 pinned and fails closed; nothing heavy is bundled. Downloads run in the background without blocking the app. Local ONNX models need the ONNX Runtime DLL: place `onnxruntime.dll` next to Charlie or in `%APPDATA%\dev.charlie.app\models\`, or set `CHARLIE_ORT_DLL`.
+Nothing heavy is bundled with Charlie. Every model is a user download shown with its licence first; every pinned file is SHA-256 checked and a mismatch fails closed. Speech models live in **Voice** (Source: Built-in or Model you add) in the Ink layout; **Downloads** lists Listening and Clicking models. Downloads run in the background with progress events; downloaded models stay until removed, needed models cannot be removed, and a model in use cannot be removed.
 
-Pick the active model and voice in Settings → Voice once downloaded; those pickers are used in Classic mode (STT also powers Ctrl+Win dictation), while Realtime uses Gemini Live's native audio.
+- **Built-in** models come from the catalogue below and are downloaded from their upstream host.
+- **Model you add** lets you choose a model file or folder for a family Charlie already loads (Parakeet-style or Whisper speech-to-text; Supertonic, Kokoro or Piper voices). An unknown family is refused; optional hashes you supply fail closed on mismatch. The row says "Added by you, not checked by Charlie." and points at your folder.
+- Local ONNX models need the ONNX Runtime DLL: place `onnxruntime.dll` next to Charlie or in `%APPDATA%\dev.charlie.app\models\`, or set `CHARLIE_ORT_DLL`. Whisper runs through `sherpa-onnx`.
 
-| Model | Kind | License | Size | Repository |
+| Model | Kind | Licence | Approx size | Upstream |
 |---|---|---|---|---|
-| Fluid Speech Pro — 25 European languages (int8 + Clean graph) | STT | CC-BY-4.0 | ~765 MB | FluidVoice-Labs/fluid-speech-pro-onnx |
-| Parakeet TDT v2 — English | STT | CC-BY-4.0 | ~631 MB | istupakov/parakeet-tdt-0.6b-v2-onnx |
-| Supertonic 3 — 31 languages (10 voices) | TTS | OpenRAIL-M | ~383 MB | Supertone/supertonic-3 |
-| Supertonic 2 — compact (10 voices) | TTS | OpenRAIL-M | ~255 MB | Supertone/supertonic-2 |
-| Kokoro 82M — English (11 voices, OpenPhonemizer dictionary) | TTS | Apache-2.0 + BSD-3-Clause-Clear | ~104 MB | onnx-community/Kokoro-82M-v1.0-ONNX |
-| Piper English — Amy (OpenPhonemizer dictionary) | TTS | See voice model card | ~70 MB | rhasspy/piper-voices |
-| Quick-decision reranker (Laya ONNX) | Icon reranker | Apache-2.0 | ~811 MB | onnx-community/laya-ONNX |
-| Icon detector (OmniParser style) | Icon detector | AGPL-3.0 | ~12 MB | onnx-community/OmniParser-icon_detect |
+| Fluid Speech Pro — 25 European languages (int8 + Clean graphs) | Speech to text | CC-BY-4.0 | ~765 MB | FluidVoice-Labs/fluid-speech-pro-onnx |
+| Parakeet TDT v2 — English | Speech to text | CC-BY-4.0 | ~631 MB | istupakov/parakeet-tdt-0.6b-v2-onnx |
+| Whisper Large v3 Turbo — 99 languages (int8 ONNX via sherpa-onnx) | Speech to text | MIT (OpenAI weights; int8 export by k2-fsa/sherpa-onnx) | ~989 MB | csukuangfj/sherpa-onnx-whisper-turbo |
+| Supertonic 3 — 31 languages, 10 voices | Voice | OpenRAIL-M | ~383 MB | Supertone/supertonic-3 |
+| Supertonic 2 — compact, 10 voices | Voice | OpenRAIL-M | ~255 MB | Supertone/supertonic-2 |
+| Kokoro 82M — English, 11 voices (OpenPhonemizer dictionary BSD-3-Clause-Clear) | Voice | Apache-2.0 | ~94 MB | onnx-community/Kokoro-82M-v1.0-ONNX |
+| Piper English — Amy, single voice (OpenPhonemizer dictionary) | Voice | See voice model card (Piper is MIT) | ~60 MB | rhasspy/piper-voices |
+| Silero VAD — voice activity detection | Listening | MIT | ~2 MB | onnx-community/silero-vad |
+| Wake word — "Hey Charlie" (Charlie V3, owner-trained, openWakeWord-style ONNX pipeline) | Listening | Custom model trained by the owner | ~3 MB | local model files (installed from a local source folder) |
+| Laya decision reranker | Click check | Apache-2.0 | ~811 MB | onnx-community/laya-ONNX |
+| Icon detector (OmniParser style) | Clicking | AGPL-3.0 (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card) | ~12 MB | onnx-community/OmniParser-icon_detect |
 
-The icon detector weights are **AGPL-3.0** (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card). The download is optional and everything works without it using UI Automation + OCR only.
-
-See `THIRD-PARTY-NOTICES.md` for details.
+The icon detector download is optional: everything keeps working without it using UI Automation and OCR only. The wake word model is installed from the owner's local folder (`CHARLIE_WAKE_SOURCE`) and is not fetched from a public host. Charlie's own code is MIT and ships no weights. See `THIRD-PARTY-NOTICES.md` for upstream repositories and notes.
 
 ## Honest comparison
 
-Charlie is not a Skydive clone and does not lead every category. It is a native Windows desktop companion with Windows UI Automation + OCR targeting, verified and safety-gated PC control, on-screen 2D/3D drawing, optional SHA-256-pinned local speech models, local memory and zero telemetry. Compared with Open Interpreter, OpenHands, Aider, Continue, Cline, Freefall, Open Skydive and CLI agents such as opencode, oh-my-pi, pi, OpenClaw and Hermes, Charlie is earlier and narrower: Windows-only 0.1, Gemini Live server-VAD turns rather than raw-audio full duplex, a curated OpenAI-compatible provider catalog rather than models.dev or OAuth/device flows, and Background mode supports UI Automation clicks only. Read the full balanced comparison in [`docs/COMPARISON.md`](docs/COMPARISON.md).
+Charlie is not a Skydive clone and does not lead every category. It is a native Windows desktop companion with UI Automation plus OCR targeting, verified and safety-gated PC control, on-screen 2D/3D drawing only on request, optional SHA-256-pinned local speech models and voices, local memory, and zero telemetry. Compared with Open Interpreter, OpenHands, Aider, Continue, Cline, Freefall, Open Skydive and CLI agents such as opencode, oh-my-pi, pi, OpenClaw and Hermes, Charlie is earlier and narrower: Windows-only 0.1, Gemini Live turn-based server voice detection rather than raw-audio full duplex, a curated OpenAI-compatible provider catalog rather than OAuth/device flows, and no Linux/macOS builds yet. Read the full balanced comparison in [`docs/COMPARISON.md`](docs/COMPARISON.md).
 
 ## Native app, not a web page
 
-Charlie ships as a signed-ready Tauri 2 Windows desktop installer (NSIS, per-user) with Rust system integration and a bundled React UI. There is no hosted web app or server component; all data stays in `%APPDATA%\dev.charlie.app` and no telemetry is sent.
+Charlie ships as a Tauri 2 Windows desktop installer (NSIS, per-user) with Rust system integration and a bundled React UI. There is no hosted web app or server component; all data stays in `%APPDATA%\dev.charlie.app` and no telemetry is sent. The model-weight licences are separate from Charlie's MIT code licence.
 
 ## Build from source
 
@@ -87,36 +120,41 @@ pnpm run build
 pnpm test
 pnpm run lint
 cd src-tauri
-cargo test --locked --lib
+cargo test --offline --locked --lib
 ```
 
 Run in development: `cd app; pnpm run tauri:dev`.
 Build the installer: `cd app; pnpm run tauri:build --bundles nsis` (output in `app/src-tauri/target/release/bundle/nsis/`).
 
+CI (`.github/workflows/ci.yml`) is one Windows job that runs `pnpm run build`, `pnpm test`, `pnpm run lint`, `cargo test --locked --lib` and `cargo audit`. There is no Linux or macOS CI matrix yet. The scorecard bench (`bench/scorecard.md`, `bench/run.ps1`) is manual on the owner's PC only and refuses to run in CI.
 
 ## Documentation
 
-- `docs/ARCHITECTURE.md` — design, behaviour and measured numbers
-- `docs/SETTINGS-MAP.md` — every setting, where it lives, where it is stored
+- `docs/ARCHITECTURE.md` — design, current behaviour, earlier measurements and unmeasured quality targets
+- `docs/SETTINGS-MAP.md` — every setting, its Ink location, current panel state and storage file/key
+- `bench/scorecard.md` / `bench/run.ps1` — manual 20-task Windows scorecard and summary
 - `docs/MEMORY.md` — local memory and Hindsight
 - `docs/CONNECTIONS.md` — Hermes and Hindsight
 - `RELEASE_NOTES.md` — what is in 0.1.0 and what a GitHub release contains
-- `THIRD-PARTY-NOTICES.md` — optional models and licenses
-- `docs/COMPARISON.md` - honest comparison with open-source peers and the boundaries of 0.1.0
-- `SECURITY.md`, `CONTRIBUTING.md` - vulnerability reporting and development workflow
+- `THIRD-PARTY-NOTICES.md` — optional models and licences
+- `docs/COMPARISON.md` — honest comparison with open-source peers
+- `SECURITY.md`, `CONTRIBUTING.md` — vulnerability reporting and development workflow
 
-## Known limitations (0.1.0)
+## Known limitations
 
-- Two-monitor hardware and mixed DPI are covered by unit tests with a negative-origin monitor but were measured live on one monitor only.
-- Local STT and TTS engines were exercised with live Rust probes (Fluid standard, Fluid Clean and Parakeet v2 transcribed the SAPI WAV; Supertonic 3, Supertonic 2, Kokoro and Piper synthesized audio at their expected rates); human listening review of each voice is still recommended.
-- Live Hindsight/Hermes servers and an end-to-end update from a published signed manifest are not exercised on a live environment.
-- Hands-free Realtime sends microphone audio and changed screen frames to Gemini Live while Realtime mode is selected; switch to Classic or pause the notch pill to stop listening.
-- Drive mode moves the real mouse/keyboard; use Background mode for UI Automation clicks with Charlie's own cursor and an untouched real pointer. Background mode does not type, press keys, scroll or drag yet.
-- Realtime uses Gemini Live server voice detection and pauses microphone upload while Charlie speaks to avoid speaker echo; it is not raw-audio full duplex, and general planning still uses the large model. The local early lane acts mid-utterance only on explicit click/tap/press/open commands.
-- Graphics verified: 2D marks and 3D scenes are covered by unit tests plus a headless Chromium/SwiftShader WebGL probe (marks render, 3D renders, expired scenes clear without ghost pixels). A live GPU/speaker run on the owner's desktop is still recommended.
-- Provider catalog entries are curated static OpenAI-compatible defaults; keys are entered manually and stored encrypted in Charlie (no OAuth device flows, no silent env-var reads, no per-provider key vault yet).
-- Wake word and additional UI languages are deferred beyond 0.1.
+- **Windows only.** Windows 10/11 x64 is the only built target; Linux and macOS backends are not built yet. CI covers Windows only.
+- **Mixed DPI and rotated screens are unit-tested, not verified live.** Multi-monitor and mixed-DPI mapping have stub and unit coverage, including a negative-origin monitor, but live testing was on one monitor; real mixed-DPI and rotated-screen hardware still needs a hands-on check.
+- **Wake word and VAD microphone accuracy is not measured in real rooms.** The "Hey Charlie" wake model (custom owner-trained) and Silero VAD run locally with pinned ONNX files and are unit-tested, but real-microphone false-trigger/accuracy and echo behaviour have not been measured on this PC. The wake model is not bundled and must be installed from its local source folder.
+- **Gemini Live newer session paths are unit-tested, not yet verified end-to-end.** Per-step `act` results, the `check` tool, screen sharing on ask/never, voice stop words over Live, backup brain switching, near-duplicate and unprompted-turn guards, the echo gate and output detection are covered by unit tests/stubs; they have not been exercised against the live Gemini service. Earlier live probes (warm-session streaming, hands-free server VAD, transcripts and timing) were measured earlier and are recorded in `docs/ARCHITECTURE.md`.
+- **No echo cancellation.** No AEC provider is wired. On speakers the echo gate keeps the microphone closed from the first model audio until turn completion, drained playback and the configured echo tail, and voice barge-in is unavailable — interrupt with `Ctrl+Alt`, `Esc` or the stop words. Earphones rely on no acoustic echo and allow voice barge-in. Real headset/speaker switching with live audio is not measured.
+- **Speech models.** Earlier live probes verified Fluid Speech Pro, Fluid Clean, Parakeet TDT v2 transcription and Supertonic 3/2, Kokoro and Piper synthesis. Whisper Large v3 Turbo loads through `sherpa-onnx` and is unit-tested, but live transcription with its downloaded files is not measured yet. Human listening review of the voices is still recommended. Models you add are not checked by Charlie beyond family validation and any hashes you provide.
+- **Hindsight, Hermes and updates.** Live Hindsight/Hermes servers and an end-to-end update from a published Ed25519-signed manifest and SHA-256-verified installer are not exercised on a live environment. Hindsight/Hermes connection commands exist in the backend; Hermes/jobs/routines live under Advanced in the Ink design.
+- **Optional grounding model and picture-grid fallback are not included.** The approved canvas fallback for apps that expose no elements and the optional grounding model are not built.
+- **Graphics.** 2D marks and 3D scenes are covered by unit tests and were checked earlier in a headless Chromium/SwiftShader WebGL probe; a live GPU desktop run is still recommended.
+- **Background mode is UI Automation only.** It activates controls, types through `ValuePattern.SetValue` (never passwords) and scrolls through `ScrollPattern`; pointer-only steps and real mouse/keyboard behaviour need Hands on.
+- **Settings page content rebuild is pending.** The Ink notch, island, pills, rewind card, chat bubble and 900x620 Settings shell are in place; the nine-page Ink Settings content is the next UI task. Until it lands the panel shows the earlier sections, so some settings (Backup brain, audio output, live voice/language/screen, speech sources, Show the plan first, Advanced items) are stored and active in the files mapped in `docs/SETTINGS-MAP.md` but not all are on the current panel.
+- **Provider catalog** entries are curated static OpenAI-compatible defaults; keys are entered manually (no OAuth/device flows, no silent env-var reads). Codex still reads the user's global `~/.codex/AGENTS.md`, which has no switch.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see `LICENSE`. Bundled Geist fonts are SIL OFL 1.1 (`app/src/ui/fonts/OFL.txt`); optional models keep their own licences.

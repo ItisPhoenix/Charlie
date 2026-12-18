@@ -15,7 +15,6 @@ mod dictation;
 mod downloads;
 #[allow(dead_code)] mod fast_lane;
 #[allow(dead_code)] mod hermes;
-#[allow(dead_code)] mod highlight;
 mod icon_detect;
 #[allow(dead_code)] mod jobs;
 mod laya;
