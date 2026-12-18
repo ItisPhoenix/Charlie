@@ -158,6 +158,33 @@ export function buildScene(scene: Scene3d): BuiltScene | null {
   return { body, labels, parts, labelItems };
 }
 
+/** Viewport rectangle for a canvas-placed scene; a region anchor fits and centers the scene inside the region. */
+export function scenePlacement(scene: Scene3d, viewWidth: number, viewHeight: number): { left: number; top: number; width: number; height: number } {
+  let cx = scene.x;
+  let cy = scene.y;
+  let canvasW = scene.w;
+  let canvasH = scene.h;
+  if (scene.anchor?.kind === "region") {
+    const region = scene.anchor;
+    canvasW = Math.min(canvasW, region.w);
+    canvasH = Math.min(canvasH, region.h);
+    cx = region.x + region.w * 0.5;
+    cy = region.y + region.h * 0.5;
+  }
+  const scaleX = viewWidth / 1280;
+  const scaleY = viewHeight / 720;
+  const width = Math.max(1, canvasW * scaleX);
+  const height = Math.max(1, canvasH * scaleY);
+  const left = Math.max(0, Math.min(viewWidth - width, cx * scaleX - width * 0.5));
+  const top = Math.max(0, Math.min(viewHeight - height, cy * scaleY - height * 0.5));
+  return { left, top, width, height };
+}
+
+/** Scene body yaw: spin is motion, so reduced motion keeps the figure still. */
+export function sceneRotationY(seconds: number, spinY: number, reducedMotion: boolean): number {
+  return reducedMotion ? 0 : seconds * spinY * 60 + Math.sin(seconds * 0.5) * 0.04;
+}
+
 /** Renders validated typed 3D figure scenes in the overlay with Three.js; animated build-in, spin, float and fade-out. */
 export class Scene3dPainter {
   private renderer: THREE.WebGLRenderer | null = null;
@@ -188,6 +215,11 @@ export class Scene3dPainter {
       this.failed = true;
       this.renderer = null;
     }
+  }
+
+  /** When enabled, spin, float and build-in animation stop and the figure holds still. */
+  setReducedMotion(enabled: boolean): void {
+    this.reducedMotion = enabled;
   }
 
   /** Each active scene owns its stage so one scene's scissored pass cannot draw another scene's contents. */
@@ -285,7 +317,7 @@ export class Scene3dPainter {
     const float = floatOffset(seconds);
     active.body.position.y = float;
     active.labels.position.y = float * 0.6;
-    if (!this.reducedMotion) active.body.rotation.y = seconds * active.scene.spin_y * 60 + Math.sin(seconds * 0.5) * 0.04;
+    active.body.rotation.y = sceneRotationY(seconds, active.scene.spin_y, this.reducedMotion);
     active.body.rotation.x = this.reducedMotion ? 0 : Math.sin(seconds * 0.8) * 0.035;
     for (const part of active.parts) {
       const intro = forceDone || this.reducedMotion ? { scale: 1, alpha: 1 } : partIntro(age, part.delayMs, PART_INTRO_MS);
@@ -341,20 +373,12 @@ export class Scene3dPainter {
       5.2,
     );
     this.camera.lookAt(0, 0, 0);
-    const scaleX = width / 1280;
-    const scaleY = height / 720;
     for (const active of this.active.values()) {
       this.applyMotion(active, now);
-      const scene = active.scene;
-      const cx = scene.x * scaleX;
-      const cy = scene.y * scaleY;
-      const w = Math.max(60, scene.w * scaleX);
-      const h = Math.max(60, scene.h * scaleY);
-      const left = Math.max(0, Math.min(width - w, cx - w / 2));
-      const top = Math.max(0, Math.min(height - h, cy - h / 2));
-      renderer.setViewport(left, height - top - h, w, h);
-      renderer.setScissor(left, height - top - h, w, h);
-      this.camera.aspect = w / h;
+      const stage = scenePlacement(active.scene, width, height);
+      renderer.setViewport(stage.left, height - stage.top - stage.height, stage.width, stage.height);
+      renderer.setScissor(stage.left, height - stage.top - stage.height, stage.width, stage.height);
+      this.camera.aspect = stage.width / stage.height;
       this.camera.updateProjectionMatrix();
       renderer.render(active.stage, this.camera);
     }

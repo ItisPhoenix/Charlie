@@ -12,7 +12,8 @@ export type DrawOpKind =
   | "check"
   | "cross"
   | "write"
-  | "clear";
+  | "clear"
+  | "point";
 
 export interface DrawOp {
   kind: DrawOpKind;
@@ -32,6 +33,8 @@ export interface DrawOp {
   line_width?: number;
   delay_ms?: number;
   ttl_ms: number;
+  /** Optional monitor index for a point mark. */
+  monitor?: number;
 }
 
 export interface DrawPayload {
@@ -86,6 +89,10 @@ export interface ProjectedLabel {
   text: string;
 }
 
+export type SceneAnchor =
+  | { kind: "item"; id: number }
+  | { kind: "region"; x: number; y: number; w: number; h: number };
+
 export interface Scene3d {
   clear: boolean;
   parts: Part3d[];
@@ -98,6 +105,7 @@ export interface Scene3d {
   spin_y: number;
   title?: string;
   ttl_ms: number;
+  anchor?: SceneAnchor;
 }
 
 export interface Draw3dPayload {

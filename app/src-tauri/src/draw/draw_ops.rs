@@ -15,6 +15,7 @@ pub const MAX_LABEL_CHARS: usize = 80;
 pub const MAX_ELEMENT_CHARS: usize = 120;
 pub const DEFAULT_COLOR: &str = "#7a2cff";
 pub const MAX_DELAY_MS: u32 = 5_000;
+pub const MAX_MONITOR_INDEX: u32 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,49 +32,110 @@ pub enum DrawOpKind {
     Cross,
     Write,
     Clear,
+    Point,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RawDrawOp {
     pub kind: DrawOpKind,
-    #[serde(default)]
     pub x: Option<f64>,
-    #[serde(default)]
     pub y: Option<f64>,
-    #[serde(default)]
     pub w: Option<f64>,
-    #[serde(default)]
     pub h: Option<f64>,
-    #[serde(default)]
     pub to_x: Option<f64>,
-    #[serde(default)]
     pub to_y: Option<f64>,
-    #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
     pub element: Option<String>,
-    #[serde(default)]
     pub to_element: Option<String>,
     /// A numbered screen item the mark sits on (an arrow points at it), placed exactly by `place_on_items`.
-    #[serde(default)]
     pub id: Option<usize>,
     /// The numbered item a connect line or arrow ends at.
-    #[serde(default)]
     pub to_id: Option<usize>,
-    #[serde(default)]
     pub color: Option<String>,
-    #[serde(default)]
     pub fill: Option<String>,
-    #[serde(default)]
     pub closed: Option<bool>,
-    #[serde(default)]
     pub points: Option<Vec<[f64; 2]>>,
-    #[serde(default)]
     pub line_width: Option<f64>,
-    #[serde(default)]
     pub delay_ms: Option<u32>,
-    #[serde(default)]
     pub ttl_ms: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawDrawOpWire {
+    kind: DrawOpKind,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    w: Option<f64>,
+    #[serde(default)]
+    h: Option<f64>,
+    #[serde(default)]
+    to_x: Option<f64>,
+    #[serde(default)]
+    to_y: Option<f64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    element: Option<String>,
+    #[serde(default)]
+    to_element: Option<String>,
+    #[serde(default)]
+    id: Option<usize>,
+    #[serde(default)]
+    to_id: Option<usize>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    fill: Option<String>,
+    #[serde(default)]
+    closed: Option<bool>,
+    #[serde(default)]
+    points: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    line_width: Option<f64>,
+    #[serde(default)]
+    delay_ms: Option<u32>,
+    #[serde(default)]
+    ttl_ms: Option<u32>,
+    #[serde(default)]
+    monitor: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for RawDrawOp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = RawDrawOpWire::deserialize(deserializer)?;
+        if let Some(index) = wire.monitor {
+            if wire.kind != DrawOpKind::Point {
+                return Err(<D::Error as serde::de::Error>::custom("Only point ops take a monitor index."));
+            }
+            if index > MAX_MONITOR_INDEX {
+                return Err(<D::Error as serde::de::Error>::custom("Point monitor index is out of range."));
+            }
+        }
+        Ok(Self {
+            kind: wire.kind,
+            x: wire.x,
+            y: wire.y,
+            w: wire.w,
+            h: wire.h,
+            to_x: wire.to_x,
+            to_y: wire.to_y,
+            text: wire.text,
+            element: wire.element,
+            to_element: wire.to_element,
+            id: wire.id,
+            to_id: wire.to_id,
+            color: wire.color,
+            fill: wire.fill,
+            closed: wire.closed,
+            points: wire.points,
+            line_width: wire.line_width,
+            delay_ms: wire.delay_ms,
+            ttl_ms: wire.ttl_ms,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,6 +230,19 @@ fn validate_one(op: RawDrawOp) -> Result<ValidatedDrawOp, String> {
 
     if matches!(op.kind, DrawOpKind::Label | DrawOpKind::Write) && text.is_none() {
         return Err("Label and write ops require non-empty text.".to_string());
+    }
+    if op.kind == DrawOpKind::Point {
+        if op.id == Some(0) {
+            return Err("Point op item id must be positive.".to_string());
+        }
+        if op.x.is_some_and(|value| !value.is_finite()) || op.y.is_some_and(|value| !value.is_finite()) {
+            return Err("Point coordinates must be finite numbers.".to_string());
+        }
+        if op.id.is_none() {
+            if op.x.is_none() || op.y.is_none() {
+                return Err("Point op requires an item id or both x and y.".to_string());
+            }
+        }
     }
     if matches!(op.kind, DrawOpKind::Connect)
         && to_element.is_none()
@@ -294,7 +369,7 @@ pub(crate) fn physical_rect_to_canvas(
 /// The virtual-canvas bounding box for luma sampling.
 pub(crate) fn op_canvas_box(op: &ValidatedDrawOp) -> (f64, f64, f64, f64) {
     match op.kind {
-        DrawOpKind::Circle | DrawOpKind::Target => (op.x - op.w * 0.5, op.y - op.h * 0.5, op.w, op.h),
+        DrawOpKind::Circle | DrawOpKind::Target | DrawOpKind::Point => (op.x - op.w * 0.5, op.y - op.h * 0.5, op.w, op.h),
         DrawOpKind::Arrow | DrawOpKind::Connect => {
             let left = op.x.min(op.to_x);
             let top = op.y.min(op.to_y);
@@ -323,7 +398,7 @@ pub(crate) fn op_canvas_box(op: &ValidatedDrawOp) -> (f64, f64, f64, f64) {
 fn anchor(kind: DrawOpKind, left: f64, top: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
     let (width, height) = (width.max(12.0), height.max(12.0));
     match kind {
-        DrawOpKind::Circle | DrawOpKind::Target | DrawOpKind::Check | DrawOpKind::Cross => (left + width * 0.5, top + height * 0.5, width, height),
+        DrawOpKind::Circle | DrawOpKind::Target | DrawOpKind::Point | DrawOpKind::Check | DrawOpKind::Cross => (left + width * 0.5, top + height * 0.5, width, height),
         DrawOpKind::Underline => (left, top + height, width, height),
         DrawOpKind::Label => (left, top + height + 4.0, width, height),
         _ => (left, top, width, height),
@@ -515,6 +590,23 @@ pub struct ValidatedLabel3d {
     pub text: String,
 }
 
+pub const MAX_ANCHOR_ITEM_ID: usize = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RawSceneAnchor {
+    ItemId(usize),
+    Item { id: usize },
+    Region { x: f64, y: f64, w: f64, h: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SceneAnchor {
+    Item { id: usize },
+    Region { x: f64, y: f64, w: f64, h: f64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawScene3d {
     #[serde(default)]
@@ -539,6 +631,8 @@ pub struct RawScene3d {
     pub title: Option<String>,
     #[serde(default)]
     pub ttl_ms: Option<u32>,
+    #[serde(default)]
+    pub anchor: Option<RawSceneAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -556,6 +650,8 @@ pub struct ValidatedScene3d {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub ttl_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<SceneAnchor>,
 }
 
 fn clamp_vec3(v: [f64; 3], min: f64, max: f64, fallback: f64) -> [f64; 3] {
@@ -566,11 +662,39 @@ fn clamp_vec3(v: [f64; 3], min: f64, max: f64, fallback: f64) -> [f64; 3] {
     ]
 }
 
+fn validate_scene_anchor(raw: RawSceneAnchor) -> Result<SceneAnchor, String> {
+    match raw {
+        RawSceneAnchor::ItemId(id) | RawSceneAnchor::Item { id } => {
+            if id == 0 || id > MAX_ANCHOR_ITEM_ID {
+                return Err("Scene anchor item id is out of range.".to_string());
+            }
+            Ok(SceneAnchor::Item { id })
+        }
+        RawSceneAnchor::Region { x, y, w, h } => {
+            if ![x, y, w, h].iter().all(|value| value.is_finite()) {
+                return Err("Scene anchor region must use finite numbers.".to_string());
+            }
+            if w <= 0.0 || h <= 0.0 {
+                return Err("Scene anchor region needs positive width and height.".to_string());
+            }
+            let left = x.clamp(0.0, CANVAS_WIDTH - 1.0);
+            let top = y.clamp(0.0, CANVAS_HEIGHT - 1.0);
+            Ok(SceneAnchor::Region {
+                x: left,
+                y: top,
+                w: w.clamp(1.0, CANVAS_WIDTH - left),
+                h: h.clamp(1.0, CANVAS_HEIGHT - top),
+            })
+        }
+    }
+}
+
 /// Validate and clamp a `buddy_draw3d` scene recipe.
 pub fn validate_scene_3d(raw: RawScene3d) -> Result<ValidatedScene3d, String> {
     if !raw.clear && (raw.parts.is_empty() || raw.parts.len() > MAX_3D_PARTS) {
         return Err("3D scene parts count out of range.".to_string());
     }
+    let anchor = raw.anchor.map(validate_scene_anchor).transpose()?;
     let mut parts = Vec::new();
     for p in raw.parts.into_iter().take(MAX_3D_PARTS) {
         let profile: Vec<[f64; 2]> = p
@@ -635,28 +759,67 @@ pub fn validate_scene_3d(raw: RawScene3d) -> Result<ValidatedScene3d, String> {
         })
         .collect();
 
+    let mut x = clamp_x(raw.x, CANVAS_WIDTH * 0.5);
+    let mut y = clamp_y(raw.y, CANVAS_HEIGHT * 0.5);
+    let mut w = raw.w.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(420.0).clamp(120.0, CANVAS_WIDTH);
+    let mut h = raw.h.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(420.0).clamp(120.0, CANVAS_HEIGHT);
+    if let Some(SceneAnchor::Region { x: rx, y: ry, w: rw, h: rh }) = &anchor {
+        w = w.min(*rw).max(1.0);
+        h = h.min(*rh).max(1.0);
+        x = (rx + rw * 0.5).clamp(0.0, CANVAS_WIDTH);
+        y = (ry + rh * 0.5).clamp(0.0, CANVAS_HEIGHT);
+    }
     Ok(ValidatedScene3d {
         clear: raw.clear,
         parts,
         labels,
         mode: raw.mode,
-        x: clamp_x(raw.x, CANVAS_WIDTH * 0.5),
-        y: clamp_y(raw.y, CANVAS_HEIGHT * 0.5),
-        w: raw.w.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(420.0).clamp(120.0, CANVAS_WIDTH),
-        h: raw.h.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(420.0).clamp(120.0, CANVAS_HEIGHT),
+        x,
+        y,
+        w,
+        h,
         spin_y: raw.spin_y.filter(|n| n.is_finite()).unwrap_or(0.012).clamp(-0.1, 0.1),
         title: sanitize_text(raw.title.as_deref()),
         ttl_ms: raw.ttl_ms.unwrap_or(30_000).clamp(MIN_TTL_MS, MAX_TTL_MS),
+        anchor,
     })
+}
+
+fn monitor_contains((mx, my, mw, mh): (i32, i32, u32, u32), (cx, cy): (f64, f64)) -> bool {
+    cx >= f64::from(mx) && cx < f64::from(mx) + f64::from(mw) && cy >= f64::from(my) && cy < f64::from(my) + f64::from(mh)
+}
+
+/// Centers a scene on an item's box on the canvas; the scene keeps its size. Returns `None` when the box is off-monitor.
+pub(crate) fn place_scene_on_item(scene: &ValidatedScene3d, rect: (i32, i32, i32, i32), monitor: (i32, i32, u32, u32)) -> Option<ValidatedScene3d> {
+    let (left, top, width, height) = physical_rect_to_canvas(rect, monitor)?;
+    let mut placed = scene.clone();
+    placed.x = (left + width * 0.5).clamp(0.0, CANVAS_WIDTH);
+    placed.y = (top + height * 0.5).clamp(0.0, CANVAS_HEIGHT);
+    placed.w = placed.w.clamp(12.0, CANVAS_WIDTH);
+    placed.h = placed.h.clamp(12.0, CANVAS_HEIGHT);
+    Some(placed)
+}
+
+fn scene_for_payload(scene: &ValidatedScene3d) -> ValidatedScene3d {
+    let Some(SceneAnchor::Item { id }) = scene.anchor else { return scene.clone() };
+    let Some(rect) = crate::act::item_rect(id) else { return scene.clone() };
+    let center = (f64::from(rect.0) + f64::from(rect.2) * 0.5, f64::from(rect.1) + f64::from(rect.3) * 0.5);
+    let monitor = crate::companion::overlay_rects()
+        .into_iter()
+        .map(|(_, monitor)| monitor)
+        .find(|monitor| monitor_contains(*monitor, center))
+        .or_else(|| crate::platform::monitors::active_monitor_rect().filter(|monitor| monitor_contains(*monitor, center)));
+    monitor.and_then(|monitor| place_scene_on_item(scene, rect, monitor)).unwrap_or_else(|| scene.clone())
 }
 
 /// Build the `companion://draw3d` event payload from a validated scene.
 pub fn build_draw3d_payload(scene: &ValidatedScene3d, group_id: &str) -> Value {
+    let placed = scene_for_payload(scene);
     json!({
         "groupId": group_id,
         "canvasWidth": CANVAS_WIDTH,
         "canvasHeight": CANVAS_HEIGHT,
-        "scene": scene,
+        "scene": placed,
     })
 }
 
@@ -936,5 +1099,139 @@ mod tests {
         apply_contrast_ink(&mut ops, &|_| Some(0.85));
         assert_eq!(ops[0].color, "#1e293b");
         assert_eq!(ops[1].color, "#ef4444");
+    }
+
+    #[test]
+    fn point_op_validates_and_clamps() {
+        let ops = validate_draw_ops(vec![
+            raw_op(json!({"kind":"point","id":14})),
+            raw_op(json!({"kind":"point","x":2000,"y":-25,"monitor":2})),
+            raw_op(json!({"kind":"point","x":-10,"y":900})),
+        ])
+        .expect("valid points");
+        assert_eq!(ops[0].kind, DrawOpKind::Point);
+        assert_eq!((ops[1].x, ops[1].y), (CANVAS_WIDTH, 0.0));
+        assert_eq!((ops[2].x, ops[2].y), (0.0, CANVAS_HEIGHT));
+
+        let monitor = (0, 0, 1920, 1080);
+        let rect = (960, 540, 1152, 594);
+        let mut raw = vec![raw_op(json!({"kind":"point","id":1}))];
+        place_on_items(&mut raw, monitor, |id| (id == 1).then_some(rect));
+        let placed = validate_draw_ops(raw).expect("placed point");
+        assert_eq!((placed[0].x, placed[0].y, placed[0].w, placed[0].h), (704.0, 378.0, 128.0, 36.0));
+
+        assert!(validate_draw_ops(vec![raw_op(json!({"kind":"point"}))]).is_err());
+        assert!(validate_draw_ops(vec![raw_op(json!({"kind":"point","x":10}))]).is_err());
+        assert!(validate_draw_ops(vec![raw_op(json!({"kind":"point","id":0}))]).is_err());
+        let mut nan = raw_op(json!({"kind":"point","x":10,"y":10}));
+        nan.x = Some(f64::NAN);
+        assert!(validate_draw_ops(vec![nan]).is_err());
+        let mut infinite = raw_op(json!({"kind":"point","x":10,"y":10}));
+        infinite.y = Some(f64::INFINITY);
+        assert!(validate_draw_ops(vec![infinite]).is_err());
+        assert!(serde_json::from_value::<RawDrawOp>(json!({"kind":"point","x":1,"y":2,"monitor":MAX_MONITOR_INDEX + 1})).is_err());
+        assert!(serde_json::from_value::<RawDrawOp>(json!({"kind":"point","x":1,"y":2,"monitor":-1})).is_err());
+        assert!(serde_json::from_value::<RawDrawOp>(json!({"kind":"circle","x":1,"y":2,"monitor":0})).is_err());
+        assert!(raw_mark_is_plausible(&raw_op(json!({"kind":"point","id":3}))));
+        assert!(!raw_mark_is_plausible(&raw_op(json!({"kind":"point"}))));
+    }
+
+    #[test]
+    fn scene_anchor_validates_and_places() {
+        let raw: RawScene3d = serde_json::from_value(json!({"parts":[{"shape":"box"}],"anchor":14})).unwrap();
+        let scene = validate_scene_3d(raw).unwrap();
+        assert_eq!(scene.anchor, Some(SceneAnchor::Item { id: 14 }));
+        let placed = place_scene_on_item(&scene, (960, 540, 1152, 594), (0, 0, 1920, 1080)).expect("placed on item");
+        assert_eq!((placed.x, placed.y), (704.0, 378.0));
+        assert_eq!((placed.w, placed.h), (scene.w, scene.h));
+        let payload = build_draw3d_payload(&scene, "g");
+        assert_eq!(payload["scene"]["anchor"]["kind"], "item");
+        assert_eq!(payload["scene"]["anchor"]["id"], 14);
+
+        let region: RawScene3d = serde_json::from_value(json!({
+            "parts":[{"shape":"box"}],"w":500,"h":400,"anchor":{"x":100,"y":80,"w":300,"h":200}
+        }))
+        .unwrap();
+        let scene = validate_scene_3d(region).unwrap();
+        assert_eq!(scene.anchor, Some(SceneAnchor::Region { x: 100.0, y: 80.0, w: 300.0, h: 200.0 }));
+        assert_eq!((scene.x, scene.y, scene.w, scene.h), (250.0, 180.0, 300.0, 200.0));
+
+        let huge: RawScene3d = serde_json::from_value(json!({
+            "parts":[{"shape":"box"}],"anchor":{"x":-50,"y":700,"w":5000,"h":5000}
+        }))
+        .unwrap();
+        let scene = validate_scene_3d(huge).unwrap();
+        assert_eq!(scene.anchor, Some(SceneAnchor::Region { x: 0.0, y: 700.0, w: 1280.0, h: 20.0 }));
+        assert_eq!((scene.x, scene.y, scene.w, scene.h), (640.0, 710.0, 420.0, 20.0));
+
+        for bad in [
+            json!({"parts":[{"shape":"box"}],"anchor":0}),
+            json!({"parts":[{"shape":"box"}],"anchor":{"x":0,"y":0,"w":0,"h":10}}),
+        ] {
+            let raw: RawScene3d = serde_json::from_value(bad).unwrap();
+            assert!(validate_scene_3d(raw).is_err());
+        }
+        let raw = RawScene3d {
+            clear: false,
+            parts: vec![RawPart3d { shape: Part3dShape::Box, pos: [0.0; 3], rot: [0.0; 3], scale: None, color: None, outline: None, profile: None, path: None }],
+            labels: Vec::new(),
+            mode: Scene3dMode::Studio,
+            x: None,
+            y: None,
+            w: None,
+            h: None,
+            spin_y: None,
+            title: None,
+            ttl_ms: None,
+            anchor: Some(RawSceneAnchor::Region { x: f64::NAN, y: 0.0, w: 10.0, h: 10.0 }),
+        };
+        assert!(validate_scene_3d(raw).is_err());
+    }
+
+    #[test]
+    fn no_mark_emitted_on_hands_on_click() {
+        let line = crate::brain::parse_line(r#"{"say":"Clicking Save.","act":[{"action":"click","name":"Save"}]}"#).expect("click line");
+        assert!(line.draw.is_empty());
+        assert_eq!(line.act.len(), 1);
+        let step: crate::act::Step = serde_json::from_value(line.act[0].clone()).expect("click step");
+        assert_eq!(step.action, "click");
+        assert_eq!(step.name.as_deref(), Some("Save"));
+        assert!(line.scene.is_empty());
+        assert!(crate::brain::draw_payload(line.draw.clone(), "click").is_none());
+    }
+
+    #[test]
+    fn show_me_request_does_not_act() {
+        for phrase in [
+            "show me where Save is",
+            "where is Save",
+            "show me how to save a file",
+            "point at Save",
+            "can you show me the Save button",
+        ] {
+            assert!(crate::local_command::parse_command(phrase).is_none(), "{phrase}");
+        }
+        let line = crate::brain::parse_line(r#"{"say":"Save is here.","draw":[{"kind":"point","id":14}]}"#).expect("show-me line");
+        assert!(line.act.is_empty());
+        assert_eq!(line.draw.len(), 1);
+        assert_eq!(line.draw[0].kind, DrawOpKind::Point);
+    }
+
+    #[test]
+    fn prompts_draw_only_on_ask() {
+        let brain = format!("{}\n\n{}", include_str!("../brain/prompt_core.md"), include_str!("../brain/prompt.md"));
+        let brain_adapter = include_str!("../brain/prompt.md");
+        let live_adapter = include_str!("../live/prompt.md");
+        let live = crate::live::PROMPT;
+        let rules = [
+            "Draw or point only when the user asks to see, find, point at, circle, explain or draw something; otherwise answer in words without marks.",
+            "A \"show me\", \"where is\" or \"how do I\" request is answered by pointing or drawing at the target with a short explanation; do not click, type or call act for it.",
+        ];
+        for rule in rules {
+            assert!(brain.contains(rule), "brain prompt missing rule: {rule}");
+            assert!(live.contains(rule), "live prompt missing rule: {rule}");
+            assert!(brain_adapter.contains(rule));
+            assert!(live_adapter.contains(rule));
+        }
     }
 }

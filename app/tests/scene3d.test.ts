@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildScene } from "../src/annotate/scene3d";
+import { buildScene, scenePlacement } from "../src/annotate/scene3d";
 import type { Scene3d } from "../src/annotate/types";
 
 const scene = (overrides: Partial<Scene3d> = {}): Scene3d => ({
@@ -56,5 +56,20 @@ describe("Scene3dPainter scene building", () => {
       title: undefined,
     }));
     expect(built?.parts).toHaveLength(3);
+  });
+
+  it("places a region-anchored scene centered and fitted inside its region", () => {
+    const placement = scenePlacement(
+      scene({ x: 640, y: 360, w: 500, h: 400, anchor: { kind: "region", x: 100, y: 80, w: 300, h: 200 } }),
+      1280,
+      720,
+    );
+    expect(placement.left).toBe(100);
+    expect(placement.top).toBe(80);
+    expect(placement.width).toBe(300);
+    expect(placement.height).toBe(200);
+    const itemPlacement = scenePlacement(scene({ x: 704, y: 378, w: 320, h: 240, anchor: { kind: "item", id: 4 } }), 1280, 720);
+    expect(itemPlacement.left + itemPlacement.width / 2).toBeCloseTo(704, 5);
+    expect(itemPlacement.top + itemPlacement.height / 2).toBeCloseTo(378, 5);
   });
 });

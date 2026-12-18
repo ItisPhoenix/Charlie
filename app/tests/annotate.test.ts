@@ -105,6 +105,7 @@ describe("AnnotationPainter", () => {
           { kind: "connect", x: 100, y: 100, w: 20, h: 20, to_x: 300, to_y: 200, color: "#22d3ee", ttl_ms: 5000 },
           { kind: "arrow", x: 100, y: 300, w: 20, h: 20, to_x: 300, to_y: 350, color: "#7a2cff", ttl_ms: 5000 },
           { kind: "underline", x: 100, y: 400, w: 120, h: 12, to_x: 0, to_y: 0, color: "#7a2cff", ttl_ms: 5000 },
+          { kind: "point", x: 300, y: 220, w: 80, h: 40, to_x: 0, to_y: 0, color: "#7a2cff", ttl_ms: 5000 },
           { kind: "frame", x: 100, y: 450, w: 120, h: 60, to_x: 0, to_y: 0, color: "#7a2cff", ttl_ms: 5000 },
           { kind: "check", x: 100, y: 100, w: 50, h: 50, to_x: 0, to_y: 0, color: "#7a2cff", ttl_ms: 5000 },
           { kind: "cross", x: 200, y: 100, w: 50, h: 50, to_x: 0, to_y: 0, color: "#7a2cff", ttl_ms: 5000 },

@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { springStep } from "../src/companion/comet";
+import { Comet, flightControl, flightDuration, flightPoint, flightScale, springStep } from "../src/companion/comet";
+import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
 import { Blend, BLEND_MS, HAND, PALETTE, nextIndex } from "../src/companion/palette";
+import { DEFAULT_PREFS } from "../src/notch/model";
+import { sceneRotationY } from "../src/annotate/scene3d";
 
 describe("comet palette", () => {
   it("never picks the colour it already has", () => {
@@ -30,6 +33,102 @@ describe("comet follow", () => {
     let vel = 0;
     for (let i = 0; i < 120; i++) [pos, vel] = springStep(pos, vel, 100, 1);
     expect(pos).toBeCloseTo(100, 1);
+  });
+
+  it("flies a lifted quadratic Bezier to a point, holds, and respects reduced motion", () => {
+    const from = { x: 0, y: 0 };
+    const to = { x: 300, y: 100 };
+    const control = flightControl(from, to);
+    const distance = Math.hypot(to.x - from.x, to.y - from.y);
+    expect(control.x).toBeCloseTo(150, 5);
+    expect(control.y).toBeCloseTo(50 - distance * 0.2, 5);
+    const mid = flightPoint(from, control, to, 0.5);
+    expect(mid.x).toBeCloseTo(150, 5);
+    expect(mid.y).toBeLessThan(50);
+    expect(flightScale(0)).toBe(1);
+    expect(flightScale(0.5)).toBeGreaterThan(1);
+    expect(flightScale(1)).toBe(1);
+
+    const comet = new Comet();
+    comet.showTrail = false;
+    comet.flyTo(300, 100, 0);
+    expect(comet.animating(0)).toBe(true);
+    const duration = flightDuration(distance);
+    comet.update(duration / 2);
+    expect(comet.x).toBeGreaterThan(0);
+    expect(comet.x).toBeLessThan(300);
+    expect(comet.y).toBeLessThan(50);
+    comet.update(duration);
+    expect(comet.x).toBe(300);
+    expect(comet.y).toBe(100);
+    expect(comet.animating(duration + 1000)).toBe(false);
+  });
+
+  it("reduced_motion_disables_flight", () => {
+    const comet = new Comet();
+    comet.setReducedMotion(true);
+    comet.flyTo(300, 200, 0);
+    expect(comet.x).toBe(300);
+    expect(comet.y).toBe(200);
+    expect(comet.animating(1000)).toBe(false);
+    comet.update(200);
+    expect(comet.x).toBe(300);
+    expect(comet.y).toBe(200);
+    // Turning reduced motion on mid-flight snaps to the final point.
+    const flying = new Comet();
+    flying.flyTo(280, 120, 0);
+    flying.update(100);
+    expect(flying.x).toBeLessThan(280);
+    flying.setReducedMotion(true);
+    expect(flying.x).toBe(280);
+    expect(flying.y).toBe(120);
+    expect(flying.animating(1000)).toBe(false);
+    expect(sceneRotationY(2, 0.012, true)).toBe(0);
+    expect(sceneRotationY(2, 0.012, false)).not.toBe(0);
+  });
+});
+
+describe("debug boxes", () => {
+  it("debug_boxes_off_by_default", () => {
+    expect(debugBoxesEnabled(DEFAULT_PREFS)).toBe(false);
+    expect(debugBoxesEnabled(undefined)).toBe(false);
+    expect(debugBoxesEnabled({ ...DEFAULT_PREFS, debugBoxes: true })).toBe(true);
+  });
+
+  it("draws each snapshot item with its source colour and id", () => {
+    const colors = ["uia", "ocr", "icon", "ground"].map(debugSourceColor);
+    expect(new Set(colors).size).toBe(4);
+    const calls = { strokes: [] as Array<[number, number, number, number]>, labels: [] as string[], styles: [] as string[] };
+    const target: Record<string, unknown> = {
+      measureText: (text: string) => ({ width: text.length * 6 }),
+      strokeRect: (x: number, y: number, width: number, height: number) => calls.strokes.push([x, y, width, height]),
+      fillText: (text: string) => calls.labels.push(text),
+    };
+    const ctx = new Proxy(target, {
+      get(object, prop) {
+        if (typeof prop === "string" && prop in object) return object[prop];
+        return () => undefined;
+      },
+      set(object, prop, value) {
+        if (prop === "strokeStyle" || prop === "fillStyle") calls.styles.push(String(value));
+        if (typeof prop === "string") object[prop] = value;
+        return true;
+      },
+    }) as unknown as CanvasRenderingContext2D;
+    drawDebugBoxes(
+      ctx,
+      [
+        { id: 4, source: "uia", rect: { x: 10, y: 20, width: 80, height: 30 } },
+        { id: 7, source: "ocr", rect: { x: 120, y: 200, width: 60, height: 20 } },
+        { id: 8, source: "bad", rect: { x: Number.NaN, y: 0, width: 10, height: 10 } },
+      ],
+      640,
+      480,
+    );
+    expect(calls.strokes).toHaveLength(2);
+    expect(calls.labels).toEqual(["#4 uia", "#7 ocr"]);
+    expect(calls.styles).toContain(debugSourceColor("uia"));
+    expect(calls.styles).toContain(debugSourceColor("ocr"));
   });
 });
 
@@ -103,5 +202,58 @@ describe("speech failure", () => {
     spoken[0].onerror?.({} as SpeechSynthesisErrorEvent);
     await done;
     expect(starts).toBe(1);
+  });
+});
+
+describe("follow mark refresh scheduling", () => {
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+
+  it("follow_marks_idle_does_not_capture", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { FollowScheduler } = await import("../src/companion/overlay");
+    const overlaySource = readFileSync("src/companion/overlay.ts", "utf8");
+    expect(overlaySource).toContain("companion://input-activity");
+    expect(overlaySource).toContain('addEventListener("wheel"');
+    expect(overlaySource).toContain('addEventListener("scroll"');
+    expect(overlaySource).not.toContain(">= 140");
+    expect(overlaySource).not.toContain("lastFollow");
+
+    let calls = 0;
+    const releases: Array<() => void> = [];
+    const scheduler = new FollowScheduler(
+      () =>
+        new Promise<void>((resolve) => {
+          calls += 1;
+          releases.push(resolve);
+        }),
+      () => true,
+    );
+    // No timer and no frame invokes refresh; an idle overlay stays idle.
+    await flush();
+    expect(calls).toBe(0);
+    scheduler.notify();
+    expect(calls).toBe(1);
+    // Activity while a refresh is in flight coalesces into one trailing refresh.
+    scheduler.notify();
+    expect(calls).toBe(1);
+    releases.shift()?.();
+    await flush();
+    expect(calls).toBe(2);
+    releases.shift()?.();
+    await flush();
+
+    let marklessCalls = 0;
+    const markless = new FollowScheduler(
+      () => {
+        marklessCalls += 1;
+        return Promise.resolve();
+      },
+      () => false,
+    );
+    markless.notify();
+    await flush();
+    expect(marklessCalls).toBe(0);
   });
 });

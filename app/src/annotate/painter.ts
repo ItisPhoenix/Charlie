@@ -673,6 +673,23 @@ export class AnnotationPainter {
         }
         break;
       }
+      case "point": {
+        const radius = Math.max(9, Math.min(20, Math.min(size.x, size.y) * 0.22 || 12));
+        const grow = this.reducedMotion ? 1 : easeOutBack(Math.min(1, progress * 1.25));
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, Math.max(2, radius * grow), 0, Math.PI * 2);
+        strokeGlow(ctx);
+        if (progress > 0.2) {
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = ink;
+          ctx.fill();
+        }
+        if (op.text && progress > 0.45) {
+          this.drawPillLabel(ctx, pos.x - radius, Math.max(14, pos.y - radius - 32), op.text, viewWidth, viewHeight);
+        }
+        break;
+      }
       case "clear":
         break;
     }

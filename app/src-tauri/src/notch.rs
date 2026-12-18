@@ -43,11 +43,14 @@ pub struct UiPrefs {
     /// Settings → Island: use the roomier player while media is active on the Now tab.
     #[serde(default)]
     pub expand_player: bool,
+    /// Settings → Diagnostics: draw every snapshot item box with its source and id on the overlay.
+    #[serde(default)]
+    pub debug_boxes: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false }
+        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false }
     }
 }
 
@@ -184,8 +187,22 @@ mod tests {
 
     #[test]
     fn prefs_default_to_cursor_captions_with_a_trail_and_tolerate_missing_fields() {
-        assert_eq!(UiPrefs::default(), UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false });
+        assert_eq!(
+            UiPrefs::default(),
+            UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false }
+        );
         let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch","expandPlayer":true}"#).unwrap();
         assert_eq!(parsed, UiPrefs { captions: Place::Notch, expand_player: true, ..UiPrefs::default() });
+    }
+
+    #[test]
+    fn debug_boxes_off_by_default() {
+        assert!(!UiPrefs::default().debug_boxes);
+        let missing: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!missing.debug_boxes);
+        let saved = serde_json::to_value(UiPrefs { debug_boxes: true, ..UiPrefs::default() }).unwrap();
+        assert_eq!(saved["debugBoxes"], serde_json::json!(true));
+        let parsed: UiPrefs = serde_json::from_str(r#"{"debugBoxes":true}"#).unwrap();
+        assert!(parsed.debug_boxes);
     }
 }

@@ -60,6 +60,22 @@ fn activity_within(last_ms: u64, now_ms: u64, window_ms: u64) -> bool {
 pub(crate) fn note_input_activity() {
     LAST_ACTIVITY_MS.store(elapsed_ms().max(1), Ordering::Release);
     bump_generation();
+    notify_overlays();
+}
+
+/// Tells listening overlays to refresh item-anchored marks; throttled so drag motion cannot flood IPC.
+fn notify_overlays() {
+    static LAST_NOTIFY_MS: AtomicU64 = AtomicU64::new(0);
+    let now = elapsed_ms();
+    let last = LAST_NOTIFY_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 40 {
+        return;
+    }
+    LAST_NOTIFY_MS.store(now, Ordering::Relaxed);
+    if let Some(app) = crate::app_handle() {
+        use tauri::Emitter;
+        let _ = app.emit("companion://input-activity", ());
+    }
 }
 
 /// Wake [`wait_for_activity_change`] waiters without stamping activity

@@ -166,6 +166,24 @@ function scene3d(value: Value | undefined): Scene3d | null {
         })
         .filter((item) => item.text.length > 0)
     : undefined;
+  const anchor = recipe.anchor;
+  let sceneAnchor: Scene3d["anchor"];
+  if (typeof anchor === "number" && Number.isInteger(anchor) && anchor > 0) {
+    sceneAnchor = { kind: "item", id: anchor };
+  } else {
+    const region = object(anchor);
+    if (region) {
+      if (typeof region.id === "number" && Number.isInteger(region.id) && region.id > 0) {
+        sceneAnchor = { kind: "item", id: region.id };
+      } else {
+        const rx = number(region.x, 0);
+        const ry = number(region.y, 0);
+        const rw = number(region.w, 0);
+        const rh = number(region.h, 0);
+        if (rw > 0 && rh > 0) sceneAnchor = { kind: "region", x: clamp(rx, 0, 1279), y: clamp(ry, 0, 719), w: clamp(rw, 1, 1280), h: clamp(rh, 1, 720) };
+      }
+    }
+  }
   return {
     clear: recipe.clear === true,
     parts,
@@ -178,6 +196,7 @@ function scene3d(value: Value | undefined): Scene3d | null {
     spin_y: clamp(number(recipe.spin_y, 0.012), -0.1, 0.1),
     title: text(recipe.title).slice(0, 80) || undefined,
     ttl_ms: clamp(number(recipe.ttl_ms, 30_000), 500, 120_000),
+    anchor: sceneAnchor,
   };
 }
 

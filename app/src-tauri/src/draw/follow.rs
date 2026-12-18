@@ -3,6 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::draw_ops::{self, RawDrawOp};
@@ -12,6 +13,9 @@ const GRID_W: usize = 160;
 const GRID_H: usize = 90;
 const MAX_SHIFT_X: i32 = 16;
 const MAX_SHIFT_Y: i32 = 48;
+
+/// Input-activity generation of the last follow refresh; idle refreshes never capture the screen.
+static REFRESHED_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
 
 struct StoredGroup {
     monitor: (i32, i32, u32, u32),
@@ -56,12 +60,15 @@ pub(crate) fn remember(group_id: &str, raw: &[RawDrawOp], monitor: (i32, i32, u3
             }
         }
     }
+    crate::platform::input_watch::spawn();
     crate::lock_recovering(groups()).insert(group_id.to_string(), StoredGroup { monitor, raw: raw.to_vec(), last: payload.clone(), known, soft, created: std::time::Instant::now() });
+    crate::platform::input_watch::wake();
 }
 
 pub(crate) fn clear() {
     crate::lock_recovering(groups()).clear();
     crate::lock_recovering(grids()).clear();
+    REFRESHED_GEN.store(u64::MAX, Ordering::Release);
 }
 
 fn monitor_shift(monitor: (i32, i32, u32, u32)) -> (f64, f64) {
@@ -148,14 +155,21 @@ pub(crate) fn refresh_with(resolve: &dyn Fn(usize) -> Option<(i32, i32, i32, i32
     update
 }
 
-/// Re-resolves every followed group once; called from the overlay ticker.
-pub(crate) fn refresh() -> FollowUpdate {
-    if crate::lock_recovering(groups()).is_empty() {
+fn refresh_with_capture(activity_generation: u64, resolve: &dyn Fn(usize) -> Option<(i32, i32, i32, i32)>, capture: &dyn Fn((i32, i32, u32, u32)) -> (f64, f64)) -> FollowUpdate {
+    let monitors: HashSet<(i32, i32, u32, u32)> = crate::lock_recovering(groups()).values().map(|group| group.monitor).collect();
+    if monitors.is_empty() {
         return FollowUpdate::default();
     }
-    let monitors: HashSet<(i32, i32, u32, u32)> = crate::lock_recovering(groups()).values().map(|group| group.monitor).collect();
-    let shifts: HashMap<_, _> = monitors.into_iter().map(|monitor| (monitor, monitor_shift(monitor))).collect();
-    refresh_with(&crate::act::resolve_item_rect, &shifts)
+    if REFRESHED_GEN.swap(activity_generation, Ordering::AcqRel) == activity_generation {
+        return FollowUpdate::default();
+    }
+    let shifts: HashMap<_, _> = monitors.into_iter().map(|monitor| (monitor, capture(monitor))).collect();
+    refresh_with(resolve, &shifts)
+}
+
+/// Re-resolves every followed group once after input activity or scroll; idle ticks do not capture.
+pub(crate) fn refresh() -> FollowUpdate {
+    refresh_with_capture(crate::platform::input_watch::activity_generation(), &crate::act::resolve_item_rect, &monitor_shift)
 }
 
 #[cfg(test)]
@@ -243,6 +257,38 @@ mod tests {
         assert_eq!(update.updates[0]["ops"].as_array().map(Vec::len), Some(1));
         assert!(update.removed.is_empty());
         clear();
+    }
+
+    #[test]
+    fn follow_marks_idle_does_not_capture() {
+        let _guard = crate::lock_recovering(&TEST_LOCK);
+        clear();
+        let monitor = (0, 0, 1920, 1080);
+        let raw = vec![raw_op(json!({ "kind": "circle", "id": 1 }))];
+        let initial = (100, 100, 300, 140);
+        let mut placed = raw.clone();
+        draw_ops::place_on_items(&mut placed, monitor, |id| (id == 1).then_some(initial));
+        let payload = draw_ops::build_draw_payload(&draw_ops::validate_draw_ops(placed).unwrap(), "g");
+        let mut group = stored(raw, monitor, payload);
+        group.known.insert(1, initial);
+        crate::lock_recovering(groups()).insert("g".into(), group);
+        let captures = std::sync::atomic::AtomicUsize::new(0);
+        let capture = |_: (i32, i32, u32, u32)| {
+            captures.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            (0.0, 0.0)
+        };
+        refresh_with_capture(42, &|id| (id == 1).then_some(initial), &capture);
+        assert_eq!(captures.load(std::sync::atomic::Ordering::Acquire), 1);
+        let idle = refresh_with_capture(42, &|id| (id == 1).then_some((900, 900, 1000, 1000)), &capture);
+        assert_eq!(captures.load(std::sync::atomic::Ordering::Acquire), 1, "an idle refresh does not capture");
+        assert!(idle.updates.is_empty() && idle.removed.is_empty());
+        let moved = refresh_with_capture(43, &|id| (id == 1).then_some((900, 900, 1000, 1000)), &capture);
+        assert_eq!(captures.load(std::sync::atomic::Ordering::Acquire), 2, "activity triggers a refresh");
+        assert_eq!(moved.updates.len(), 1);
+        clear();
+        let no_groups = refresh_with_capture(44, &|_| None, &capture);
+        assert_eq!(captures.load(std::sync::atomic::Ordering::Acquire), 2, "no groups means no capture");
+        assert!(no_groups.updates.is_empty());
     }
 
     #[test]

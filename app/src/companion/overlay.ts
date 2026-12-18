@@ -5,13 +5,14 @@ import { CharlieCursor, type ActorEvent } from "./actor";
 import { Comet } from "./comet";
 import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
-import { AnnotationPainter } from "../annotate/painter";
-import { Scene3dPainter } from "../annotate/scene3d";
+import { AnnotationPainter, scalePoint } from "../annotate/painter";
+import type { Scene3dPainter } from "../annotate/scene3d";
 import { groupSteps, parseScript } from "../annotate/script";
 import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d } from "../annotate/types";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
 import "../ui/theme.css";
 import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
+import { debugBoxesEnabled, drawDebugBoxes, type DebugItem, type DebugItemsPayload } from "./debugBoxes";
 import { acceptsSay, showsImmediately } from "./sayDispatch";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
@@ -68,6 +69,34 @@ canvas { position: fixed; inset: 0; }
 @media (prefers-reduced-motion: reduce) { .them.wait { animation: none; } .bubble { transition: none; } }
 `;
 
+/** Coalesces input-activity and scroll triggers into follow refreshes; an idle overlay never invokes it. */
+export class FollowScheduler {
+  private running = false;
+  private rerun = false;
+  constructor(
+    private readonly refresh: () => Promise<void>,
+    private readonly hasMarks: () => boolean,
+  ) {}
+
+  notify(): void {
+    if (!this.hasMarks()) return;
+    if (this.running) {
+      this.rerun = true;
+      return;
+    }
+    this.running = true;
+    void this.refresh()
+      .catch(() => undefined)
+      .finally(() => {
+        this.running = false;
+        if (this.rerun) {
+          this.rerun = false;
+          this.notify();
+        }
+      });
+  }
+}
+
 export function startOverlay(): void {
   const style = document.createElement("style");
   style.textContent = STYLE;
@@ -88,7 +117,10 @@ export function startOverlay(): void {
   const comet = new Comet();
   const actor = new CharlieCursor();
   const painter = new AnnotationPainter();
-  const scene3d = new Scene3dPainter();
+  let scene3d: Scene3dPainter | null = null;
+  let scene3dLoad: Promise<Scene3dPainter | null> | null = null;
+  const pendingScenes: Draw3dPayload[] = [];
+  let debugItems: DebugItem[] = [];
   let turn = 0;
   let scriptRun = 0;
   let speaking: Promise<void>[] = [];
@@ -109,11 +141,79 @@ export function startOverlay(): void {
   // The window's own listen: the global one would also receive events emitted to the other monitors' overlays.
   const self = getCurrentWebviewWindow();
 
+  const motionQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  let reducedMotion = motionQuery?.matches ?? false;
+  const applyReducedMotion = (reduced: boolean): void => {
+    reducedMotion = reduced;
+    painter.setReducedMotion(reduced);
+    comet.setReducedMotion(reduced);
+    scene3d?.setReducedMotion(reduced);
+  };
+  applyReducedMotion(reducedMotion);
+  motionQuery?.addEventListener("change", (event) => applyReducedMotion(event.matches));
+
+  const ensureScene3d = (): Promise<Scene3dPainter | null> => {
+    if (scene3d) return Promise.resolve(scene3d);
+    if (!scene3dLoad) {
+      scene3dLoad = import("../annotate/scene3d")
+        .then((module) => {
+          const loaded = new module.Scene3dPainter();
+          loaded.setReducedMotion(reducedMotion);
+          scene3d = loaded;
+          for (const payload of pendingScenes.splice(0)) loaded.enqueue(payload);
+          return loaded;
+        })
+        .catch(() => {
+          scene3dLoad = null;
+          return null;
+        });
+    }
+    return scene3dLoad;
+  };
+  const enqueueScene = (payload: Draw3dPayload): void => {
+    if (scene3d) scene3d.enqueue(payload);
+    else {
+      pendingScenes.push(payload);
+      void ensureScene3d();
+    }
+    dirty = true;
+  };
+  const clearScene3d = (): void => {
+    pendingScenes.length = 0;
+    scene3d?.clear();
+  };
+
+  const followRefresh = new FollowScheduler(
+    () =>
+      invoke<{ updates: DrawPayload[]; removed: string[] }>("companion_follow_marks").then((result) => {
+        for (const payload of result.updates) painter.replaceGroup(payload);
+        for (const group of result.removed) painter.removeGroup(group);
+        if (result.updates.length > 0 || result.removed.length > 0) dirty = true;
+      }),
+    () => painter.activeCount() > 0,
+  );
+
+  const showDraw = (payload: DrawPayload): void => {
+    painter.enqueue(payload);
+    const width = payload.canvasWidth > 0 ? payload.canvasWidth : 1280;
+    const height = payload.canvasHeight > 0 ? payload.canvasHeight : 720;
+    const now = performance.now();
+    for (const op of payload.ops) {
+      if (op.kind !== "point") continue;
+      const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
+      comet.flyTo(at.x, at.y, now);
+    }
+    followRefresh.notify();
+    dirty = true;
+  };
+
   const notch = (state: NotchState): void => void emitTo("island", "notch://state", { ...state, from: self.label });
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
     comet.showTrail = next.trail;
     document.documentElement.dataset.theme = next.theme;
+    if (!debugBoxesEnabled(next)) debugItems = [];
+    dirty = true;
   };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
   void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
@@ -206,7 +306,7 @@ export function startOverlay(): void {
     hush();
     if (!keepMarks) {
       painter.clear();
-      scene3d.clear();
+      clearScene3d();
     }
   };
 
@@ -302,10 +402,10 @@ export function startOverlay(): void {
     const applyBeat = (ops: DrawOp[], scenes: Scene3d[]): void => {
       markIndex += 1;
       if (ops.length > 0) {
-        painter.enqueue({ groupId: `lesson-${lesson.id}-${markIndex}`, canvasWidth: 1280, canvasHeight: 720, ops });
+        showDraw({ groupId: `lesson-${lesson.id}-${markIndex}`, canvasWidth: 1280, canvasHeight: 720, ops });
       }
       for (const scene of scenes) {
-        scene3d.enqueue({ groupId: `lesson-${lesson.id}-${markIndex}-3d`, canvasWidth: 1280, canvasHeight: 720, scene });
+        enqueueScene({ groupId: `lesson-${lesson.id}-${markIndex}-3d`, canvasWidth: 1280, canvasHeight: 720, scene });
       }
       dirty = true;
     };
@@ -375,7 +475,7 @@ export function startOverlay(): void {
   };
 
   const publishHint = (text: string, draw: DrawPayload | null): void => {
-    if (draw) painter.enqueue(draw);
+    if (draw) showDraw(draw);
     say(text, 5000);
     dirty = true;
   };
@@ -398,8 +498,8 @@ export function startOverlay(): void {
     const show = (): void => {
       if (!acceptsSay(payload, turn)) return;
       comet.setState(payload.hands_free ? "listen" : "idle", performance.now());
-      if (payload.draw) painter.enqueue(payload.draw);
-      for (const scene of payload.scene ?? []) scene3d.enqueue(scene);
+      if (payload.draw) showDraw(payload.draw);
+      for (const scene of payload.scene ?? []) enqueueScene(scene);
       if (payload.next && payload.next.length > 0) showNext(payload.next);
       dirty = true;
       if (!payload.say) return;
@@ -422,7 +522,7 @@ export function startOverlay(): void {
   });
   void self.listen<null>("companion://clear", () => {
     painter.clear();
-    scene3d.clear();
+    clearScene3d();
     dirty = true;
   });
 
@@ -430,16 +530,25 @@ export function startOverlay(): void {
   void self.listen<{ text: string; draw: DrawPayload | null }>("companion://hint", ({ payload }) => publishHint(payload.text, payload.draw));
 
   // Marks placed by Charlie itself, such as a frame around the field that stopped it.
-  void self.listen<DrawPayload>("companion://point", ({ payload }) => {
-    painter.enqueue(payload);
-    dirty = true;
-  });
+  void self.listen<DrawPayload>("companion://point", ({ payload }) => showDraw(payload));
   // Rewind's marks: an answer's marks redrawn where they were, or none to clear them.
   void self.listen<DrawPayload[]>("companion://replay", ({ payload }) => {
     painter.clear();
-    for (const draw of payload) painter.enqueue(draw);
+    for (const draw of payload) showDraw(draw);
     dirty = true;
   });
+  void self.listen<DebugItemsPayload>("companion://debug-items", ({ payload }) => {
+    if (!debugBoxesEnabled(prefs)) return;
+    debugItems = payload.items;
+    dirty = true;
+  });
+  // Input activity and wheel scrolling ask for one mark-follow refresh; there is no idle polling.
+  void listen<null>("companion://input-activity", () => {
+    followRefresh.notify();
+    dirty = true;
+  });
+  addEventListener("wheel", () => followRefresh.notify(), { passive: true });
+  addEventListener("scroll", () => followRefresh.notify(), { passive: true });
   void self.listen<Exchange>("companion://reopen", ({ payload }) => {
     stopTurn(true);
     say("");
@@ -542,29 +651,10 @@ export function startOverlay(): void {
   });
 
   let lastPerf = performance.now();
-  let lastFollow = 0;
-  let following = false;
-  const followMarks = (): void => {
-    if (following || painter.activeCount() === 0) return;
-    following = true;
-    void invoke<{ updates: DrawPayload[]; removed: string[] }>("companion_follow_marks")
-      .then((result) => {
-        for (const payload of result.updates) painter.replaceGroup(payload);
-        for (const group of result.removed) painter.removeGroup(group);
-        if (result.updates.length > 0 || result.removed.length > 0) dirty = true;
-      })
-      .finally(() => {
-        following = false;
-      });
-  };
   const frame = (now: number): void => {
     requestAnimationFrame(frame);
-    scene3d.render(now, innerWidth, innerHeight);
-    if (now - lastFollow >= 140) {
-      lastFollow = now;
-      followMarks();
-    }
-    if (!dirty && !comet.animating(now) && !actor.animating(now) && painter.activeCount() === 0 && scene3d.activeCount() === 0) return;
+    scene3d?.render(now, innerWidth, innerHeight);
+    if (!dirty && !comet.animating(now) && !actor.animating(now) && painter.activeCount() === 0 && (scene3d?.activeCount() ?? 0) === 0) return;
     const start = performance.now();
     dirty = false;
     comet.update(now);
@@ -572,6 +662,7 @@ export function startOverlay(): void {
     placeNext();
     g.clearRect(0, 0, innerWidth, innerHeight);
     painter.render(g, innerWidth, innerHeight, now);
+    if (debugBoxesEnabled(prefs) && debugItems.length > 0) drawDebugBoxes(g, debugItems, innerWidth, innerHeight);
     drawLasso(g, lasso);
     comet.draw(g, now);
     actor.draw(g, now);

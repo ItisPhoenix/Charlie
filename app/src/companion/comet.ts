@@ -6,8 +6,45 @@ export type CometState = "idle" | "listen" | "think" | "act" | "done" | "hand";
 export const OFFSET = { x: 22, y: 24 };
 const TRAIL_MS = 380;
 const REST_ANGLE = -0.75;
+const FLIGHT_LIFT = 0.2;
+const FLIGHT_GROW = 0.22;
+const FLIGHT_MIN_MS = 420;
+const FLIGHT_MAX_MS = 1200;
 
 type TrailPoint = { x: number; y: number; t: number };
+export type FlightPoint = { x: number; y: number };
+
+/** Ease in/out for comet point flights. */
+export function easeInOut(t: number): number {
+  const x = Math.min(1, Math.max(0, t));
+  return x * x * (3 - 2 * x);
+}
+
+/** Quadratic Bezier control point: the midpoint lifted by ~20% of the travel distance. */
+export function flightControl(from: FlightPoint, to: FlightPoint): FlightPoint {
+  const distance = Math.hypot(to.x - from.x, to.y - from.y);
+  return { x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5 - distance * FLIGHT_LIFT };
+}
+
+export function flightDuration(distance: number): number {
+  return Math.max(FLIGHT_MIN_MS, Math.min(FLIGHT_MAX_MS, 320 + distance * 0.9));
+}
+
+/** Point along the quadratic Bezier flight at eased progress `t`. */
+export function flightPoint(from: FlightPoint, control: FlightPoint, to: FlightPoint, t: number): FlightPoint {
+  const e = easeInOut(t);
+  const u = 1 - e;
+  return {
+    x: u * u * from.x + 2 * u * e * control.x + e * e * to.x,
+    y: u * u * from.y + 2 * u * e * control.y + e * e * to.y,
+  };
+}
+
+/** Slight scale-up mid-flight, settling back to 1 at the target. */
+export function flightScale(t: number): number {
+  const x = Math.min(1, Math.max(0, t));
+  return 1 + FLIGHT_GROW * Math.sin(Math.PI * x);
+}
 
 /** One spring step toward the target; returns the new position and velocity. */
 export function springStep(pos: number, vel: number, target: number, dt: number): [number, number] {
@@ -29,7 +66,21 @@ export class Comet {
   private state: CometState = "idle";
   private stateSince = 0;
   private last = 0;
+  private reducedMotion = false;
+  private flight: { from: FlightPoint; control: FlightPoint; to: FlightPoint; start: number; duration: number } | null = null;
   private readonly blend = new Blend();
+
+  setReducedMotion(enabled: boolean): void {
+    this.reducedMotion = enabled;
+    if (enabled && this.flight) {
+      this.x = this.flight.to.x;
+      this.y = this.flight.to.y;
+      this.vx = 0;
+      this.vy = 0;
+      this.flight = null;
+      this.trail = [];
+    }
+  }
 
   follow(x: number, y: number, inside: boolean): void {
     this.target = { x: x + OFFSET.x, y: y + OFFSET.y };
@@ -39,6 +90,27 @@ export class Comet {
       this.trail = [];
     }
     this.visible = inside;
+    this.flight = null;
+  }
+
+  /** Flies the comet along a lifted quadratic Bezier to a pointed spot, then holds there until the cursor moves. */
+  flyTo(x: number, y: number, now: number): void {
+    this.visible = true;
+    this.vx = 0;
+    this.vy = 0;
+    this.target = { x, y };
+    if (this.reducedMotion) {
+      this.x = x;
+      this.y = y;
+      this.flight = null;
+      this.trail = [];
+      this.angle = REST_ANGLE;
+      return;
+    }
+    const from = { x: this.x, y: this.y };
+    const to = { x, y };
+    const distance = Math.hypot(to.x - from.x, to.y - from.y);
+    this.flight = { from, control: flightControl(from, to), to, start: now, duration: flightDuration(distance) };
   }
 
   setState(state: CometState, now: number): void {
@@ -49,6 +121,7 @@ export class Comet {
 
   /** Whether another frame changes anything; idle frames are skipped so the overlay stays cheap. */
   animating(now: number): boolean {
+    if (this.flight) return true;
     const moving = Math.hypot(this.vx, this.vy) > 0.05 || Math.hypot(this.target.x - this.x, this.target.y - this.y) > 0.5;
     return moving || this.trail.length > 0 || this.state !== "idle" || this.blend.blending(now);
   }
@@ -56,6 +129,25 @@ export class Comet {
   update(now: number): void {
     const dt = this.last ? Math.min(32, now - this.last) / 16.67 : 1;
     this.last = now;
+    if (this.flight) {
+      const flight = this.flight;
+      const t = Math.min(1, Math.max(0, (now - flight.start) / flight.duration));
+      const eased = easeInOut(t);
+      const u = 1 - eased;
+      this.x = u * u * flight.from.x + 2 * u * eased * flight.control.x + eased * eased * flight.to.x;
+      this.y = u * u * flight.from.y + 2 * u * eased * flight.control.y + eased * eased * flight.to.y;
+      const dx = 2 * u * (flight.control.x - flight.from.x) + 2 * eased * (flight.to.x - flight.control.x);
+      const dy = 2 * u * (flight.control.y - flight.from.y) + 2 * eased * (flight.to.y - flight.control.y);
+      if (Math.hypot(dx, dy) > 1) this.angle = Math.atan2(dy, dx);
+      if (this.showTrail) this.trail.push({ x: this.x, y: this.y, t: now });
+      if (t >= 1) {
+        this.x = flight.to.x;
+        this.y = flight.to.y;
+        this.flight = null;
+      }
+      this.trail = this.trail.filter((point) => now - point.t < TRAIL_MS);
+      return;
+    }
     [this.x, this.vx] = springStep(this.x, this.vx, this.target.x, dt);
     [this.y, this.vy] = springStep(this.y, this.vy, this.target.y, dt);
     if (Math.hypot(this.vx, this.vy) > 2.5) {
@@ -87,7 +179,9 @@ export class Comet {
       g.globalAlpha = 1;
     }
     g.rotate(-0.12);
-    g.scale(1.4 * pulse, 1.4 * pulse);
+    const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
+    const size = 1.4 * pulse * grow;
+    g.scale(size, size);
     const fill = g.createLinearGradient(0, 0, 11, 15);
     fill.addColorStop(0, c1);
     fill.addColorStop(1, c2);
