@@ -103,6 +103,34 @@ pub(super) struct LiveCapture {
 
 pub(super) fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCapture {
     let started = Instant::now();
+    match crate::platform::screen_capture::capture_monitor_observation(monitor) {
+        Some(frame) => {
+            let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+            capture_live_frame(monitor, frame, pixels, focus, started)
+        }
+        None => capture_live_fallback(monitor, focus, started),
+    }
+}
+
+/// Finishes a live capture from a frame already observed by the quick pixel check.
+fn capture_live_frame(
+    monitor: Monitor,
+    frame: crate::platform::capture_dxgi::CapturedFrame,
+    pixels: crate::frame_gate::PixelSignature,
+    focus: crate::act::Focus,
+    started: Instant,
+) -> LiveCapture {
+    let reading = crate::act::start_items_read();
+    let items = reading.finish(monitor, Some(&frame), &focus);
+    let jpeg = crate::platform::screen_capture::encode_observation_jpeg(frame);
+    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
+    let screen = Some(items.summary());
+    let text = Some(items.text);
+    LiveCapture { jpeg, items: text, screen, pixels: Some(pixels) }
+}
+
+/// Old capture-question path kept for platforms or frames where a direct monitor frame is unavailable.
+fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: Instant) -> LiveCapture {
     let reading = crate::act::start_items_read();
     let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
     let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
@@ -113,6 +141,9 @@ pub(super) fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCa
     let text = Some(items.text);
     LiveCapture { jpeg, items: text, screen, pixels }
 }
+
+/// Even on a still picture, refresh items every so often so accessibility-only changes are still noticed.
+const UNCHANGED_FULL_EVERY: u32 = 10;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn screen_loop(
@@ -126,6 +157,7 @@ pub(super) async fn screen_loop(
     share: ScreenShare,
 ) {
     let mut forced_pending = false;
+    let mut unchanged_ticks = 0u32;
     let mut requests = ScreenRequests::default();
     loop {
         let mut monitor_override: Option<Monitor> = None;
@@ -159,21 +191,40 @@ pub(super) async fn screen_loop(
             .or_else(crate::platform::monitors::active_monitor_rect)
             .or_else(|| crate::lock_recovering(&view).monitor)
             .unwrap_or((0, 0, 1920, 1080));
-        let capture = match tauri::async_runtime::spawn_blocking(move || capture_live(monitor, focus)).await {
-            Ok(capture) => capture,
-            Err(_) => continue,
-        };
         if !upload {
             let mut latest = crate::lock_recovering(&view);
             latest.monitor = Some(monitor);
-            if let Some(jpeg) = &capture.jpeg {
-                latest.jpeg = Some(jpeg.clone());
-            }
-            if let Some(items) = &capture.items {
-                latest.items = Some(items.clone());
-            }
             continue;
         }
+        let observed = tauri::async_runtime::spawn_blocking(move || {
+            crate::platform::screen_capture::capture_monitor_observation(monitor).map(|frame| {
+                let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+                (frame, pixels)
+            })
+        })
+        .await;
+        let capture = match observed {
+            Ok(Some((frame, pixels))) => {
+                if !forced && gate.pixels_unchanged(&pixels) && unchanged_ticks < UNCHANGED_FULL_EVERY {
+                    unchanged_ticks += 1;
+                    let _ = gate.observe(crate::frame_gate::GateMode::Live, Some(&pixels), None, false, 0);
+                    continue;
+                }
+                unchanged_ticks = 0;
+                let started = Instant::now();
+                tauri::async_runtime::spawn_blocking(move || capture_live_frame(monitor, frame, pixels, focus, started)).await
+            }
+            Ok(None) => {
+                unchanged_ticks = 0;
+                let started = Instant::now();
+                tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await
+            }
+            Err(_) => continue,
+        };
+        let capture = match capture {
+            Ok(capture) => capture,
+            Err(_) => continue,
+        };
         let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
         let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), forced, bytes);
         if step.forced || step.pixels_changed || step.items_changed {

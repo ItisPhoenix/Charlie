@@ -2411,6 +2411,28 @@ pub(crate) fn current_summary() -> Option<ScreenSummary> {
     last.as_ref().map(Snapshot::summary)
 }
 
+/// Latest diagnostic read for the live debug view; never used for acting.
+static DEBUG_LAST: Mutex<Option<ScreenSummary>> = Mutex::new(None);
+
+/// Read-only copy of the latest live debug snapshot.
+pub(crate) fn debug_summary() -> Option<ScreenSummary> {
+    crate::lock_recovering(&DEBUG_LAST).clone()
+}
+
+pub(crate) fn clear_debug_summary() {
+    *crate::lock_recovering(&DEBUG_LAST) = None;
+}
+
+/// Reads the screen for the live debug view without replacing the snapshot that actions resolve against.
+pub(crate) fn capture_debug_summary(monitor: (i32, i32, u32, u32)) -> Option<ScreenSummary> {
+    let reading = start_items_read();
+    let frame = crate::platform::screen_capture::capture_monitor_observation(monitor);
+    let items = reading.finish(monitor, frame.as_ref(), &Focus::default());
+    let summary = items.summary();
+    *crate::lock_recovering(&DEBUG_LAST) = Some(summary.clone());
+    Some(summary)
+}
+
 /// Synchronous read: starts the UI Automation read and waits for the frame's OCR.
 pub(crate) fn screen_items(monitor: (i32, i32, u32, u32), frame: Option<&crate::platform::capture_dxgi::CapturedFrame>, focus: &Focus) -> Items {
     start_items_read().finish(monitor, frame, focus)

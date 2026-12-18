@@ -208,8 +208,9 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
     }
     crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
     refresh_overlays(app);
-    let app = app.clone();
-    std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(app))?;
+    let input_app = app.clone();
+    std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(input_app))?;
+    std::thread::Builder::new().name("charlie-debug".into()).spawn(debug_boxes_loop)?;
     Ok(())
 }
 
@@ -265,6 +266,42 @@ fn set_pointer_capture(captured: &mut Vec<String>, label: &str, capture: bool) {
         }
     } else {
         captured.retain(|item| item != label);
+    }
+}
+
+/// How often the debug view refreshes while it is on.
+const DEBUG_BOXES_EVERY: Duration = Duration::from_millis(500);
+/// How often the background loop notices the debug view being turned on or off.
+const DEBUG_BOXES_OFF_EVERY: Duration = Duration::from_millis(250);
+
+/// Refreshes what Charlie sees while the diagnostics debug view is on, without touching acting snapshots.
+fn debug_boxes_loop() {
+    let mut active = false;
+    loop {
+        if !crate::notch::debug_boxes_enabled() {
+            if active {
+                active = false;
+                crate::act::clear_debug_summary();
+            }
+            std::thread::sleep(DEBUG_BOXES_OFF_EVERY);
+            continue;
+        }
+        active = true;
+        let started = Instant::now();
+        let monitor = crate::platform::monitors::active_monitor_rect().unwrap_or((0, 0, 1920, 1080));
+        crate::act::capture_debug_summary(monitor);
+        std::thread::sleep(DEBUG_BOXES_EVERY.saturating_sub(started.elapsed()));
+    }
+}
+
+/// Pure: next last-seen debug generation and whether to send boxes to the overlays.
+fn debug_emit_step(enabled: bool, last: Option<u64>, current: Option<u64>) -> (Option<u64>, bool) {
+    if !enabled {
+        return (None, last.is_some());
+    }
+    match current {
+        Some(generation) if Some(generation) != last => (Some(generation), true),
+        _ => (last, false),
     }
 }
 
@@ -329,16 +366,13 @@ fn input_loop(app: AppHandle) {
         }
         if last_debug.elapsed() >= Duration::from_millis(250) {
             last_debug = Instant::now();
-            if crate::notch::load_prefs(&app).debug_boxes {
-                let summary = crate::act::current_summary();
-                let generation = summary.as_ref().map(|summary| summary.generation);
-                if generation != last_debug_gen {
-                    last_debug_gen = generation;
-                    emit_debug_items(&app, &overlays, summary.as_ref());
-                }
-            } else if last_debug_gen.is_some() {
-                last_debug_gen = None;
-                emit_debug_items(&app, &overlays, None);
+            let enabled = crate::notch::debug_boxes_enabled();
+            let summary = if enabled { crate::act::debug_summary() } else { None };
+            let current = summary.as_ref().map(|summary| summary.generation);
+            let (next_gen, emit) = debug_emit_step(enabled, last_debug_gen, current);
+            last_debug_gen = next_gen;
+            if emit {
+                emit_debug_items(&app, &overlays, summary.as_ref());
             }
         }
 
@@ -346,6 +380,7 @@ fn input_loop(app: AppHandle) {
         // Esc stops Charlie's hands at once; the key still reaches the app, as every key does.
         let acting = ACTING.load(Ordering::Acquire);
         if keys.esc && !esc_was && acting != 0 && acting == GENERATION.load(Ordering::Acquire) && !crate::act::sent_keys_lately() {
+            crate::turns::note_stop_requested();
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
         if keys.esc && !esc_was && !crate::act::sent_keys_lately() {
@@ -1177,6 +1212,7 @@ pub(crate) fn stop_locally(app: &AppHandle) {
     crate::act::clear_pending_plan();
     crate::act::clear_plan_request();
     crate::live::clear_graphics(Some(app));
+    crate::turns::note_stop_halted();
 }
 
 async fn answer_command(app: &AppHandle, label: &str, turn: u32, command: crate::listen::VoiceCommand) -> Result<(), String> {
@@ -1783,6 +1819,16 @@ mod tests {
         assert!(!fast_lane_verified_changed("Clicked Save, nothing changed."));
         assert!(crate::tts_text::asked_question("Did that open Notepad?"));
         assert!(!crate::tts_text::asked_question("click Save"));
+    }
+
+    #[test]
+    fn debug_boxes_emit_each_new_snapshot_and_clear_once_when_off() {
+        assert_eq!(debug_emit_step(true, None, None), (None, false), "no read yet");
+        assert_eq!(debug_emit_step(true, None, Some(1)), (Some(1), true), "first live read is sent");
+        assert_eq!(debug_emit_step(true, Some(1), Some(1)), (Some(1), false), "same read is not resent");
+        assert_eq!(debug_emit_step(true, Some(1), Some(2)), (Some(2), true), "a fresh read is sent at once");
+        assert_eq!(debug_emit_step(false, Some(2), None), (None, true), "turning it off clears the boxes");
+        assert_eq!(debug_emit_step(false, None, None), (None, false), "stays quiet while off");
     }
 
     #[test]

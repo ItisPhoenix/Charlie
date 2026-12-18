@@ -93,6 +93,7 @@ export function installMock(params: URLSearchParams): void {
     minimized: false,
     expandPlayer: true,
     debugBoxes: false,
+    glassNotch: false,
   };
   let voice = {
     stt_model: "stt",
@@ -231,6 +232,7 @@ export function installMock(params: URLSearchParams): void {
           models = models.map((item) => (item.id === input.id ? { ...item, state: "not_downloaded", pct: null } : item));
           return models;
         },
+        voice_preview: () => null,
         models_choose_file: () => null,
         models_add_user: () => models[0] ?? null,
         dictation_view: () => dictation,

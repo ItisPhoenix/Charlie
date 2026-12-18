@@ -100,6 +100,7 @@ export function IslandPage() {
       </div>
       <Group title="Look">
         <Segmented label="Theme" hint="Notch, island, Settings and cursor chat" value={prefs.theme} options={THEME_OPTIONS} onChange={(next) => changePrefs({ theme: next as UiPrefs["theme"] })} />
+        <Toggle label="Glass notch" hint="See-through glass for the notch and island" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
         <Toggle label="Minimized" hint="A thin line while closed. Click it to open." checked={prefs.minimized} onChange={(minimized) => changePrefs({ minimized })} />
         <Toggle label="Expanded media player" hint="Bigger artwork and controls while music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
       </Group>

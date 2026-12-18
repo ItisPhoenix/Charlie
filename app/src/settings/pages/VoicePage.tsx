@@ -44,7 +44,7 @@ function parseDictionary(text: string): [string, string][] {
 
 export function VoicePage() {
   const markSaved = useSaved();
-  const { models, error: modelError, download, stop, activateModel, remove, chooseFile, setError } = useModels();
+  const { models, error: modelError, download, stop, activateModel, remove, playSample, chooseFile, setError } = useModels();
   const [voice, setVoice] = useState<VoiceModelsView | null>(null);
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
   const [dictation, setDictation] = useState<DictationView | null>(null);
@@ -279,6 +279,7 @@ export function VoicePage() {
               onStop={(id) => void stop(id)}
               onUse={(id) => void changeActiveModel("use", id)}
               onRemove={(id) => void changeActiveModel("remove", id)}
+              onPlaySample={(id) => void playSample(id)}
             />
           ))}
         {ttsSource === "user" && (

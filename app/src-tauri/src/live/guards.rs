@@ -9,8 +9,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) use crate::tts_text::{normalized_words, word_overlap, SpeechGuard};
 
-/// No echo-cancellation provider is wired into this build, so speaker barge-in stays closed.
-pub(super) const ECHO_CANCELLATION_RUNNING: bool = false;
 pub(super) const DELEGATE_UNAVAILABLE: &str = "Delegate is not available here.";
 pub(super) const ACT_SILENT_DONE: &str = "Done; do not speak unless it failed or the user asked a question";
 

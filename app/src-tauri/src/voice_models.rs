@@ -231,6 +231,10 @@ pub(crate) fn active_tts_spec() -> Option<ActiveModelSpec> {
     Some(spec)
 }
 
+pub(crate) fn tts_spec_for(id: &str) -> Option<ActiveModelSpec> {
+    selected_spec(id, "tts")
+}
+
 pub(crate) fn active_tts_id() -> Option<String> {
     active_tts_spec().map(|spec| spec.id)
 }
@@ -252,11 +256,15 @@ pub(crate) fn remember_voice(prefs: &mut VoiceModels, id: &str, voice: &str) -> 
     canonical
 }
 
-pub(crate) fn active_voice_for_spec(spec: &ActiveModelSpec) -> String {
+/// The chosen voice for one model, without environment overrides; used for previews.
+pub(crate) fn voice_for_spec(spec: &ActiveModelSpec) -> String {
     let prefs = load();
-    let raw = env_value("CHARLIE_TTS_VOICE")
-        .or_else(|| remembered_voice(&prefs, &spec.id))
-        .unwrap_or_default();
+    let raw = remembered_voice(&prefs, &spec.id).unwrap_or_default();
+    normalize_voice(&spec.id, &raw)
+}
+
+pub(crate) fn active_voice_for_spec(spec: &ActiveModelSpec) -> String {
+    let raw = env_value("CHARLIE_TTS_VOICE").unwrap_or_else(|| voice_for_spec(spec));
     normalize_voice(&spec.id, &raw)
 }
 

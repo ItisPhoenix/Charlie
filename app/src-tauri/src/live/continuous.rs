@@ -1,7 +1,7 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{failure_status, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, ScreenShare, TurnGuard, ECHO_CANCELLATION_RUNNING};
+use super::guards::{failure_status, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, ScreenShare, TurnGuard};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use crate::brain::{BrainSettings, Line};
 use crate::draw::draw_ops::{build_draw3d_payload, place_on_items, validate_scene_3d, RawScene3d};
@@ -580,7 +580,7 @@ async fn run_session(
         let (sink, mut stream) = ws.split();
         let sink: Sink = Arc::new(Mutex::new(sink));
         let (kind, tail) = current_output();
-        let output_gate = Arc::new(StdMutex::new(EchoGate::new(kind, tail, ECHO_CANCELLATION_RUNNING)));
+        let output_gate = Arc::new(StdMutex::new(EchoGate::new(kind, tail, crate::echo::echo_cancellation_running())));
         let guard = Arc::new(StdMutex::new(TurnGuard::new()));
 
         let initial_monitor = crate::lock_recovering(&owner).screen_monitor().or_else(crate::platform::monitors::active_monitor_rect).unwrap_or((0, 0, 1920, 1080));
@@ -670,7 +670,7 @@ async fn run_session(
                 let queue_len = crate::lock_recovering(&audio_queue).len();
                 let open = {
                     let mut gate = crate::lock_recovering(&audio_gate);
-                    gate.set_output(kind, tail, ECHO_CANCELLATION_RUNNING);
+                    gate.set_output(kind, tail, crate::echo::echo_cancellation_running());
                     gate.check(now, queue_len)
                 };
                 if !open {
@@ -1046,6 +1046,7 @@ fn reset_live_turn(
     clear_resume: bool,
     dismiss_prompt: bool,
 ) {
+    crate::turns::note_stop_halted();
     stop_speaking(queue, held);
     clear_graphics(Some(app));
     crate::companion::cancel_generation();

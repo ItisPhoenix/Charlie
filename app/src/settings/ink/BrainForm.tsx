@@ -119,6 +119,26 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const savedSnapshot = useRef("");
   const savedUrl = useRef(LOCAL_APP_URLS.lmstudio);
   const pending = useRef<{ snapshot: string; payload: Record<string, unknown> } | null>(null);
+  const fetchedLiveKey = useRef("");
+
+  const fetchLiveModels = async (quiet = false, typedKey = liveKey): Promise<void> => {
+    const key = typedKey.trim();
+    if (!quiet) {
+      setBusy("live");
+      setError("");
+    }
+    try {
+      const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: key || null });
+      fetchedLiveKey.current = key || "saved";
+      setLiveModels(list);
+      setLiveModel((current) => current || list[0] || "");
+      if (!quiet && list.length === 0) setError("No Gemini Live models were found for that key.");
+    } catch (error) {
+      if (!quiet) setError(String(error));
+    } finally {
+      if (!quiet) setBusy(null);
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -178,6 +198,17 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setDelegateHermes(fields.delegateHermes);
         savedSnapshot.current = snapshotOf(fields);
         loaded.current = true;
+        if (view.brain_kind === "gemini_live" && (view.has_live_key || view.has_key)) {
+          void invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: null }).then(
+            (list) => {
+              if (!alive) return;
+              fetchedLiveKey.current = "saved";
+              setLiveModels(list);
+              setLiveModel((current) => current || list[0] || "");
+            },
+            () => undefined,
+          );
+        }
       } catch (error) {
         if (alive) setError(String(error));
       }
@@ -255,7 +286,12 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           savedSnapshot.current = snap;
           savedUrl.current = normalizedEndpointUrl(String(payload.baseUrl ?? next.baseUrl));
           if (next.key.trim()) setHasKey(true);
-          if (next.liveKey.trim()) setHasLiveKey(true);
+          if (next.liveKey.trim()) {
+            setHasLiveKey(true);
+            if (next.kind === "gemini_live" && fetchedLiveKey.current !== next.liveKey.trim()) {
+              void fetchLiveModels(true, next.liveKey);
+            }
+          }
           setError("");
           markSaved();
         },
@@ -311,6 +347,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       }
     } else if (next === "gemini_live") {
       setLiveModels(liveModel ? [liveModel] : []);
+      if (hasLiveKey || liveKey.trim()) void fetchLiveModels(true);
     }
   };
 
@@ -343,12 +380,25 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
   const test = async (): Promise<void> => {
     setError("");
-    try {
-      if (displayKind === "gemini_live") {
-        await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: liveKey.trim() || null });
-      } else {
-        await invoke<string[]>("brain_models", { baseUrl: url, key: key.trim() || null });
+    if (displayKind === "gemini_live") {
+      setBusy("live");
+      try {
+        const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: liveKey.trim() || null });
+        setLiveModels(list);
+        setLiveModel((current) => current || list[0] || "");
+        setTested(true);
+      } catch (error) {
+        setTested(false);
+        setError(String(error));
+      } finally {
+        setBusy(null);
       }
+      return;
+    }
+    try {
+      const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key.trim() || null });
+      setModels(list);
+      setModel((current) => current || list[0] || "");
       setTested(true);
     } catch (error) {
       setTested(false);
@@ -394,13 +444,23 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               }}
             />
             <Field label="Key" hint="Kept on this PC" type="password" mono value={key} onChange={setKey} placeholder={hasKey ? "••••••••••••3f9a" : ""} />
-            <Select label="Model" value={model} options={modelOptions} onChange={setModel} placeholder="Pick one after the key works" />
+            <Row label="Model">
+              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick one after the key works" />
+              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+                {REFRESH_ICON}
+              </button>
+            </Row>
           </>
         )}
         {displayKind === "gemini_live" && (
           <>
             <Field label="Gemini key" hint="Kept on this PC" type="password" mono value={liveKey} onChange={setLiveKey} placeholder={hasLiveKey ? "••••••••••••a71c" : ""} />
-            <Select label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Gemini 2.5 Flash Live" />
+            <Row label="Model">
+              <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Gemini 2.5 Flash Live" />
+              <button type="button" className={`ink-icon-btn${busy === "live" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void fetchLiveModels()} disabled={busy !== null}>
+                {REFRESH_ICON}
+              </button>
+            </Row>
           </>
         )}
         <Buttons label="Check it works">

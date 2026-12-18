@@ -9,6 +9,7 @@ import {
   confirmText,
   isLiveGeminiListen,
   isReconnectingStatus,
+  micControl,
   outputLabel,
   pillWidth,
   reconnectCaption,
@@ -37,7 +38,9 @@ const confirmRing = (seconds: number) =>
   `<svg class="confirm-ring" viewBox="0 0 28 28" width="22" height="22" aria-hidden="true" style="flex:0 0 auto;transform:rotate(-90deg)"><circle cx="14" cy="14" r="12" fill="none" stroke="var(--ink-pLine)" stroke-width="3"></circle><circle class="cring" cx="14" cy="14" r="12" fill="none" stroke="var(--ink-acc)" stroke-width="3" stroke-dasharray="75.4" stroke-linecap="round" style="animation:cring ${seconds}s linear infinite"></circle></svg>`;
 
 const micIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0"></path></svg>`;
+const micPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M4 4l16 16"></path></svg>`;
 const screenIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM10 9v4M14 9v4"></path></svg>`;
+const screenPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM4 4l16 16"></path></svg>`;
 const pointerIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"></path></svg>`;
 const pauseIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"></path></svg>`;
 const lockIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 11V8a6 6 0 0 1 12 0v3M5 11h14v10H5z"></path></svg>`;
@@ -86,12 +89,14 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
     const paused = Boolean(state.paused ?? opts.livePaused);
     const screenPaused = Boolean(state.screen_paused ?? opts.liveScreenPaused);
     const screen = screenControl(screenPaused);
+    const mic = micControl(paused);
     const label = paused ? "Paused" : "Listening";
+    const aria = `${label}${screenPaused ? " · Screen paused" : ""}${output ? ` · Output: ${output}` : ""}`;
     return (
-      `<div class="pill-card pill-live" role="status" aria-label="${attr(`${label}${output ? ` · Output: ${output}` : ""}`)}">` +
+      `<div class="pill-card pill-live${paused ? " is-paused" : ""}${screenPaused ? " is-screen-paused" : ""}" role="status" aria-label="${attr(aria)}">` +
       `<div class="pill-row">${bars(4)}<span class="pill-label">${label}</span>${tag}` +
-      `<button type="button" class="pill-icon-btn cbtn" data-action="live-pause" aria-label="${paused ? "Resume the microphone" : "Pause the microphone"}" title="${paused ? "Resume the microphone" : "Pause the microphone"}">${micIcon}</button>` +
-      `<button type="button" class="pill-icon-btn cbtn" data-action="live-screen" aria-label="${screen.aria}" title="${screen.aria}">${screenIcon}</button>` +
+      `<button type="button" class="pill-icon-btn cbtn ${paused ? "is-paused" : "is-on"}" data-action="live-pause" aria-label="${mic.aria}" aria-pressed="${mic.pressed}" title="${mic.aria}">${paused ? micPausedIcon : micIcon}</button>` +
+      `<button type="button" class="pill-icon-btn cbtn ${screenPaused ? "is-paused" : "is-on"}" data-action="live-screen" aria-label="${screen.aria}" aria-pressed="${screenPaused}" title="${screen.aria}">${screenPaused ? screenPausedIcon : screenIcon}</button>` +
       `<button type="button" class="pill-stop cbtn" data-action="live-stop" aria-label="Stop speaking and acting">Stop</button>` +
       `</div></div>`
     );

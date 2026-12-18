@@ -81,6 +81,7 @@ pub(crate) fn maybe_show(app: &tauri::AppHandle) {
         return;
     }
     if let Some(window) = tauri::Manager::get_webview_window(app, "onboarding") {
+        crate::platform::screen_capture::exclude_window_from_capture(&window);
         show_window(&window);
     }
 }
@@ -88,6 +89,7 @@ pub(crate) fn maybe_show(app: &tauri::AppHandle) {
 #[tauri::command]
 pub fn onboarding_open(app: tauri::AppHandle) -> Result<(), String> {
     let window = tauri::Manager::get_webview_window(&app, "onboarding").ok_or("The welcome window is unavailable.")?;
+    crate::platform::screen_capture::exclude_window_from_capture(&window);
     show_window(&window);
     let _ = window.emit("onboarding://reset", ());
     Ok(())

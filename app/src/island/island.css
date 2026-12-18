@@ -70,6 +70,17 @@
 .island[data-mode="idle"][data-idle="line"] { border-radius: 0 0 6px 6px; background: var(--ink-pBg); box-shadow: var(--ink-nSh); }
 .island[data-mode="live"] { border-radius: 0 0 var(--ink-nR) var(--ink-nR); }
 .island[data-mode="hidden"] { opacity: 0; transform: translateX(-50%) scale(0.94); pointer-events: none; }
+.island[data-surface="glass"] {
+  --c-top: var(--ink-glassBg);
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
+  border: 1px solid var(--ink-glassBorder);
+  border-top: 0;
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+.island[data-surface="glass"][data-mode="mini"] { background: var(--ink-glassBg); }
+.island[data-surface="glass"][data-mode="idle"][data-idle="line"] { background: var(--ink-glassBg); }
 
 .isl-content, .isl-out { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
 .isl-out { pointer-events: none; }

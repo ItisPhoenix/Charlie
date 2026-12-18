@@ -15,7 +15,9 @@ import {
   SHOULDER,
   confirmExpired,
   confirmSecondsLeft,
+  micControl,
   notchWindowSize,
+  pillOpensSettings,
   pillWidth,
   reconnectCaption,
   rewindTime,
@@ -294,6 +296,37 @@ describe("Ink foundation", () => {
     expect(source).toContain("invoke(\"confirm_answer\", { id, accept: ok })");
     expect(read("src/notch/notch.css")).toMatch(/\.cring\s*\{\s*animation:\s*cring 30s linear infinite;/);
     expect(tokensJson.motion.confirmRing).toContain("cring 30s linear infinite");
+  });
+
+  it("live_pill_shows_pause_state_and_stops_bars", () => {
+    const running = pillView({ kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" })!;
+    expect(running.html).toContain("pill-icon-btn cbtn is-on");
+    expect(running.html).toContain('aria-pressed="false"');
+    expect(running.html).not.toContain("is-paused");
+    const paused = pillView({ kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: true, screen_paused: true })!;
+    expect(paused.html).toContain("pill-live is-paused is-screen-paused");
+    expect(paused.html).toContain(">Paused<");
+    expect(paused.html).toContain("Resume the microphone");
+    expect(paused.html).toContain("Resume screen sharing");
+    expect(paused.html).toContain('aria-pressed="true"');
+    expect(paused.html).toContain("M4 4l16 16");
+    expect(micControl(true).pressed).toBe(true);
+    expect(micControl(false).aria).toBe("Pause the microphone");
+    const css = read("src/notch/notch.css");
+    expect(css).toMatch(/\.pill-live\.is-paused \.cb i\s*\{\s*animation:\s*none;/);
+    expect(css).toContain(".pill-icon-btn.is-paused");
+  });
+
+  it("pill_clicks_open_settings_outside_special_actions", () => {
+    for (const kind of ["listen", "speak", "think", "act", "status", "paused", "reconnecting"] as const) {
+      expect(pillOpensSettings(kind), kind).toBe(true);
+    }
+    for (const kind of ["idle", "hand", "confirm", "plan"] as const) {
+      expect(pillOpensSettings(kind), kind).toBe(false);
+    }
+    const source = read("src/notch/notch.ts");
+    expect(source).toContain("pillOpensSettings(state.kind)");
+    expect(source).toMatch(/if \(!action\) \{\s*if \(!settings && pillOpensSettings\(state\.kind\)\) openSettings\(\);/);
   });
 
   it("speaking_pill_shows_output_icon", () => {

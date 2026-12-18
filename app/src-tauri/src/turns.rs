@@ -29,7 +29,11 @@ pub(crate) fn note_stop_requested() {
 pub(crate) fn note_stop_halted() {
     let started = crate::lock_recovering(&STOP_STARTED).take();
     if let Some(started) = started {
-        *crate::lock_recovering(&LAST_STOP_MS) = Some(elapsed_ms(started));
+        let ms = elapsed_ms(started);
+        // A stop request with no active action must not be paired with a much later turn.
+        if ms <= 2000 {
+            *crate::lock_recovering(&LAST_STOP_MS) = Some(ms);
+        }
     }
 }
 
@@ -133,8 +137,12 @@ mod tests {
         assert!(lines[1].get("stop_ms").is_none());
     }
 
+    /// Tests that touch the process-wide stop timers take this lock so they never race.
+    static STOP_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn stop_latency_is_captured_after_requested() {
+        let _guard = crate::lock_recovering(&STOP_LOCK);
         clear_stop_ms();
         note_stop_requested();
         let started = std::time::Instant::now();
@@ -145,6 +153,19 @@ mod tests {
         let ms = take_stop_ms().expect("stop latency recorded");
         assert!(ms < 1000, "recorded stop latency {ms} ms");
         assert!(take_stop_ms().is_none(), "stop latency is consumed once");
+        clear_stop_ms();
+    }
+
+    #[test]
+    fn a_stale_stop_request_is_not_paired_with_a_much_later_halt() {
+        let _guard = crate::lock_recovering(&STOP_LOCK);
+        clear_stop_ms();
+        let stale = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(106))
+            .expect("instant arithmetic");
+        *crate::lock_recovering(&STOP_STARTED) = Some(stale);
+        note_stop_halted();
+        assert!(take_stop_ms().is_none(), "a 106 s old stop request must not be logged as stop latency");
         clear_stop_ms();
     }
 

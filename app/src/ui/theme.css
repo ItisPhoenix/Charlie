@@ -23,6 +23,10 @@
   --c-red: var(--ink-colour-danger);
   --c-sky: var(--ink-acc);
   --c-glass: var(--ink-pBg);
+  --ink-glassBg: rgba(18, 20, 26, 0.62);
+  --ink-glassBorder: rgba(255, 255, 255, 0.18);
+  --ink-glassHi: rgba(255, 255, 255, 0.14);
+  --ink-glassSh: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   --c-shadow: var(--ink-pSh);
   --c-shadow-sm: var(--ink-nSh);
   --c-font: var(--ink-font);
@@ -52,6 +56,10 @@ html[data-theme="light"] {
   --c-red: #dc2626;
   --c-sky: #0369a1;
   --c-glass: rgba(255, 255, 255, 0.92);
+  --ink-glassBg: rgba(255, 255, 255, 0.62);
+  --ink-glassBorder: rgba(255, 255, 255, 0.65);
+  --ink-glassHi: rgba(255, 255, 255, 0.55);
+  --ink-glassSh: 0 18px 44px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --c-shadow: 0 18px 48px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
   --c-shadow-sm: 0 6px 18px rgba(15, 23, 42, 0.12);
 

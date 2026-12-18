@@ -9,7 +9,7 @@ pub(crate) mod stops;
 #[cfg(test)]
 pub(crate) use desktop::item_line;
 pub(crate) use desktop::screen_items;
-pub(crate) use desktop::{current_foreground_window, current_summary, front_elements_for_fast_lane, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
+pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
 pub(crate) use desktop::note_frame_change;

@@ -1734,6 +1734,7 @@ mod tests {
             while served < expected && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let body = read_http_body(&mut stream);
                         if let Ok(value) = serde_json::from_str::<Value>(&body) {
                             captured.lock().unwrap().push(value);

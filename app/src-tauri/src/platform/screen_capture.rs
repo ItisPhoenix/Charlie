@@ -53,6 +53,24 @@ pub(crate) fn overlay_labels(labels: impl Iterator<Item = String>) -> Vec<String
     labels.filter(|label| label.starts_with("overlay-")).collect()
 }
 
+/// Every Charlie window that must stay out of screen captures: overlays, the notch/island and onboarding.
+pub(crate) fn protected_capture_labels(labels: impl Iterator<Item = String>) -> Vec<String> {
+    labels
+        .filter(|label| label.starts_with("overlay-") || label == "island" || label == "onboarding")
+        .collect()
+}
+
+/// Marks one Charlie window so screen capture skips it; if native exclusion fails, switches captures to the hide-for-frame fallback.
+pub(crate) fn exclude_window_from_capture(window: &tauri::WebviewWindow) -> bool {
+    use crate::platform::traits::{backend, OverlayExclude};
+    let overlay = backend();
+    let excluded = OverlayExclude::exclude_window(overlay, window);
+    if !excluded {
+        OverlayExclude::set_capture_state(overlay, true, false);
+    }
+    excluded
+}
+
 #[cfg(windows)]
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -97,7 +115,7 @@ pub(crate) fn with_overlay_protected<T>(capture: impl FnOnce() -> T) -> T {
     };
     use tauri::Manager;
     let mut hidden = Vec::new();
-    for label in overlay_labels(handle.webview_windows().into_keys()) {
+    for label in protected_capture_labels(handle.webview_windows().into_keys()) {
         let Some(window) = handle.get_webview_window(&label) else { continue };
         if window.is_visible().unwrap_or(false) && window.hide().is_ok() {
             hidden.push(window);
@@ -1422,7 +1440,47 @@ fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<
     capture_with_frame(monitor).map(|(bytes, mime, _)| (bytes, mime))
 }
 
-/// The screenshot sent with a question, plus the full-size frame it came from (none for the PNG fallback).
+/// Capture the monitor for a live observation at the live size cap without JPEG encoding or OCR.
+pub(crate) fn capture_monitor_observation(monitor: (i32, i32, u32, u32)) -> Option<crate::platform::capture_dxgi::CapturedFrame> {
+    with_overlay_protected(|| {
+        let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)).ok()?;
+        let (width, height, bgra) = crate::platform::capture_dxgi::downscale_bgra_capped_bgra(
+            frame.width,
+            frame.height,
+            &frame.bgra,
+            FRAME_MAX_WIDTH,
+            FRAME_MAX_HEIGHT,
+        );
+        (width > 0 && height > 0).then(|| crate::platform::capture_dxgi::CapturedFrame { bgra, width, height, monitor: frame.monitor })
+    })
+}
+
+/// Encode an observation as JPEG under the live byte cap, shrinking when needed and keeping it for contrast ink.
+pub(crate) fn encode_observation_jpeg(frame: crate::platform::capture_dxgi::CapturedFrame) -> Option<Vec<u8>> {
+    let monitor = frame.monitor;
+    let mut width = frame.width;
+    let mut height = frame.height;
+    let mut pixels = frame.bgra;
+    loop {
+        if let Ok(jpeg) = crate::platform::capture_dxgi::jpeg_encode_bgra(&pixels, width, height) {
+            if jpeg.len() <= FRAME_MAX_PNG_BYTES {
+                store_recent_frame(monitor, width, height, pixels);
+                return Some(jpeg);
+            }
+        }
+        let (next_width, next_height) = frame_retry_dims(width, height)?;
+        let (scaled_width, scaled_height, scaled) =
+            crate::platform::capture_dxgi::downscale_bgra_capped_bgra(width, height, &pixels, next_width, next_height);
+        if scaled_width == 0 || scaled_height == 0 {
+            return None;
+        }
+        pixels = scaled;
+        width = scaled_width;
+        height = scaled_height;
+    }
+}
+
+/// Capture the screenshot sent with a question, plus the full-size frame it came from (none for the PNG fallback).
 #[cfg(windows)]
 pub(crate) fn windows_capture_question(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
     with_overlay_protected(|| capture_with_frame(Some(monitor)))
@@ -2012,6 +2070,8 @@ mod tests {
         let labels = ["island", "overlay", "overlay-0", "overlay-1", "overlayed"].into_iter().map(str::to_string);
         assert_eq!(overlay_labels(labels), vec!["overlay-0".to_string(), "overlay-1".to_string()]);
         assert!(overlay_labels(["overlay", "island"].into_iter().map(str::to_string)).is_empty());
+        let protected = ["island", "overlay-0", "onboarding", "charlie", "overlayed"].into_iter().map(str::to_string);
+        assert_eq!(protected_capture_labels(protected), vec!["island".to_string(), "overlay-0".to_string(), "onboarding".to_string()]);
     }
 
     #[test]

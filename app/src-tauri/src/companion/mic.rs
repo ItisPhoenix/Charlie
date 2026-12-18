@@ -234,10 +234,11 @@ pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<Atomic
 
 fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender<Vec<i16>>, ready: std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let (stream, rate) = match open_input(mono_push(samples.clone())) {
-        Ok(opened) => {
+    let (stream, rate, mut echo) = match open_input(mono_push(samples.clone())) {
+        Ok((opened, rate)) => {
+            let echo = crate::echo::EchoCanceller::new();
             let _ = ready.send(Ok(()));
-            opened
+            (opened, rate, echo)
         }
         Err(error) => {
             let _ = ready.send(Err(error.clone()));
@@ -255,7 +256,8 @@ fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender
         if paused.load(Ordering::Acquire) {
             let _ = resampler.push(&fresh);
         } else {
-            let pcm = resampler.push(&fresh);
+            let raw = resampler.push(&fresh);
+            let pcm = if raw.is_empty() { raw } else { echo.process(&raw) };
             if !pcm.is_empty() && tx.send(pcm).is_err() {
                 break;
             }
@@ -263,6 +265,7 @@ fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender
         last_chunk = std::time::Instant::now();
     }
     drop(stream);
+    drop(echo);
     Ok(())
 }
 

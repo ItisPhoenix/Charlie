@@ -322,6 +322,20 @@ static ENGINE: std::sync::Mutex<Option<(String, LoadedVoice)>> = std::sync::Mute
 pub(crate) fn synthesize_units(text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
     let spec = crate::voice_models::active_tts_spec().ok_or("Local voice is not installed. Download a voice model in Settings → Downloads.")?;
     let voice = crate::voice_models::active_voice_for_spec(&spec);
+    synthesize_with(spec, &voice, text, lang)
+}
+
+/// Synthesizes one phrase with a named downloaded voice model, without changing the active model.
+pub(crate) fn synthesize_preview_for(model_id: &str, voice: Option<&str>, text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
+    let spec = crate::voice_models::tts_spec_for(model_id).ok_or("That voice model is not downloaded.")?;
+    let chosen = match voice.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(requested) => crate::voice_models::normalize_voice(&spec.id, requested),
+        None => crate::voice_models::voice_for_spec(&spec),
+    };
+    synthesize_with(spec, &chosen, text, lang)
+}
+
+fn synthesize_with(spec: crate::voice_models::ActiveModelSpec, voice: &str, text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
     let key = format!("{}|{:?}|{}|{}", spec.id, spec.source, voice, spec.root.display());
     let mut guard = crate::lock_recovering(&ENGINE);
     let reload = guard.as_ref().is_none_or(|(current, _)| current != &key);

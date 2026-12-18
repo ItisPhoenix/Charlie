@@ -1,8 +1,8 @@
 /** Beside the cursor, or at the notch. */
 export type Place = "cursor" | "notch";
 export type Theme = "dark" | "light" | "system";
-export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean; debugBoxes: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false, debugBoxes: false };
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false, debugBoxes: false, glassNotch: false };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";
@@ -134,6 +134,17 @@ export function withCloudAudioLabel(base: string, cloudAudio?: boolean): string 
 /** Label and aria for the live pill's screen sharing pause/resume control. */
 export function screenControl(paused: boolean): { label: string; aria: string } {
   return paused ? { label: "Screen on", aria: "Resume screen sharing" } : { label: "Screen off", aria: "Pause screen sharing" };
+}
+
+/** Label, aria and pressed state for the live pill's microphone pause/resume control. */
+export function micControl(paused: boolean): { label: string; aria: string; pressed: boolean } {
+  const label = paused ? "Resume the microphone" : "Pause the microphone";
+  return { label, aria: label, pressed: paused };
+}
+
+/** Pill states whose face opens Settings when a click misses every control; hand, rewind, confirm and plan keep their own actions. */
+export function pillOpensSettings(kind: NotchState["kind"]): boolean {
+  return kind === "listen" || kind === "speak" || kind === "think" || kind === "act" || kind === "status" || kind === "paused" || kind === "reconnecting";
 }
 
 /** Realtime pill controls stay hidden while Settings or Rewind owns the notch, so they never float over another panel. */

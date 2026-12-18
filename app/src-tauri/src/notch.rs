@@ -1,7 +1,7 @@
 //! The notch: the island window hangs from the top centre of the primary monitor and is resized to whatever the page shows, so it never covers more of the screen than its own shape.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
@@ -9,6 +9,8 @@ const LABEL: &str = "island";
 const PREFS_FILE: &str = "ui.json";
 /// The window that had focus before Settings opened, so Esc can hand it back.
 static BEFORE_SETTINGS: AtomicIsize = AtomicIsize::new(0);
+/// Cached debug-view switch so background loops never poll ui.json on disk.
+static DEBUG_BOXES: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "lowercase")]
 pub enum Place {
@@ -47,17 +49,23 @@ pub struct UiPrefs {
     /// Settings → Diagnostics: draw every snapshot item box with its source and id on the overlay.
     #[serde(default)]
     pub debug_boxes: bool,
+    /// Settings → Island: see-through glass for the notch and island.
+    #[serde(default)]
+    pub glass_notch: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false }
+        Self { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false, glass_notch: false }
     }
 }
 
 /// Places the notch and shows it without taking focus from the user's app.
 pub fn start(app: &AppHandle) {
+    DEBUG_BOXES.store(load_prefs(app).debug_boxes, Ordering::Release);
     let Some(window) = app.get_webview_window(LABEL) else { return };
+    // The notch must not appear in its own screen frames; its clock and animations would look like constant change.
+    crate::platform::screen_capture::exclude_window_from_capture(&window);
     // A missing notch must not stop the rest of Charlie from starting. It never activates on a click; only Settings takes the keyboard.
     set_no_activate(&window, true);
     if let Err(error) = place(&window, 208.0, 36.0).and_then(|()| crate::companion::show_without_focus(&window)) {
@@ -153,12 +161,17 @@ pub fn ui_prefs(app: AppHandle) -> UiPrefs {
     load_prefs(&app)
 }
 
+pub(crate) fn debug_boxes_enabled() -> bool {
+    DEBUG_BOXES.load(Ordering::Acquire)
+}
+
 #[tauri::command]
 pub fn ui_prefs_save(window: tauri::WebviewWindow, app: AppHandle, prefs: UiPrefs) -> Result<(), String> {
     crate::require_window(&window, &[LABEL, "onboarding"])?;
     let path = crate::brain::data_dir(&app)?.join(PREFS_FILE);
     let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
     crate::platform::keystore::atomic_write(&path, &bytes).map_err(|e| format!("{e:?}"))?;
+    DEBUG_BOXES.store(prefs.debug_boxes, Ordering::Release);
     if !prefs.rewind {
         crate::rewind::forget(&app);
     }
@@ -190,10 +203,19 @@ mod tests {
     fn prefs_default_to_cursor_captions_with_a_trail_and_tolerate_missing_fields() {
         assert_eq!(
             UiPrefs::default(),
-            UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false }
+            UiPrefs { captions: Place::Cursor, chat: Place::Cursor, trail: true, rewind: true, theme: Theme::Dark, minimized: false, expand_player: false, debug_boxes: false, glass_notch: false }
         );
         let parsed: UiPrefs = serde_json::from_str(r#"{"captions":"notch","expandPlayer":true}"#).unwrap();
         assert_eq!(parsed, UiPrefs { captions: Place::Notch, expand_player: true, ..UiPrefs::default() });
+    }
+
+    #[test]
+    fn glass_notch_is_off_by_default_and_round_trips() {
+        assert!(!UiPrefs::default().glass_notch);
+        let parsed: UiPrefs = serde_json::from_str(r#"{"glassNotch":true}"#).unwrap();
+        assert!(parsed.glass_notch);
+        let saved = serde_json::to_value(UiPrefs { glass_notch: true, ..UiPrefs::default() }).unwrap();
+        assert_eq!(saved["glassNotch"], serde_json::json!(true));
     }
 
     #[test]

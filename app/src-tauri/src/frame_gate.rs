@@ -388,6 +388,11 @@ impl FrameGate {
         }
     }
 
+    /// True when this frame matches the last observed one, so Live can skip UIA, OCR and JPEG work.
+    pub(crate) fn pixels_unchanged(&self, after: &PixelSignature) -> bool {
+        self.last_pixel.as_ref().is_some_and(|before| pixel_changes(before, after, self.threshold).is_none())
+    }
+
     /// Decides whether this observation sends an image, a full list or a diff, then logs the decision.
     pub(crate) fn observe(
         &mut self,
@@ -527,6 +532,30 @@ mod tests {
 
     fn bgra_frame(width: u32, height: u32, value: u8) -> Vec<u8> {
         vec![value; (width as usize) * (height as usize) * 4]
+    }
+
+    #[test]
+    fn pixels_unchanged_uses_the_observed_gate_baseline() {
+        let width = 1920u32;
+        let height = 1080u32;
+        let still = bgra_frame(width, height, 80);
+        let mut moved = still.clone();
+        for pixel in moved[..400].chunks_exact_mut(4) {
+            pixel[0] = 240;
+            pixel[1] = 240;
+            pixel[2] = 240;
+        }
+        let baseline = pixel_signature(&still, width, height);
+        let after = pixel_signature(&moved, width, height);
+        let log = temp_log();
+        let mut gate = FrameGate::with_log_path(2.0, log.clone());
+        assert!(!gate.pixels_unchanged(&baseline), "nothing observed yet");
+        let summary = summary(1, vec![item(1, "button", "Save", "", (0, 0, 100, 40))]);
+        let step = gate.observe(GateMode::Live, Some(&baseline), Some(&summary), true, 100);
+        assert!(step.send_image);
+        assert!(gate.pixels_unchanged(&baseline), "same frame skips work");
+        assert!(!gate.pixels_unchanged(&after), "a changed frame still runs the full capture");
+        let _ = std::fs::remove_file(log);
     }
 
     #[test]

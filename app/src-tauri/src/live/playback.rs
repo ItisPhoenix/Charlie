@@ -132,20 +132,22 @@ fn play(queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, String> {
     let error = |e| eprintln!("charlie speaker: {e}");
     // The audio callback never waits on the session: a busy queue plays one buffer of silence.
     macro_rules! stream {
-        ($t:ty, $convert:expr) => {
+        ($t:ty, $convert:expr) => {{
+            let mut tap = crate::echo::PlaybackTap::new(rate);
             device.build_output_stream(
                 config.config(),
                 move |data: &mut [$t], _: &_| {
                     let mut queue = queue.try_lock().ok();
                     for frame in data.chunks_exact_mut(channels) {
                         let value = queue.as_mut().map_or(0.0, |q| q.next(rate));
+                        tap.push(value);
                         frame.fill($convert(value));
                     }
                 },
                 error,
                 None,
             )
-        };
+        }};
     }
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => stream!(f32, |v: f32| v),

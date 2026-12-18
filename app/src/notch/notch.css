@@ -44,6 +44,14 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   box-shadow: var(--ink-nSh);
   overflow: hidden;
 }
+.notch[data-surface="glass"] { --c-top: var(--ink-glassBg); }
+.notch[data-surface="glass"] .notch-surface {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
 .notch[data-kind="plan"] .notch-surface,
 .notch[data-kind="rewind"] .notch-surface,
 .notch[data-kind="settings"] .notch-surface {
@@ -112,6 +120,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   color: var(--ink-kbdFg);
 }
 .pill-live { padding: 0 6px 0 12px; }
+.pill-live.is-paused .cb { opacity: .45; }
+.pill-live.is-paused .cb i { animation: none; transform: scaleY(.35); }
 .pill-act { padding: 0 6px 0 12px; }
 .pill-act-icon { flex: none; display: grid; place-items: center; color: var(--ink-acc); }
 .pill-confirm { padding: 0 7px 0 12px; }
@@ -141,6 +151,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   cursor: pointer;
 }
 .pill-icon-btn svg { width: 13px; height: 13px; }
+.pill-icon-btn.is-on { background: var(--ink-accSoft); color: var(--ink-accFg); }
+.pill-icon-btn.is-paused { background: rgba(245, 165, 36, .18); color: var(--ink-amberFg); }
 .pill-stop {
   height: 26px;
   padding: 0 10px;

@@ -74,6 +74,14 @@ export function useModels() {
   const stop = useCallback((id: string) => run("models_stop", id), [run]);
   const activateModel = useCallback((id: string) => run("models_use", id), [run]);
   const remove = useCallback((id: string) => run("models_remove", id), [run]);
+  const playSample = useCallback(async (id: string): Promise<void> => {
+    if (alive.current) setError("");
+    try {
+      await invoke("voice_preview", { modelId: id });
+    } catch (error) {
+      fail(error);
+    }
+  }, [fail]);
 
   const addUser = useCallback(async (kind: string, path: string): Promise<ModelView | null> => {
     if (alive.current) setError("");
@@ -101,5 +109,5 @@ export function useModels() {
     }
   }, [refresh, fail]);
 
-  return { models, loaded, error, refresh, download, stop, activateModel, remove, addUser, chooseFile, setError };
+  return { models, loaded, error, refresh, download, stop, activateModel, remove, playSample, addUser, chooseFile, setError };
 }

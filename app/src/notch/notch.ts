@@ -11,7 +11,7 @@ import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import { applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, confirmExpired, handClick, handLifetime, islandWindowSize, notchWindowSize, rewindStep, settingsClosesOn, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, confirmExpired, handClick, handLifetime, islandWindowSize, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
 import "./notch.css";
 
@@ -126,7 +126,7 @@ export function startNotch(): void {
     minimized: prefs.minimized,
     expandPlayer: prefs.expandPlayer,
     tabs: enabledTabs(OPTIONAL_TABS),
-    surface: "solid",
+    surface: prefs.glassNotch ? "glass" : "solid",
     hideInFullscreen: false,
     openDelayMs: 250,
     closeDelayMs: 350,
@@ -306,6 +306,7 @@ export function startNotch(): void {
   };
 
   const openSettings = (): void => {
+    if (settings) return;
     if (state.kind === "hand") {
       handUntil = 0;
       clearTimeout(handTimer);
@@ -340,7 +341,6 @@ export function startNotch(): void {
       if (entry) void invoke("rewind_reopen", { atMs: entry.at_ms });
       return;
     }
-    if (settings) return;
     settings = createRoot(settingsHost);
     settings.render(createElement(Settings, { onClose: () => closeSettings(true) }));
     renderPill();
@@ -366,7 +366,10 @@ export function startNotch(): void {
     }
     const control = target?.closest<HTMLElement>("[data-action]");
     const action = control?.dataset.action;
-    if (!action) return;
+    if (!action) {
+      if (!settings && pillOpensSettings(state.kind)) openSettings();
+      return;
+    }
     event.stopPropagation();
     if (action === "hand" || action === "rewind-open") return openSettings();
     if (action === "rewind-prev") return stepRewind(-1);
@@ -407,6 +410,7 @@ export function startNotch(): void {
 
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
+    shape.dataset.surface = next.glassNotch ? "glass" : "solid";
     applyTheme(next.theme);
     renderPill();
   };

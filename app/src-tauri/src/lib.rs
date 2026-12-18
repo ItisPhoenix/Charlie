@@ -14,6 +14,7 @@ mod confirm;
 mod diagnostics;
 mod dictation;
 mod downloads;
+mod echo;
 #[allow(dead_code)] mod fast_lane;
 #[allow(dead_code)] mod hermes;
 mod icon_detect;
@@ -39,6 +40,7 @@ mod tts_piper;
 mod updater;
 mod voice;
 mod voice_models;
+mod voice_preview;
 mod frame_gate;
 #[allow(dead_code)] mod system;
 #[allow(dead_code)]
@@ -190,6 +192,7 @@ pub fn run() {
             voice_models::models_add_user,
             voice_models::models_choose_file,
             voice_models::voice_groups,
+            voice_preview::voice_preview,
             lessons::lessons_progress,
             lessons::lesson_wait,
             notch::ui_prefs,

@@ -94,6 +94,15 @@ describe("brain kind settings", () => {
     expect(localAppHint("lmstudio")).toBe("Models loaded in LM Studio");
   });
 
+  it("live model picker is fetched and can be refreshed", () => {
+    expect(brainForm).toContain("const fetchLiveModels");
+    expect(brainForm).toMatch(/invoke<string\[\]>\("live_models", \{ baseUrl: GEMINI_OPENAI_URL, key: key \|\| null \}\)/);
+    expect(brainForm).toContain("setLiveModels(list)");
+    expect(brainForm).toMatch(/<Row label="Model">[\s\S]*?<Select bare label="Model" value=\{liveModel\} options=\{liveOptions\}/);
+    expect(brainForm).toContain('aria-label="Refresh the model list"');
+    expect(brainForm).toContain("fetchLiveModels()");
+  });
+
   it("live_group_maps_to_settings", () => {
     expect(LIVE_SILENCE_OPTIONS.map((option) => [option.label, option.value])).toEqual([["Short", "350"], ["Normal", "700"], ["Long", "1000"]]);
     expect(LIVE_SENSITIVITY_OPTIONS.map((option) => [option.label, option.value])).toEqual([["Normal", "low"], ["Sensitive", "high"]]);
@@ -390,6 +399,27 @@ describe("Ink settings pages", () => {
 });
 
 describe("island and advanced settings", () => {
+  it("glass_notch_round_trips_and_styles_both_surfaces", () => {
+    expect(islandPage).toContain("glassNotch");
+    expect(islandPage).toContain('label="Glass notch"');
+    const notch = read("src/notch/notch.ts");
+    expect(notch).toContain("shape.dataset.surface = next.glassNotch ? \"glass\" : \"solid\"");
+    expect(notch).toContain('surface: prefs.glassNotch ? "glass" : "solid"');
+    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
+    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
+    expect(themeCss).toContain("--ink-glassBg:");
+    expect(themeCss).toMatch(/html\[data-theme="light"\]\s*\{[^}]*--ink-glassBg:/);
+  });
+
+  it("voice_sample_is_wired_from_settings_to_backend", () => {
+    const useModels = read("src/settings/ink/useModels.ts");
+    expect(useModels).toContain('invoke("voice_preview"');
+    expect(useModels).toContain("playSample");
+    expect(voicePage).toContain("onPlaySample");
+    const lib = readFileSync(path.join(appRoot, "src-tauri", "src", "lib.rs"), "utf8");
+    expect(lib).toContain("voice_preview::voice_preview");
+  });
+
   it("place_labels_match_for_captions_and_chat", () => {
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
     expect(islandPage).toMatch(/label="Captions"[^>]*options=\{PLACE_OPTIONS\}/);

@@ -325,6 +325,16 @@ fn supervisor_reads_key_once() {
 }
 
 #[test]
+fn speakers_with_aec_allow_voice_barge_in() {
+    let t0 = Instant::now();
+    let mut gate = EchoGate::new(OutputKind::Speakers, 600, true);
+    gate.model_audio(t0);
+    assert!(gate.check(t0, 1000), "AEC running keeps the mic open for voice barge-in on speakers");
+    gate.set_output(OutputKind::Speakers, 600, false);
+    assert!(!gate.check(t0, 1000), "without AEC the speakers echo gate closes again");
+}
+
+#[test]
 fn mic_stays_closed_until_drained_plus_tail() {
     let t0 = Instant::now();
     let mut gate = EchoGate::new(OutputKind::Speakers, 600, false);
