@@ -84,7 +84,7 @@ Targets, not measured results. They stay targets until the owner measures them o
 
 - Charlie clicks or types only with a grounded element id.
 - Charlie says "done" only after verify returns `changed`.
-- Below the gate (top score below 0.85, margin below 0.05, or `absent` 0.5 or more), Charlie looks again or asks; it never guesses.
+- Below the gate (top score below 0.85, margin below 0.05 over the runner-up including none, or `absent` 0.5 or more), Charlie looks again or asks; it never guesses.
 
 ### Speaks little
 

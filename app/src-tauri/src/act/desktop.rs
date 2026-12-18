@@ -255,10 +255,15 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         },
         "click" | "double_click" | "right_click" if target => Ok(()),
         "click" | "double_click" | "right_click" => Err(format!("{} needs id, name, or x and y", step.action)),
-        "type" => match step.text.as_deref() {
-            Some(text) if !text.is_empty() && text.chars().count() <= TYPE_LIMIT => Ok(()),
-            _ => Err(format!("type needs text of 1 to {TYPE_LIMIT} characters")),
-        },
+        "type" => {
+            if !target {
+                return Err("type needs a grounded element id from the current list (id, exact name, or x and y inside a listed item); look again before acting".into());
+            }
+            match step.text.as_deref() {
+                Some(text) if !text.is_empty() && text.chars().count() <= TYPE_LIMIT => Ok(()),
+                _ => Err(format!("type needs text of 1 to {TYPE_LIMIT} characters")),
+            }
+        }
         "key" => super::input::global_hotkey_vks(&step.keys).map(|_| ()),
         "scroll" => match step.direction.as_deref() {
             Some("up" | "down" | "left" | "right") => Ok(()),
@@ -337,6 +342,21 @@ pub(crate) fn front_window_text_in_rect(rect: (i32, i32, i32, i32)) -> String {
     lines.join("; ").chars().take(1200).collect()
 }
 
+/// Timings and final verification outcome collected while the desktop runner works.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunTrace {
+    pub first_action_at: Option<Instant>,
+    pub judge_ms: u64,
+    pub verify_ms: u64,
+    pub outcome: Option<VerifyOutcome>,
+}
+
+fn note_first_action(trace: &mut RunTrace) {
+    if trace.first_action_at.is_none() {
+        trace.first_action_at = Some(Instant::now());
+    }
+}
+
 /// Run steps in order, stop at the first failure, when the owner says stop or when `before` refuses a step, then return what happened plus the fresh element list.
 pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, before: &mut dyn FnMut(&Step) -> Result<(), String>) -> Result<String, String> {
     run_reporting(steps, stop, before, &mut |_| {})
@@ -349,15 +369,28 @@ pub(crate) fn run_reporting(
     before: &mut dyn FnMut(&Step) -> Result<(), String>,
     on_step: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
+    run_reporting_traced(steps, stop, before, on_step).0
+}
+
+pub(crate) fn run_reporting_traced(
+    steps: &[Step],
+    stop: &dyn Fn() -> bool,
+    before: &mut dyn FnMut(&Step) -> Result<(), String>,
+    on_step: &mut dyn FnMut(&str),
+) -> (Result<String, String>, RunTrace) {
+    let mut trace = RunTrace::default();
     let mut report = Vec::new();
     for step in steps {
-        validate(step)?;
+        if let Err(error) = validate(step) {
+            return (Err(error), trace);
+        }
     }
     let watch = UiaEventWatch::start();
     for (index, step) in steps.iter().enumerate() {
         if stop() {
             crate::act::input::release_held_inputs();
-            return Err("stopped".into());
+            crate::turns::note_stop_halted();
+            return (Err("stopped".into()), trace);
         }
         if let Err(reason) = before(step) {
             if reason.starts_with("target_lost") {
@@ -368,7 +401,7 @@ pub(crate) fn run_reporting(
             report.push(line);
             break;
         }
-        match perform_verified(step, stop, &watch) {
+        match perform_verified(step, stop, &watch, &mut trace) {
             Ok(line) => {
                 on_step(&line);
                 report.push(line);
@@ -376,7 +409,8 @@ pub(crate) fn run_reporting(
             Err(error) => {
                 if stop() || error == "stopped" {
                     crate::act::input::release_held_inputs();
-                    return Err("stopped".into());
+                    crate::turns::note_stop_halted();
+                    return (Err("stopped".into()), trace);
                 }
                 if error.starts_with("target_lost") {
                     reread_after_loss();
@@ -399,27 +433,30 @@ pub(crate) fn run_reporting(
         });
     if stop() {
         crate::act::input::release_held_inputs();
-        return Err("stopped".into());
+        crate::turns::note_stop_halted();
+        return (Err("stopped".into()), trace);
     }
     match look_settled_with(navigated, look_request, &watch, stop) {
         Ok(elements) => {
             if stop() {
                 crate::act::input::release_held_inputs();
-                return Err("stopped".into());
+                crate::turns::note_stop_halted();
+                return (Err("stopped".into()), trace);
             }
             report.push(elements);
         }
         Err(error) => {
             if stop() {
                 crate::act::input::release_held_inputs();
-                return Err("stopped".into());
+                crate::turns::note_stop_halted();
+                return (Err("stopped".into()), trace);
             }
             // Steps already ran: report them, and force a photo next time instead of failing the whole call.
             *crate::lock_recovering(&LAST) = None;
             report.push(format!("The window's elements could not be read ({error}); add a photo step to see the result."));
         }
     }
-    Ok(report.join("\n"))
+    (Ok(report.join("\n")), trace)
 }
 
 fn reread_after_loss() {
@@ -443,22 +480,38 @@ fn verify_performed_step(
     frame_before: Option<&FrameProbe>,
     frame_after: Option<&FrameProbe>,
     watch: &UiaEventWatch,
+    trace: &mut RunTrace,
 ) -> VerifyOutcome {
+    let started = Instant::now();
     attach_frame_rect(before, after, frame_after.or(frame_before));
     let changed_box = frame_changed_box(frame_before, frame_after);
     let target = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
-    verify_step(step, target, before, after, event_name.as_deref(), changed_box, judge_done)
+    let mut judge_ms = 0u64;
+    let outcome = verify_step(step, target, before, after, event_name.as_deref(), changed_box, |goal, label, before, after, evidence| {
+        let judge_started = Instant::now();
+        let done = judge_done(goal, label, before, after, evidence);
+        judge_ms = judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
+        done
+    });
+    trace.judge_ms = trace.judge_ms.saturating_add(judge_ms);
+    trace.verify_ms = trace.verify_ms.saturating_add(crate::turns::elapsed_ms(started));
+    trace.outcome = Some(outcome);
+    outcome
 }
 
-fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch) -> Result<String, String> {
+fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch, trace: &mut RunTrace) -> Result<String, String> {
     if !verifiable_action(step) {
+        if matches!(step.action.as_str(), "open" | "focus") {
+            note_first_action(trace);
+        }
         return perform(step, stop);
     }
     watch.clear();
     let before = observe_signals(step, false);
     let frame_before = capture_frame_probe();
     watch.clear();
+    note_first_action(trace);
     let performed = perform(step, stop);
     if stop() {
         return Err("stopped".into());
@@ -473,8 +526,8 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch)
     if stop() {
         return Err("stopped".into());
     }
-    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), watch);
-    if outcome.is_changed() || (step.action == "type" && line.starts_with("Typed")) {
+    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), watch, trace);
+    if outcome.is_changed() {
         return Ok(line);
     }
     let label = before
@@ -531,6 +584,7 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch)
                 retry_frame_before.as_ref(),
                 retry_frame_after.as_ref(),
                 watch,
+                trace,
             );
             if retry_outcome.is_changed() {
                 return Ok(retry_line);
@@ -568,6 +622,7 @@ pub(crate) fn verify_background_action(
     step: &Step,
     target: Option<&super::background::ResolvedTarget>,
     action: impl FnOnce() -> Result<String, String>,
+    trace: &mut RunTrace,
 ) -> Result<(String, VerifyOutcome), String> {
     if !verifiable_action(step) {
         return action().map(|line| (line, VerifyOutcome::Changed));
@@ -577,11 +632,12 @@ pub(crate) fn verify_background_action(
     let before = observe_background_signals(step, target, false);
     let frame_before = capture_frame_probe();
     watch.clear();
+    note_first_action(trace);
     let line = action()?;
     let _ = watch.wait(Duration::from_millis(40));
     let mut after = observe_background_signals(step, target, true);
     let frame_after = capture_frame_probe();
-    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), &watch);
+    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), &watch, trace);
     Ok((line, outcome))
 }
 
@@ -659,26 +715,22 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         }
         "type" => {
             let text = step.text.as_deref().unwrap_or_default();
-            let has_click_target = step.id.is_some() || step.name.is_some() || (step.x.is_some() && step.y.is_some());
-            let clicked_point = if has_click_target {
-                let target = resolve_target(step)?.ok_or_else(|| "type needs a target".to_string())?;
-                let (px, py) = target.point;
-                let coordinate_click = step.id.is_none() && step.name.is_none() && step.x.is_some() && step.y.is_some();
-                let before = foreground();
-                let root = if coordinate_click { root_window_at_point(px, py) } else { None };
-                super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
-                if coordinate_click {
-                    sync_snapshot_to_foreground(before, root);
-                    let fg = foreground();
-                    click_target_verdict(root, fg, is_charlie(fg)).map_err(str::to_owned)?;
-                } else if step.id.is_some() {
-                    sync_after_item_action();
-                }
-                std::thread::sleep(Duration::from_millis(120));
-                Some((px, py))
-            } else {
-                None
-            };
+            let target = resolve_target(step)?
+                .ok_or_else(|| "type needs a grounded element id from the current list; look again before acting".to_string())?;
+            let (px, py) = target.point;
+            let coordinate_click = step.id.is_none() && step.name.is_none();
+            let before = foreground();
+            let root = if coordinate_click { root_window_at_point(px, py) } else { None };
+            super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
+            if coordinate_click {
+                sync_snapshot_to_foreground(before, root);
+                let fg = foreground();
+                click_target_verdict(root, fg, is_charlie(fg)).map_err(str::to_owned)?;
+            } else if step.id.is_some() {
+                sync_after_item_action();
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            let clicked_point = Some((px, py));
             super::stops::password_guard()?;
             if let Some(point) = clicked_point {
                 let front = super::stops::front_at_point(point);
@@ -1149,14 +1201,17 @@ fn element_snapshot(element: &Element) -> ItemSnapshot {
 
 /// Pure: retained-absence policy. A high absence score scrolls the container up to three times or expands a
 /// named menu first, then asks rather than clicking a guessed nearby target.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AbsentOutcome {
     Found,
     Ask(String),
 }
 
+#[cfg(test)]
 pub(crate) const ABSENT_SCROLL_TRIES: usize = 3;
 
+#[cfg(test)]
 pub(crate) fn recover_absent(
     target: &str,
     absent: f32,
@@ -1187,114 +1242,55 @@ pub(crate) fn recover_absent(
     ))
 }
 
-struct NamedGrounding {
-    element: Result<Element, String>,
-    absent: f32,
-}
-
 fn judge_pick(goal: &str, candidates: &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult {
     let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
     crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
 }
 
-/// Exact visible label matched against a fresh read of the front window, with
-/// the local judge ranking the candidates when the exact name does not uniquely match.
-fn named_target(step: &Step) -> Result<Element, String> {
+/// Exact visible label matched against the current snapshot, with the local
+/// judge ranking snapshot items only when the exact name does not uniquely match.
+fn named_target(step: &Step) -> Result<(usize, Element), String> {
     let name = step.name.as_deref().unwrap_or_default().trim();
     let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
-    let (_, _, elements) = read_front_window()
-        .map_err(|error| format!("could not re-read the front window to find \"{name}\": {error}"))?;
+    let snapshot = crate::lock_recovering(&LAST)
+        .clone()
+        .ok_or_else(|| format!("target_not_in_list: there is no element list yet to find \"{name}\"; look again before acting"))?;
+    let elements = &snapshot.elements;
+    let matches = matching_element_indices(elements, name, role);
     let thresholds = crate::behavior::judge_thresholds();
-    let matches = matching_element_indices(&elements, name, role);
-    let items: Vec<ItemSnapshot> = elements.iter().map(element_snapshot).collect();
-    let grounding = match matches.as_slice() {
-        [] => ground_named_absent(&elements, name, role, 0, thresholds, judge_pick),
-        [index] => {
-            let element = elements[*index].clone();
-            record_last_target(element.rect);
-            return Ok(element);
-        }
-        many => ground_named_absent(&elements, name, role, many.len(), thresholds, judge_pick),
+    let element = match matches.as_slice() {
+        [index] => (*index + 1, elements[*index].clone()),
+        [] => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
+            Ok(element) => (element.id, element),
+            Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+        },
+        many => match ground_named_absent(elements, name, role, many.len(), thresholds, judge_pick) {
+            Ok(element) => (element.id, element),
+            Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+        },
     };
-    match grounding.element {
-        Ok(element) => Ok(element),
-        Err(error) => {
-            if role.is_none() {
-                if let Some(route) = keyboard_route(name, &items) {
-                    return Err(route.offer());
-                }
-            }
-            if grounding.absent >= thresholds.absent {
-                if let Some(element) = recover_named_absent(step, name, role, grounding.absent, thresholds.absent) {
-                    return Ok(element);
-                }
-                return Err(format!(
-                    "couldn't find \"{name}\" after scrolling; ask the user where it is instead of clicking nearby"
-                ));
-            }
-            Err(error)
-        }
-    }
+    let (id, element) = element;
+    let id = if id == 0 {
+        let index = elements
+            .iter()
+            .position(|candidate| candidate.role == element.role && candidate.name == element.name && candidate.rect == element.rect)
+            .ok_or_else(|| format!("target_not_in_list: no element named \"{name}\" in the current list; look again before acting"))?;
+        index + 1
+    } else {
+        id
+    };
+    let grounded = ground_id(id)?;
+    Ok((id, grounded))
 }
 
-fn recover_named_absent(step: &Step, name: &str, role: Option<&str>, absent: f32, threshold: f32) -> Option<Element> {
-    let menu = step
-        .name
-        .as_deref()
-        .and_then(|name| name.split_once(" > "))
-        .map(|(menu, _)| menu.trim().to_string())
-        .filter(|menu| !menu.is_empty());
-    let label = step
-        .name
-        .as_deref()
-        .and_then(|name| name.split_once(" > "))
-        .map(|(_, label)| label.trim())
-        .filter(|label| !label.is_empty())
-        .unwrap_or(name)
-        .to_string();
-    let mode = crate::behavior::load().mode;
-    let mut recovered: Option<Element> = None;
-    let outcome = recover_absent(
-        &label,
-        absent,
-        threshold,
-        menu.as_deref(),
-        || {
-            let Ok((_, _, elements)) = read_front_window() else { return false };
-            let indices = matching_element_indices(&elements, &label, role);
-            if indices.len() == 1 {
-                recovered = elements.get(indices[0]).cloned();
-                recovered.is_some()
-            } else {
-                false
-            }
-        },
-        |menu_name| {
-            let Ok((_, _, elements)) = read_front_window() else { return false };
-            let Some(index) = matching_element_indices(&elements, menu_name, None).first().copied() else {
-                return false;
-            };
-            let Some(menu) = elements.get(index) else { return false };
-            let (x, y) = centre(menu.rect);
-            if mode == crate::behavior::ControlMode::Background {
-                uia_invoke(menu_name).is_ok()
-            } else {
-                super::input::mouse_click_pixels_button(x, y, super::input::MouseButton::Left, false).is_ok()
-            }
-        },
-        || {
-            if mode == crate::behavior::ControlMode::Background {
-                uia_scroll_down()
-            } else {
-                let Some((x, y)) = foreground_center() else { return false };
-                scroll(x, y, "down", 3).is_ok()
-            }
-        },
-    );
-    match outcome {
-        AbsentOutcome::Found => recovered,
-        AbsentOutcome::Ask(_) => None,
+fn named_grounding_error(name: &str, role: Option<&str>, elements: &[Element], error: String) -> String {
+    if role.is_none() {
+        let items: Vec<ItemSnapshot> = elements.iter().map(element_snapshot).collect();
+        if let Some(route) = keyboard_route(name, &items) {
+            return route.offer();
+        }
     }
+    error
 }
 
 /// Phrase grounding fallback after exact-name matching did not uniquely match.
@@ -1308,7 +1304,7 @@ fn ground_named_with_judge(
     thresholds: crate::brain::judge::JudgeThresholds,
     pick: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult,
 ) -> Result<Element, String> {
-    ground_named_absent(elements, name, role, exact_matches, thresholds, pick).element
+    ground_named_absent(elements, name, role, exact_matches, thresholds, pick)
 }
 
 fn ground_named_absent(
@@ -1318,7 +1314,7 @@ fn ground_named_absent(
     exact_matches: usize,
     thresholds: crate::brain::judge::JudgeThresholds,
     pick: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult,
-) -> NamedGrounding {
+) -> Result<Element, String> {
     let role_label = role.map(str::to_ascii_lowercase).unwrap_or_else(|| "element".into());
     let filtered: Vec<(usize, &Element)> = elements
         .iter()
@@ -1335,23 +1331,21 @@ fn ground_named_absent(
     } else {
         pick(name, &candidates)
     };
-    let absent = result.absent;
-    if result.confident(thresholds) {
-        if let Some(id) = result.id {
-            if let Some((_, element)) = filtered.iter().find(|(index, _)| *index == id) {
-                record_last_target(element.rect);
-                return NamedGrounding { element: Ok((*element).clone()), absent };
-            }
+    if let crate::brain::judge::PickDecision::Act(id) = result.decision(thresholds) {
+        if let Some((index, element)) = filtered.iter().find(|(index, _)| *index == id) {
+            let mut element = (*element).clone();
+            element.id = index + 1;
+            record_last_target(element.rect);
+            return Ok(element);
         }
     }
-    let error = if exact_matches > 1 {
+    Err(if exact_matches > 1 {
         format!(
             "ambiguous: {exact_matches} elements match {role_label} \"{name}\"; look again or use an id from the last list or add a role to narrow"
         )
     } else {
         format!("target_not_in_list: no {role_label} named \"{name}\" in the front window; look again")
-    };
-    NamedGrounding { element: Err(error), absent }
+    })
 }
 
 fn target_lost_message(subject: &str) -> String {
@@ -1455,6 +1449,23 @@ fn point_inside_rect((x, y): (i32, i32), rect: (i32, i32, i32, i32)) -> bool {
     x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
 }
 
+fn xy_item_index(
+    elements: &[Element],
+    virtual_screen: super::input::VirtualScreen,
+    x: f64,
+    y: f64,
+) -> Result<usize, String> {
+    let (px, py) = super::input::screen_fraction_to_pixel(x / 1000.0, y / 1000.0, virtual_screen);
+    elements
+        .iter()
+        .position(|element| has_area(element.rect) && point_inside_rect((px, py), element.rect))
+        .ok_or_else(|| {
+            format!(
+                "target_not_in_list: x {x:.0}, y {y:.0} is not inside any listed item; call look again and target an item by id or exact name"
+            )
+        })
+}
+
 /// Pure: a raw desktop x,y (0..1000 scale) is accepted only when its physical point lands inside a listed item's rect;
 /// the action point is that item's centre.
 fn resolve_xy_target(
@@ -1463,42 +1474,73 @@ fn resolve_xy_target(
     x: f64,
     y: f64,
 ) -> Result<(Element, (i32, i32)), String> {
-    let (px, py) = super::input::screen_fraction_to_pixel(x / 1000.0, y / 1000.0, virtual_screen);
-    let hit = elements
-        .iter()
-        .find(|element| has_area(element.rect) && point_inside_rect((px, py), element.rect))
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "target_not_in_list: x {x:.0}, y {y:.0} is not inside any listed item; call look again and target an item by id or exact name"
-            )
-        })?;
+    let index = xy_item_index(elements, virtual_screen, x, y)?;
+    let hit = elements[index].clone();
     let point = centre(hit.rect);
     Ok((hit, point))
 }
 
-fn xy_target(x: f64, y: f64) -> Result<(Element, (i32, i32)), String> {
-    let virtual_screen = super::input::virtual_screen().ok_or("screen metrics unavailable")?;
-    let snapshot = crate::lock_recovering(&LAST).clone();
-    let elements = snapshot.as_ref().map(|snapshot| snapshot.elements.as_slice()).unwrap_or(&[]);
-    let (element, _) = resolve_xy_target(elements, virtual_screen, x, y)?;
-    let stale = snapshot.as_ref().is_some_and(snapshot_is_stale);
-    let grounded = reacquire_element(&element, stale, read_root_window_elements)?;
-    let point = centre(grounded.rect);
-    record_last_target(grounded.rect);
-    Ok((grounded, point))
-}
-
-/// Resolve a step's target: listed id, exact live name, or raw x,y inside a listed item.
-pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, String> {
+/// Pure: a click or type step must resolve to a listed item id in the current snapshot. Exact names match one
+/// snapshot item; raw x,y is accepted only inside a listed item and resolves to that item's id.
+fn grounded_item_id(
+    step: &Step,
+    elements: &[Element],
+    virtual_screen: Option<super::input::VirtualScreen>,
+) -> Result<usize, String> {
     if let Some(id) = step.id {
-        return ground_id(id).map(|element| Some(ResolvedTarget::from_element(&element)));
+        return if id >= 1 && id <= elements.len() {
+            Ok(id)
+        } else {
+            Err(format!("target_lost: element {id} is not in the current list; look again before acting"))
+        };
     }
-    if step.name.is_some() {
-        return named_target(step).map(|element| Some(ResolvedTarget::from_element(&element)));
+    if let Some(name) = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        let matches = matching_element_indices(elements, name, step.role.as_deref());
+        return match matches.as_slice() {
+            [index] => Ok(index + 1),
+            [] => Err(format!("target_not_in_list: no element named \"{name}\" in the current list; look again before acting")),
+            many => Err(format!(
+                "ambiguous: {} elements match \"{name}\" in the current list; look again or use an id",
+                many.len()
+            )),
+        };
     }
     if let (Some(x), Some(y)) = (step.x, step.y) {
-        return xy_target(x, y).map(|(element, _)| Some(ResolvedTarget::from_element(&element)));
+        let virtual_screen = virtual_screen.ok_or_else(|| "screen metrics unavailable; look again before acting".to_string())?;
+        return xy_item_index(elements, virtual_screen, x, y).map(|index| index + 1);
+    }
+    Err(format!("{} needs a grounded element id from the current list; look again before acting", step.action))
+}
+
+fn xy_target(x: f64, y: f64) -> Result<(usize, Element), String> {
+    let virtual_screen = super::input::virtual_screen().ok_or("screen metrics unavailable; look again before acting")?;
+    let snapshot = crate::lock_recovering(&LAST).clone();
+    let elements = snapshot.as_ref().map(|snapshot| snapshot.elements.as_slice()).unwrap_or(&[]);
+    let index = xy_item_index(elements, virtual_screen, x, y)?;
+    let element = elements[index].clone();
+    let stale = snapshot.as_ref().is_some_and(snapshot_is_stale);
+    let grounded = reacquire_element(&element, stale, read_root_window_elements)?;
+    record_last_target(grounded.rect);
+    Ok((index + 1, grounded))
+}
+
+/// Resolve a step's target: listed id, exact snapshot name, or raw x,y inside a listed item.
+/// Click and type steps never resolve without a grounded element id from the current list.
+pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, String> {
+    if let Some(id) = step.id {
+        let element = ground_id(id)?;
+        return Ok(Some(ResolvedTarget::from_element(&element)));
+    }
+    if step.name.is_some() {
+        let (_, element) = named_target(step)?;
+        return Ok(Some(ResolvedTarget::from_element(&element)));
+    }
+    if let (Some(x), Some(y)) = (step.x, step.y) {
+        let (_, element) = xy_target(x, y)?;
+        return Ok(Some(ResolvedTarget::from_element(&element)));
+    }
+    if matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "type") {
+        return Err(format!("{} needs a grounded element id from the current list; look again before acting", step.action));
     }
     Ok(None)
 }
@@ -3852,32 +3894,6 @@ fn uia_target_state(name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Opt
 #[cfg(not(windows))]
 fn uia_target_state(_name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Option<f64>, bool) {
     (None, None, None, None, false)
-}
-
-#[cfg(windows)]
-fn uia_scroll_down() -> bool {
-    use windows::Win32::UI::Accessibility::*;
-    use windows::Win32::Foundation::HWND;
-    unsafe {
-        let Ok(automation) = automation() else { return false };
-        let candidates = [
-            automation.GetFocusedElement().ok(),
-            front_window().and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok()),
-        ];
-        for element in candidates.into_iter().flatten() {
-            if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) {
-                if pattern.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement).is_ok() {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-#[cfg(not(windows))]
-fn uia_scroll_down() -> bool {
-    false
 }
 
 fn observe_signals(step: &Step, after_action: bool) -> StepSignals {

@@ -3,7 +3,7 @@
 use base64::Engine;
 use super::continuous::{emit_line, listen_state, send_out, SessionView, Sink, OWNER, TURN_ID};
 use super::early::EarlyWatch;
-use super::guards::{act_result, delegate_result, steps_request_screen, Activity, TurnGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, steps_request_screen, verified_act_result, Activity, TurnGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{marks, LiveOptions, ToolLedger};
@@ -191,6 +191,7 @@ pub(super) async fn handle_tool_calls(
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
                 let generation = crate::companion::current_generation();
                 let hands = crate::act::Hands { monitor, generation, status };
+                let task_stats = view.clone();
                 let task_sink = sink.clone();
                 let task_ledger = ledger.clone();
                 let task_stop = stop.clone();
@@ -255,7 +256,21 @@ pub(super) async fn handle_tool_calls(
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
                         return;
                     }
-                    let crate::act::ActResult { report, photo, .. } = result;
+                    let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, .. } = result;
+                    {
+                        let mut state = crate::lock_recovering(&task_stats);
+                        let timing = &mut state.timing;
+                        timing.calls += 1;
+                        if let Some(at) = first_action_at {
+                            timing.first_action_at = Some(timing.first_action_at.map_or(at, |old| old.min(at)));
+                        }
+                        timing.judge_ms += judge_ms;
+                        timing.act_ms += act_ms;
+                        timing.verify_ms += verify_ms;
+                        if outcome.is_some() {
+                            timing.outcome = outcome;
+                        }
+                    }
                     if let Some(jpeg) = photo {
                         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                         let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
@@ -265,7 +280,7 @@ pub(super) async fn handle_tool_calls(
                         last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, list).await);
                     }
                     if last_response.is_none() {
-                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, act_result(&report)).await);
+                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, verified_act_result(&report, outcome)).await);
                     }
                     if let Some(response) = last_response {
                         crate::lock_recovering(&task_ledger).remember(&task_id, response);

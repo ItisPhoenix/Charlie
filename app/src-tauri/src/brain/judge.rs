@@ -101,27 +101,64 @@ pub(crate) struct PickResult {
     pub confidence: f32,
 }
 
+/// Which part of the strict gate a pick failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickGate {
+    Missing,
+    Invalid,
+    Absent,
+    Top,
+    Margin,
+}
+
+/// Only a pick above the gate may act; everything else looks again or asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PickDecision {
+    Act(usize),
+    LookAgain { gate: PickGate },
+}
+
 impl PickResult {
     pub(crate) fn empty(count: usize) -> Self {
         Self { id: None, scores: vec![0.0; count], absent: 1.0, confidence: 0.0 }
     }
 
-    pub(crate) fn confident(&self, thresholds: JudgeThresholds) -> bool {
-        let Some(_) = self.id else { return false };
+    pub(crate) fn below_gate(&self, thresholds: JudgeThresholds) -> Option<PickGate> {
+        let Some(_) = self.id else {
+            return Some(PickGate::Missing);
+        };
         if !self.confidence.is_finite() || !self.absent.is_finite() {
-            return false;
+            return Some(PickGate::Invalid);
         }
-        let top = self.scores.iter().copied().filter(|score| score.is_finite()).fold(self.confidence, f32::max);
         let click_top = threshold(thresholds.click_top, 0.85);
         let click_margin = threshold(thresholds.click_margin, 0.05);
         let absent_limit = threshold(thresholds.absent, 0.5);
-        if top < click_top || self.absent >= absent_limit {
-            return false;
+        let score_top = self.scores.iter().copied().filter(|score| score.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        let top = if score_top == f32::NEG_INFINITY { self.confidence } else { score_top };
+        if self.absent >= absent_limit {
+            return Some(PickGate::Absent);
+        }
+        if top < click_top {
+            return Some(PickGate::Top);
         }
         let mut ordered: Vec<f32> = self.scores.iter().copied().filter(|score| score.is_finite()).collect();
         ordered.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         let runner_up = ordered.get(1).copied().unwrap_or(0.0).max(self.absent.clamp(0.0, 1.0));
-        top - runner_up >= click_margin
+        if top - runner_up < click_margin {
+            return Some(PickGate::Margin);
+        }
+        None
+    }
+
+    pub(crate) fn confident(&self, thresholds: JudgeThresholds) -> bool {
+        self.below_gate(thresholds).is_none()
+    }
+
+    pub(crate) fn decision(&self, thresholds: JudgeThresholds) -> PickDecision {
+        match self.below_gate(thresholds) {
+            None => PickDecision::Act(self.id.unwrap_or_default()),
+            Some(gate) => PickDecision::LookAgain { gate },
+        }
     }
 }
 
@@ -445,7 +482,7 @@ fn heuristics_risky(action: &str, element: Option<&str>, window: &WindowInfo) ->
 
 fn heuristics_done(_goal: &str, _step: &str, before: &str, after: &str, evidence: &str) -> DoneResult {
     let evidence = evidence.trim().to_ascii_lowercase();
-    let negative = ["no_change", "unchanged", "failed", "target_lost", "wrong", "error", "false", "not changed"].iter().any(|word| evidence.contains(word));
+    let negative = ["no_change", "changed_elsewhere", "unchanged", "failed", "target_lost", "wrong", "error", "false", "not changed"].iter().any(|word| evidence.contains(word));
     if negative {
         return DoneResult { done: false, confidence: 0.9 };
     }

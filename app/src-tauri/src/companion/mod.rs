@@ -503,6 +503,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
         }
         GestureEvent::Rewind | GestureEvent::RewindEnd | GestureEvent::DictateStart | GestureEvent::DictateEnd | GestureEvent::DictateCancel => {}
         GestureEvent::Cancel => {
+            crate::turns::note_stop_requested();
             GENERATION.fetch_add(1, Ordering::AcqRel);
             crate::lock_recovering(&LAST_AUDIO).take();
             mic::cancel();
@@ -558,6 +559,68 @@ struct Say {
     hands_free: bool,
 }
 
+/// How one step result is presented: a verified success with no question gets only a tick; failures and asked
+/// questions speak/report the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StepFeedback {
+    Tick,
+    Speak(String),
+    Silent,
+}
+
+pub(crate) fn step_feedback(verified_changed: bool, asked_question: bool, report: &str) -> StepFeedback {
+    let report = report.trim();
+    if verified_changed && !asked_question {
+        return StepFeedback::Tick;
+    }
+    if report.is_empty() {
+        StepFeedback::Silent
+    } else {
+        StepFeedback::Speak(report.to_string())
+    }
+}
+
+/// Whether a local-command report describes a verified change (as opposed to "nothing changed").
+pub(crate) fn fast_lane_verified_changed(report: &str) -> bool {
+    let report = report.trim();
+    (report.starts_with("Clicked ") && !report.to_ascii_lowercase().contains("nothing changed"))
+        || report.starts_with("Opened ")
+}
+
+/// Emits the subtle tick cue instead of plain success speech.
+pub(crate) fn emit_tick(app: &AppHandle, label: &str) {
+    let _ = app.emit_to(label, "companion://tick", serde_json::json!({ "from": label }));
+    let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "tick", "from": "companion" }));
+}
+
+/// Presents one local fast-lane report: silent tick on verified success unless the user asked a question,
+/// otherwise the short spoken/caption report (unverified clicks keep "nothing changed").
+pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report: &str, asked_question: bool) {
+    let verified = fast_lane_verified_changed(report);
+    match step_feedback(verified, asked_question, report) {
+        StepFeedback::Tick => emit_tick(app, label),
+        StepFeedback::Silent => {}
+        StepFeedback::Speak(text) => {
+            let spoken = crate::tts_text::spoken_step_result(&text);
+            if spoken.is_empty() || !crate::tts_text::accept_shared_speech(&spoken, Instant::now()) {
+                return;
+            }
+            let _ = app.emit_to(
+                label,
+                "companion://say",
+                Say { turn, say: spoken, draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free: false },
+            );
+        }
+    }
+}
+
+struct LocalLine {
+    caption: Option<String>,
+    draw: Option<serde_json::Value>,
+    scene: Vec<serde_json::Value>,
+    next: Vec<String>,
+}
+
 /// Plays Classic lines with the local Supertonic voice, emitting each caption and its marks as its audio starts.
 struct LocalVoice {
     player: Arc<crate::speech::SpeechPlayer>,
@@ -565,7 +628,7 @@ struct LocalVoice {
     turn: u32,
     app: AppHandle,
     label: String,
-    queue: Arc<Mutex<std::collections::VecDeque<(Option<serde_json::Value>, Vec<serde_json::Value>, Vec<String>)>>>,
+    queue: Arc<Mutex<std::collections::VecDeque<LocalLine>>>,
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
     lang: String,
     failed: bool,
@@ -587,9 +650,13 @@ impl LocalVoice {
         let _ = std::thread::Builder::new().name("charlie-tts".into()).spawn(move || {
             while let Ok(event) = rx.recv() {
                 match event {
-                    crate::speech::SpeechEvent::CaptionStarted { text, generation: event_generation } if event_generation == generation => {
-                        let (draw, scene, next) = crate::lock_recovering(&thread_queue).pop_front().unwrap_or((None, Vec::new(), Vec::new()));
-                        let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: text, draw, scene, next, voiced: true, hands_free });
+                    crate::speech::SpeechEvent::CaptionStarted { generation: event_generation, .. } if event_generation == generation => {
+                        let line = crate::lock_recovering(&thread_queue).pop_front();
+                        if let Some(LocalLine { caption: Some(caption), draw, scene, next }) = line {
+                            if !caption.is_empty() || draw.is_some() || !scene.is_empty() {
+                                let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: caption, draw, scene, next, voiced: true, hands_free });
+                            }
+                        }
                     }
                     crate::speech::SpeechEvent::CaptionFinished { generation: event_generation } | crate::speech::SpeechEvent::Stopped { generation: event_generation } if event_generation == generation => {
                         break;
@@ -604,15 +671,15 @@ impl LocalVoice {
         Some(Self { player, generation, turn, app, label, queue, done, lang: "en".into(), failed: false, started: false, hands_free })
     }
 
-    fn speak_line(&mut self, say: &str, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>) -> bool {
+    fn speak_line(&mut self, caption: &str, spoken: &str, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>) -> bool {
         if self.failed {
             return false;
         }
-        if say.trim().is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: String::new(), draw, scene, next, voiced: true, hands_free: self.hands_free });
+        if spoken.trim().is_empty() {
+            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: caption.to_string(), draw, scene, next, voiced: true, hands_free: self.hands_free });
             return true;
         }
-        let speech = match crate::tts::synthesize_units(say, &self.lang) {
+        let speech = match crate::tts::synthesize_units(spoken, &self.lang) {
             Ok(speech) if !speech.units.is_empty() => speech,
             Ok(_) => return false,
             Err(error) => {
@@ -623,7 +690,12 @@ impl LocalVoice {
         };
         for (index, unit) in speech.units.into_iter().enumerate() {
             let first = index == 0;
-            crate::lock_recovering(&self.queue).push_back((if first { draw.clone() } else { None }, if first { scene.clone() } else { Vec::new() }, if first { next.clone() } else { Vec::new() }));
+            crate::lock_recovering(&self.queue).push_back(LocalLine {
+                caption: first.then(|| caption.to_string()),
+                draw: if first { draw.clone() } else { None },
+                scene: if first { scene.clone() } else { Vec::new() },
+                next: if first { next.clone() } else { Vec::new() },
+            });
             if let Err(error) = self.player.submit_exact(speech.rate, vec![(unit.pcm, unit.caption)], self.generation) {
                 eprintln!("charlie tts: {error}");
                 self.failed = true;
@@ -658,14 +730,51 @@ struct TurnSink {
     monitor: (i32, i32, u32, u32),
     voiced: bool,
     hands_free: bool,
+    generation: u64,
+    asked_question: bool,
     said: Vec<crate::rewind::Said>,
     index: usize,
     local_voice: Option<LocalVoice>,
+    answers: crate::tts_text::SpokenAnswers,
+    ticked: bool,
+}
+
+fn repeated_filtered(text: &str, now: std::time::Instant) -> String {
+    crate::tts_text::split_sentences(text)
+        .into_iter()
+        .filter(|sentence| crate::tts_text::accept_shared_speech(sentence, now))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl TurnSink {
-    fn new(app: AppHandle, label: String, turn: u32, monitor: (i32, i32, u32, u32), voiced: bool, local_tts: bool, hands_free: bool) -> Self {
-        let mut sink = Self { app, label, turn, monitor, voiced, hands_free, said: Vec::new(), index: 0, local_voice: None };
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        app: AppHandle,
+        label: String,
+        turn: u32,
+        monitor: (i32, i32, u32, u32),
+        voiced: bool,
+        local_tts: bool,
+        hands_free: bool,
+        generation: u64,
+        asked_question: bool,
+    ) -> Self {
+        let mut sink = Self {
+            app,
+            label,
+            turn,
+            monitor,
+            voiced,
+            hands_free,
+            generation,
+            asked_question,
+            said: Vec::new(),
+            index: 0,
+            local_voice: None,
+            answers: crate::tts_text::SpokenAnswers::default(),
+            ticked: false,
+        };
         if local_tts {
             sink.enable_local_voice();
         }
@@ -684,9 +793,21 @@ impl TurnSink {
         });
     }
 
+    fn emit_caption(&self, say: String, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>, voiced: bool) {
+        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say, draw, scene, next, voiced, hands_free: self.hands_free });
+    }
+
     fn handle(&mut self, mut line: crate::brain::Line) {
+        let outcome = crate::act::turn_outcome(self.generation);
+        let verified_changed = crate::act::allows_success_speech(outcome);
+        line.say = crate::act::gate_success_speech(&line.say, outcome);
         if self.hands_free && !line.say.trim().is_empty() {
             let _ = self.app.emit_to("island", "notch://state", serde_json::json!({ "kind": "speak", "caption": line.say, "from": "listen" }));
+        }
+        let tick_only = verified_changed && !self.asked_question && !line.say.trim().is_empty();
+        if tick_only && !self.ticked {
+            self.ticked = true;
+            emit_tick(&self.app, &self.label);
         }
         self.index += 1;
         let raw_draw = line.draw.clone();
@@ -698,13 +819,24 @@ impl TurnSink {
         }
         let scene: Vec<serde_json::Value> = line.scene.iter().enumerate().map(|(i, item)| crate::draw::draw_ops::build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
         let next = line.next.clone();
-        self.said.push(crate::rewind::Said { say: line.say.clone(), draw: line.draw.clone() });
-        if let Some(voice) = self.local_voice.as_mut() {
-            if voice.speak_line(&line.say, draw.clone(), scene.clone(), next.clone()) {
+        let full_say = line.say.clone();
+        self.said.push(crate::rewind::Said { say: full_say.clone(), draw: line.draw.clone() });
+        let spoken_limit = crate::tts_text::spoken_step_result(&full_say);
+        let audio_allowed = !self.voiced && !tick_only && !full_say.trim().is_empty() && self.answers.allow();
+        if audio_allowed {
+            let spoken = repeated_filtered(&spoken_limit, std::time::Instant::now());
+            if !spoken.is_empty() {
+                if let Some(voice) = self.local_voice.as_mut() {
+                    if voice.speak_line(&full_say, &spoken, draw.clone(), scene.clone(), next.clone()) {
+                        return;
+                    }
+                }
+                let fits_full = spoken == full_say.trim();
+                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, scene, next, !fits_full);
                 return;
             }
         }
-        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: line.say, draw, scene, next, voiced: self.voiced, hands_free: self.hands_free });
+        self.emit_caption(full_say, draw, scene, next, self.voiced || !audio_allowed);
     }
 
     fn announce(&mut self, say: &str) {
@@ -1051,6 +1183,7 @@ fn handle_plan_go_text(app: &AppHandle, label: &str, turn: u32, text: Option<&st
 
 /// Stops Charlie's speech, marks and acting runs without asking a brain; short voice commands run locally.
 pub(crate) fn stop_locally(app: &AppHandle) {
+    crate::turns::note_stop_requested();
     let _ = cancel_generation();
     crate::live::interrupt_continuous();
     crate::act::clear_resume();
@@ -1125,6 +1258,58 @@ fn continue_left_text(command: crate::listen::VoiceCommand) -> Option<String> {
     }
 }
 
+fn brain_kind_of(adapter: adapter::Adapter) -> crate::brain::BrainKind {
+    match adapter {
+        adapter::Adapter::Live(_) => crate::brain::BrainKind::GeminiLive,
+        adapter::Adapter::Text(brain) => brain.kind(),
+    }
+}
+
+fn listen_style_of(settings: &crate::brain::BrainSettings) -> crate::listen::ListenStyle {
+    crate::listen::effective_style(settings.listen, crate::voice::wake::installed())
+}
+
+fn log_fast_lane_turn(brain: crate::brain::BrainKind, listen: crate::listen::ListenStyle, action_ms: u64, act_ms: u64) {
+    crate::turns::log_turn(&crate::turns::TurnTiming {
+        brain,
+        listen,
+        fast_lane: true,
+        first_action_ms: Some(action_ms),
+        snapshot_ms: None,
+        brain_ms: None,
+        judge_ms: None,
+        act_ms: Some(act_ms),
+        verify_ms: None,
+        stop_ms: crate::turns::take_stop_ms(),
+    });
+}
+
+fn log_brain_turn(
+    brain: crate::brain::BrainKind,
+    listen: crate::listen::ListenStyle,
+    request_started: Instant,
+    snapshot_ms: Option<u64>,
+    brain_ms: u64,
+    metrics: crate::act::ActMetrics,
+) {
+    let first_action_ms = metrics
+        .first_action_at
+        .map(|at| at.saturating_duration_since(request_started).as_millis().min(u128::from(u64::MAX)) as u64);
+    let has_actions = metrics.calls > 0;
+    crate::turns::log_turn(&crate::turns::TurnTiming {
+        brain,
+        listen,
+        fast_lane: false,
+        first_action_ms,
+        snapshot_ms,
+        brain_ms: Some(brain_ms),
+        judge_ms: has_actions.then_some(metrics.judge_ms),
+        act_ms: has_actions.then_some(metrics.act_ms),
+        verify_ms: has_actions.then_some(metrics.verify_ms),
+        stop_ms: crate::turns::take_stop_ms(),
+    });
+}
+
 /// Answers one typed or spoken question for the overlay labelled `label`; the background listener calls this with a pre-transcribed question.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_inner(
@@ -1138,6 +1323,7 @@ pub(crate) async fn ask_inner(
     voice: AskVoice,
 ) -> Result<(), String> {
     let _busy = crate::listen_loop::busy();
+    let request_started = Instant::now();
     let hands_free = matches!(voice, AskVoice::Transcribed);
     if let Some(command) = text.as_deref().and_then(crate::listen::parse_voice_command) {
         if let Some(next) = continue_left_text(command) {
@@ -1186,6 +1372,8 @@ pub(crate) async fn ask_inner(
     let hold_generation = GENERATION.load(Ordering::Acquire);
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let _acting = ActingEnds(generation);
+    crate::act::begin_turn_metrics(generation);
+    crate::turns::clear_stop_ms();
     let mut hold_info: Option<crate::live::HoldInfo> = None;
     let mut backup_wav: Option<Vec<u8>> = None;
     let mut wav: Option<Vec<u8>> = None;
@@ -1252,6 +1440,7 @@ pub(crate) async fn ask_inner(
     crate::act::set_plan_request(generation, plan_phrase);
     crate::act::clear_resume();
     let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
+    let question_asked = text.as_deref().is_some_and(crate::tts_text::asked_question);
     if plan_only {
         if let Some(original) = text.as_deref() {
             text = Some(format!(
@@ -1262,8 +1451,12 @@ pub(crate) async fn ask_inner(
     if !plan_only {
         if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {
             let spoken = spoken.to_string();
+            let started = Instant::now();
             if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
-                let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free });
+                let elapsed = crate::turns::elapsed_ms(started);
+                let action_ms = crate::turns::elapsed_ms(request_started);
+                present_fast_lane(&app, &label, turn, &local, question_asked);
+                log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
                 let _ = app.emit_to(&label, "companion://say-end", turn);
                 return Ok(());
             }
@@ -1274,6 +1467,7 @@ pub(crate) async fn ask_inner(
     let circled = circled_global.and_then(|rect| crate::draw::draw_ops::physical_rect_to_canvas(rect, (overlay.x, overlay.y, overlay.width, overlay.height)));
     // The overlay is one pixel short of its monitor; the screenshot is the whole monitor.
     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
+    let snapshot_started = Instant::now();
     let (jpeg, items, pixel_signature, screen_summary) = match hold_info {
         Some(info) => (info.jpeg, info.items, info.pixel_signature, info.screen),
         None => {
@@ -1298,19 +1492,32 @@ pub(crate) async fn ask_inner(
             (jpeg, items, pixel_signature, screen)
         }
     };
+    let snapshot_ms = crate::turns::elapsed_ms(snapshot_started);
     let look_mode = if using_live { crate::frame_gate::GateMode::Live } else { crate::frame_gate::GateMode::Text };
     let mut look_gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     let look_bytes = jpeg.as_ref().map_or(0, Vec::len);
     let _ = look_gate.observe(look_mode, pixel_signature.as_ref(), screen_summary.as_ref(), true, look_bytes);
     let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
-    let mut sink = TurnSink::new(app.clone(), label.clone(), turn, monitor, using_live, !using_live && adapter.uses_local_tts(), hands_free);
+    let mut sink = TurnSink::new(
+        app.clone(),
+        label.clone(),
+        turn,
+        monitor,
+        using_live,
+        !using_live && adapter.uses_local_tts(),
+        hands_free,
+        generation,
+        question_asked,
+    );
     let (notch_app, from) = (app.clone(), label.clone());
     let status = move |status: crate::act::Status| {
         let sink = StatusSink { from: from.clone(), overlay: Some(from.clone()), monitor: Some(monitor) };
         emit_status(&notch_app, &sink, status);
     };
     let hands = crate::act::Hands { monitor, generation, status };
+    let mut fast_lane_logged = false;
+    let brain_started = Instant::now();
     let result = if using_live {
         let fallback_input = backup.as_ref().map(|_| input.clone());
         let live_result = crate::live::turn(&app, &settings.live_model, input, live.clone(), hands.clone(), |line| sink.handle(line)).await;
@@ -1342,6 +1549,8 @@ pub(crate) async fn ask_inner(
                     if fallback.text.is_none() && fallback.wav.is_none() {
                         return Err(error);
                     }
+                    let fallback_question = fallback.text.as_deref().is_some_and(crate::tts_text::asked_question);
+                    let fallback_started = Instant::now();
                     let local = if source == "voice" {
                         let fallback_plan = plan_only
                             || crate::behavior::load().dry_run
@@ -1358,7 +1567,11 @@ pub(crate) async fn ask_inner(
                         None
                     };
                     if let Some(local) = local {
-                        sink.announce(&local);
+                        let elapsed = crate::turns::elapsed_ms(fallback_started);
+                        let action_ms = crate::turns::elapsed_ms(request_started);
+                        present_fast_lane(&app, &label, turn, &local, fallback_question);
+                        log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
+                        fast_lane_logged = true;
                         Ok(())
                     } else {
                         crate::brain::turn(&app, fallback, live.clone(), hands.clone(), |line| sink.handle(line)).await
@@ -1378,7 +1591,11 @@ pub(crate) async fn ask_inner(
         crate::brain::turn(&app, input, live.clone(), hands, |line| sink.handle(line)).await
     };
     let alive = live();
+    let brain_ms = crate::turns::elapsed_ms(brain_started);
     sink.finish_voice(result.is_ok() && alive, alive);
+    if !fast_lane_logged {
+        log_brain_turn(brain_kind_of(adapter), listen_style_of(&settings), request_started, Some(snapshot_ms), brain_ms, crate::act::turn_metrics(generation));
+    }
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
     let _ = app.emit_to(&label, "companion://say-end", turn);
     if let Err(error) = &result {
@@ -1559,6 +1776,26 @@ mod tests {
         assert_eq!(held, vec!["overlay-1"]);
         set_pointer_capture(&mut held, "overlay-1", false);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn success_gives_silent_tick() {
+        assert_eq!(step_feedback(true, false, "Clicked Save."), StepFeedback::Tick);
+        assert_eq!(step_feedback(true, true, "Clicked Save."), StepFeedback::Speak("Clicked Save.".into()));
+        assert_eq!(
+            step_feedback(false, false, "Clicked Save, nothing changed."),
+            StepFeedback::Speak("Clicked Save, nothing changed.".into())
+        );
+        assert_eq!(
+            step_feedback(false, true, "Clicked Save, nothing changed."),
+            StepFeedback::Speak("Clicked Save, nothing changed.".into())
+        );
+        assert_eq!(step_feedback(false, false, "  "), StepFeedback::Silent);
+        assert!(fast_lane_verified_changed("Clicked Save."));
+        assert!(fast_lane_verified_changed("Opened Notepad."));
+        assert!(!fast_lane_verified_changed("Clicked Save, nothing changed."));
+        assert!(crate::tts_text::asked_question("Did that open Notepad?"));
+        assert!(!crate::tts_text::asked_question("click Save"));
     }
 
     #[test]

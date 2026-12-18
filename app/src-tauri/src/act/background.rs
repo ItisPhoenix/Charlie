@@ -98,6 +98,34 @@ fn resolved_from(element: &BgElement, root: isize) -> Result<ResolvedTarget, Str
     })
 }
 
+/// Re-reads an item's target root to confirm its RuntimeId is still there before resolving it.
+fn resolve_snapshot_item(item: &SnapshotItem, uia: &dyn Uia) -> Result<ResolvedTarget, String> {
+    let id = item.id;
+    if item.root == 0 {
+        return Err(format!("target_lost: element {id} has no target window; look again before acting"));
+    }
+    let fresh = uia
+        .read_root(item.root)
+        .map_err(|error| format!("target_lost: could not re-read the target window for element {id}: {error}"))?;
+    let matches: Vec<&BgElement> = if let Some(runtime_id) = item.runtime_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        fresh.iter().filter(|element| element.runtime_id.as_deref() == Some(runtime_id)).collect()
+    } else {
+        fresh
+            .iter()
+            .filter(|element| element.role.eq_ignore_ascii_case(&item.role) && element.name.trim().eq_ignore_ascii_case(item.name.trim()))
+            .collect()
+    };
+    match matches.as_slice() {
+        [element] => resolved_from(element, item.root),
+        [] => Err(format!("target_lost: element {id} \"{}\" is no longer on screen; look again before acting", item.name)),
+        many => Err(format!(
+            "ambiguous: {} elements match element {id} \"{}\" in the target window; look again before acting",
+            many.len(),
+            item.name
+        )),
+    }
+}
+
 /// Pure/injectable: resolves an act step's target against the fresh list of its target root window.
 pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_root: isize, uia: &dyn Uia) -> Result<ResolvedTarget, String> {
     if let Some(id) = step.id {
@@ -105,31 +133,28 @@ pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_
             .iter()
             .find(|item| item.id == id)
             .ok_or_else(|| format!("target_lost: element {id} is not in the last list; look again before acting"))?;
-        if item.root == 0 {
-            return Err(format!("target_lost: element {id} has no target window; look again before acting"));
-        }
-        let fresh = uia
-            .read_root(item.root)
-            .map_err(|error| format!("target_lost: could not re-read the target window for element {id}: {error}"))?;
-        let matches: Vec<&BgElement> = if let Some(runtime_id) = item.runtime_id.as_deref().filter(|id| !id.trim().is_empty()) {
-            fresh.iter().filter(|element| element.runtime_id.as_deref() == Some(runtime_id)).collect()
-        } else {
-            fresh
-                .iter()
-                .filter(|element| element.role.eq_ignore_ascii_case(&item.role) && element.name.trim().eq_ignore_ascii_case(item.name.trim()))
-                .collect()
-        };
-        return match matches.as_slice() {
-            [element] => resolved_from(element, item.root),
-            [] => Err(format!("target_lost: element {id} \"{}\" is no longer on screen; look again before acting", item.name)),
-            many => Err(format!(
-                "ambiguous: {} elements match element {id} \"{}\" in the target window; look again before acting",
-                many.len(),
-                item.name
-            )),
-        };
+        return resolve_snapshot_item(item, uia);
     }
     if let Some(name) = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        if !snapshot.is_empty() {
+            let snapshot_matches: Vec<&SnapshotItem> = snapshot
+                .iter()
+                .filter(|item| {
+                    item.name.trim().eq_ignore_ascii_case(name)
+                        && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
+                })
+                .collect();
+            return match snapshot_matches.as_slice() {
+                [item] => resolve_snapshot_item(item, uia),
+                [] => Err(format!(
+                    "target_not_in_list: no element named \"{name}\" in the current list; look again or switch to Hands on"
+                )),
+                many => Err(format!(
+                    "ambiguous: {} elements match \"{name}\" in the current list; look again or use an id",
+                    many.len()
+                )),
+            };
+        }
         if foreground_root == 0 {
             return Err("target_lost: there is no front window to target in the background; look again before acting".into());
         }

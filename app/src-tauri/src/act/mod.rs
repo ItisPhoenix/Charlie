@@ -173,17 +173,165 @@ pub(crate) fn sent_keys_lately() -> bool {
     sent != 0 && now_ms().saturating_sub(sent) < 300
 }
 
+pub(crate) use desktop::VerifyOutcome;
+
 /// Result of one act round: the report the model reads next, the fresh screenshot and the screen reading it came with.
 pub(crate) struct ActResult {
     pub report: String,
     pub photo: Option<Vec<u8>>,
     pub pixel_signature: Option<crate::frame_gate::PixelSignature>,
     pub screen: Option<ScreenSummary>,
+    pub outcome: Option<VerifyOutcome>,
+    pub first_action_at: Option<std::time::Instant>,
+    pub judge_ms: u64,
+    pub act_ms: u64,
+    pub verify_ms: u64,
 }
 
 impl ActResult {
     fn report_only(report: String) -> Self {
-        Self { report, photo: None, pixel_signature: None, screen: None }
+        Self {
+            report,
+            photo: None,
+            pixel_signature: None,
+            screen: None,
+            outcome: None,
+            first_action_at: None,
+            judge_ms: 0,
+            act_ms: 0,
+            verify_ms: 0,
+        }
+    }
+}
+
+/// Timings and verification result for one or more act rounds in a turn.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActMetrics {
+    pub first_action_at: Option<std::time::Instant>,
+    pub judge_ms: u64,
+    pub act_ms: u64,
+    pub verify_ms: u64,
+    pub outcome: Option<VerifyOutcome>,
+    pub calls: usize,
+}
+
+impl ActMetrics {
+    fn merge(&mut self, other: &ActMetrics) {
+        self.first_action_at = match (self.first_action_at, other.first_action_at) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        self.judge_ms += other.judge_ms;
+        self.act_ms += other.act_ms;
+        self.verify_ms += other.verify_ms;
+        if other.outcome.is_some() {
+            self.outcome = other.outcome;
+        }
+        self.calls += other.calls;
+    }
+}
+
+static TURN_METRICS: std::sync::Mutex<Option<(u64, ActMetrics)>> = std::sync::Mutex::new(None);
+
+/// Resets metrics for one question generation before it acts.
+pub(crate) fn begin_turn_metrics(generation: u64) {
+    *crate::lock_recovering(&TURN_METRICS) = Some((generation, ActMetrics::default()));
+    crate::turns::take_stop_ms();
+}
+
+fn record_turn_metrics(generation: u64, metrics: &ActMetrics) {
+    let mut slot = crate::lock_recovering(&TURN_METRICS);
+    match slot.as_mut() {
+        Some((current, existing)) if *current == generation => existing.merge(metrics),
+        _ => *slot = Some((generation, metrics.clone())),
+    }
+}
+
+pub(crate) fn turn_metrics(generation: u64) -> ActMetrics {
+    crate::lock_recovering(&TURN_METRICS)
+        .as_ref()
+        .filter(|(current, _)| *current == generation)
+        .map(|(_, metrics)| metrics.clone())
+        .unwrap_or_default()
+}
+
+/// The latest verification outcome for this question, used to gate success speech and ticks.
+pub(crate) fn turn_outcome(generation: u64) -> Option<VerifyOutcome> {
+    turn_metrics(generation).outcome
+}
+
+/// Pure: success/done wording is allowed only after verify_step returned Changed.
+pub(crate) fn allows_success_speech(outcome: Option<VerifyOutcome>) -> bool {
+    matches!(outcome, Some(VerifyOutcome::Changed))
+}
+
+fn has_negated_claim(lower: &str) -> bool {
+    [
+        "not done",
+        "not finished",
+        "not complete",
+        "not successful",
+        "unsuccessful",
+        "didn't",
+        "did not",
+        "couldn't",
+        "could not",
+        "can't",
+        "cannot",
+        "failed",
+        "nothing changed",
+        "no change",
+        "not changed",
+        "without success",
+        "unable",
+        "unfinished",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn has_done_word(lower: &str) -> bool {
+    let words = crate::tts_text::normalized_words(lower);
+    ["done", "success", "successful", "succeeded", "complete", "completed", "finished"]
+        .iter()
+        .any(|word| words.iter().any(|token| token == word))
+        || lower.contains("all set")
+}
+
+fn has_action_word(lower: &str) -> bool {
+    let words = crate::tts_text::normalized_words(lower);
+    ["clicked", "typed", "opened", "pressed", "scrolled", "dragged", "selected"]
+        .iter()
+        .any(|word| words.iter().any(|token| token == word))
+}
+
+/// Pure: whether the text claims success; failures like "nothing changed" are not claims.
+pub(crate) fn claims_success(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !has_negated_claim(&lower) && has_done_word(&lower)
+}
+
+/// Pure: whether the text claims a step succeeded (done/success or an action verb, unless negated).
+pub(crate) fn claims_step_success(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !has_negated_claim(&lower) && (has_done_word(&lower) || has_action_word(&lower))
+}
+
+/// Pure: replaces any success claim when verification did not return Changed.
+pub(crate) fn gate_success_speech(say: &str, outcome: Option<VerifyOutcome>) -> String {
+    let lower = say.to_ascii_lowercase();
+    let claimed = !has_negated_claim(&lower)
+        && (has_done_word(&lower)
+            || (matches!(outcome, Some(VerifyOutcome::NoChange | VerifyOutcome::ChangedElsewhere | VerifyOutcome::TargetLost))
+                && has_action_word(&lower)));
+    if !claimed || allows_success_speech(outcome) {
+        return say.to_string();
+    }
+    match outcome {
+        Some(VerifyOutcome::NoChange) => "Nothing changed; look again.".into(),
+        Some(VerifyOutcome::ChangedElsewhere) => "Something else changed, not the target; look again.".into(),
+        Some(VerifyOutcome::TargetLost) => "The target is no longer on screen; look again.".into(),
+        _ => "That step was not verified; look again.".into(),
     }
 }
 
@@ -253,22 +401,48 @@ where
         return ActResult::report_only(report);
     }
     let (status, monitor) = (hands.status.clone(), hands.monitor);
+    let generation = hands.generation;
     clear_resume();
-    crate::companion::acting(hands.generation);
+    crate::companion::acting(generation);
+    let started = std::time::Instant::now();
     let ran = tauri::async_runtime::spawn_blocking(move || {
-        let report = run_with_progress(&steps, &|| !live(), &status, &mut |line| on_step(line.to_string()));
+        let (report, mut metrics) = run_with_progress_metrics(&steps, &|| !live(), &status, &mut |line| on_step(line.to_string()));
+        if metrics.calls > 0 {
+            metrics.act_ms = crate::turns::elapsed_ms(started);
+        }
+        record_turn_metrics(generation, &metrics);
         let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
         let (photo, pixel_signature) = shot.map_or((None, None), |(bytes, _, frame)| {
             let signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
             (Some(bytes), signature)
         });
         let screen = current_summary();
-        (report, photo, pixel_signature, screen)
+        (report, metrics, photo, pixel_signature, screen)
     })
     .await;
     match ran {
-        Ok((Ok(report), photo, pixel_signature, screen)) => ActResult { report, photo, pixel_signature, screen },
-        Ok((Err(error), photo, pixel_signature, screen)) => ActResult { report: format!("Not done: {error}."), photo, pixel_signature, screen },
+        Ok((Ok(report), metrics, photo, pixel_signature, screen)) => ActResult {
+            report,
+            photo,
+            pixel_signature,
+            screen,
+            outcome: metrics.outcome,
+            first_action_at: metrics.first_action_at,
+            judge_ms: metrics.judge_ms,
+            act_ms: metrics.act_ms,
+            verify_ms: metrics.verify_ms,
+        },
+        Ok((Err(error), metrics, photo, pixel_signature, screen)) => ActResult {
+            report: format!("Not done: {error}."),
+            photo,
+            pixel_signature,
+            screen,
+            outcome: metrics.outcome,
+            first_action_at: metrics.first_action_at,
+            judge_ms: metrics.judge_ms,
+            act_ms: metrics.act_ms,
+            verify_ms: metrics.verify_ms,
+        },
         Err(error) => ActResult::report_only(format!("Not done: {error}.")),
     }
 }
@@ -512,14 +686,16 @@ fn pause_background(ms: u64, stop: &dyn Fn() -> bool) -> bool {
     stop()
 }
 
-fn run_background(steps: &[Step], behavior: &crate::behavior::Behavior, stop: &dyn Fn() -> bool, status: &dyn Fn(Status), on_step: &mut dyn FnMut(&str)) -> Result<String, String> {
+fn run_background(steps: &[Step], behavior: &crate::behavior::Behavior, stop: &dyn Fn() -> bool, status: &dyn Fn(Status), on_step: &mut dyn FnMut(&str)) -> (Result<String, String>, ActMetrics) {
     for step in steps {
-        desktop::validate(step)?;
+        if let Err(error) = desktop::validate(step) {
+            return (Err(error), ActMetrics::default());
+        }
     }
-    let outcome = run_background_steps(steps, behavior, stop, status, on_step);
+    let (outcome, metrics) = run_background_steps(steps, behavior, stop, status, on_step);
     // Always fade Charlie's own cursor when the run ends, including on failure or stop.
     status(Status::Pointer(PointerHint::Clear));
-    outcome
+    (outcome, metrics)
 }
 
 fn ground_step_with_risk(
@@ -666,121 +842,141 @@ fn run_background_steps(
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
     on_step: &mut dyn FnMut(&str),
-) -> Result<String, String> {
+) -> (Result<String, String>, ActMetrics) {
     let uia = desktop::background_uia();
     let mut report: Vec<String> = Vec::new();
-    let mut emit = |line: String| {
-        on_step(&line);
-        report.push(line);
+    let mut trace = desktop::RunTrace::default();
+    let mut calls = 0usize;
+    let result = (|| -> Result<String, String> {
+        let mut emit = |line: String| {
+            on_step(&line);
+            report.push(line);
+        };
+        'steps: for (index, step) in steps.iter().enumerate() {
+            if stop() {
+                crate::act::input::release_held_inputs();
+                crate::turns::note_stop_halted();
+                return Err("stopped".into());
+            }
+            status(Status::Doing(describe(step)));
+            match step.action.as_str() {
+                "look" => emit("Looked.".into()),
+                "photo" => emit("Photo requested.".into()),
+                "wait" => {
+                    if pause_background(u64::from(step.amount.unwrap_or(1000).min(5000)), stop) {
+                        crate::turns::note_stop_halted();
+                        return Err("stopped".into());
+                    }
+                    emit("Waited.".into());
+                }
+                "learn" => emit("Lesson noted.".into()),
+                "click" | "double_click" | "right_click" => {
+                    let target = match background_resolve(step) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            if !error.starts_with("ambiguous") {
+                                if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
+                                    emit(route.offer());
+                                    break 'steps;
+                                }
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let front = stops::window_front(target.root);
+                    background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
+                    if !uia.invoke_supported(target.root, &target.runtime_id) {
+                        if let Some(route) = desktop::keyboard_route_for(&target.name) {
+                            emit(route.offer());
+                            break 'steps;
+                        }
+                    }
+                    status(Status::Pointer(PointerHint::Move { at: target.rect, action: step.action.clone() }));
+                    if pause_background(320, stop) {
+                        crate::turns::note_stop_halted();
+                        return Err("stopped".into());
+                    }
+                    calls += 1;
+                    let result = desktop::verify_background_action(step, Some(&target), || background::invoke_target(&target, uia), &mut trace);
+                    let (line, outcome) = match result {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            if error.contains("cannot be activated") {
+                                if let Some(route) = desktop::keyboard_route_for(&target.name) {
+                                    emit(route.offer());
+                                    break 'steps;
+                                }
+                            }
+                            return Err(error);
+                        }
+                    };
+                    status(Status::Pointer(PointerHint::Click { at: target.rect, action: step.action.clone() }));
+                    if pause_background(180, stop) {
+                        crate::turns::note_stop_halted();
+                        return Err("stopped".into());
+                    }
+                    background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
+                    emit(line);
+                }
+                "type" => {
+                    let target = background_resolve(step)?;
+                    let front = stops::window_front(target.root);
+                    if let Some(stop) = background::type_stop(&target, &front) {
+                        background_stop_status(stop, &front, Some(&target), step, status)?;
+                    }
+                    background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
+                    calls += 1;
+                    let result = desktop::verify_background_action(step, Some(&target), || {
+                        background::set_value_target(step, &target, uia).map_err(|failure| match failure {
+                            background::BackgroundFailure::Stop { stop, at } => {
+                                status(stop_status(stop, at, false));
+                                stops::refusal(stop)
+                            }
+                            background::BackgroundFailure::Failed(error) => error,
+                        })
+                    }, &mut trace);
+                    let (line, outcome) = result?;
+                    background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
+                    emit(line);
+                }
+                "scroll" => {
+                    let snapshot = desktop::background_snapshot_targets();
+                    let target = match background::resolve_scroll_target(step, &snapshot, desktop::foreground_root(), uia) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            if error.starts_with("target_lost") {
+                                desktop::reread_after_target_lost();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let front = target.as_ref().map_or_else(|| stops::read_front(desktop::front_elements()), |target| stops::window_front(target.root));
+                    background_gate(step, target.as_ref(), &front, behavior, &steps[..index], stop, status)?;
+                    let actions = background::scroll_actions(step.direction.as_deref().unwrap_or("down"), step.amount)?;
+                    calls += 1;
+                    let result = desktop::verify_background_action(step, target.as_ref(), || {
+                        background::perform_scroll(uia, target.as_ref(), desktop::foreground_root(), &actions, &|| stop())
+                    }, &mut trace);
+                    let (line, outcome) = result?;
+                    let name = target.as_ref().map_or_else(|| "window".to_string(), |target| target.name.clone());
+                    let at = target.as_ref().map(|target| target.rect);
+                    background_outcome(step, &name, at, outcome, status)?;
+                    emit(line);
+                }
+                other => return Err(format!("Background mode cannot {}; switch to Hands on.", other.replace('_', " "))),
+            }
+        }
+        Ok(report.join("\n"))
+    })();
+    let metrics = ActMetrics {
+        first_action_at: trace.first_action_at,
+        judge_ms: trace.judge_ms,
+        act_ms: 0,
+        verify_ms: trace.verify_ms,
+        outcome: trace.outcome,
+        calls,
     };
-    'steps: for (index, step) in steps.iter().enumerate() {
-        if stop() {
-            crate::act::input::release_held_inputs();
-            return Err("stopped".into());
-        }
-        status(Status::Doing(describe(step)));
-        match step.action.as_str() {
-            "look" => emit("Looked.".into()),
-            "photo" => emit("Photo requested.".into()),
-            "wait" => {
-                if pause_background(u64::from(step.amount.unwrap_or(1000).min(5000)), stop) {
-                    return Err("stopped".into());
-                }
-                emit("Waited.".into());
-            }
-            "learn" => emit("Lesson noted.".into()),
-            "click" | "double_click" | "right_click" => {
-                let target = match background_resolve(step) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        if !error.starts_with("ambiguous") {
-                            if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
-                                emit(route.offer());
-                                break 'steps;
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
-                let front = stops::window_front(target.root);
-                background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
-                if !uia.invoke_supported(target.root, &target.runtime_id) {
-                    if let Some(route) = desktop::keyboard_route_for(&target.name) {
-                        emit(route.offer());
-                        break 'steps;
-                    }
-                }
-                status(Status::Pointer(PointerHint::Move { at: target.rect, action: step.action.clone() }));
-                if pause_background(320, stop) {
-                    return Err("stopped".into());
-                }
-                let result = desktop::verify_background_action(step, Some(&target), || background::invoke_target(&target, uia));
-                let (line, outcome) = match result {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        if error.contains("cannot be activated") {
-                            if let Some(route) = desktop::keyboard_route_for(&target.name) {
-                                emit(route.offer());
-                                break 'steps;
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
-                status(Status::Pointer(PointerHint::Click { at: target.rect, action: step.action.clone() }));
-                if pause_background(180, stop) {
-                    return Err("stopped".into());
-                }
-                background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
-                emit(line);
-            }
-            "type" => {
-                let target = background_resolve(step)?;
-                let front = stops::window_front(target.root);
-                if let Some(stop) = background::type_stop(&target, &front) {
-                    background_stop_status(stop, &front, Some(&target), step, status)?;
-                }
-                background_gate(step, Some(&target), &front, behavior, &steps[..index], stop, status)?;
-                let result = desktop::verify_background_action(step, Some(&target), || {
-                    background::set_value_target(step, &target, uia).map_err(|failure| match failure {
-                        background::BackgroundFailure::Stop { stop, at } => {
-                            status(stop_status(stop, at, false));
-                            stops::refusal(stop)
-                        }
-                        background::BackgroundFailure::Failed(error) => error,
-                    })
-                });
-                let (line, outcome) = result?;
-                background_outcome(step, &target.name, Some(target.rect), outcome, status)?;
-                emit(line);
-            }
-            "scroll" => {
-                let snapshot = desktop::background_snapshot_targets();
-                let target = match background::resolve_scroll_target(step, &snapshot, desktop::foreground_root(), uia) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        if error.starts_with("target_lost") {
-                            desktop::reread_after_target_lost();
-                        }
-                        return Err(error);
-                    }
-                };
-                let front = target.as_ref().map_or_else(|| stops::read_front(desktop::front_elements()), |target| stops::window_front(target.root));
-                background_gate(step, target.as_ref(), &front, behavior, &steps[..index], stop, status)?;
-                let actions = background::scroll_actions(step.direction.as_deref().unwrap_or("down"), step.amount)?;
-                let result = desktop::verify_background_action(step, target.as_ref(), || {
-                    background::perform_scroll(uia, target.as_ref(), desktop::foreground_root(), &actions, &|| stop())
-                });
-                let (line, outcome) = result?;
-                let name = target.as_ref().map_or_else(|| "window".to_string(), |target| target.name.clone());
-                let at = target.as_ref().map(|target| target.rect);
-                background_outcome(step, &name, at, outcome, status)?;
-                emit(line);
-            }
-            other => return Err(format!("Background mode cannot {}; switch to Hands on.", other.replace('_', " "))),
-        }
-    }
-    Ok(report.join("\n"))
+    (result, metrics)
 }
 
 static ACTING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -792,16 +988,15 @@ pub(crate) fn is_acting() -> bool {
 
 /// Runs the steps on a blocking thread's behalf: the report the model reads next, and the hand-back if one happened.
 pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
-    run_with_progress(steps, stop, status, &mut |_| {})
+    run_with_progress_metrics(steps, stop, status, &mut |_| {}).0
 }
 
-/// Same as `run`, handing each completed or failed step line to `on_step` as soon as it finishes.
-pub(crate) fn run_with_progress(
+fn run_with_progress_metrics(
     steps: &[Step],
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
     on_step: &mut dyn FnMut(&str),
-) -> Result<String, String> {
+) -> (Result<String, String>, ActMetrics) {
     let behavior = crate::behavior::load();
     run_with_behavior(steps, &behavior, stop, status, on_step)
 }
@@ -812,15 +1007,20 @@ fn run_with_behavior(
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
     on_step: &mut dyn FnMut(&str),
-) -> Result<String, String> {
-    let _acting = ACTING_LOCK.try_lock().map_err(|_| "Charlie is already doing something on the PC.".to_string())?;
+) -> (Result<String, String>, ActMetrics) {
+    let _acting = match ACTING_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return (Err("Charlie is already doing something on the PC.".to_string()), ActMetrics::default()),
+    };
     match behavior.mode {
         crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => {
-            let report = non_drive_report(steps, behavior.mode)?;
-            for line in report.lines() {
-                on_step(line);
+            let report = non_drive_report(steps, behavior.mode);
+            if let Ok(report) = &report {
+                for line in report.lines() {
+                    on_step(line);
+                }
             }
-            return Ok(report);
+            return (report, ActMetrics::default());
         }
         crate::behavior::ControlMode::Background => return run_background(steps, behavior, stop, status, on_step),
         crate::behavior::ControlMode::Drive => {}
@@ -829,7 +1029,8 @@ fn run_with_behavior(
     let mut handed_back: Option<Status> = None;
     let mut next_index = 0usize;
     let mut attempted = None;
-    let report = desktop::run_reporting(steps, &|| stop(), &mut |step| {
+    let mut extra_judge_ms = 0u64;
+    let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut |step| {
         let index = next_index;
         next_index += 1;
         attempted = Some(index);
@@ -840,7 +1041,11 @@ fn run_with_behavior(
         }
         if touches_window(step) {
             desktop::focus_item_window(step)?;
+            let judge_started = std::time::Instant::now();
             let (target_result, late_risk) = ground_step_with_risk(step, behavior);
+            if behavior.judge_enabled {
+                extra_judge_ms = extra_judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
+            }
             let target = match target_result {
                 Ok(target) => target,
                 Err(error) => {
@@ -909,7 +1114,15 @@ fn run_with_behavior(
     if let Some(hand) = handed_back {
         status(hand);
     }
-    report
+    let metrics = ActMetrics {
+        first_action_at: trace.first_action_at,
+        judge_ms: trace.judge_ms.saturating_add(extra_judge_ms),
+        act_ms: 0,
+        verify_ms: trace.verify_ms,
+        outcome: trace.outcome,
+        calls: if steps.is_empty() { 0 } else { 1 },
+    };
+    (report, metrics)
 }
 
 /// Continues steps saved after a take-back; `None` when nothing was paused.
@@ -961,7 +1174,7 @@ pub(crate) fn go_pending_plan(
             crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => crate::behavior::ControlMode::Drive,
             mode => mode,
         };
-        run_with_behavior(steps, &behavior, stop, status, on_step)
+        run_with_behavior(steps, &behavior, stop, status, on_step).0
     })
 }
 

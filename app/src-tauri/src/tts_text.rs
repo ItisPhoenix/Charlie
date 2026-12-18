@@ -1,8 +1,133 @@
 //! Pure text preparation shared by the local voices: captions, normalization and spoken sentence units.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use unicode_normalization::UnicodeNormalization;
 
 use crate::tts::{is_valid_lang, EXPERIMENTAL_TAGS, MAX_UNIT_CHARS};
+
+/// A spoken sentence is compared against what Charlie said in this window.
+pub(crate) const SPEECH_WINDOW: Duration = Duration::from_secs(20);
+/// Word-set Jaccard overlap at or above this drops the sentence.
+pub(crate) const DUPLICATE_OVERLAP: f32 = 0.8;
+/// A spoken step result never exceeds two sentences or 25 words; the full text stays in captions and chat.
+pub(crate) const MAX_SPOKEN_STEP_SENTENCES: usize = 2;
+pub(crate) const MAX_SPOKEN_STEP_WORDS: usize = 25;
+
+/// Lowercase alphanumeric words, punctuation and case ignored.
+pub(crate) fn normalized_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Jaccard overlap of two sentences' unique normalized words: shared / union.
+pub(crate) fn word_overlap(left: &[String], right: &[String]) -> f32 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let a: BTreeSet<&str> = left.iter().map(String::as_str).collect();
+    let b: BTreeSet<&str> = right.iter().map(String::as_str).collect();
+    let shared = a.intersection(&b).count();
+    let union = a.len() + b.len() - shared;
+    shared as f32 / union as f32
+}
+
+/// Remembers sentences accepted in the last 20 seconds and rejects near duplicates.
+#[derive(Default, Clone)]
+pub(crate) struct SpeechGuard {
+    spoken: Vec<(Vec<String>, Instant)>,
+}
+
+impl SpeechGuard {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn accepts(&mut self, sentence: &str, now: Instant) -> bool {
+        self.spoken.retain(|(_, at)| now.saturating_duration_since(*at) <= SPEECH_WINDOW);
+        let words = normalized_words(sentence);
+        if words.is_empty() {
+            return true;
+        }
+        if self.spoken.iter().any(|(previous, _)| word_overlap(&words, previous) >= DUPLICATE_OVERLAP) {
+            return false;
+        }
+        self.spoken.push((words, now));
+        true
+    }
+}
+
+static SHARED_SPEECH: Mutex<SpeechGuard> = Mutex::new(SpeechGuard { spoken: Vec::new() });
+
+/// Process-wide repeat guard shared by text, fast-lane and Live speech paths.
+pub(crate) fn accept_shared_speech(sentence: &str, now: Instant) -> bool {
+    SHARED_SPEECH
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .accepts(sentence, now)
+}
+
+/// Tracks the first spoken answer for one request; later speech is caption/chat only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SpokenAnswers {
+    used: bool,
+}
+
+impl SpokenAnswers {
+    pub(crate) fn allow(&mut self) -> bool {
+        if self.used {
+            return false;
+        }
+        self.used = true;
+        true
+    }
+
+    pub(crate) fn used(&self) -> bool {
+        self.used
+    }
+}
+
+/// Pure: at most two sentences and 25 words for audio; callers keep the full text in captions and chat.
+pub(crate) fn spoken_step_result(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut words_used = 0usize;
+    for sentence in split_sentences(trimmed).into_iter().take(MAX_SPOKEN_STEP_SENTENCES) {
+        let words: Vec<&str> = sentence.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        if words.len() > MAX_SPOKEN_STEP_WORDS - words_used {
+            if out.is_empty() {
+                out.push(format!("{}…", words.into_iter().take(MAX_SPOKEN_STEP_WORDS).collect::<Vec<_>>().join(" ")));
+            }
+            break;
+        }
+        words_used += words.len();
+        out.push(sentence);
+    }
+    out.join(" ")
+}
+
+/// Pure: whether the user's request is phrased as a question, so the normal short answer speaks instead of ticking.
+pub(crate) fn asked_question(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let first = trimmed.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "what" | "where" | "why" | "how" | "who" | "when" | "which" | "is" | "are" | "was" | "were" | "do" | "does" | "did" | "can" | "could" | "would" | "should" | "will" | "have" | "has"
+    )
+}
 
 /// Fold documented experimental tags into natural caption text. The model may
 /// ignore them; captions never expose raw tags.
@@ -181,4 +306,50 @@ pub fn speech_units(text: &str, lang: &str) -> Vec<String> {
         units.push(text.trim().to_string());
     }
     units
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spoken_step_result_max_25_words() {
+        assert_eq!(spoken_step_result("Clicked Save."), "Clicked Save.");
+        let long = "Clicked Save. The dialog closed and the file was written to the folder you chose. Everything else stayed as it was and the window is ready for the next change.";
+        let spoken = spoken_step_result(long);
+        let words = spoken.split_whitespace().count();
+        let sentences = split_sentences(&spoken).len();
+        assert!(words <= MAX_SPOKEN_STEP_WORDS, "{words}: {spoken}");
+        assert!(sentences <= MAX_SPOKEN_STEP_SENTENCES, "{sentences}: {spoken}");
+        assert!(spoken.contains("Clicked Save."), "{spoken}");
+        assert!(!spoken.contains("Everything else"), "later sentences stay in captions: {spoken}");
+        let one_long_sentence = (1..=40).map(|index| format!("word{index}")).collect::<Vec<_>>().join(" ");
+        let clipped = spoken_step_result(&one_long_sentence);
+        assert_eq!(clipped.split_whitespace().count(), MAX_SPOKEN_STEP_WORDS);
+        assert!(clipped.starts_with("word1"), "{clipped}");
+        assert_eq!(long.trim(), long, "the caller keeps the full text for captions");
+    }
+
+    #[test]
+    fn one_spoken_answer_per_request() {
+        let mut answers = SpokenAnswers::default();
+        assert!(answers.allow(), "the first answer is spoken");
+        assert!(!answers.allow(), "later speech is captions/chat only");
+        assert!(!answers.allow());
+        assert!(answers.used());
+        let mut next_request = SpokenAnswers::default();
+        assert!(next_request.allow(), "a new request speaks again");
+    }
+
+    #[test]
+    fn no_line_repeated_within_20s() {
+        let t0 = Instant::now();
+        let mut guard = SpeechGuard::new();
+        assert!(guard.accepts("Opened Notepad just now.", t0));
+        assert!(!guard.accepts("opened notepad just now", t0 + Duration::from_secs(5)), "case and punctuation ignored");
+        assert!(!guard.accepts("Opened Notepad just now please.", t0 + Duration::from_secs(10)), "overlap >= 0.8 is a repeat");
+        assert!(guard.accepts("Opened File Explorer just now.", t0 + Duration::from_secs(11)));
+        assert!(guard.accepts("Opened Notepad just now.", t0 + Duration::from_secs(21)), "the 20 s window expired");
+        assert!(accept_shared_speech("", t0), "empty text is not a spoken line");
+    }
 }

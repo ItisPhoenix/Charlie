@@ -816,14 +816,18 @@ where
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input, &memory), 0, false);
     let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     gate.seed(input.pixel_signature.as_ref(), input.screen.as_ref());
+    let mut verified: Option<crate::act::VerifyOutcome> = None;
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
         let mut said = String::new();
+        let current_outcome = verified;
         let mut take = |mut line: Line| {
             if !input.read_only {
                 steps.append(&mut line.act);
             }
             if has_visible_output(&line) {
+                let outcome = if line.act.is_empty() { current_outcome } else { None };
+                line.say = crate::act::gate_success_speech(&line.say, outcome);
                 if !line.say.trim().is_empty() {
                     if !said.is_empty() {
                         said.push(' ');
@@ -909,6 +913,7 @@ where
         if !live() {
             return Ok(());
         }
+        verified = result.outcome;
         let content = round_content(&mut gate, &result, forced, round + 1 == ACT_ROUNDS);
         messages.push(json!({ "role": "assistant", "content": reply }));
         messages.push(json!({ "role": "user", "content": content }));
@@ -1219,7 +1224,17 @@ mod tests {
         };
         let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
         gate.seed(Some(&pixels), Some(&screen));
-        let fresh = crate::act::ActResult { report: "Looked.".into(), photo: Some(vec![1, 2, 3]), pixel_signature: Some(pixels), screen: Some(screen) };
+        let fresh = crate::act::ActResult {
+            report: "Looked.".into(),
+            photo: Some(vec![1, 2, 3]),
+            pixel_signature: Some(pixels),
+            screen: Some(screen),
+            outcome: Some(crate::act::VerifyOutcome::Changed),
+            first_action_at: None,
+            judge_ms: 0,
+            act_ms: 0,
+            verify_ms: 0,
+        };
         let content = round_content(&mut gate, &fresh, false, false);
         assert!(content.iter().all(|part| part["type"] == "text"), "unchanged round must not attach an image: {content:?}");
         assert!(content.iter().any(|part| part["type"] == "text" && part["text"] == "Screen unchanged since your last look (generation 7)"), "{content:?}");
@@ -1233,7 +1248,17 @@ mod tests {
     fn last_round_prompt_asks_for_left_line_and_go_on() {
         let path = std::env::temp_dir().join(format!("charlie-brain-last-{}.jsonl", uuid::Uuid::new_v4()));
         let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
-        let fresh = crate::act::ActResult { report: "Looked.".into(), photo: None, pixel_signature: None, screen: None };
+        let fresh = crate::act::ActResult {
+            report: "Looked.".into(),
+            photo: None,
+            pixel_signature: None,
+            screen: None,
+            outcome: None,
+            first_action_at: None,
+            judge_ms: 0,
+            act_ms: 0,
+            verify_ms: 0,
+        };
         let content = round_content(&mut gate, &fresh, true, true);
         let text = content[0]["text"].as_str().unwrap();
         assert!(text.contains("last reply") && text.contains("what is left") && text.contains("go on"), "{text}");

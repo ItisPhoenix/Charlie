@@ -785,6 +785,95 @@ fn stale_id_no_match_is_target_lost() {
 }
 
 #[test]
+fn no_click_without_grounded_id() {
+    let elements = vec![
+        element("button", "Other", "", (0, 0, 50, 50)),
+        element("button", "Save", "", (100, 100, 200, 200)),
+    ];
+    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
+    let click = |value: Value| serde_json::from_value::<Step>(value).unwrap();
+    let bare = click(json!({ "action": "click" }));
+    let error = grounded_item_id(&bare, &elements, Some(vs)).unwrap_err();
+    assert!(error.contains("grounded element id") && error.contains("look again"), "{error}");
+    assert!(validate(&bare).unwrap_err().contains("needs id"));
+    assert_eq!(grounded_item_id(&click(json!({ "action": "click", "name": "Save" })), &elements, Some(vs)), Ok(2), "exact name resolves to snapshot id");
+    let missing = grounded_item_id(&click(json!({ "action": "click", "name": "Missing" })), &elements, Some(vs)).unwrap_err();
+    assert!(missing.contains("target_not_in_list") && missing.contains("look again"), "{missing}");
+    let unknown = grounded_item_id(&click(json!({ "action": "click", "id": 9 })), &elements, Some(vs)).unwrap_err();
+    assert!(unknown.contains("look again"), "{unknown}");
+    let outside = grounded_item_id(&click(json!({ "action": "click", "x": 500.0, "y": 500.0 })), &elements, Some(vs)).unwrap_err();
+    assert!(outside.contains("target_not_in_list") && outside.contains("look again"), "{outside}");
+    assert_eq!(
+        grounded_item_id(&click(json!({ "action": "click", "x": 115.0, "y": 130.0 })), &elements, Some(vs)),
+        Ok(2),
+        "raw x,y inside a listed item resolves to that item id"
+    );
+}
+
+#[test]
+fn no_type_without_grounded_id() {
+    let elements = vec![
+        element("edit", "Search", "", (100, 100, 300, 140)),
+        element("edit", "Message", "", (100, 200, 300, 240)),
+    ];
+    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
+    let typed = |value: Value| serde_json::from_value::<Step>(value).unwrap();
+    let bare = typed(json!({ "action": "type", "text": "hello" }));
+    let error = grounded_item_id(&bare, &elements, Some(vs)).unwrap_err();
+    assert!(error.contains("grounded element id") && error.contains("look again"), "{error}");
+    assert!(validate(&bare).unwrap_err().contains("grounded element id"));
+    assert_eq!(
+        grounded_item_id(&typed(json!({ "action": "type", "id": 2, "text": "hello" })), &elements, Some(vs)),
+        Ok(2)
+    );
+    assert_eq!(
+        grounded_item_id(&typed(json!({ "action": "type", "name": "Search", "text": "hello" })), &elements, Some(vs)),
+        Ok(1)
+    );
+    let missing = grounded_item_id(&typed(json!({ "action": "type", "name": "Nope", "text": "hello" })), &elements, Some(vs)).unwrap_err();
+    assert!(missing.contains("look again"), "{missing}");
+    let outside = grounded_item_id(&typed(json!({ "action": "type", "x": 900.0, "y": 900.0, "text": "hello" })), &elements, Some(vs)).unwrap_err();
+    assert!(outside.contains("target_not_in_list") && outside.contains("look again"), "{outside}");
+    assert_eq!(
+        grounded_item_id(&typed(json!({ "action": "type", "x": 150.0, "y": 120.0, "text": "hello" })), &elements, Some(vs)),
+        Ok(1),
+        "raw x,y inside a listed field resolves to that field id"
+    );
+}
+
+#[test]
+fn below_gate_asks_instead_of_acting() {
+    use crate::brain::judge::{JudgeThresholds, PickDecision, PickGate, PickResult};
+    let elements = vec![
+        element("button", "Save", "", (10, 20, 90, 50)),
+        element("button", "Cancel", "", (100, 20, 180, 50)),
+    ];
+    let thresholds = JudgeThresholds::default();
+    let pick = |scores: Vec<f32>, absent: f32| {
+        let top = scores.first().copied().unwrap_or(0.0);
+        PickResult { id: Some(0), scores, absent, confidence: top }
+    };
+    let low_top = pick(vec![0.84, 0.10], 0.05);
+    assert_eq!(low_top.decision(thresholds), PickDecision::LookAgain { gate: PickGate::Top });
+    assert!(!low_top.confident(thresholds));
+    let low_margin = pick(vec![0.95, 0.92], 0.01);
+    assert_eq!(low_margin.decision(thresholds), PickDecision::LookAgain { gate: PickGate::Margin });
+    let none_runner_up = pick(vec![0.90], 0.87);
+    let loose_absent = JudgeThresholds { absent: 0.95, ..thresholds };
+    assert_eq!(none_runner_up.decision(loose_absent), PickDecision::LookAgain { gate: PickGate::Margin }, "none counts as runner-up");
+    let absent_high = pick(vec![0.99], 0.5);
+    assert_eq!(absent_high.decision(thresholds), PickDecision::LookAgain { gate: PickGate::Absent });
+    let above = pick(vec![0.95, 0.10], 0.02);
+    assert_eq!(above.decision(thresholds), PickDecision::Act(0));
+    assert!(above.confident(thresholds));
+
+    for refused in [&low_top, &low_margin, &absent_high] {
+        let error = ground_named_with_judge(&elements, "Save", None, 0, thresholds, |_, _| (*refused).clone()).unwrap_err();
+        assert!(error.contains("look again") || error.contains("ask"), "grounding must ask or look again: {error}");
+    }
+}
+
+#[test]
 fn phrase_grounding_uses_judge_and_refuses_when_unsure() {
     use crate::brain::judge::{HeuristicsJudge, Judge, JudgeThresholds, PickResult};
     let elements = vec![
@@ -877,6 +966,39 @@ fn change_elsewhere_is_not_success() {
     assert_eq!(changed, VerifyOutcome::Changed);
     let policy = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true);
     assert_eq!(policy, crate::act::StepDecision::RetryViaUiaInvoke);
+}
+
+#[test]
+fn done_spoken_only_after_verify_changed() {
+    let step = click_step();
+    let before = click_signals();
+    let after = click_signals();
+    let changed = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |_, _, _, _, _| false);
+    let no_change = verify_step(&step, Some("Save"), &before, &after, None, None, |_, _, _, _, _| false);
+    let elsewhere = crate::frame_gate::ChangedBox { left: 300, top: 300, right: 360, bottom: 360 };
+    let changed_elsewhere = verify_step(&step, Some("Save"), &before, &after, None, Some(elsewhere), |_, _, _, _, _| false);
+    let lost_before = StepSignals { target_lost: true, ..before.clone() };
+    let target_lost = verify_step(&step, Some("Save"), &lost_before, &after, None, None, |_, _, _, _, _| false);
+    assert_eq!((changed, no_change, changed_elsewhere, target_lost), (
+        VerifyOutcome::Changed,
+        VerifyOutcome::NoChange,
+        VerifyOutcome::ChangedElsewhere,
+        VerifyOutcome::TargetLost,
+    ));
+    assert_eq!(crate::act::gate_success_speech("Done.", Some(changed)), "Done.");
+    assert!(crate::act::claims_success("Success!"));
+    for outcome in [no_change, changed_elsewhere, target_lost] {
+        assert!(!crate::act::allows_success_speech(Some(outcome)));
+        for claim in ["Done.", "Success!", "Task completed.", "Clicked Save."] {
+            let gated = crate::act::gate_success_speech(claim, Some(outcome));
+            assert!(!crate::act::claims_success(&gated), "{outcome:?} {claim} -> {gated}");
+            assert!(!gated.to_lowercase().contains("done") && !gated.to_lowercase().contains("success"), "{gated}");
+            assert!(gated.contains("look again"), "{gated}");
+        }
+    }
+    assert_eq!(crate::act::gate_success_speech("Clicked Save, nothing changed.", Some(no_change)), "Clicked Save, nothing changed.");
+    assert!(!crate::act::claims_success("Clicked Save, nothing changed."));
+    assert!(!crate::act::allows_success_speech(None));
 }
 
 #[test]

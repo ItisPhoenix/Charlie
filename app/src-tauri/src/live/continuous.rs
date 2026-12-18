@@ -1,7 +1,7 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{failure_status, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, ScreenShare, SpeechGuard, TurnGuard, ECHO_CANCELLATION_RUNNING};
+use super::guards::{failure_status, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, ScreenShare, TurnGuard, ECHO_CANCELLATION_RUNNING};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use crate::brain::{BrainSettings, Line};
 use crate::draw::draw_ops::{build_draw3d_payload, place_on_items, validate_scene_3d, RawScene3d};
@@ -153,6 +153,7 @@ pub(crate) fn focus_continuous(owner: &str, monitor: Monitor, focus: crate::act:
 
 /// Stops the current spoken reply and any acting run; the ears stay open for the next request.
 pub(crate) fn interrupt_continuous() {
+    crate::turns::note_stop_requested();
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         handle.interrupt.store(true, Ordering::Release);
     }
@@ -402,10 +403,24 @@ fn abort_tasks(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>) {
 }
 
 #[derive(Default)]
+pub(super) struct LiveTurnTiming {
+    pub(super) request_at: Option<Instant>,
+    pub(super) first_response_at: Option<Instant>,
+    pub(super) first_action_at: Option<Instant>,
+    pub(super) judge_ms: u64,
+    pub(super) act_ms: u64,
+    pub(super) verify_ms: u64,
+    pub(super) calls: usize,
+    pub(super) outcome: Option<crate::act::VerifyOutcome>,
+    pub(super) asked_question: bool,
+}
+
+#[derive(Default)]
 pub(super) struct SessionView {
     pub(super) jpeg: Option<Vec<u8>>,
     pub(super) items: Option<String>,
     pub(super) monitor: Option<Monitor>,
+    pub(super) timing: LiveTurnTiming,
 }
 
 pub(super) async fn send_out(sink: &Sink, value: Value) -> Result<(), String> {
@@ -431,7 +446,60 @@ fn begin_turn(owner: &Arc<StdMutex<OwnerState>>) -> Turn {
     Turn { id: TURN_ID.fetch_add(1, Ordering::AcqRel), overlay, monitor, said: Vec::new(), reply: String::new() }
 }
 
-fn finish_turn(app: &AppHandle, turn: Turn) {
+fn elapsed_between(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
+    from.zip(to).map(|(from, to)| to.saturating_duration_since(from).as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+fn take_live_timing(view: &Arc<StdMutex<SessionView>>) -> crate::turns::TurnTiming {
+    let timing = std::mem::take(&mut crate::lock_recovering(view).timing);
+    crate::turns::TurnTiming {
+        brain: crate::brain::BrainKind::GeminiLive,
+        listen: super::guards::listen_style(),
+        fast_lane: false,
+        first_action_ms: elapsed_between(timing.request_at, timing.first_action_at),
+        snapshot_ms: None,
+        brain_ms: elapsed_between(timing.request_at, timing.first_response_at),
+        judge_ms: (timing.calls > 0).then_some(timing.judge_ms),
+        act_ms: (timing.calls > 0).then_some(timing.act_ms),
+        verify_ms: (timing.calls > 0).then_some(timing.verify_ms),
+        stop_ms: crate::turns::take_stop_ms(),
+    }
+}
+
+fn note_response_started(view: &Arc<StdMutex<SessionView>>) {
+    let mut state = crate::lock_recovering(view);
+    let now = Instant::now();
+    if state.timing.request_at.is_none() {
+        state.timing.request_at = Some(now);
+    }
+    if state.timing.first_response_at.is_none() {
+        state.timing.first_response_at = Some(now);
+    }
+}
+
+fn gated_live_sentence(
+    app: &AppHandle,
+    overlay: Option<&str>,
+    outcome: Option<crate::act::VerifyOutcome>,
+    asked_question: bool,
+    ticked: &mut bool,
+    say: &str,
+) -> Option<String> {
+    if crate::act::allows_success_speech(outcome) && !asked_question && crate::act::claims_step_success(say) {
+        if !*ticked {
+            if let Some(overlay) = overlay {
+                crate::companion::emit_tick(app, overlay);
+            }
+            *ticked = true;
+        }
+        return None;
+    }
+    let gated = crate::act::gate_success_speech(say, outcome);
+    (!gated.trim().is_empty()).then_some(gated)
+}
+
+fn finish_turn(app: &AppHandle, turn: Turn, view: &Arc<StdMutex<SessionView>>) {
+    crate::turns::log_turn(&take_live_timing(view));
     let reply = turn.reply.trim().to_string();
     if reply.is_empty() {
         return;
@@ -722,8 +790,9 @@ async fn receive_loop(
     wake_gate: Arc<StdMutex<WakeGate>>,
 ) -> Result<ConnectionEnd, String> {
     let mut held: Held = Held::new();
-    let mut speech = SpeechGuard::new();
     let mut transcript = String::new();
+    let mut user_text = String::new();
+    let mut ticked = false;
     let mut sentence_at = 0u64;
     let mut response_open = false;
     let mut speaking = false;
@@ -740,8 +809,11 @@ async fn receive_loop(
             return Ok(ConnectionEnd::Stopped);
         }
         if interrupt.swap(false, Ordering::AcqRel) {
-            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, true, false);
+            crate::turns::note_stop_requested();
+            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true, false);
             handled_command = None;
+            ticked = false;
+            user_text.clear();
         }
         early.tick(Instant::now(), sink, &stop, &tasks);
         let played = crate::lock_recovering(queue).played;
@@ -767,8 +839,10 @@ async fn receive_loop(
             speaking = false;
             activity.set_speaking(false);
             if let Some(done) = turn.take() {
-                finish_turn(app, done);
+                finish_turn(app, done, &view);
             }
+            ticked = false;
+            user_text.clear();
             crate::lock_recovering(&owner).release();
             turn_active.store(false, Ordering::Release);
             let _ = app.emit_to("island", "notch://state", listen_state());
@@ -794,6 +868,7 @@ async fn receive_loop(
             return Err(format!("Gemini Live error: {}", crate::brain::redact(status)));
         }
         if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
+            note_response_started(&view);
             tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, &early, options, &guard, &activity).await;
         }
         let content = &frame["serverContent"];
@@ -802,12 +877,25 @@ async fn receive_loop(
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             early.push(text);
+            if !text.trim().is_empty() && crate::listen::parse_voice_command(early.transcript()).is_none() {
+                early::append_chunk(&mut user_text, text);
+                let mut state = crate::lock_recovering(&view);
+                if state.timing.request_at.is_none() {
+                    state.timing.request_at = Some(Instant::now());
+                }
+                if crate::tts_text::asked_question(&user_text) {
+                    state.timing.asked_question = true;
+                }
+            }
             match crate::listen::parse_voice_command(early.transcript()) {
                 Some(command) if handled_command != Some(command) => {
                     handled_command = Some(command);
                     match command {
                         VoiceCommand::Stop => {
-                            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, true, true);
+                            crate::turns::note_stop_requested();
+                            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true, true);
+                            ticked = false;
+                            user_text.clear();
                         }
                         VoiceCommand::GoOn => {
                             crate::companion::resume_pending(app);
@@ -839,6 +927,7 @@ async fn receive_loop(
             log_live("turn_muted", "unprompted");
         }
         if model_activity && !muted_turn {
+            note_response_started(&view);
             response_open = true;
             speaking = true;
             activity.set_speaking(true);
@@ -861,6 +950,7 @@ async fn receive_loop(
             }
             if let Some(text) = content["outputTranscription"]["text"].as_str() {
                 if turn.is_none() {
+                    note_response_started(&view);
                     turn = Some(begin_turn(&owner));
                     turn_active.store(true, Ordering::Release);
                 }
@@ -874,19 +964,30 @@ async fn receive_loop(
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    if speech.accepts(&say, Instant::now()) {
-                        held.push_back((mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() }));
-                    } else {
-                        log_live("sentence_dropped", "near_duplicate");
-                        crate::lock_recovering(queue).drop_from(mark);
+                    let (outcome, asked_question) = {
+                        let state = crate::lock_recovering(&view);
+                        (state.timing.outcome, state.timing.asked_question)
+                    };
+                    let overlay = turn.as_ref().map(|current| current.overlay.clone());
+                    match gated_live_sentence(app, overlay.as_deref(), outcome, asked_question, &mut ticked, &say) {
+                        Some(gated) if crate::tts_text::accept_shared_speech(&gated, Instant::now()) => {
+                            held.push_back((mark, Line { say: gated, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() }));
+                        }
+                        Some(_) => {
+                            log_live("sentence_dropped", "near_duplicate");
+                            crate::lock_recovering(queue).drop_from(mark);
+                        }
+                        None => crate::lock_recovering(queue).drop_from(mark),
                     }
                     sentence_at = crate::lock_recovering(queue).pushed;
                 }
             }
         }
         if content["interrupted"] == true {
-            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, false, false);
+            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, false, false);
             handled_command = None;
+            ticked = false;
+            user_text.clear();
         }
         if content["turnComplete"] == true {
             crate::lock_recovering(&guard).turn_complete();
@@ -898,11 +999,20 @@ async fn receive_loop(
             transcript.clear();
             early.reset();
             if !rest.is_empty() {
-                if speech.accepts(&rest, Instant::now()) {
-                    held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() }));
-                } else {
-                    log_live("sentence_dropped", "near_duplicate");
-                    crate::lock_recovering(queue).drop_from(sentence_at);
+                let (outcome, asked_question) = {
+                    let state = crate::lock_recovering(&view);
+                    (state.timing.outcome, state.timing.asked_question)
+                };
+                let overlay = turn.as_ref().map(|current| current.overlay.clone());
+                match gated_live_sentence(app, overlay.as_deref(), outcome, asked_question, &mut ticked, &rest) {
+                    Some(gated) if crate::tts_text::accept_shared_speech(&gated, Instant::now()) => {
+                        held.push_back((sentence_at, Line { say: gated, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() }));
+                    }
+                    Some(_) => {
+                        log_live("sentence_dropped", "near_duplicate");
+                        crate::lock_recovering(queue).drop_from(sentence_at);
+                    }
+                    None => crate::lock_recovering(queue).drop_from(sentence_at),
                 }
             }
             if !speaking {
@@ -931,6 +1041,7 @@ fn reset_live_turn(
     ledger: &Arc<StdMutex<ToolLedger>>,
     turn_active: &Arc<AtomicBool>,
     turn: &mut Option<Turn>,
+    view: &Arc<StdMutex<SessionView>>,
     wake_gate: &Arc<StdMutex<WakeGate>>,
     clear_resume: bool,
     dismiss_prompt: bool,
@@ -948,7 +1059,10 @@ fn reset_live_turn(
     early.reset();
     *response_open = false;
     if let Some(done) = turn.take() {
-        finish_turn(app, done);
+        finish_turn(app, done, view);
+    } else {
+        crate::lock_recovering(view).timing = LiveTurnTiming::default();
+        let _ = crate::turns::take_stop_ms();
     }
     *speaking = false;
     activity.set_speaking(false);

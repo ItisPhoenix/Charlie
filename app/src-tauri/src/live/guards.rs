@@ -2,20 +2,17 @@
 
 use crate::platform::audio_output::{self, OutputKind};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(super) use crate::tts_text::{normalized_words, word_overlap, SpeechGuard};
+
 /// No echo-cancellation provider is wired into this build, so speaker barge-in stays closed.
 pub(super) const ECHO_CANCELLATION_RUNNING: bool = false;
 pub(super) const DELEGATE_UNAVAILABLE: &str = "Delegate is not available here.";
 pub(super) const ACT_SILENT_DONE: &str = "Done; do not speak unless it failed or the user asked a question";
-/// A spoken sentence is compared against what Charlie said in this window.
-pub(super) const SPEECH_WINDOW: Duration = Duration::from_secs(20);
-/// Word-set Jaccard overlap at or above this drops the sentence.
-pub(super) const DUPLICATE_OVERLAP: f32 = 0.8;
 
 /// What the screen setting allows the hands-free session to upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +140,16 @@ pub(super) fn act_result(report: &str) -> String {
     }
 }
 
+/// Like `act_result`, but a verification outcome other than Changed can never read as success.
+pub(super) fn verified_act_result(report: &str, outcome: Option<crate::act::VerifyOutcome>) -> String {
+    if let Some(outcome) = outcome {
+        if !crate::act::allows_success_speech(Some(outcome)) && !act_report_needs_detail(report) {
+            return format!("Step result: {}; do not claim success or say done. Look again or ask.", outcome.as_str());
+        }
+    }
+    act_result(report)
+}
+
 /// Reads the protected Live key only when the settings revision or model changed, or a new session starts.
 #[derive(Default)]
 pub(super) struct LiveKeyCache {
@@ -240,48 +247,6 @@ impl TurnGuard {
         self.prompted = false;
         self.in_turn = false;
         self.muted = false;
-    }
-}
-
-/// Lowercase alphanumeric words, punctuation and case ignored.
-pub(super) fn normalized_words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
-}
-
-/// Jaccard overlap of two sentences' unique normalized words: shared / union.
-pub(super) fn word_overlap(left: &[String], right: &[String]) -> f32 {
-    if left.is_empty() || right.is_empty() {
-        return 0.0;
-    }
-    let a: BTreeSet<&str> = left.iter().map(String::as_str).collect();
-    let b: BTreeSet<&str> = right.iter().map(String::as_str).collect();
-    let shared = a.intersection(&b).count();
-    let union = a.len() + b.len() - shared;
-    shared as f32 / union as f32
-}
-
-/// Remembers sentences accepted in the last 20 seconds and rejects near duplicates.
-#[derive(Default)]
-pub(super) struct SpeechGuard {
-    spoken: Vec<(Vec<String>, Instant)>,
-}
-
-impl SpeechGuard {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn accepts(&mut self, sentence: &str, now: Instant) -> bool {
-        self.spoken.retain(|(_, at)| now.saturating_duration_since(*at) <= SPEECH_WINDOW);
-        let words = normalized_words(sentence);
-        if words.is_empty() {
-            return true;
-        }
-        if self.spoken.iter().any(|(previous, _)| word_overlap(&words, previous) >= DUPLICATE_OVERLAP) {
-            return false;
-        }
-        self.spoken.push((words, now));
-        true
     }
 }
 

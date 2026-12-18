@@ -1,7 +1,7 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
-use crate::live::guards::{act_result, delegate_result};
+use crate::live::guards::{act_result, delegate_result, SpeechGuard};
 
 #[test]
 fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {

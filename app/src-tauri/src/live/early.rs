@@ -175,11 +175,38 @@ impl EarlyWatch {
         let completed = self.completed.clone();
         let handle = tokio::spawn(async move {
             let attempt_phrase = phrase.clone();
+            let started = Instant::now();
             let outcome = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&attempt_phrase)).await.ok().flatten();
             if let Some(done) = outcome {
+                let elapsed = crate::turns::elapsed_ms(started);
+                crate::turns::log_turn(&crate::turns::TurnTiming {
+                    brain: crate::brain::BrainKind::GeminiLive,
+                    listen: super::guards::listen_style(),
+                    fast_lane: true,
+                    first_action_ms: Some(elapsed),
+                    snapshot_ms: None,
+                    brain_ms: None,
+                    judge_ms: None,
+                    act_ms: Some(elapsed),
+                    verify_ms: None,
+                    stop_ms: crate::turns::take_stop_ms(),
+                });
+                let verified = crate::companion::fast_lane_verified_changed(&done);
+                let asked = crate::tts_text::asked_question(&phrase);
                 record_completed(&completed, phrase, Instant::now());
                 if !stop.load(Ordering::Acquire) {
-                    let note = format!("System note: the local fast lane already handled this (\"{done}\"). Do not repeat that action; reply with one short confirmation or stay silent.");
+                    if verified && !asked {
+                        if let Some(app) = crate::app_handle() {
+                            if let Some((label, _)) = crate::companion::overlay_rects().into_iter().next() {
+                                crate::companion::emit_tick(app, &label);
+                            }
+                        }
+                    }
+                    let note = if verified && !asked {
+                        format!("System note: the local fast lane already handled this (\"{done}\"). Charlie played the success tick; do not speak or repeat that action.")
+                    } else {
+                        format!("System note: the local fast lane already handled this (\"{done}\"). Do not repeat that action; reply with one short confirmation or stay silent.")
+                    };
                     let value = note_message(&note);
                     let mut guard = sink.lock().await;
                     let _ = guard.send(Message::Text(value.to_string().into())).await;
