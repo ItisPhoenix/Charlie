@@ -68,7 +68,8 @@ pub fn behavior_get() -> Behavior {
 }
 
 #[tauri::command]
-pub fn behavior_save(mode: ControlMode, confirm_send: bool, confirm_delete: bool, confirm_pay: bool, confirm_shell: bool) -> Result<Behavior, String> {
+pub fn behavior_save(window: tauri::WebviewWindow, mode: ControlMode, confirm_send: bool, confirm_delete: bool, confirm_pay: bool, confirm_shell: bool) -> Result<Behavior, String> {
+    crate::require_window(&window, &["island"])?;
     let behavior = Behavior { mode, confirm_send, confirm_delete, confirm_pay, confirm_shell };
     save(&behavior)?;
     Ok(behavior)

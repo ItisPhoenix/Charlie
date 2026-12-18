@@ -239,8 +239,8 @@ const CATALOG: &[ModelEntry] = &[
         kind: "vision",
         title: "Icon detector",
         description: "Finds unnamed icons on screen so they can be numbered and clicked.",
-        license: "MIT (upstream)",
-        license_note: "Weights from the MIT-licensed upstream detector. The ONNX conversion page declares no license.",
+        license: "AGPL-3.0",
+        license_note: "The icon_detect weights are AGPL-3.0 (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card).",
         repository: "onnx-community/OmniParser-icon_detect",
         revision: "c85c12777c40d51f22246579d37eef1126f3c311",
         folder: "omniparser-icon-detect",
@@ -425,7 +425,8 @@ fn set_state(app: &tauri::AppHandle, state: DownloadState) {
 }
 
 #[tauri::command]
-pub async fn downloads_start(app: tauri::AppHandle, id: String) -> Result<(), String> {
+pub async fn downloads_start(window: tauri::WebviewWindow, app: tauri::AppHandle, id: String) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
     let entry = entry(&id).ok_or("Unknown download.")?;
     if installed(entry) {
         let total = entry.files.iter().map(|file| file.size).sum();
@@ -532,6 +533,13 @@ mod tests {
         }
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "stt").count(), 2);
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "tts").count(), 4);
+    }
+
+    #[test]
+    fn icons_entry_license_is_agpl() {
+        let icons = CATALOG.iter().find(|entry| entry.id == "icons").expect("icons catalog entry");
+        assert_eq!(icons.license, "AGPL-3.0");
+        assert!(icons.license_note.contains("YOLOv8"));
     }
 
     #[test]

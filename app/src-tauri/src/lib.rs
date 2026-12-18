@@ -14,15 +14,15 @@ mod confirm;
 mod dictation;
 mod downloads;
 #[allow(dead_code)] mod fast_lane;
-mod hermes;
+#[allow(dead_code)] mod hermes;
 #[allow(dead_code)] mod highlight;
 mod icon_detect;
-mod jobs;
+#[allow(dead_code)] mod jobs;
 mod laya;
-mod lessons;
+#[allow(dead_code)] mod lessons;
 mod live;
 mod local_command;
-mod memory;
+#[allow(dead_code)] mod memory;
 mod notch;
 mod onboarding;
 mod rewind;
@@ -61,9 +61,17 @@ fn companion_follow_clear() {
     crate::draw::follow::clear();
 }
 
-/// Commands that only the notch may call; other windows are refused.
+/// Matches a window label against exact labels or `prefix*` entries.
+fn window_allowed(label: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => label.starts_with(prefix),
+        None => label == *entry,
+    })
+}
+
+/// Commands that only the notch or overlays may call; other windows are refused.
 pub(crate) fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) -> Result<(), String> {
-    if allowed.contains(&window.label()) {
+    if window_allowed(window.label(), allowed) {
         Ok(())
     } else {
         Err("Not available here.".to_owned())
@@ -150,37 +158,8 @@ pub fn run() {
             dictation::dictation_clear_learned,
             voice_models::voice_models_get,
             voice_models::voice_models_set,
-            memory::memory_view,
-            memory::memory_add_fact,
-            memory::memory_update_fact,
-            memory::memory_delete_fact,
-            memory::memory_set_preference,
-            memory::memory_delete_preference,
-            memory::memory_clear_chats,
-            memory::memory_search,
-            memory::hindsight_status,
-            memory::hindsight_connect,
-            memory::hindsight_test,
-            memory::hindsight_disconnect,
-            hermes::hermes_status,
-            hermes::hermes_save,
-            hermes::hermes_test,
-            hermes::hermes_disconnect,
-            lessons::lessons_list,
-            lessons::lessons_save,
-            lessons::lessons_delete,
             lessons::lessons_progress,
-            lessons::lessons_reset,
-            lessons::lessons_run,
             lessons::lesson_wait,
-            jobs::jobs_list,
-            jobs::jobs_start,
-            jobs::jobs_cancel,
-            jobs::jobs_clear,
-            jobs::routines_list,
-            jobs::routines_add,
-            jobs::routines_toggle,
-            jobs::routines_remove,
             notch::ui_prefs,
             notch::ui_prefs_save,
             system::media_thumbnail,
@@ -203,4 +182,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Charlie");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_window_rejects_wrong_window() {
+        let island = &["island"];
+        assert!(window_allowed("island", island));
+        assert!(!window_allowed("overlay-0", island));
+        assert!(!window_allowed("onboarding", island));
+
+        let overlay = &["overlay-*"];
+        assert!(window_allowed("overlay-0", overlay));
+        assert!(window_allowed("overlay-12", overlay));
+        assert!(!window_allowed("island", overlay));
+        assert!(!window_allowed("overlay", overlay));
+
+        let editable = &["island", "onboarding"];
+        assert!(window_allowed("island", editable));
+        assert!(window_allowed("onboarding", editable));
+        assert!(!window_allowed("overlay-0", editable));
+    }
 }

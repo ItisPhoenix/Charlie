@@ -80,7 +80,8 @@ fn work_area(monitor: &Monitor) -> (i32, i32, u32, u32) {
 }
 
 pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
-    let window = match app.get_webview_window("overlay") {
+    let labels = crate::platform::screen_capture::overlay_labels(app.webview_windows().into_keys());
+    let window = match labels.first().and_then(|label| app.get_webview_window(label.as_str())) {
         Some(window) => window,
         None => return Vec::new(),
     };

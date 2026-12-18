@@ -4,7 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import { DEFAULT_PREFS, type UiPrefs } from "../notch/model";
 import "../ui/theme.css";
 import { Select } from "../ui/Select";
+import { invalidateRequest, isLatestRequest, startRequest } from "../ui/latestRequest";
 import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, isGeminiUrl, isLocalUrl, providerById, providerByName, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
+import { endpointUrlToSave, endpointUrlVisible, normalizedEndpointUrl } from "./brainUrl";
 import "./settings.css";
 
 type Mode = "classic" | "realtime";
@@ -87,6 +89,13 @@ function Brain() {
   const savedSnapshot = useRef("");
   const savedUrl = useRef(GEMINI_URL);
   const pendingSave = useRef<{ snapshot: string; payload: Record<string, unknown> } | null>(null);
+  const modelsRequest = useRef(0);
+  const liveModelsRequest = useRef(0);
+  const cliModelsRequest = useRef(0);
+
+  const clearBusy = (kind: "models" | "live" | "cli"): void => {
+    setBusy((current) => (current === kind ? null : current));
+  };
 
   const loadAccount = async (next: Provider): Promise<void> => {
     setAccount(null);
@@ -97,22 +106,23 @@ function Brain() {
   const loadCliModels = async (next: Provider): Promise<void> => {
     asked.current = next;
     void loadAccount(next);
+    const request = startRequest(cliModelsRequest);
     setBusy("cli");
     setStatus("Loading models…");
     try {
       const list = await invoke<ModelChoice[]>("brain_cli_models", { provider: next });
       // A slower answer for a brain the user has since switched away from is dropped.
-      if (asked.current !== next) return;
+      if (!isLatestRequest(cliModelsRequest, request)) return;
       setCliModels(list);
       // Never replace a saved or chosen Classic model just because a refresh returned a different list.
       setCliModel((current) => current || list[0]?.id || "");
       setStatus("");
     } catch (error) {
-      if (asked.current !== next) return;
+      if (!isLatestRequest(cliModelsRequest, request)) return;
       setCliModels([]);
       setStatus(String(error));
     } finally {
-      if (asked.current === next) setBusy(null);
+      if (isLatestRequest(cliModelsRequest, request)) setBusy(null);
     }
   };
 
@@ -149,20 +159,23 @@ function Brain() {
     if (!loaded.current) return;
     const typed = key.trim();
     const typedLive = liveKey.trim();
-    const snapshot = JSON.stringify([url, model, mode, liveModel, provider, cliModel, providerId]);
+    const baseUrl = endpointUrlToSave(mode, provider, url, savedUrl.current);
+    const snapshot = JSON.stringify([baseUrl, model, mode, liveModel, provider, cliModel, providerId]);
     try {
       // Classic endpoint/model/key and Realtime's Gemini key/model are saved side by side; switching modes never overwrites either side.
-      await invoke("brain_save", { baseUrl: url, model, key: typed || null, liveKey: typedLive || null, mode, liveModel, provider, cliModel, providerId });
+      await invoke("brain_save", { baseUrl, model, key: typed || null, liveKey: typedLive || null, mode, liveModel, provider, cliModel, providerId });
       if (typed) {
         setHasKey(true);
         setKey("");
       }
-      savedUrl.current = url;
       if (typedLive) {
         setHasLiveKey(true);
         setLiveKey("");
       }
-      savedSnapshot.current = snapshot;
+      const stored = normalizedEndpointUrl(baseUrl);
+      savedUrl.current = stored;
+      setUrl((current) => (current === stored ? current : stored));
+      savedSnapshot.current = JSON.stringify([stored, model, mode, liveModel, provider, cliModel, providerId]);
       if (pendingSave.current?.snapshot === snapshot) pendingSave.current = null;
       if (!quiet) setStatus("Saved.");
     } catch (error) {
@@ -173,18 +186,21 @@ function Brain() {
   // Discrete settings save themselves instead of depending on the owner finding the Save button or losing edits on close.
   useEffect(() => {
     if (!loaded.current) return;
-    if (mode === "classic" && provider === "compatible" && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
-    const snapshot = JSON.stringify([url, model, mode, liveModel, provider, cliModel, providerId]);
+    if (endpointUrlVisible(mode, provider) && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
+    const baseUrl = endpointUrlToSave(mode, provider, url, savedUrl.current);
+    const snapshot = JSON.stringify([baseUrl, model, mode, liveModel, provider, cliModel, providerId]);
     if (snapshot === savedSnapshot.current) return;
-    const payload = { baseUrl: url, model, key: null, liveKey: null, mode, liveModel, provider, cliModel, providerId };
+    const payload = { baseUrl, model, key: null, liveKey: null, mode, liveModel, provider, cliModel, providerId };
     pendingSave.current = { snapshot, payload };
     const timer = window.setTimeout(() => {
       void invoke("brain_save", payload).then(
         () => {
           // An older save finishing after a newer edit must not clear or regress the pending snapshot.
           if (pendingSave.current?.snapshot === snapshot) {
-            savedSnapshot.current = snapshot;
-            savedUrl.current = url;
+            const stored = normalizedEndpointUrl(baseUrl);
+            savedUrl.current = stored;
+            setUrl((current) => (current === stored ? current : stored));
+            savedSnapshot.current = JSON.stringify([stored, model, mode, liveModel, provider, cliModel, providerId]);
             pendingSave.current = null;
           }
           setStatus("Saved.");
@@ -195,9 +211,18 @@ function Brain() {
     return () => window.clearTimeout(timer);
   }, [url, model, mode, liveModel, provider, cliModel, providerId]);
 
+  // While the endpoint field is hidden, keep the last URL the backend kept instead of an unsaved invalid input.
+  useEffect(() => {
+    if (!loaded.current || endpointUrlVisible(mode, provider)) return;
+    if (url !== savedUrl.current) setUrl(savedUrl.current);
+  }, [mode, provider, url]);
+
   // Switching Settings tabs unmounts Brain: flush a debounced edit instead of dropping it with the timer.
   useEffect(
     () => () => {
+      invalidateRequest(modelsRequest);
+      invalidateRequest(liveModelsRequest);
+      invalidateRequest(cliModelsRequest);
       const pending = pendingSave.current;
       if (loaded.current && pending && pending.snapshot !== savedSnapshot.current) {
         void invoke("brain_save", pending.payload).catch(() => undefined);
@@ -210,40 +235,53 @@ function Brain() {
   const providerChoice = providerSelection(providers, providerId, url);
 
   const loadModels = async (): Promise<void> => {
+    const request = startRequest(modelsRequest);
     setBusy("models");
     setStatus("Loading models…");
     try {
       const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key || null });
+      if (!isLatestRequest(modelsRequest, request)) return;
       // Keep the saved or chosen model visible even if this refresh omitted it; only fill an empty choice.
       setModels(model && !list.includes(model) ? [model, ...list] : list);
       setModel((current) => current || list[0] || "");
       setStatus(list.length ? "" : "This endpoint lists no models.");
     } catch (error) {
+      if (!isLatestRequest(modelsRequest, request)) return;
       setModels([]);
       setStatus(String(error));
     } finally {
-      setBusy(null);
+      if (isLatestRequest(modelsRequest, request)) setBusy(null);
     }
   };
 
   const loadLiveModels = async (): Promise<void> => {
+    const request = startRequest(liveModelsRequest);
     setBusy("live");
     setStatus("Loading models…");
     try {
       const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_URL, key: liveKey.trim() || null });
+      if (!isLatestRequest(liveModelsRequest, request)) return;
       setLiveModels(liveModel && !list.includes(liveModel) ? [liveModel, ...list] : list);
       setLiveModel((current) => current || list[0] || "");
       setStatus(list.length ? "" : "This key lists no Live models.");
     } catch (error) {
+      if (!isLatestRequest(liveModelsRequest, request)) return;
       setStatus(String(error));
     } finally {
-      setBusy(null);
+      if (isLatestRequest(liveModelsRequest, request)) setBusy(null);
     }
   };
 
   const pickBrain = (next: Provider): void => {
+    invalidateRequest(modelsRequest);
+    clearBusy("models");
     setProvider(next);
-    if (next !== "compatible") void loadCliModels(next);
+    if (next !== "compatible") {
+      void loadCliModels(next);
+    } else {
+      invalidateRequest(cliModelsRequest);
+      clearBusy("cli");
+    }
   };
 
   const connect = async (disconnect: boolean): Promise<void> => {
@@ -269,7 +307,13 @@ function Brain() {
   const save = async (): Promise<void> => {
     await persist(false);
   };
-  const changeMode = (next: Mode): void => setMode(next);
+  const changeMode = (next: Mode): void => {
+    invalidateRequest(modelsRequest);
+    invalidateRequest(liveModelsRequest);
+    invalidateRequest(cliModelsRequest);
+    setBusy(null);
+    setMode(next);
+  };
 
   return (
     <>
@@ -351,6 +395,8 @@ function Brain() {
                 value={providerChoice}
                 options={providerOptions(providers)}
                 onChange={(next) => {
+                  invalidateRequest(modelsRequest);
+                  clearBusy("models");
                   if (next === CUSTOM_PROVIDER_LABEL) {
                     setProviderId(CUSTOM_PROVIDER);
                     return;
@@ -372,6 +418,8 @@ function Brain() {
                 value={url}
                 onChange={(e) => {
                   const next = e.target.value;
+                  invalidateRequest(modelsRequest);
+                  clearBusy("models");
                   setUrl(next);
                   if (next !== savedUrl.current) setHasKey(false);
                   if (providerId !== CUSTOM_PROVIDER && providerById(providers, providerId)?.baseUrl !== next) setProviderId(CUSTOM_PROVIDER);
@@ -394,7 +442,19 @@ function Brain() {
                         : "Paste the provider API key"
               }
             >
-              <input className="input" type="password" aria-label="API key" value={key} onChange={(e) => setKey(e.target.value)} onBlur={() => { if (key.trim()) void persist(false); }} placeholder={hasKey ? "••••••••" : ""} />
+              <input
+                className="input"
+                type="password"
+                aria-label="API key"
+                value={key}
+                onChange={(e) => {
+                  invalidateRequest(modelsRequest);
+                  clearBusy("models");
+                  setKey(e.target.value);
+                }}
+                onBlur={() => { if (key.trim()) void persist(false); }}
+                placeholder={hasKey ? "••••••••" : ""}
+              />
             </Row>
             <Row label="Classic model" hint="Vision chat model, e.g. lfm3-omni-2b, gemma-4 or gpt-4o; type an ID if listing is unavailable">
               {models.length > 0 ? (
@@ -414,7 +474,19 @@ function Brain() {
               <span className="state on">Gemini Live</span>
             </Row>
             <Row label="Gemini API key" hint={hasLiveKey ? "Saved, encrypted on this PC; used by Gemini Live only" : "Required for Gemini Live; saved separately from the Classic key"}>
-              <input className="input" type="password" aria-label="Gemini API key" value={liveKey} onChange={(e) => setLiveKey(e.target.value)} onBlur={() => { if (liveKey.trim()) void persist(false); }} placeholder={hasLiveKey ? "••••••••" : ""} />
+              <input
+                className="input"
+                type="password"
+                aria-label="Gemini API key"
+                value={liveKey}
+                onChange={(e) => {
+                  invalidateRequest(liveModelsRequest);
+                  clearBusy("live");
+                  setLiveKey(e.target.value);
+                }}
+                onBlur={() => { if (liveKey.trim()) void persist(false); }}
+                placeholder={hasLiveKey ? "••••••••" : ""}
+              />
             </Row>
             <Row label="Live model" hint="The AI model that hears, sees, answers and acts in Realtime">
               <Select ariaLabel="Live model" value={liveModel} placeholder="Choose a Live model" options={liveModels.map((m) => ({ value: m, label: m }))} onChange={setLiveModel} />

@@ -12,7 +12,9 @@ Charlie itself is MIT licensed (see `LICENSE`). It bundles no models or heavy as
 | English pronunciation dictionary used by Kokoro and Piper | BSD-3-Clause-Clear | https://huggingface.co/lookbe/open-phonemizer-onnx (OpenPhonemizer) | ~10.6 MB (shared, included in each entry) |
 | Text-to-speech: Piper English Amy (medium) | See voice model card (mimic3-voices dataset license linked from the card) | https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/amy/medium | ~70 MB |
 | Quick-decision reranker (Laya ONNX) | Apache-2.0 | https://huggingface.co/onnx-community/laya-ONNX | ~811 MB |
-| Icon detector (OmniParser-style) | MIT (upstream note) | https://huggingface.co/onnx-community/OmniParser-icon_detect | ~12 MB |
+| Icon detector (OmniParser-style) | AGPL-3.0 (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card) | https://huggingface.co/onnx-community/OmniParser-icon_detect | ~12 MB |
+
+The icon detector download is optional: everything keeps working without it using UI Automation + OCR only.
 
 Runtime dependency for local ONNX models: **ONNX Runtime** (MIT), supplied by the user as `onnxruntime.dll`.
 

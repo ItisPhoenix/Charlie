@@ -34,6 +34,11 @@ pub(crate) fn overlay_capture_excluded() -> bool {
     OVERLAY_WDA_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Pure: the overlay window labels among `labels`, in order.
+pub(crate) fn overlay_labels(labels: impl Iterator<Item = String>) -> Vec<String> {
+    labels.filter(|label| label.starts_with("overlay-")).collect()
+}
+
 #[cfg(windows)]
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -72,29 +77,25 @@ pub(crate) fn with_overlay_protected<T>(capture: impl FnOnce() -> T) -> T {
         return capture();
     };
     use tauri::Manager;
-    let window = handle.get_webview_window("overlay");
-    let visible = window
-        .as_ref()
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false);
-    if !visible {
+    let mut hidden = Vec::new();
+    for label in overlay_labels(handle.webview_windows().into_keys()) {
+        let Some(window) = handle.get_webview_window(&label) else { continue };
+        if window.is_visible().unwrap_or(false) && window.hide().is_ok() {
+            hidden.push(window);
+        }
+    }
+    if hidden.is_empty() {
         return capture();
     }
-    struct ShowGuard(Option<tauri::WebviewWindow>);
+    struct ShowGuard(Vec<tauri::WebviewWindow>);
     impl Drop for ShowGuard {
         fn drop(&mut self) {
-            if let Some(window) = self.0.take() {
+            for window in self.0.drain(..) {
                 let _ = window.show();
             }
         }
     }
-    let Some(window) = window else {
-        return capture();
-    };
-    if window.hide().is_err() {
-        return capture();
-    }
-    let _show = ShowGuard(Some(window));
+    let _show = ShowGuard(hidden);
     let _hiding = OverlayHidingGuard::new();
     #[cfg(windows)]
     unsafe {
@@ -1985,6 +1986,13 @@ mod tests {
             assert!(crate::platform::capture_dxgi::OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed));
         }
         assert!(!crate::platform::capture_dxgi::OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overlay_label_lookup_finds_overlay_n() {
+        let labels = ["island", "overlay", "overlay-0", "overlay-1", "overlayed"].into_iter().map(str::to_string);
+        assert_eq!(overlay_labels(labels), vec!["overlay-0".to_string(), "overlay-1".to_string()]);
+        assert!(overlay_labels(["overlay", "island"].into_iter().map(str::to_string)).is_empty());
     }
 
     #[test]

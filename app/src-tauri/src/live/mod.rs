@@ -46,13 +46,16 @@ pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_conti
 
 /// Island pill controls for the always-listening Realtime session: pause/resume the microphone, or stop the current reply and action.
 #[tauri::command]
-pub fn live_set_paused(app: AppHandle, paused: bool) -> bool {
-    continuous::live_set_paused(&app, paused)
+pub fn live_set_paused(window: tauri::WebviewWindow, app: AppHandle, paused: bool) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
+    Ok(continuous::live_set_paused(&app, paused))
 }
 
 #[tauri::command]
-pub fn live_stop_now(app: AppHandle) {
+pub fn live_stop_now(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
     continuous::live_stop_now(&app);
+    Ok(())
 }
 
 /// Sentences finished so far in the running transcript; the unfinished rest stays in `text`.
@@ -1059,5 +1062,11 @@ mod tests {
     #[test]
     fn warm_session_closes_after_five_idle_minutes() {
         assert_eq!(IDLE_CLOSE, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn live_prompt_says_canvas() {
+        assert!(PROMPT.contains("Use x,y on the 1280x720 canvas over the screenshot only when nothing in the list names the target."));
+        assert!(!PROMPT.contains("0..1000 across the desktop"));
     }
 }

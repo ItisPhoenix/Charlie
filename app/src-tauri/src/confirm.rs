@@ -120,14 +120,19 @@ struct Pending {
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Resolves the open confirmation; called from the notch's Cancel and Now buttons.
-#[tauri::command]
-pub fn confirm_answer(id: u64, accept: bool) -> Result<(), String> {
+fn answer(id: u64, accept: bool) -> Result<(), String> {
     let pending = crate::lock_recovering(&PENDING).take().filter(|pending| pending.id == id).ok_or("That confirmation is no longer open.")?;
     let (lock, ready) = &*pending.decision;
     *crate::lock_recovering(lock) = Some(accept);
     ready.notify_all();
     Ok(())
+}
+
+/// Resolves the open confirmation; called from the notch's Cancel and Now buttons.
+#[tauri::command]
+pub fn confirm_answer(window: tauri::WebviewWindow, id: u64, accept: bool) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
+    answer(id, accept)
 }
 
 /// Shows the confirmation pill and waits for Now, Cancel, timeout or the user stopping Charlie. Returns whether to proceed.
@@ -197,7 +202,7 @@ mod tests {
         let status = move |state: crate::act::Status| {
             if let crate::act::Status::Confirm(request) = state {
                 *crate::lock_recovering(&seen_status) = Some(request.id);
-                let _ = confirm_answer(request.id, true);
+                let _ = answer(request.id, true);
             }
         };
         assert!(ask(ConfirmKind::Delete, "Click Delete", Duration::from_secs(2), &|| false, &status));

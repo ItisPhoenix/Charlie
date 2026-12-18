@@ -114,7 +114,8 @@ pub fn update_get() -> UpdateConfigView {
 }
 
 #[tauri::command]
-pub fn update_save(manifest_url: String, public_key: String) -> Result<UpdateConfigView, String> {
+pub fn update_save(window: tauri::WebviewWindow, manifest_url: String, public_key: String) -> Result<UpdateConfigView, String> {
+    crate::require_window(&window, &["island"])?;
     let manifest_url = crate::brain::endpoint(&manifest_url)?;
     let public_key = public_key.trim().to_string();
     verify_public_key(&public_key)?;
@@ -197,7 +198,8 @@ async fn download_verified(info: &UpdateInfo, manifest_url: &str) -> Result<Path
 
 /// Re-verifies the signed manifest, downloads the installer, checks its SHA-256 and launches it, then quits.
 #[tauri::command]
-pub async fn update_install(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn update_install(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<String, String> {
+    crate::require_window(&window, &["island"])?;
     let config = load();
     let info = fetch_manifest(&config).await?;
     if !info.available {

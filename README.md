@@ -62,7 +62,9 @@ Pick the active model and voice in Settings → Voice once downloaded; those pic
 | Kokoro 82M — English (11 voices, OpenPhonemizer dictionary) | TTS | Apache-2.0 + BSD-3-Clause-Clear | ~104 MB | onnx-community/Kokoro-82M-v1.0-ONNX |
 | Piper English — Amy (OpenPhonemizer dictionary) | TTS | See voice model card | ~70 MB | rhasspy/piper-voices |
 | Quick-decision reranker (Laya ONNX) | Icon reranker | Apache-2.0 | ~811 MB | onnx-community/laya-ONNX |
-| Icon detector (OmniParser style) | Icon detector | MIT (upstream) | ~12 MB | onnx-community/OmniParser-icon_detect |
+| Icon detector (OmniParser style) | Icon detector | AGPL-3.0 | ~12 MB | onnx-community/OmniParser-icon_detect |
+
+The icon detector weights are **AGPL-3.0** (fine-tuned from YOLOv8 per Microsoft's OmniParser v2 model card). The download is optional and everything works without it using UI Automation + OCR only.
 
 See `THIRD-PARTY-NOTICES.md` for details.
 

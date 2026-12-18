@@ -4,9 +4,9 @@
 use super::Ws;
 use futures_util::stream::SplitSink;
 use futures_util::SinkExt;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
@@ -17,6 +17,53 @@ pub(super) type Sink = Arc<Mutex<SplitSink<Ws, Message>>>;
 const EARLY_DEBOUNCE: Duration = Duration::from_millis(320);
 const MAX_TRANSCRIPT_CHARS: usize = 600;
 const MAX_ATTEMPTS: usize = 16;
+/// How long a matching Live act call is ignored after the fast lane finished the command.
+const EARLY_DEDUPE: Duration = Duration::from_secs(3);
+
+type Completed = Arc<StdMutex<Vec<(String, Instant)>>>;
+
+/// Normalizes a command phrase or target name for case-insensitive matching.
+fn normalize(text: &str) -> String {
+    text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
+}
+
+/// Pure: the canonical fast-lane phrase for one named click or open step.
+fn step_phrase(steps: &Value) -> Option<String> {
+    let steps = steps.as_array()?;
+    if steps.len() != 1 {
+        return None;
+    }
+    let step = &steps[0];
+    let action = step["action"].as_str()?;
+    let name = match action {
+        "click" => step["name"].as_str()?,
+        "open" => step["app"].as_str()?,
+        _ => return None,
+    };
+    let name = name.trim();
+    (!name.is_empty()).then(|| format!("{action} {name}"))
+}
+
+/// Pure: whether one act call repeats a fast-lane command phrase.
+fn steps_match_phrase(steps: &Value, phrase: &str) -> bool {
+    step_phrase(steps).is_some_and(|step| normalize(&step) == normalize(phrase))
+}
+
+/// Pure: whether an act call matches a command completed within the dedupe window.
+fn already_done_at(completed: &[(String, Instant)], steps: &Value, now: Instant) -> bool {
+    completed.iter().any(|(phrase, at)| {
+        now.checked_duration_since(*at).is_some_and(|elapsed| elapsed <= EARLY_DEDUPE) && steps_match_phrase(steps, phrase)
+    })
+}
+
+fn record_completed(completed: &StdMutex<Vec<(String, Instant)>>, phrase: String, at: Instant) {
+    let mut entries = crate::lock_recovering(completed);
+    entries.retain(|(_, done)| at.checked_duration_since(*done).is_some_and(|elapsed| elapsed <= EARLY_DEDUPE));
+    entries.push((phrase, at));
+    if entries.len() > MAX_ATTEMPTS {
+        entries.remove(0);
+    }
+}
 
 /// Merges delta or cumulative transcription chunks into one partial transcript.
 pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
@@ -65,11 +112,12 @@ pub(crate) struct EarlyWatch {
     changed_at: Option<Instant>,
     attempted: Vec<String>,
     busy: Arc<AtomicBool>,
+    completed: Completed,
 }
 
 impl EarlyWatch {
     pub(crate) fn new() -> Self {
-        Self { transcript: String::new(), changed_at: None, attempted: Vec::new(), busy: Arc::new(AtomicBool::new(false)) }
+        Self { transcript: String::new(), changed_at: None, attempted: Vec::new(), busy: Arc::new(AtomicBool::new(false)), completed: Arc::new(StdMutex::new(Vec::new())) }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -81,6 +129,12 @@ impl EarlyWatch {
     pub(crate) fn push(&mut self, chunk: &str) {
         append_chunk(&mut self.transcript, chunk);
         self.changed_at = Some(Instant::now());
+    }
+
+    /// True when an act call repeats a command the fast lane finished in the last few seconds.
+    pub(crate) fn already_done(&self, steps: &Value, now: Instant) -> bool {
+        let completed = crate::lock_recovering(&self.completed);
+        already_done_at(&completed, steps, now)
     }
 
     pub(crate) fn tick(&mut self, now: Instant, sink: &Sink, stop: &Arc<AtomicBool>, tasks: &Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
@@ -109,9 +163,12 @@ impl EarlyWatch {
         let sink = sink.clone();
         let stop = stop.clone();
         let busy = self.busy.clone();
+        let completed = self.completed.clone();
         let handle = tokio::spawn(async move {
-            let outcome = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&phrase)).await.ok().flatten();
+            let attempt_phrase = phrase.clone();
+            let outcome = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&attempt_phrase)).await.ok().flatten();
             if let Some(done) = outcome {
+                record_completed(&completed, phrase, Instant::now());
                 if !stop.load(Ordering::Acquire) {
                     let note = format!("System note: the local fast lane already handled this (\"{done}\"). Do not repeat that action; reply with one short confirmation or stay silent.");
                     let value = json!({ "realtimeInput": { "text": note } });
@@ -152,5 +209,25 @@ mod tests {
         assert_eq!(early_command("what is on my screen"), None);
         assert_eq!(early_command("click"), None);
         assert_eq!(early_command(""), None);
+    }
+
+    #[test]
+    fn early_lane_dedupes_live_act() {
+        let at = Instant::now();
+        let completed = vec![("click Save".to_string(), at)];
+        let click = serde_json::json!([{ "action": "click", "name": "Save" }]);
+        assert!(steps_match_phrase(&click, "click save"));
+        assert!(already_done_at(&completed, &click, at + Duration::from_millis(250)));
+        assert!(already_done_at(&completed, &serde_json::json!([{ "action": "click", "name": "SAVE" }]), at));
+        let other = serde_json::json!([{ "action": "click", "name": "Cancel" }]);
+        assert!(!steps_match_phrase(&other, "click Save"));
+        assert!(!already_done_at(&completed, &other, at + Duration::from_millis(250)));
+        let multi = serde_json::json!([{ "action": "click", "name": "Save" }, { "action": "click", "name": "Cancel" }]);
+        assert!(!already_done_at(&completed, &multi, at + Duration::from_millis(250)));
+        assert!(already_done_at(&completed, &click, at + Duration::from_millis(3000)));
+        assert!(!already_done_at(&completed, &click, at + Duration::from_millis(3001)));
+        let open = vec![("open Notepad".to_string(), at)];
+        assert!(already_done_at(&open, &serde_json::json!([{ "action": "open", "app": "notepad" }]), at + Duration::from_millis(100)));
+        assert!(!already_done_at(&open, &serde_json::json!([{ "action": "open", "app": "Paint" }]), at + Duration::from_millis(100)));
     }
 }

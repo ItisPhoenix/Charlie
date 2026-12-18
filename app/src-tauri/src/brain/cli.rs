@@ -106,7 +106,11 @@ pub struct Account {
 /// Pure: an account from what `claude auth status --json` prints.
 pub(crate) fn claude_account(json: &str) -> Account {
     let status: Value = serde_json::from_str(json).unwrap_or_default();
-    let plan = status["subscriptionType"].as_str().map(|p| format!("Claude {}{}", p[..1].to_uppercase(), &p[1..]));
+    let plan = status["subscriptionType"].as_str().map(|p| {
+        let mut chars = p.chars();
+        let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        format!("Claude {first}{}", chars.as_str())
+    });
     let who = [plan, status["email"].as_str().map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     Account { installed: true, signed_in: status["loggedIn"] == true, who, connected: false }
 }
@@ -477,6 +481,8 @@ mod tests {
     fn accounts_read_from_each_cli() {
         let claude = claude_account(r#"{"loggedIn": true, "email": "a@b.c", "subscriptionType": "pro"}"#);
         assert_eq!(claude, Account { installed: true, signed_in: true, who: "Claude Pro · a@b.c".into(), connected: false });
+        assert_eq!(claude_account(r#"{"loggedIn": true, "subscriptionType": "é"}"#).who, "Claude É");
+        assert_eq!(claude_account(r#"{"loggedIn": true, "subscriptionType": ""}"#).who, "Claude ");
         assert!(!claude_account(r#"{"loggedIn": false}"#).signed_in);
         assert_eq!(codex_account(true, "Logged in using ChatGPT\n").who, "Signed in with ChatGPT");
         assert!(!codex_account(false, "Not logged in").signed_in);

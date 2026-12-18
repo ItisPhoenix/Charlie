@@ -160,12 +160,14 @@ pub(crate) fn sync(app: &AppHandle) {
     let app = app.clone();
     let model = settings.live_model;
     tauri::async_runtime::spawn(async move {
+        let end = SessionEnd { session, ready: ready.clone(), app: Some(app.clone()) };
         let result = run_session(&app, key, model, stop, interrupt, ready, paused, focus, note).await;
         if let Err(error) = &result {
             eprintln!("charlie live: {error}");
         }
-        mark_ended(&app, session, result.is_err()).await;
+        drop(end);
         if result.is_err() {
+            eprintln!("charlie live: hands-free session stopped; retrying later");
             let mut state = crate::lock_recovering(failures());
             let count = (state.0 + 1).min(5);
             *state = (count, Some(Instant::now()));
@@ -175,22 +177,35 @@ pub(crate) fn sync(app: &AppHandle) {
     });
 }
 
-async fn mark_ended(app: &AppHandle, session: u64, failed: bool) {
+/// Clears the session slot, readiness flag and overlays however its task ends, including a panic.
+fn clear_session(session: u64, ready: &AtomicBool, app: Option<&AppHandle>) {
+    ready.store(false, Ordering::Release);
     let mut slot = crate::lock_recovering(handle_slot());
     let current = slot.as_ref().map(|handle| handle.session);
     if current == Some(session) {
         slot.take();
     }
     drop(slot);
-    if current.is_none() || current == Some(session) {
-        clear_graphics(Some(app));
-        for (label, _) in crate::companion::overlay_rects() {
-            let _ = app.emit_to(&label, "companion://live", serde_json::json!({ "active": false }));
-        }
-        let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": OWNER }));
+    if current.is_some() && current != Some(session) {
+        return;
     }
-    if failed {
-        eprintln!("charlie live: hands-free session stopped; retrying later");
+    let Some(app) = app else { return };
+    clear_graphics(Some(app));
+    for (label, _) in crate::companion::overlay_rects() {
+        let _ = app.emit_to(&label, "companion://live", serde_json::json!({ "active": false }));
+    }
+    let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": OWNER }));
+}
+
+struct SessionEnd {
+    session: u64,
+    ready: Arc<AtomicBool>,
+    app: Option<AppHandle>,
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        clear_session(self.session, &self.ready, self.app.as_ref());
     }
 }
 
@@ -666,7 +681,7 @@ async fn receive_loop(
             return Err(format!("Gemini Live error: {}", crate::brain::redact(status)));
         }
         if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
-            handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active).await;
+            handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, &early).await;
         }
         let content = &frame["serverContent"];
         if content.is_null() {
@@ -759,6 +774,7 @@ async fn handle_tool_calls(
     tool_epoch: &Arc<AtomicU64>,
     tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     turn_active: &Arc<AtomicBool>,
+    early: &early::EarlyWatch,
 ) {
     let mut responses = Vec::new();
     let epoch = tool_epoch.load(Ordering::Acquire);
@@ -817,6 +833,13 @@ async fn handle_tool_calls(
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
                 }
+                let steps = args["steps"].clone();
+                if early.already_done(&steps, Instant::now()) {
+                    let response = json!({ "id": id, "name": name, "response": { "result": "That was already done; do not repeat it." } });
+                    crate::lock_recovering(ledger).remember(&id, response.clone());
+                    responses.push(response);
+                    continue;
+                }
                 let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
                 let generation = crate::companion::current_generation();
@@ -830,7 +853,6 @@ async fn handle_tool_calls(
                 let task_app = app.clone();
                 let task_id = id.clone();
                 let task_name = name.clone();
-                let steps = args["steps"].clone();
                 let handle = tokio::spawn(async move {
                     let flag = task_stop.clone();
                     let cancel_flag = task_cancel.clone();

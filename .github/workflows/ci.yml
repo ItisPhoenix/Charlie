@@ -60,3 +60,12 @@ jobs:
       - name: Rust unit tests
         working-directory: app/src-tauri
         run: cargo test --locked --lib
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies
+        working-directory: app/src-tauri
+        run: cargo audit

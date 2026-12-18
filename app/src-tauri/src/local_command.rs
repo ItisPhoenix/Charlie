@@ -22,21 +22,28 @@ fn strip_suffix(text: &str) -> &str {
     text.trim().trim_end_matches(['.', '!', '?'])
 }
 
+fn strip_suffix_ascii_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = text.len().checked_sub(suffix.len())?;
+    let tail = text.get(cut..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| text.get(..cut).unwrap_or_default())
+}
+
 fn command_rest<'a>(text: &'a str, verb: &str) -> Option<&'a str> {
-    if text.len() <= verb.len() || !text[..verb.len()].eq_ignore_ascii_case(verb) {
+    if text.len() <= verb.len() || !text.get(..verb.len()).is_some_and(|head| head.eq_ignore_ascii_case(verb)) {
         return None;
     }
-    let rest = &text[verb.len()..];
+    let rest = text.get(verb.len()..)?;
     rest.chars().next().filter(|c| c.is_whitespace()).map(|_| rest.trim())
 }
 
 fn strip_lead<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
-    if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        let rest = &trimmed[prefix.len()..];
-        if rest.chars().next().is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ';')) {
-            return Some(rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';')));
-        }
+    if trimmed.len() <= prefix.len() || !trimmed.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+        return None;
+    }
+    let rest = trimmed.get(prefix.len()..)?;
+    if rest.chars().next().is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ';')) {
+        return Some(rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';')));
     }
     None
 }
@@ -60,10 +67,10 @@ fn strip_politeness(mut text: &str) -> &str {
 }
 
 fn strip_prefix_once<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() > prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        return Some(&text[prefix.len()..]);
+    if text.len() <= prefix.len() || !text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+        return None;
     }
-    None
+    text.get(prefix.len()..)
 }
 
 /// Turns "the Save button, please" into "Save" so exact UIA names and the semantic reranker see the target itself.
@@ -73,25 +80,22 @@ fn clean_target(raw: &str) -> String {
         let before = text.clone();
         text = text.trim().trim_matches(|c| c == '"' || c == '\'').trim_end_matches(['.', '!', '?', ',']).trim().to_string();
         for suffix in [" for me", " please", " now"] {
-            let lower = text.to_ascii_lowercase();
-            if lower.ends_with(suffix) {
-                text.truncate(text.len() - suffix.len());
-                text = text.trim().to_string();
+            if let Some(rest) = strip_suffix_ascii_ci(&text, suffix) {
+                text = rest.trim().to_string();
             }
         }
-        let lower = text.to_ascii_lowercase();
         for prefix in ["the ", "a ", "an ", "on ", "the button ", "the link ", "the tab ", "button ", "link ", "tab "] {
-            if let Some(rest) = strip_prefix_once(&lower, prefix) {
-                text = text[text.len() - rest.len()..].trim().to_string();
+            if let Some(rest) = strip_prefix_once(&text, prefix) {
+                text = rest.trim().to_string();
                 break;
             }
         }
-        let lower = text.to_ascii_lowercase();
         for suffix in [" button", " link", " tab", " menu item", " option", " icon", " control", " field", " folder", " app"] {
-            if lower.ends_with(suffix) && text.len() > suffix.len() {
-                text.truncate(text.len() - suffix.len());
-                text = text.trim().to_string();
-                break;
+            if text.len() > suffix.len() {
+                if let Some(rest) = strip_suffix_ascii_ci(&text, suffix) {
+                    text = rest.trim().to_string();
+                    break;
+                }
             }
         }
         if text == before {
@@ -240,5 +244,20 @@ mod tests {
         assert_eq!(clean_target("the \"Save as\" button"), "Save as");
         assert_eq!(clean_target("button Save"), "Save");
         assert_eq!(clean_target("the Settings link"), "Settings");
+    }
+
+    #[test]
+    fn unicode_prefix_cases() {
+        assert_eq!(parse_command("café"), None);
+        assert_eq!(parse_command("click café"), Some(LocalCommand::Click("café".into())));
+        assert_eq!(parse_command("click the café button"), Some(LocalCommand::Click("café".into())));
+        assert_eq!(parse_command("click café please"), Some(LocalCommand::Click("café".into())));
+        assert_eq!(parse_command("aééé"), None);
+        assert_eq!(parse_command("click 😀"), Some(LocalCommand::Click("😀".into())));
+        assert_eq!(parse_command("😀"), None);
+        assert_eq!(parse_command("café click"), None);
+        assert_eq!(parse_command("éééé please click Save"), None);
+        assert_eq!(parse_command("click ééé click"), Some(LocalCommand::Click("ééé click".into())));
+        assert_eq!(parse_command("open Notepad 😀"), Some(LocalCommand::Open("Notepad 😀".into())));
     }
 }

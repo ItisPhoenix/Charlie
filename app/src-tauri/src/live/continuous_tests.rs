@@ -192,6 +192,39 @@ fn continuous_smoke() {
 }
 
 #[test]
+fn live_task_panic_clears_handle() {
+    static SLOT_TEST: StdMutex<()> = StdMutex::new(());
+    let _serial = crate::lock_recovering(&SLOT_TEST);
+    let session = SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
+    let ready = Arc::new(AtomicBool::new(true));
+    let (focus, _) = tokio::sync::broadcast::channel(1);
+    let (note, _) = tokio::sync::broadcast::channel(1);
+    *crate::lock_recovering(handle_slot()) = Some(Handle {
+        key: String::new(),
+        model: String::new(),
+        session,
+        stop: Arc::new(AtomicBool::new(false)),
+        interrupt: Arc::new(AtomicBool::new(false)),
+        ready: ready.clone(),
+        paused: Arc::new(AtomicBool::new(false)),
+        focus,
+        note,
+    });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _end = SessionEnd { session, ready: ready.clone(), app: None };
+        panic!("simulated live task panic");
+    }))
+    .is_err();
+    assert!(panicked, "the session task must have panicked");
+    assert!(!ready.load(Ordering::Acquire), "ready must be cleared");
+    let slot = crate::lock_recovering(handle_slot());
+    assert!(slot.as_ref().is_none_or(|handle| handle.session != session), "the slot must not keep the ended session");
+    drop(slot);
+    assert!(!continuous_active());
+    *crate::lock_recovering(handle_slot()) = None;
+}
+
+#[test]
 fn frames_changed_enough_are_noticed_but_still_frames_are_ignored() {
     let before = vec![100u8; 16 * 9];
     let same = before.clone();

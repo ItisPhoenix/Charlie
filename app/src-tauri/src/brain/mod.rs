@@ -548,7 +548,8 @@ pub fn brain_settings(app: AppHandle) -> BrainView {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn brain_save(app: AppHandle, base_url: String, model: String, key: Option<String>, live_key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String, provider_id: String) -> Result<(), String> {
+pub fn brain_save(window: tauri::WebviewWindow, app: AppHandle, base_url: String, model: String, key: Option<String>, live_key: Option<String>, mode: Mode, live_model: String, provider: Provider, cli_model: String, provider_id: String) -> Result<(), String> {
+    crate::require_window(&window, &["island", "onboarding"])?;
     // Classic and Realtime keep separate connection settings: choosing Realtime never overwrites the Classic endpoint/model.
     let typed_base = base_url.trim();
     let base_url = if typed_base.is_empty() {

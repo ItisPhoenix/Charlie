@@ -125,8 +125,17 @@ pub struct Region {
     pub height: f64,
 }
 
+#[cfg(windows)]
+fn exclude_from_capture(window: &tauri::WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    let Ok(hwnd) = window.hwnd() else { return false };
+    unsafe { SetWindowDisplayAffinity(hwnd.0 as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
+}
+
 /// Creates one overlay per monitor and starts the input thread.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    #[cfg(windows)]
+    let mut all_excluded = true;
     for (index, monitor) in app.available_monitors()?.iter().enumerate() {
         let label = format!("overlay-{index}");
         let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
@@ -142,7 +151,15 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             .build()?;
         window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
         window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
+        #[cfg(windows)]
+        {
+            all_excluded &= exclude_from_capture(&window);
+        }
     }
+    #[cfg(windows)]
+    crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
+    #[cfg(not(windows))]
+    crate::platform::screen_capture::set_overlay_capture_state(true, false);
     refresh_overlays(app);
     let app = app.clone();
     std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(app))?;
@@ -620,7 +637,8 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
 
 /// Continues the steps left after a take-back.
 #[tauri::command]
-pub async fn companion_resume(app: AppHandle) -> Result<bool, String> {
+pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
     if !crate::act::has_resume() {
         return Ok(false);
     }
@@ -683,6 +701,7 @@ pub fn overlay_pointer(window: tauri::WebviewWindow, capture: bool) -> Result<()
 
 #[tauri::command]
 pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>, history: Option<Vec<crate::brain::Exchange>>) -> Result<(), String> {
+    crate::require_window(&window, &["overlay-*"])?;
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
     // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
     crate::act::clear_resume();

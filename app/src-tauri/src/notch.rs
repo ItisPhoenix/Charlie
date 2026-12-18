@@ -150,7 +150,8 @@ pub fn ui_prefs(app: AppHandle) -> UiPrefs {
 }
 
 #[tauri::command]
-pub fn ui_prefs_save(app: AppHandle, prefs: UiPrefs) -> Result<(), String> {
+pub fn ui_prefs_save(window: tauri::WebviewWindow, app: AppHandle, prefs: UiPrefs) -> Result<(), String> {
+    crate::require_window(&window, &[LABEL, "onboarding"])?;
     let path = crate::brain::data_dir(&app)?.join(PREFS_FILE);
     let bytes = serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?;
     crate::platform::keystore::atomic_write(&path, &bytes).map_err(|e| format!("{e:?}"))?;

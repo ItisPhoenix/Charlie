@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UiPrefs } from "../notch/model";
 import { DEFAULT_PREFS } from "../notch/model";
 import "../ui/theme.css";
 import { Select } from "../ui/Select";
+import { invalidateRequest, isLatestRequest, startRequest } from "../ui/latestRequest";
 import { CUSTOM_PROVIDER, CUSTOM_PROVIDER_LABEL, GEMINI_OPENAI_URL, providerByName, providerById, providerByUrl, providerOptions, providerSelection, resolvedProviderId, type ModelProvider } from "../modelProviders";
 import "./onboarding.css";
 
@@ -45,6 +46,8 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
   const [cliModel, setCliModel] = useState("");
   const [account, setAccount] = useState<Account | null>(null);
   const [status, setStatus] = useState("");
+  const modelsRequest = useRef(0);
+  const liveModelsRequest = useRef(0);
 
   useEffect(() => {
     void (async () => {
@@ -81,26 +84,40 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
     };
   }, [provider]);
 
+  useEffect(
+    () => () => {
+      invalidateRequest(modelsRequest);
+      invalidateRequest(liveModelsRequest);
+    },
+    [],
+  );
+
   const loadModels = async (): Promise<void> => {
+    const request = startRequest(modelsRequest);
     setStatus("");
     try {
       const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key || null });
+      if (!isLatestRequest(modelsRequest, request)) return;
       setModels(model && !list.includes(model) ? [model, ...list] : list);
       setModel((current) => current || list[0] || "");
       if (list.length === 0) setStatus("This endpoint lists no models.");
     } catch (error) {
+      if (!isLatestRequest(modelsRequest, request)) return;
       setModels([]);
       setStatus(String(error));
     }
   };
   const loadLiveModels = async (): Promise<void> => {
+    const request = startRequest(liveModelsRequest);
     setStatus("");
     try {
       const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_URL, key: liveKey.trim() || null });
+      if (!isLatestRequest(liveModelsRequest, request)) return;
       setLiveModels(liveModel && !list.includes(liveModel) ? [liveModel, ...list] : list);
       setLiveModel((current) => current || list[0] || "");
       if (list.length === 0) setStatus("This key lists no Live models.");
     } catch (error) {
+      if (!isLatestRequest(liveModelsRequest, request)) return;
       setStatus(String(error));
     }
   };
@@ -116,6 +133,8 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
   const cli = provider !== "compatible" && mode === "classic";
   const activeProvider = providerSelection(providers, providerId, url) === CUSTOM_PROVIDER_LABEL ? undefined : providerByUrl(providers, url);
   const changeMode = (next: Mode): void => {
+    invalidateRequest(modelsRequest);
+    invalidateRequest(liveModelsRequest);
     setMode(next);
     setStatus("");
   };
@@ -170,7 +189,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
         {mode === "classic" && (
           <div className="ob-brains" role="radiogroup" aria-label="Brain">
             {BRAINS.map((brain) => (
-              <button key={brain.id} type="button" role="radio" aria-checked={provider === brain.id} className={provider === brain.id ? "on" : ""} onClick={() => { setProvider(brain.id); setAccount(null); }}>
+              <button key={brain.id} type="button" role="radio" aria-checked={provider === brain.id} className={provider === brain.id ? "on" : ""} onClick={() => { invalidateRequest(modelsRequest); setProvider(brain.id); setAccount(null); }}>
                 {brain.name}
               </button>
             ))}
@@ -191,6 +210,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
                 value={providerSelection(providers, providerId, url)}
                 options={providerOptions(providers)}
                 onChange={(next) => {
+                  invalidateRequest(modelsRequest);
                   if (next === CUSTOM_PROVIDER_LABEL) {
                     setProviderId(CUSTOM_PROVIDER);
                     return;
@@ -217,6 +237,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
                 value={url}
                 onChange={(e) => {
                   const next = e.target.value;
+                  invalidateRequest(modelsRequest);
                   setUrl(next);
                   setHasKey(false);
                   if (providerId !== CUSTOM_PROVIDER && providerById(providers, providerId)?.baseUrl !== next) setProviderId(CUSTOM_PROVIDER);
@@ -227,7 +248,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
             </label>
             <label>
               <span>API key</span>
-              <input type="password" aria-label="API key" value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "Saved on this PC" : activeProvider?.keyless ? "Not needed for local servers" : "Paste the key"} />
+              <input type="password" aria-label="API key" value={key} onChange={(e) => { invalidateRequest(modelsRequest); setKey(e.target.value); }} placeholder={hasKey ? "Saved on this PC" : activeProvider?.keyless ? "Not needed for local servers" : "Paste the key"} />
             </label>
             <div className="ob-row">
               {models.length > 0 ? (
@@ -244,7 +265,7 @@ function BrainStep({ onSaved }: { onSaved: (ok: boolean) => void }) {
           <>
             <label>
               <span>Gemini API key</span>
-              <input type="password" aria-label="Gemini API key" value={liveKey} onChange={(e) => setLiveKey(e.target.value)} placeholder={hasLiveKey ? "Saved on this PC" : "Paste the key"} />
+              <input type="password" aria-label="Gemini API key" value={liveKey} onChange={(e) => { invalidateRequest(liveModelsRequest); setLiveKey(e.target.value); }} placeholder={hasLiveKey ? "Saved on this PC" : "Paste the key"} />
             </label>
             <div className="ob-row">
               <Select ariaLabel="Live model" value={liveModel} placeholder="Choose a Live model" options={liveModels.map((item) => ({ value: item, label: item }))} onChange={setLiveModel} />
@@ -393,7 +414,7 @@ function ExtrasStep({ prefs, onPrefs, onBack }: { prefs: UiPrefs; onPrefs: (next
       <div className="ob-group ob-notes">
         <p><b>Local voice:</b> {missing === 0 ? "installed" : `${missing} optional download${missing === 1 ? "" : "s"} in Settings → Downloads`}.</p>
         <p><b>Dictation:</b> hold Ctrl+Win in any field.</p>
-        <p><b>Connections:</b> Hermes and Hindsight are optional in Settings → Connections.</p>
+        <p><b>Connections:</b> Hermes and Hindsight are optional services.</p>
       </div>
       {status && <p className="ob-status" role="alert">{status}</p>}
       <div className="ob-actions">
