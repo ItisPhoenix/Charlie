@@ -477,19 +477,153 @@ fn note_response_started(view: &Arc<StdMutex<SessionView>>) {
     }
 }
 
-/// Compact screen controls for the streaming step planner.
-fn current_items_text() -> String {
-    crate::act::current_summary()
-        .map(|summary| {
-            summary
-                .items
-                .into_iter()
-                .take(40)
-                .map(|item| format!("{} {} {:?}", item.id, item.role, item.name))
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .unwrap_or_default()
+/// Splits a spoken request into clear local commands for immediate execution while the user is still talking.
+fn fast_spoken_steps(text: &str) -> Vec<Value> {
+    let mut steps = Vec::new();
+    for raw in split_clauses(text) {
+        let clause = strip_filler(raw.trim());
+        if clause.is_empty() {
+            continue;
+        }
+        let lower = clause.to_ascii_lowercase();
+        let step = if let Some(rest) = verb_rest(clause, &lower, "open").or_else(|| verb_rest(clause, &lower, "launch")).or_else(|| verb_rest(clause, &lower, "start")) {
+            let app = clean_label(rest);
+            if app.is_empty() || app.chars().count() > 60 {
+                None
+            } else {
+                Some(json!({ "action": "open", "app": app }))
+            }
+        } else if let Some(rest) = verb_rest(clause, &lower, "double click") {
+            let name = clean_label(rest);
+            (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "double_click", "name": name }))
+        } else if let Some(rest) = verb_rest(clause, &lower, "click").or_else(|| verb_rest(clause, &lower, "tap")) {
+            let name = clean_label(rest);
+            (!name.is_empty() && name.chars().count() <= 100 && !matches!(name.to_ascii_lowercase().as_str(), "it" | "that" | "this")).then(|| json!({ "action": "click", "name": name }))
+        } else if let Some(rest) = verb_rest(clause, &lower, "focus") {
+            let window = clean_label(rest);
+            (!window.is_empty() && window.chars().count() <= 100).then(|| json!({ "action": "focus", "window": window }))
+        } else if let Some(rest) = verb_rest(clause, &lower, "scroll") {
+            let direction = match rest.split_whitespace().next().unwrap_or("down").to_ascii_lowercase().as_str() {
+                "up" => "up",
+                "down" => "down",
+                "left" => "left",
+                "right" => "right",
+                _ => continue,
+            };
+            Some(json!({ "action": "scroll", "direction": direction, "amount": 5 }))
+        } else if let Some(rest) = verb_rest(clause, &lower, "press") {
+            let mut keys = Vec::new();
+            let mut valid = true;
+            for token in rest.split(|c: char| c.is_whitespace() || c == '+' || c == ',') {
+                let lower = token.to_ascii_lowercase();
+                let key = match lower.as_str() {
+                    "" => continue,
+                    "control" | "ctrl" => "ctrl",
+                    "shift" => "shift",
+                    "alt" | "option" => "alt",
+                    "win" | "windows" | "super" => "win",
+                    "enter" | "return" => "enter",
+                    "tab" => "tab",
+                    "escape" | "esc" => "escape",
+                    "backspace" => "backspace",
+                    "delete" | "del" => "delete",
+                    "space" => "space",
+                    "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => token,
+                    other if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => other,
+                    other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) && other.len() <= 3 => other,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                };
+                keys.push(key.to_string());
+            }
+            (valid && !keys.is_empty()).then(|| json!({ "action": "key", "keys": keys }))
+        } else {
+            None
+        };
+        if let Some(value) = step {
+            if serde_json::from_value::<crate::act::Step>(value.clone()).is_ok() && !steps.contains(&value) {
+                steps.push(value);
+            }
+        }
+    }
+    steps
+}
+
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let sep = [" then ", " and then ", " and ", ", then ", ";"]
+            .iter()
+            .filter_map(|needle| lower.find(needle).map(|at| (at, needle.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, len)) = sep else {
+            clauses.push(rest);
+            break;
+        };
+        clauses.push(&rest[..at]);
+        rest = &rest[at + len..];
+    }
+    clauses
+}
+
+fn verb_rest<'a>(clause: &'a str, lower: &str, verb: &str) -> Option<&'a str> {
+    if !lower.starts_with(verb) {
+        return None;
+    }
+    let after = clause.get(verb.len()..)?;
+    after.chars().next().is_some_and(char::is_whitespace).then(|| after.trim())
+}
+
+fn strip_filler(mut text: &str) -> &str {
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let before = text;
+        for prefix in ["hey charlie", "hi charlie", "charlie", "please", "can you", "could you", "would you", "will you", "go ahead and", "now"] {
+            if lower.starts_with(prefix) {
+                let rest = &text[prefix.len()..];
+                if rest.chars().next().is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ';')) {
+                    text = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
+                    break;
+                }
+            }
+        }
+        if text == before {
+            return text;
+        }
+    }
+}
+
+fn clean_label(raw: &str) -> String {
+    let mut text = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim_end_matches(['.', '!', '?', ',']).trim().to_string();
+    loop {
+        let before = text.clone();
+        let lower = text.to_ascii_lowercase();
+        for suffix in [" for me", " please", " now"] {
+            if lower.ends_with(suffix) && text.len() > suffix.len() {
+                text = text[..text.len() - suffix.len()].trim().to_string();
+                break;
+            }
+        }
+        for prefix in ["the ", "a ", "an "] {
+            if text.to_ascii_lowercase().starts_with(prefix) && text.len() > prefix.len() {
+                text = text[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+        for suffix in [" button", " link", " tab", " field", " app", " application", " window"] {
+            if text.to_ascii_lowercase().ends_with(suffix) && text.len() > suffix.len() {
+                text = text[..text.len() - suffix.len()].trim().to_string();
+                break;
+            }
+        }
+        if text == before {
+            return text;
+        }
+    }
 }
 
 /// Merges partial transcript chunks so local stop/go-on phrases are spotted while the user is still speaking.
@@ -795,10 +929,6 @@ async fn receive_loop(
     let mut index = 0u32;
     let mut resumption: Option<String> = None;
     let mut handled_command: Option<VoiceCommand> = None;
-    let (plan_tx, mut plan_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<Vec<Value>>)>();
-    let mut stream_last_plan_at = Instant::now();
-    let mut stream_last_planned = String::new();
-    let mut stream_busy = false;
     let mut stream_executed: Vec<Value> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -814,77 +944,49 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-            stream_busy = false;
+
             stream_executed.clear();
-            stream_last_planned.clear();
         }
-        // Run clear spoken steps as soon as the decision model splits them, while the user keeps talking.
-        while let Ok((text, plan)) = plan_rx.try_recv() {
-            stream_busy = false;
-            if !user_text.starts_with(&text) {
-                continue;
+        // Run clear spoken steps instantly instantly while the user keeps talking: no network round trip.
+        if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
+            let steps = fast_spoken_steps(&user_text);
+            if steps.len() > stream_executed.len() && steps[..stream_executed.len()] == stream_executed[..] {
+                let new_steps: Vec<Value> = steps[stream_executed.len()..].to_vec();
+                stream_executed.extend(new_steps.iter().cloned());
+                let (overlay, monitor) = crate::lock_recovering(&owner).target_for_tool(false);
+                let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay), Some(monitor));
+                let generation = crate::companion::current_generation();
+                let hands = crate::act::Hands { monitor, generation, status };
+                let task_sink = sink.clone();
+                let task_stop = stop.clone();
+                let task_cancel = cancel.clone();
+                let task_epoch = tool_epoch.clone();
+                let task_activity = activity.clone();
+                let epoch = tool_epoch.load(Ordering::Acquire);
+                let handle = tokio::spawn(async move {
+                    let _acting = task_activity.start_acting();
+                    let flag = task_stop.clone();
+                    let cancel_flag = task_cancel.clone();
+                    let epoch_flag = task_epoch.clone();
+                    let live = move || {
+                        !flag.load(Ordering::Acquire)
+                            && !cancel_flag.load(Ordering::Acquire)
+                            && epoch_flag.load(Ordering::Acquire) == epoch
+                            && crate::companion::current_generation() == generation
+                    };
+                    let result = crate::act::call(&Value::Array(new_steps), live, &hands).await;
+                    if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let report = result.report.trim().to_string();
+                    if !report.is_empty() && !task_stop.load(Ordering::Acquire) {
+                        let short: String = report.chars().take(600).collect();
+                        let note = format!("System note: already done while the user was still speaking: {short}. Do not repeat those steps; continue only with what is still left.");
+                        let _ = send_out(&task_sink, json!({ "realtimeInput": { "text": note } })).await;
+                    }
+                });
+                crate::lock_recovering(&tasks).push(handle);
             }
-            let Some(steps) = plan else { continue };
-            if steps.len() <= stream_executed.len() || steps[..stream_executed.len()] != stream_executed[..] {
-                continue;
-            }
-            let new_steps: Vec<Value> = steps[stream_executed.len()..].to_vec();
-            stream_executed.extend(new_steps.iter().cloned());
-            let (overlay, monitor) = crate::lock_recovering(&owner).target_for_tool(false);
-            let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay), Some(monitor));
-            let generation = crate::companion::current_generation();
-            let hands = crate::act::Hands { monitor, generation, status };
-            let task_sink = sink.clone();
-            let task_stop = stop.clone();
-            let task_cancel = cancel.clone();
-            let task_epoch = tool_epoch.clone();
-            let task_activity = activity.clone();
-            let epoch = tool_epoch.load(Ordering::Acquire);
-            let handle = tokio::spawn(async move {
-                let _acting = task_activity.start_acting();
-                let flag = task_stop.clone();
-                let cancel_flag = task_cancel.clone();
-                let epoch_flag = task_epoch.clone();
-                let live = move || {
-                    !flag.load(Ordering::Acquire)
-                        && !cancel_flag.load(Ordering::Acquire)
-                        && epoch_flag.load(Ordering::Acquire) == epoch
-                        && crate::companion::current_generation() == generation
-                };
-                let result = crate::act::call(&Value::Array(new_steps), live, &hands).await;
-                if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
-                    return;
-                }
-                let report = result.report.trim().to_string();
-                if !report.is_empty() && !task_stop.load(Ordering::Acquire) {
-                    let short: String = report.chars().take(600).collect();
-                    let note = format!("System note: already done while the user was still speaking: {short}. Do not repeat those steps; continue only with what is still left.");
-                    let _ = send_out(&task_sink, json!({ "realtimeInput": { "text": note } })).await;
-                }
-            });
-            crate::lock_recovering(&tasks).push(handle);
-        }
-        if !stream_busy
-            && !user_text.trim().is_empty()
-            && user_text != stream_last_planned
-            && stream_last_plan_at.elapsed() >= Duration::from_millis(220)
-            && crate::listen::parse_voice_command(&user_text).is_none()
-        {
-            stream_busy = true;
-            stream_last_plan_at = Instant::now();
-            stream_last_planned = user_text.clone();
-            let text = user_text.clone();
-            let items = current_items_text();
-            let tx = plan_tx.clone();
-            let handle = tokio::spawn(async move {
-                let plan_text = text.clone();
-                let plan = tauri::async_runtime::spawn_blocking(move || crate::brain::judge::plan_spoken_steps(&plan_text, &items))
-                    .await
-                    .ok()
-                    .flatten();
-                let _ = tx.send((text, plan));
-            });
-            crate::lock_recovering(&tasks).push(handle);
         }
         let played = crate::lock_recovering(queue).played;
         let mut released = Vec::new();
@@ -914,9 +1016,8 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-            stream_busy = false;
+
             stream_executed.clear();
-            stream_last_planned.clear();
             crate::lock_recovering(&owner).release();
             turn_active.store(false, Ordering::Release);
             let _ = app.emit_to("island", "notch://state", listen_state());
@@ -951,12 +1052,9 @@ async fn receive_loop(
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             if !text.trim().is_empty() {
-                let first_words = user_text.trim().is_empty();
                 append_partial(&mut partial, text);
                 early::append_chunk(&mut user_text, text);
-                if first_words {
-                    stream_last_plan_at = Instant::now();
-                }
+
             }
             if let Some(command) = crate::listen::parse_voice_command(&partial) {
                 match command {
@@ -967,9 +1065,8 @@ async fn receive_loop(
                         ticked = false;
                         user_text.clear();
                         partial.clear();
-                        stream_busy = false;
+
                         stream_executed.clear();
-                        stream_last_planned.clear();
                     }
                     VoiceCommand::GoOn if handled_command != Some(VoiceCommand::GoOn) => {
                         handled_command = Some(VoiceCommand::GoOn);
@@ -1037,9 +1134,8 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-            stream_busy = false;
+
             stream_executed.clear();
-            stream_last_planned.clear();
         }
         if content["turnComplete"] == true {
             crate::lock_recovering(&output_gate).turn_complete();
@@ -1047,9 +1143,7 @@ async fn receive_loop(
             handled_command = None;
             response_open = false;
             partial.clear();
-            stream_busy = false;
-            stream_executed.clear();
-            stream_last_planned.clear();
+
             let rest = transcript.trim().to_string();
             transcript.clear();
             if !rest.is_empty() {

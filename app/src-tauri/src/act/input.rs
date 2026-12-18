@@ -1,7 +1,7 @@
 //! Real mouse and keyboard input through SendInput, ported from Charlie Buddy's executor; every mouse click first checks that the user has not taken the mouse back.
 
 /// One character every 20 ms (about 600 words per minute): fast bursts make editors such as the WinUI Notepad drop and repeat characters.
-pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(20);
+pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(12);
 /// Slower pace for retyping text that did not come out exactly.
 pub(crate) const SLOW_TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(45);
 

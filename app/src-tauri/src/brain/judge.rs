@@ -24,8 +24,8 @@ use super::{BrainKind, BrainSettings, Provider};
 pub(crate) const BACKEND_HEURISTICS: &str = "heuristics";
 pub(crate) const BACKEND_LAYA: &str = "laya";
 const MAX_JUDGE_CANDIDATES: usize = 8;
-const MAX_JUDGE_TOKENS: u32 = 512;
-const JUDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_JUDGE_TOKENS: u32 = 256;
+const JUDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const JUDGE_LOG_FILE: &str = "judge.jsonl";
 const ADDRESSED_CONFIDENCE: f32 = 0.7;
 const RISK_KINDS: [&str; 11] = ["none", "send", "delete", "pay", "shell", "credential", "close_quit", "password", "captcha", "elevated", "payment"];
@@ -1161,7 +1161,15 @@ pub(crate) fn structured_config_for(settings: &BrainSettings) -> Option<Structur
     }
     match settings.brain_kind {
         BrainKind::Cli => return None,
-        BrainKind::GeminiLive | BrainKind::Cloud | BrainKind::Local => {}
+        BrainKind::GeminiLive => {
+            if settings.backup_brain.as_deref() != Some("local") {
+                return None;
+            }
+            if !super::is_local_endpoint(&settings.base_url) || !super::sends_local_schema(settings) {
+                return None;
+            }
+        }
+        BrainKind::Cloud | BrainKind::Local => {}
     }
     if settings.model.trim().is_empty() || settings.base_url.trim().is_empty() {
         return None;
@@ -1544,110 +1552,6 @@ pub(crate) fn configured_judges(settings: &BrainSettings, behavior: &Behavior, s
     Judges::new(build_real_backends(&specs), JudgeThresholds::from_behavior(behavior)).with_log(Some(default_log_path()))
 }
 
-/// Splits a partial spoken request into clear desktop steps using the configured decision model.
-/// Returns only steps that are already clear; unfinished parts are left out so they can run on a later chunk.
-pub(crate) fn plan_spoken_steps(text: &str, items: &str) -> Option<Vec<Value>> {
-    let settings = current_settings();
-    let mut config = structured_config_for(&settings)?;
-    config.key = key_for_origin(&settings.base_url, &config.base_url, saved_key());
-    let judge = StructuredJudge::new(config);
-    let string = json!({ "type": "string" });
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "steps": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["open", "type", "click", "key", "scroll", "wait", "done"] },
-                        "app": string,
-                        "text": string,
-                        "name": string,
-                        "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                        "amount": { "type": "integer" },
-                        "keys": { "type": "array", "items": string }
-                    },
-                    "required": ["action", "app", "text", "name", "direction", "amount", "keys"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["steps"],
-        "additionalProperties": false
-    });
-    let system = "You split a live spoken desktop request into concrete PC actions as soon as each part is clear. Actions: open(app), type(text), click(name), key(keys), scroll(direction), wait(amount), done. Only include actions the user clearly asked for so far. Leave out unfinished requests. Never include explanations. Fill fields that do not apply with an empty string, empty list or 0. Return JSON only.";
-    let user = format!(
-        "User words so far: {}\n\nScreen controls:\n{}\n\nReturn the complete ordered list of clear actions from these words. If nothing is clearly actionable yet, or the user is only asking a question, return an empty steps list.",
-        clip_prompt(text),
-        items.chars().take(1400).collect::<String>()
-    );
-    let value = judge.ask_json(system, &user, "charlie_spoken_steps", schema).ok()?;
-    let raw_steps = value.get("steps")?.as_array()?;
-    let mut steps = Vec::new();
-    for raw in raw_steps.iter().take(8) {
-        let action = raw.get("action").and_then(Value::as_str).unwrap_or_default();
-        let field = |name: &str| raw.get(name).and_then(Value::as_str).unwrap_or_default().trim();
-        let mut obj = serde_json::Map::new();
-        obj.insert("action".into(), json!(action));
-        match action {
-            "open" => {
-                let app = field("app");
-                if app.is_empty() {
-                    continue;
-                }
-                obj.insert("app".into(), json!(app));
-            }
-            "type" => {
-                let text = field("text");
-                if text.trim().is_empty() {
-                    continue;
-                }
-                obj.insert("text".into(), json!(text));
-            }
-            "click" => {
-                let name = field("name");
-                if name.is_empty() {
-                    continue;
-                }
-                obj.insert("name".into(), json!(name));
-            }
-            "key" => {
-                let keys: Vec<String> = raw
-                    .get("keys")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|key| key.trim().to_string())
-                    .filter(|key| !key.is_empty())
-                    .collect();
-                if keys.is_empty() {
-                    continue;
-                }
-                obj.insert("keys".into(), json!(keys));
-            }
-            "scroll" => {
-                let direction = match field("direction") {
-                    "up" | "down" | "left" | "right" => field("direction"),
-                    _ => "down",
-                };
-                obj.insert("direction".into(), json!(direction));
-            }
-            "wait" => {
-                let amount = raw.get("amount").and_then(Value::as_u64).unwrap_or(400).clamp(50, 5000);
-                obj.insert("amount".into(), json!(amount));
-            }
-            _ => continue,
-        }
-        let value = Value::Object(obj);
-        if serde_json::from_value::<crate::act::Step>(value.clone()).is_ok() {
-            steps.push(value);
-        }
-    }
-    Some(steps)
-}
-
 pub(crate) fn pick_configured(window: isize, generation: u64, goal: &str, candidates: &[Candidate]) -> PickResult {
     let behavior = crate::behavior::load();
     if !behavior.judge_enabled {
@@ -1689,8 +1593,9 @@ pub(crate) fn risky_configured(action: &str, element: Option<&str>, window: &Win
     if !behavior.judge_enabled {
         return None;
     }
-    let settings = current_settings();
-    let judges = configured_judges(&settings, &behavior, saved_key());
+    // Risk checks stay local so a slow remote model never blocks a click or type step.
+    let backends: Vec<Box<dyn Judge>> = vec![Box::new(HeuristicsJudge), Box::new(LayaJudge)];
+    let judges = Judges::new(backends, JudgeThresholds::from_behavior(&behavior)).with_log(Some(default_log_path()));
     Some(judges.risky(action, element, window))
 }
 
@@ -2179,20 +2084,14 @@ mod tests {
             ..Default::default()
         };
         let behavior = Behavior::default();
-        let config = structured_config_for(&settings).expect("configured model doubles as the decision model");
-        assert_eq!(config.model, "gemini-2.5-flash");
+        assert!(structured_config_for(&settings).is_none());
         for backup in [None, Some("cloud".to_string()), Some("cli".to_string())] {
             settings.backup_brain = backup;
+            assert!(structured_config_for(&settings).is_none());
             let specs = backend_specs_with_key(&settings, &behavior, Some("key".into()));
-            assert_eq!(
-                specs.iter().map(BackendSpec::name).collect::<Vec<_>>(),
-                vec![BACKEND_HEURISTICS.to_string(), BACKEND_LAYA.to_string(), "structured:gemini".to_string()]
-            );
-            let keyed = specs.iter().any(|spec| matches!(spec, BackendSpec::Structured(c) if c.key.as_deref() == Some("key")));
-            assert!(keyed);
+            assert_eq!(specs.iter().map(BackendSpec::name).collect::<Vec<_>>(), vec![BACKEND_HEURISTICS.to_string(), BACKEND_LAYA.to_string()]);
+            assert!(specs.iter().all(|spec| !matches!(spec, BackendSpec::Structured(_))));
         }
-        settings.provider = Provider::Codex;
-        assert!(structured_config_for(&settings).is_none(), "CLI providers never run the structured judge");
     }
 
     #[test]
@@ -2211,6 +2110,10 @@ mod tests {
         let specs = backend_specs(&settings, &Behavior::default());
         let names = specs.iter().map(BackendSpec::name).collect::<Vec<_>>();
         assert_eq!(names, vec!["heuristics".to_string(), "laya".to_string(), "structured:lmstudio".to_string()]);
+        let cloud_backup = BrainSettings { backup_brain: Some("cloud".into()), ..settings.clone() };
+        assert!(structured_config_for(&cloud_backup).is_none(), "Gemini Live never calls a cloud backup as judge");
+        let misleading_local = BrainSettings { base_url: "https://api.openai.com/v1".into(), ..settings };
+        assert!(structured_config_for(&misleading_local).is_none(), "a local backup must still point at a local endpoint");
     }
 
     #[test]

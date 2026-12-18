@@ -49,12 +49,10 @@ pub(crate) fn echo_tail_ms(kind: OutputKind, configured_ms: u32) -> u32 {
     }
 }
 
-/// Pure: earphones already prevent echo, so voice barge-in is safe; speakers need echo cancellation running first.
-pub(crate) fn voice_barge_in_allowed(kind: OutputKind, aec_running: bool) -> bool {
-    match kind {
-        OutputKind::Earphones => true,
-        OutputKind::Speakers => aec_running,
-    }
+/// Pure: earphones cannot feed the model its own voice, so the microphone stays open for barge-in.
+/// Speakers keep the microphone closed while Charlie is speaking, so a live model never hears itself and loops.
+pub(crate) fn voice_barge_in_allowed(kind: OutputKind, _aec_running: bool) -> bool {
+    matches!(kind, OutputKind::Earphones)
 }
 
 /// Tracks the default output; returns the new device when the default id or kind changed.
@@ -206,8 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn speakers_need_aec_for_voice_barge_in() {
+    fn speakers_never_barge_in_by_voice() {
         assert!(!voice_barge_in_allowed(OutputKind::Speakers, false));
-        assert!(voice_barge_in_allowed(OutputKind::Speakers, true));
+        assert!(!voice_barge_in_allowed(OutputKind::Speakers, true), "speakers stay closed even with echo cancellation so Live cannot hear itself");
     }
 }

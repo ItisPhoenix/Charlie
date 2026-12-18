@@ -325,13 +325,13 @@ fn supervisor_reads_key_once() {
 }
 
 #[test]
-fn speakers_with_aec_allow_voice_barge_in() {
+fn speakers_with_aec_keep_mic_closed_during_playback() {
     let t0 = Instant::now();
     let mut gate = EchoGate::new(OutputKind::Speakers, 600, true);
     gate.model_audio(t0);
-    assert!(gate.check(t0, 1000), "AEC running keeps the mic open for voice barge-in on speakers");
+    assert!(!gate.check(t0, 1000), "speakers close the mic while Charlie speaks so Live never hears itself");
     gate.set_output(OutputKind::Speakers, 600, false);
-    assert!(!gate.check(t0, 1000), "without AEC the speakers echo gate closes again");
+    assert!(!gate.check(t0, 1000), "without AEC the speakers echo gate also stays closed");
 }
 
 #[test]
@@ -486,6 +486,19 @@ fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
     assert!(!guard.begin_model_turn(), "a stopped spoken command must not prompt a model reply");
     guard.turn_complete();
     assert!(!guard.begin_model_turn(), "the prompt does not come back after the turn");
+}
+
+#[test]
+fn spoken_steps_run_clear_commands_quickly() {
+    assert_eq!(
+        fast_spoken_steps("Open Notepad and write something about yourself"),
+        vec![json!({ "action": "open", "app": "Notepad" })]
+    );
+    assert_eq!(fast_spoken_steps("click the Save button"), vec![json!({ "action": "click", "name": "Save" })]);
+    assert_eq!(fast_spoken_steps("press ctrl+s"), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
+    assert_eq!(fast_spoken_steps("scroll up"), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert!(fast_spoken_steps("what is on my screen").is_empty());
+    assert!(fast_spoken_steps("write something about yourself").is_empty(), "generation is left to the live model");
 }
 
 #[test]

@@ -724,7 +724,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
                 } else if step.id.is_some() {
                     sync_after_item_action();
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(60));
                 let clicked_point = Some((px, py));
                 super::stops::password_guard()?;
                 if let Some(point) = clicked_point {
@@ -2015,7 +2015,7 @@ fn type_verified_inner(
         Err(0) => return Err("typing could not start".into()),
         Err(_) => return Ok(format!("Typing stopped partway through {count} characters; check the field before typing again.")),
     }
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(100));
     let (Some(before), Some(after)) = (before, focused_text()) else {
         return Ok(format!("Typed {count} characters (the field could not be read back, or is too long to check)."));
     };
@@ -2038,7 +2038,7 @@ fn type_verified_inner(
     if super::input::send_text_paced(text, super::input::SLOW_TYPE_PACE, true, stop).is_err() {
         return Ok("The retype stopped partway; check the field before typing again.".into());
     }
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(100));
     Ok(if focused_text().is_some_and(|now| typed_appeared(&before, &now, text)) {
         format!("Typed {count} characters; the first pass came out wrong, so it was retyped slowly and now reads back correct.{prior_note}")
     } else {
@@ -2128,9 +2128,9 @@ enum LookPage {
     Page(u32),
 }
 
-const SETTLE_CAP: Duration = Duration::from_secs(2);
-const SETTLE_QUIET: Duration = Duration::from_millis(180);
-const SETTLE_EVENT_QUIET: Duration = Duration::from_millis(80);
+const SETTLE_CAP: Duration = Duration::from_secs(1);
+const SETTLE_QUIET: Duration = Duration::from_millis(80);
+const SETTLE_EVENT_QUIET: Duration = Duration::from_millis(50);
 
 fn look_page_number(request: LookPage, previous: Option<u32>) -> u32 {
     match request {
@@ -4048,9 +4048,9 @@ fn focus_or_open(app: &str) -> Value {
     if not_running {
         crate::system::app_control::launch(app);
     }
-    let tries = if not_running { 16 } else { 2 };
+    let tries = if not_running { 30 } else { 4 };
     for _ in 0..tries {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(120));
         focused = crate::system::app_control::focus(app);
         if focus_verified(&focused) {
             break;
