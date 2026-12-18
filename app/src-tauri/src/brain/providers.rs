@@ -37,6 +37,7 @@ pub(crate) const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo { id: "moonshot", name: "Moonshot (Kimi)", base_url: "https://api.moonshot.ai/v1", group: "cloud", env_key: "MOONSHOT_API_KEY", note: "Kimi chat models", keyless: false },
     ProviderInfo { id: "minimax", name: "MiniMax", base_url: "https://api.minimax.io/v1", group: "cloud", env_key: "MINIMAX_API_KEY", note: "MiniMax chat models", keyless: false },
     ProviderInfo { id: "opencode-zen", name: "OpenCode Zen", base_url: "https://opencode.ai/zen/v1", group: "cloud", env_key: "OPENCODE_API_KEY", note: "OpenAI-compatible models only; listing is best effort", keyless: false },
+    ProviderInfo { id: "opencode-go", name: "OpenCode Go", base_url: "https://opencode.ai/inference/go/openai/v1", group: "cloud", env_key: "OPENCODE_API_KEY", note: "Go subscription coding models; choose a vision-capable model for screen questions", keyless: false },
     ProviderInfo { id: "vercel-gateway", name: "Vercel AI Gateway", base_url: "https://ai-gateway.vercel.sh/v1", group: "cloud", env_key: "AI_GATEWAY_API_KEY", note: "Many hosted models through one gateway", keyless: false },
     ProviderInfo { id: "dashscope", name: "Alibaba DashScope (Qwen)", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", group: "cloud", env_key: "DASHSCOPE_API_KEY", note: "Qwen models; international users can choose a custom endpoint", keyless: false },
     ProviderInfo { id: "lmstudio", name: "LM Studio", base_url: "http://127.0.0.1:1234/v1", group: "local", env_key: "", note: "Load a vision chat model, e.g. lfm3-omni-2b or gemma-4", keyless: true },
@@ -109,6 +110,7 @@ mod tests {
     #[test]
     fn lookup_and_normalization_keep_urls_authoritative() {
         assert_eq!(find("lmstudio").map(|p| p.base_url), Some("http://127.0.0.1:1234/v1"));
+        assert_eq!(find("opencode-go").map(|p| p.base_url), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(by_base_url("HTTPS://API.OPENAI.COM/v1/").map(|p| p.id), Some("openai"));
         assert_eq!(by_base_url("https://example.test/v1"), None);
         assert_eq!(normalize_id("", "http://127.0.0.1:1234/v1/"), "lmstudio");

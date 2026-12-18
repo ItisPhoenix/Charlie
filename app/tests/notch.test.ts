@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, tickerMs, windowDuring, rewindStep } from "../src/notch/model";
+import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, showsLiveControls, tickerMs, windowDuring } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
@@ -19,6 +19,18 @@ describe("notch pill", () => {
   it("reserves room for Pause and Stop while the hands-free Realtime session owns the pill", () => {
     expect(pillWidth({ kind: "listen", continuous: true }, "notch", true)).toBe(296 + 104);
     expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380 + 104);
+  });
+
+  it("hides Realtime controls while Settings or Rewind owns the notch", () => {
+    for (const kind of ["listen", "speak", "think", "act"] as const) {
+      expect(showsLiveControls(true, false, false, kind)).toBe(true);
+      expect(showsLiveControls(true, true, false, kind), `${kind} with Settings open`).toBe(false);
+      expect(showsLiveControls(true, false, true, kind), `${kind} with Rewind open`).toBe(false);
+    }
+    expect(showsLiveControls(false, false, false, "listen")).toBe(false);
+    expect(showsLiveControls(true, false, false, "idle")).toBe(false);
+    expect(showsLiveControls(true, false, false, "hand")).toBe(false);
+    expect(showsLiveControls(true, false, false, "confirm")).toBe(false);
   });
 });
 

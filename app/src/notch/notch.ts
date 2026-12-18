@@ -10,7 +10,7 @@ import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import "../ui/theme.css";
 import "../island/island.css";
-import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, showsLiveControls, tickerMs, windowDuring, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -169,7 +169,7 @@ export function startNotch(): void {
     const kind = rewind ? "rewind" : state.kind;
     pill.dataset.kind = kind;
     shape.dataset.kind = settings ? "settings" : kind;
-    const live = liveSession && !settings && !rewind && (state.kind === "listen" || state.kind === "speak" || state.kind === "think" || state.kind === "act");
+    const live = showsLiveControls(liveSession, settings !== null, rewind !== null, state.kind);
     shape.dataset.live = live ? "true" : "false";
     liveControls.hidden = !live;
     if (live) {
@@ -366,9 +366,10 @@ export function startNotch(): void {
     settings = createRoot(panel);
     settings.render(createElement(Settings, { onClose: () => closeSettings(true) }));
     shape.classList.add("open");
-    shape.dataset.kind = "settings";
     shape.hidden = false;
     resize(SETTINGS_SIZE.width, SETTINGS_SIZE.height);
+    // Re-render after `settings` is set so the Realtime Pause/Stop controls cannot float over the Settings panel.
+    renderPill();
     // Settings without the keyboard could never close on Esc or blur, so a refused focus folds it straight back.
     void invoke<boolean>("notch_focus", { open: true, giveBack: false }).then((focused) => focused || closeSettings(false));
   };

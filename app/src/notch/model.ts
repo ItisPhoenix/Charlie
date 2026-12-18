@@ -36,6 +36,12 @@ export function pillWidth(state: NotchState, captions: Place, live = false): num
   return live ? Math.max(base, 296) + 104 : base;
 }
 
+/** Realtime pill controls stay hidden while Settings or Rewind owns the notch, so they never float over another panel. */
+export function showsLiveControls(liveSession: boolean, settingsOpen: boolean, rewindOpen: boolean, kind: NotchState["kind"]): boolean {
+  const liveState = kind === "listen" || kind === "speak" || kind === "think" || kind === "act";
+  return liveSession && !settingsOpen && !rewindOpen && liveState;
+}
+
 /** The hand-back: the one time the notch grows on its own, until the user has had time to read it. */
 export const HAND_SIZE = { width: 420, height: 86 };
 export const HAND_MS = 6000;

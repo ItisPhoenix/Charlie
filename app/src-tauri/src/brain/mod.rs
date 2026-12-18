@@ -371,6 +371,7 @@ fn http() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Charlie/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(60))
             .build()
@@ -378,7 +379,27 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
-fn with_key(request: reqwest::RequestBuilder, key: Option<String>) -> reqwest::RequestBuilder {
+fn is_opencode_go(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().is_some_and(|url| {
+        let path = url.path().trim_end_matches('/');
+        let go_path = path == "/inference/go" || path.starts_with("/inference/go/") || path == "/zen/go" || path.starts_with("/zen/go/");
+        url.host_str() == Some("opencode.ai") && go_path
+    })
+}
+
+/// OpenCode Go requires a stable `x-opencode-session` id so one conversation routes consistently and keeps its prompt cache warm.
+fn opencode_session_id() -> &'static str {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| format!("ses_{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn with_key(request: reqwest::RequestBuilder, key: Option<String>, base_url: &str) -> reqwest::RequestBuilder {
+    let request = request.header(reqwest::header::USER_AGENT, concat!("Charlie/", env!("CARGO_PKG_VERSION")));
+    let request = if is_opencode_go(base_url) {
+        request.header("x-opencode-session", opencode_session_id())
+    } else {
+        request
+    };
     match key {
         Some(key) => request.bearer_auth(key.trim()),
         None => request,
@@ -458,7 +479,7 @@ where
             lines.push(text).into_iter().for_each(&mut take);
         };
         if compatible {
-            let sent = with_key(http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &messages)), key.clone()).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
+            let sent = with_key(http().post(format!("{base}/chat/completions")).json(&request_body(&settings.model, &messages)), key.clone(), &base).send().await.map_err(|e| format!("Could not reach the brain: {e}"))?;
             let (mut response, mut sse) = (checked(sent).await?, Sse::default());
             while let Some(chunk) = response.chunk().await.map_err(|e| format!("The brain stream broke: {e}"))? {
                 if !live() {
@@ -558,7 +579,7 @@ pub async fn brain_models(app: AppHandle, base_url: String, key: Option<String>)
     let base = endpoint(&base_url)?;
     let saved = (origin(&load_settings(&app).base_url) == origin(&base)).then(|| load_key(&app)).flatten();
     let key = key.filter(|k| !k.trim().is_empty()).or(saved);
-    let sent = with_key(http().get(format!("{base}/models")), key).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    let sent = with_key(http().get(format!("{base}/models")), key, &base).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
     let body: Value = checked(sent).await?.json().await.map_err(|e| e.to_string())?;
     let mut models: Vec<String> = body["data"]
         .as_array()
@@ -705,6 +726,24 @@ mod tests {
         assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,Aw==");
         assert!(parts.iter().all(|part| part["type"] != "input_audio"));
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn opencode_go_requests_carry_a_stable_session_header() {
+        let go = "https://opencode.ai/inference/go/openai/v1";
+        assert!(is_opencode_go(go));
+        assert!(is_opencode_go("https://opencode.ai/zen/go/v1"));
+        assert!(!is_opencode_go("https://opencode.ai/zen/v1"));
+        assert!(!is_opencode_go("https://opencode.ai.evil.test/inference/go/openai/v1"));
+        let first = with_key(http().post(format!("{go}/chat/completions")), Some("k".into()), go).build().unwrap();
+        let second = with_key(http().get(format!("{go}/models")), None, go).build().unwrap();
+        let session = first.headers().get("x-opencode-session").unwrap().to_str().unwrap();
+        assert_eq!(second.headers().get("x-opencode-session").unwrap().to_str().unwrap(), session);
+        assert!(session.starts_with("ses_") && session.len() == 36 && session[4..].chars().all(|c| c.is_ascii_hexdigit()), "{session}");
+        assert_eq!(first.headers().get("authorization").unwrap().to_str().unwrap(), "Bearer k");
+        assert_eq!(first.headers().get("user-agent").unwrap().to_str().unwrap(), concat!("Charlie/", env!("CARGO_PKG_VERSION")));
+        let other = with_key(http().get("https://api.openai.com/v1/models"), None, "https://api.openai.com/v1").build().unwrap();
+        assert!(other.headers().get("x-opencode-session").is_none());
     }
 
     #[test]
