@@ -1561,6 +1561,12 @@ pub(crate) fn pick_configured(window: isize, generation: u64, goal: &str, candid
     let cache = PICK_CACHE.get_or_init(PickCache::new);
     cache.get_or_compute(window, generation, goal, || {
         let settings = current_settings();
+        if settings.brain_kind == BrainKind::GeminiLive {
+            // Live answers fast: only instant lexical ranking, never a slow local reranker or network judge.
+            return Judges::new(vec![Box::new(HeuristicsJudge)], JudgeThresholds::from_behavior(&behavior))
+                .with_log(Some(default_log_path()))
+                .pick(goal, candidates);
+        }
         configured_judges(&settings, &behavior, saved_key()).pick(goal, candidates)
     })
 }

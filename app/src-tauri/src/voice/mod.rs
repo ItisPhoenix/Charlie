@@ -302,18 +302,14 @@ pub(crate) fn verify_pinned_file(path: &Path, expected: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Opt-in switch for ONNX Runtime's DirectML execution provider on Windows.
-/// Set to `1` or `true` (case-insensitive) to enable; unset or any other value
-/// keeps the default CPU execution path.
+/// ONNX Runtime uses DirectML on Windows by default when a GPU is available, falling back to CPU
+/// automatically. Set `CHARLIE_ORT_DIRECTML=0` (or false/off/no) to force CPU.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const ORT_DIRECTML_ENV: &str = "CHARLIE_ORT_DIRECTML";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn directml_opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        let value = value.trim();
-        value == "1" || value.eq_ignore_ascii_case("true")
-    })
+    !value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 fn directml_opt_in_from_env() -> bool {
@@ -650,20 +646,18 @@ mod tests {
 
     #[test]
     fn directml_opt_in_parses_only_explicit_values() {
-        assert!(directml_opt_in(Some("1")));
-        assert!(directml_opt_in(Some("true")));
-        assert!(directml_opt_in(Some("TRUE")));
-        assert!(directml_opt_in(Some(" true ")));
-        for value in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("on"), Some("yes"), Some("2")] {
-            assert!(!directml_opt_in(value), "unexpected opt-in for {value:?}");
+        for value in [None, Some(""), Some("1"), Some("true"), Some("TRUE"), Some(" true ")] {
+            assert!(directml_opt_in(value), "DirectML should be attempted for {value:?}");
+        }
+        for value in [Some("0"), Some("false"), Some("off"), Some("no"), Some("NO"), Some(" off ")] {
+            assert!(!directml_opt_in(value), "CPU was requested for {value:?}");
         }
     }
 
     #[test]
     fn directml_off_by_default() {
-        assert!(!directml_opt_in(None));
+        assert!(directml_opt_in(None), "GPU is tried first on Windows");
         let mut attempted = false;
-        let mut reports = Vec::new();
         let session = open_with_directml_fallback(
             directml_opt_in(None),
             || {
@@ -671,12 +665,11 @@ mod tests {
                 Ok("directml session")
             },
             || Ok("cpu session"),
-            |message| reports.push(message.to_string()),
+            |_| {},
         )
-        .expect("cpu session");
-        assert_eq!(session, "cpu session");
-        assert!(!attempted);
-        assert!(reports.is_empty());
+        .expect("directml session");
+        assert_eq!(session, "directml session");
+        assert!(attempted);
     }
 
     #[test]

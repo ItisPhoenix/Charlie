@@ -2035,6 +2035,9 @@ fn type_verified_inner(
         return Ok(format!("Typed {count} characters, but the field changed in other ways (perhaps edited by hand), so nothing was retyped; check it before typing again."));
     }
     let inserted = count;
+    if inserted > 40 {
+        return Ok(format!("Typed {count} characters; read back and check before typing again."));
+    }
     for _ in 0..inserted {
         super::input::send_global_hotkey(&["shift".to_string(), "arrowleft".to_string()])?;
     }
@@ -2387,7 +2390,7 @@ impl ItemsRead {
         });
         let mut text = with_screen_text(&controls, text);
         if let Some(frame) = frame {
-            if crate::icon_detect::available() {
+            if crate::icon_detect::available() && controls.len() + text.len() < 20 {
                 if let Ok(icons) = crate::icon_detect::detect_frame(frame) {
                     let existing: Vec<Element> = controls.iter().chain(text.iter()).cloned().collect();
                     let icons = icon_elements(&icons, &existing, |cx, cy| {

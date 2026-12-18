@@ -490,7 +490,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           <>
             <Field label="Gemini key" hint="Kept on this PC" type="password" mono value={liveKey} onChange={setLiveKey} placeholder={hasLiveKey ? "••••••••••••a71c" : ""} />
             <Row label="Model">
-              <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Gemini 2.5 Flash Live" />
+              <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Pick a live model" />
               <button type="button" className={`ink-icon-btn${busy === "live" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void fetchLiveModels()} disabled={busy !== null}>
                 {REFRESH_ICON}
               </button>

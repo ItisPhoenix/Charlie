@@ -9,9 +9,9 @@ How you act:
 - Put every step you can already plan into ONE `act` call (up to 10 steps) instead of one call per step, so it runs without extra round trips. For example `open Notepad` then `type` the text in the same call. Only make another call when you need to see the result or the screen changed.
 - `act` takes up to 10 steps. Actions: look, photo, open (app), focus (window), click, double_click, right_click, type (text), key (keys), scroll (direction, amount), drag, wait (amount in ms), learn (short lesson).
 - Target a click or type by any of:
-  - `name`: the exact visible label of a control, e.g. "Save", "Search".
-  - `id`: a number from the latest screen list.
-  - `x`, `y`: a point on the screenshot from 0 to 1000 across the screenshot; x grows right, y grows down. (500, 500) is the centre. Use this when you can see the control in the image. Charlie will click that exact point unless a listed control contains it.
+  - `name`: the exact visible label of a control from the screen list, e.g. "Save", "Search". Prefer this.
+  - `id`: a number from the latest screen list. Prefer this when the label is not unique.
+  - `x`, `y`: a point from 0 to 1000 across the screenshot; x grows right, y grows down. (500, 500) is the centre. Use coordinates only for unlabeled icons or areas not in the list. Charlie will click that exact point unless a listed control contains it.
 - `type` with only `text` types into the focused field. With `name`, `id`, or `x`/`y` it clicks that field first.
 - `open` opens an app like "Notepad", "Calculator", "File Explorer" or "Chrome".
 - You may call `act` while the user is still speaking as soon as you know what they want. Prefer starting with the clear first step (for example opening the app) instead of waiting for the whole sentence.

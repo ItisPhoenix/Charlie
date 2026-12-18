@@ -9,8 +9,8 @@ use super::continuous::{send_out, SessionView, Sink};
 use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
 
 const SCREEN_EVERY: Duration = Duration::from_millis(100);
-const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(160);
-const UPLOAD_EVERY: Duration = Duration::from_millis(240);
+const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(250);
+const UPLOAD_EVERY: Duration = Duration::from_millis(400);
 
 type Monitor = (i32, i32, u32, u32);
 
@@ -108,7 +108,7 @@ pub(super) fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCa
     match crate::platform::screen_capture::capture_monitor_observation(monitor) {
         Some(frame) => {
             let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
-            capture_live_frame(monitor, frame, pixels, focus, started)
+            capture_live_frame(monitor, frame, pixels, focus, started, true)
         }
         None => capture_live_fallback(monitor, focus, started),
     }
@@ -121,12 +121,13 @@ fn capture_live_frame(
     pixels: crate::frame_gate::PixelSignature,
     focus: crate::act::Focus,
     started: Instant,
+    want_jpeg: bool,
 ) -> LiveCapture {
     let reading = crate::act::start_items_read();
     let items = reading.finish(monitor, Some(&frame), &focus);
     let count = items.len();
     let (text, screen) = crate::act::use_items_with_summary(Some(items));
-    let jpeg = crate::platform::screen_capture::encode_observation_jpeg(frame);
+    let jpeg = want_jpeg.then(|| crate::platform::screen_capture::encode_observation_jpeg(frame)).flatten();
     eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
     LiveCapture { jpeg, items: text, screen, pixels: Some(pixels) }
 }
@@ -219,7 +220,8 @@ pub(super) async fn screen_loop(
                 unchanged_ticks = 0;
                 last_full = Instant::now();
                 let started = Instant::now();
-                tauri::async_runtime::spawn_blocking(move || capture_live_frame(monitor, frame, pixels, focus, started)).await
+                let want_jpeg = last_upload.elapsed() >= UPLOAD_EVERY;
+                tauri::async_runtime::spawn_blocking(move || capture_live_frame(monitor, frame, pixels, focus, started, want_jpeg)).await
             }
             Ok(None) => {
                 unchanged_ticks = 0;
@@ -252,24 +254,6 @@ pub(super) async fn screen_loop(
                 if send_out(&sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
                     break;
                 }
-            }
-        }
-        if step.items_changed && should_upload {
-            if let Some(items) = &capture.items {
-                let text = format!(
-                    "Screen controls update only; do not reply to this message, it is not a request. Current on-screen controls:\n{}",
-                    items.chars().take(2500).collect::<String>()
-                );
-                let context = serde_json::json!({
-                    "clientContent": {
-                        "turns": [{ "role": "user", "parts": [{ "text": text }] }],
-                        "turnComplete": false
-                    }
-                });
-                if send_out(&sink, context).await.is_err() {
-                    break;
-                }
-                last_upload = Instant::now();
             }
         }
     }

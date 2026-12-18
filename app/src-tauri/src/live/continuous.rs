@@ -479,7 +479,10 @@ fn note_response_started(view: &Arc<StdMutex<SessionView>>) {
 /// Splits a spoken request into clear local commands for immediate execution while the user is still talking.
 fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
     let mut steps = Vec::new();
-    for raw in split_clauses(text) {
+    for (raw, complete) in split_clauses(text, settled) {
+        if !complete {
+            continue;
+        }
         let clause = strip_filler(raw.trim());
         if clause.is_empty() {
             continue;
@@ -493,9 +496,6 @@ fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
                 Some(json!({ "action": "open", "app": app }))
             }
         } else if let Some(rest) = verb_rest(clause, &lower, "type") {
-            if !settled {
-                continue;
-            }
             let value = rest.trim().trim_end_matches(['.', '!']).trim();
             (!value.is_empty()).then(|| json!({ "action": "type", "text": value }))
         } else if let Some(rest) = verb_rest(clause, &lower, "double click") {
@@ -548,7 +548,18 @@ fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
             }
             (valid && !keys.is_empty()).then(|| json!({ "action": "key", "keys": keys }))
         } else {
-            None
+            let shortcut = match lower.as_str() {
+                "save" | "save it" => Some(vec!["ctrl", "s"]),
+                "copy" | "copy that" => Some(vec!["ctrl", "c"]),
+                "paste" | "paste it" => Some(vec!["ctrl", "v"]),
+                "cut" | "cut that" => Some(vec!["ctrl", "x"]),
+                "undo" | "undo that" => Some(vec!["ctrl", "z"]),
+                "redo" => Some(vec!["ctrl", "y"]),
+                "select all" => Some(vec!["ctrl", "a"]),
+                "select everything" => Some(vec!["ctrl", "a"]),
+                _ => None,
+            };
+            shortcut.map(|keys| json!({ "action": "key", "keys": keys }))
         };
         if let Some(value) = step {
             if serde_json::from_value::<crate::act::Step>(value.clone()).is_ok() && !steps.contains(&value) {
@@ -559,7 +570,7 @@ fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
     steps
 }
 
-fn split_clauses(text: &str) -> Vec<&str> {
+fn split_clauses(text: &str, settled: bool) -> Vec<(&str, bool)> {
     let mut clauses = Vec::new();
     let mut rest = text;
     loop {
@@ -569,10 +580,10 @@ fn split_clauses(text: &str) -> Vec<&str> {
             .filter_map(|needle| lower.find(needle).map(|at| (at, needle.len())))
             .min_by_key(|(at, _)| *at);
         let Some((at, len)) = sep else {
-            clauses.push(rest);
+            clauses.push((rest, settled));
             break;
         };
-        clauses.push(&rest[..at]);
+        clauses.push((&rest[..at], true));
         rest = &rest[at + len..];
     }
     clauses
@@ -1004,7 +1015,7 @@ async fn receive_loop(
         }
         // Run clear spoken steps instantly while the user keeps talking: no network round trip.
         if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
-            let settled = stream_changed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(350));
+            let settled = stream_changed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(280));
             let steps = fast_spoken_steps(&user_text, settled);
             let new_steps = {
                 let mut done = crate::lock_recovering(&stream_done);

@@ -499,11 +499,16 @@ fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
 fn spoken_steps_run_clear_commands_quickly() {
     assert_eq!(
         fast_spoken_steps("Open Notepad and write something about yourself", false),
-        vec![json!({ "action": "open", "app": "Notepad" })]
+        vec![json!({ "action": "open", "app": "Notepad" })],
+        "a complete clause before 'and' runs while the user is still speaking"
     );
-    assert_eq!(fast_spoken_steps("click the Save button", false), vec![json!({ "action": "click", "name": "Save" })]);
-    assert_eq!(fast_spoken_steps("press ctrl+s", false), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
-    assert_eq!(fast_spoken_steps("scroll up", false), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert!(fast_spoken_steps("click the sa", false).is_empty(), "partial words never click");
+    assert_eq!(fast_spoken_steps("click the Save button", true), vec![json!({ "action": "click", "name": "Save" })]);
+    assert_eq!(fast_spoken_steps("press ctrl+s", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
+    assert_eq!(fast_spoken_steps("scroll up", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("save", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
+    assert_eq!(fast_spoken_steps("select all", true), vec![json!({ "action": "key", "keys": ["ctrl", "a"] })]);
+    assert_eq!(fast_spoken_steps("copy that", true), vec![json!({ "action": "key", "keys": ["ctrl", "c"] })]);
     assert_eq!(
         fast_spoken_steps("open notepad and type hello", false),
         vec![json!({ "action": "open", "app": "notepad" })]
@@ -512,7 +517,7 @@ fn spoken_steps_run_clear_commands_quickly() {
         fast_spoken_steps("open notepad and type hello", true),
         vec![json!({ "action": "open", "app": "notepad" }), json!({ "action": "type", "text": "hello" })]
     );
-    assert!(fast_spoken_steps("what is on my screen", false).is_empty());
+    assert!(fast_spoken_steps("what is on my screen", true).is_empty());
     assert!(fast_spoken_steps("write something about yourself", true).is_empty(), "generation is left to the live model");
 }
 
