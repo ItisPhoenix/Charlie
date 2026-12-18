@@ -214,8 +214,6 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }));
     }
     let mut generation = json!({ "responseModalities": ["AUDIO"] });
-    // Live models think by default; disable thinking for every Live model so output tokens and delay stay low.
-    generation["thinkingConfig"] = json!({ "thinkingBudget": 0 });
     if let Some(speech) = speech_config(options.voice, options.language) {
         generation["speechConfig"] = speech;
     }
