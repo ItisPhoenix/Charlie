@@ -136,11 +136,13 @@ function listeningLine(style?: ListenStyle, output?: string): string {
 function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volume: VolumeState | null, seek: number | null, input: OpenInput): string {
   const top = listeningLine(input.listeningStyle, input.audioOutput);
   const micPaused = Boolean(input.micPaused);
+  const stopIcon = svg('<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"></rect>', 15, 1.9);
   const askRow =
     `<div class="isl-ask-row">` +
     `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie">${MARK_ASK}<span>Ask Charlie</span></button>` +
     `<button type="button" class="isl-mic-btn cbtn${micPaused ? " on" : ""}" data-act="listen-mute" aria-pressed="${micPaused}" aria-label="${micPaused ? "Resume the microphone" : "Pause the microphone"}" title="${micPaused ? "Resume the microphone" : "Pause the microphone"}">${svg(micPaused ? MIC_OFF : MIC_ON, 17, 1.9)}</button>` +
     `<button type="button" class="isl-screen-btn cbtn" data-act="screen-pause" aria-label="Pause screen sharing" title="Pause screen sharing">${svg(SCREEN, 17, 1.9)}</button>` +
+    `<button type="button" class="isl-stop-btn cbtn" data-act="live-stop" aria-label="Stop Charlie" title="Stop Charlie">${stopIcon}</button>` +
     `</div>`;
   if (!media.available || !media.title) {
     const { time, date } = clock(now);

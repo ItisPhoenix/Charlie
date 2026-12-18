@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use super::continuous::{send_out, SessionView, Sink};
 use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
 
-const SCREEN_EVERY: Duration = Duration::from_millis(300);
+const SCREEN_EVERY: Duration = Duration::from_millis(100);
+const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(160);
+const UPLOAD_EVERY: Duration = Duration::from_millis(240);
 
 type Monitor = (i32, i32, u32, u32);
 
@@ -122,10 +124,10 @@ fn capture_live_frame(
 ) -> LiveCapture {
     let reading = crate::act::start_items_read();
     let items = reading.finish(monitor, Some(&frame), &focus);
+    let count = items.len();
+    let (text, screen) = crate::act::use_items_with_summary(Some(items));
     let jpeg = crate::platform::screen_capture::encode_observation_jpeg(frame);
-    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
-    let screen = Some(items.summary());
-    let text = Some(items.text);
+    eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
     LiveCapture { jpeg, items: text, screen, pixels: Some(pixels) }
 }
 
@@ -136,9 +138,9 @@ fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: In
     let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
     let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
     let items = reading.finish(monitor, frame.as_ref(), &focus);
-    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
-    let screen = Some(items.summary());
-    let text = Some(items.text);
+    let count = items.len();
+    let (text, screen) = crate::act::use_items_with_summary(Some(items));
+    eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
     LiveCapture { jpeg, items: text, screen, pixels }
 }
 
@@ -158,6 +160,8 @@ pub(super) async fn screen_loop(
 ) {
     let mut forced_pending = false;
     let mut unchanged_ticks = 0u32;
+    let mut last_full = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    let mut last_upload = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut requests = ScreenRequests::default();
     loop {
         let mut monitor_override: Option<Monitor> = None;
@@ -204,12 +208,16 @@ pub(super) async fn screen_loop(
         .await;
         let capture = match observed {
             Ok(Some((frame, pixels))) => {
+                if !forced && last_full.elapsed() < FULL_CAPTURE_EVERY {
+                    continue;
+                }
                 if !forced && gate.pixels_unchanged(&pixels) && unchanged_ticks < UNCHANGED_FULL_EVERY {
                     unchanged_ticks += 1;
                     let _ = gate.observe(crate::frame_gate::GateMode::Live, Some(&pixels), None, false, 0);
                     continue;
                 }
                 unchanged_ticks = 0;
+                last_full = Instant::now();
                 let started = Instant::now();
                 tauri::async_runtime::spawn_blocking(move || capture_live_frame(monitor, frame, pixels, focus, started)).await
             }
@@ -236,7 +244,9 @@ pub(super) async fn screen_loop(
                 latest.items = Some(items.clone());
             }
         }
-        if step.send_image {
+        let should_upload = last_upload.elapsed() >= UPLOAD_EVERY;
+        if step.send_image && should_upload {
+            last_upload = Instant::now();
             if let Some(jpeg) = &capture.jpeg {
                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                 if send_out(&sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
@@ -244,7 +254,7 @@ pub(super) async fn screen_loop(
                 }
             }
         }
-        if step.items_changed {
+        if step.items_changed && should_upload {
             if let Some(items) = &capture.items {
                 let text = format!(
                     "Screen controls update only; do not reply to this message, it is not a request. Current on-screen controls:\n{}",
@@ -259,6 +269,7 @@ pub(super) async fn screen_loop(
                 if send_out(&sink, context).await.is_err() {
                     break;
                 }
+                last_upload = Instant::now();
             }
         }
     }

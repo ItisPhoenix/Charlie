@@ -54,7 +54,7 @@ describe("island size", () => {
   });
 
   it("opens 480 wide, taller for lists, and never wider than the screen", () => {
-    expect(sizeFor("open", at)).toEqual({ width: 480, height: 272 });
+    expect(sizeFor("open", at)).toEqual({ width: 480, height: 240 });
     expect(sizeFor("open", { ...at, tab: "tasks" }).height).toBeGreaterThan(sizeFor("open", at).height);
     expect(sizeFor("open", { ...at, viewportWidth: 400 }).width).toBe(384);
   });
@@ -136,6 +136,9 @@ describe("island views", () => {
   const base: OpenInput = { tab: "now", tabs: ["now", "dock", "shelf", "tasks"], media: noMedia, cover: null, dock: [], icons: {}, shelf: [], clips: [], tasks: null, history: emptyHistory(), volume: null, seek: null, now: new Date(2026, 11, 13, 14, 5) };
 
   it("shows the face and time at rest, the small pill and the quiet line", () => {
+    const stop = openView({ ...base, tab: "now" });
+    expect(stop).toContain('data-act="live-stop"');
+    expect(stop).toContain('aria-label="Stop Charlie"');
     const html = idleView(new Date(2026, 11, 13, 14, 5), "#5ee6f5", "clock");
     expect(html).toContain("isl-idle");
     expect(html).toContain("isl-mark");
@@ -379,7 +382,7 @@ describe("Island", () => {
     island.update(input());
     expect(el.dataset.mode).toBe("open");
     expect(el.dataset.shape).toBe("hanging");
-    expect(island.rect()?.height).toBe(272);
+    expect(island.rect()?.height).toBe(240);
   });
 
   it("shrinks to a very thin empty pill when minimized from Settings, and opens on click", () => {
@@ -404,10 +407,10 @@ describe("Island", () => {
     expect(el.dataset.mode).toBe("open");
     expect(el.dataset.expanded).toBe("true");
     expect(el.querySelector(".isl-panel")?.classList.contains("expanded")).toBe(true);
-    expect(island.rect()?.height).toBe(360);
+    expect(island.rect()?.height).toBe(332);
     island.update(input({ expandPlayer: false, media }));
     expect(el.dataset.expanded).toBe("false");
-    expect(island.rect()?.height).toBe(272);
+    expect(island.rect()?.height).toBe(240);
   });
 
   it("updates a changed track in the music pill without opening the island", () => {

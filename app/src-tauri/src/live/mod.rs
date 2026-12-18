@@ -1064,7 +1064,7 @@ mod tests {
         assert!(hold["setup"].get("inputAudioTranscription").is_none(), "hold mode does not stream input transcription");
         let settings = crate::brain::BrainSettings { live_silence_ms: 1000, live_sensitivity: "high".into(), live_screen: "on_ask".into(), ..Default::default() };
         let options = LiveOptions::from_settings(&settings);
-        assert_eq!(options.silence_ms, 1000);
+        assert_eq!(options.silence_ms, 350, "long silence is capped so Live answers faster");
         assert_eq!(options.sensitivity, "high");
         assert_eq!(options.screen, "on_ask");
     }

@@ -41,7 +41,7 @@ impl LiveOptions {
             language: settings.live_language.trim().to_string(),
             delegate_hermes: settings.delegate_hermes,
             control_mode: crate::behavior::load().mode,
-            silence_ms: settings.live_silence_ms,
+            silence_ms: settings.live_silence_ms.min(350),
             sensitivity: settings.live_sensitivity.clone(),
             screen: settings.live_screen.clone(),
         }

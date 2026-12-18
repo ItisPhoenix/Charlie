@@ -50,8 +50,8 @@ export const MIN_HIT_HEIGHT = 12;
 export const OPEN_WIDTH = 480;
 export const OPEN_WIDTH_EXPANDED = 560;
 /** Open island heights per tab, from the Ink layout tokens. */
-export const OPEN_HEIGHT: Record<Tab, number> = { now: 272, dock: 280, shelf: 340, clip: 340, tasks: 448 };
-const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 360, dock: 360, shelf: 420, clip: 420, tasks: 520 };
+export const OPEN_HEIGHT: Record<Tab, number> = { now: 240, dock: 248, shelf: 308, clip: 308, tasks: 416 };
+const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 332, dock: 332, shelf: 392, clip: 392, tasks: 488 };
 
 /** How long a shelf drop keeps the island open. */
 export const ANNOUNCE_MS = 4000;

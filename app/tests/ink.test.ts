@@ -142,7 +142,7 @@ describe("Ink foundation", () => {
 
   it("island_tab_heights_match", () => {
     const at: SizeInput = { tab: "now", viewportWidth: 1920, scene: null, idle: "clock", level: false };
-    const heights = { now: 272, dock: 280, shelf: 340, clip: 340, tasks: 448 } as const;
+    const heights = { now: 240, dock: 248, shelf: 308, clip: 308, tasks: 416 } as const;
     for (const [tab, height] of Object.entries(heights)) {
       expect(sizeFor("open", { ...at, tab: tab as keyof typeof heights }).height, tab).toBe(height);
     }

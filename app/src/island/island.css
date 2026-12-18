@@ -314,7 +314,7 @@
   cursor: pointer;
 }
 .isl-ask-btn svg { flex: none; }
-.isl-mic-btn, .isl-screen-btn {
+.isl-mic-btn, .isl-screen-btn, .isl-stop-btn {
   width: 40px;
   height: 40px;
   flex: none;
@@ -328,7 +328,8 @@
   cursor: pointer;
 }
 .isl-mic-btn.on { background: var(--ink-amberFg); color: var(--ink-pBg); border-color: var(--ink-amberFg); }
-.isl-mic-btn svg, .isl-screen-btn svg { width: 17px; height: 17px; }
+.isl-stop-btn { color: var(--ink-amFg, #ff6b6b); border-color: color-mix(in srgb, var(--ink-colour-danger, #ff5a5f) 45%, var(--ink-b2Bg)); }
+.isl-mic-btn svg, .isl-screen-btn svg, .isl-stop-btn svg { width: 17px; height: 17px; }
 .isl-nothing .isl-disc { width: 64px; height: 64px; display: grid; place-items: center; border-radius: var(--ink-artR); background: var(--ink-pBg); border: var(--ink-cBd); }
 .isl-nothing .isl-disc i { width: 22px; height: 22px; border-radius: 50%; background: radial-gradient(circle, var(--ink-pBg) 0 4px, var(--ink-acc) 5px, var(--ink-acc) 100%); }
 

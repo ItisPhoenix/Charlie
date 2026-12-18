@@ -477,7 +477,7 @@ fn note_response_started(view: &Arc<StdMutex<SessionView>>) {
 }
 
 /// Splits a spoken request into clear local commands for immediate execution while the user is still talking.
-fn fast_spoken_steps(text: &str) -> Vec<Value> {
+fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
     let mut steps = Vec::new();
     for raw in split_clauses(text) {
         let clause = strip_filler(raw.trim());
@@ -492,9 +492,18 @@ fn fast_spoken_steps(text: &str) -> Vec<Value> {
             } else {
                 Some(json!({ "action": "open", "app": app }))
             }
+        } else if let Some(rest) = verb_rest(clause, &lower, "type") {
+            if !settled {
+                continue;
+            }
+            let value = rest.trim().trim_end_matches(['.', '!']).trim();
+            (!value.is_empty()).then(|| json!({ "action": "type", "text": value }))
         } else if let Some(rest) = verb_rest(clause, &lower, "double click") {
             let name = clean_label(rest);
             (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "double_click", "name": name }))
+        } else if let Some(rest) = verb_rest(clause, &lower, "right click") {
+            let name = clean_label(rest);
+            (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "right_click", "name": name }))
         } else if let Some(rest) = verb_rest(clause, &lower, "click").or_else(|| verb_rest(clause, &lower, "tap")) {
             let name = clean_label(rest);
             (!name.is_empty() && name.chars().count() <= 100 && !matches!(name.to_ascii_lowercase().as_str(), "it" | "that" | "this")).then(|| json!({ "action": "click", "name": name }))
@@ -974,6 +983,7 @@ async fn receive_loop(
     let mut handled_command: Option<VoiceCommand> = None;
     let stream_done: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
     let mut allow_speech = false;
+    let mut stream_changed_at: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             stop_speaking(queue, &mut held);
@@ -989,11 +999,13 @@ async fn receive_loop(
             user_text.clear();
             partial.clear();
             allow_speech = false;
+            stream_changed_at = None;
             crate::lock_recovering(&stream_done).clear();
         }
         // Run clear spoken steps instantly while the user keeps talking: no network round trip.
         if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
-            let steps = fast_spoken_steps(&user_text);
+            let settled = stream_changed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(350));
+            let steps = fast_spoken_steps(&user_text, settled);
             let new_steps = {
                 let mut done = crate::lock_recovering(&stream_done);
                 if steps.len() > done.len() && steps[..done.len()] == done[..] {
@@ -1059,6 +1071,7 @@ async fn receive_loop(
             user_text.clear();
             partial.clear();
             allow_speech = false;
+            stream_changed_at = None;
             crate::lock_recovering(&stream_done).clear();
             crate::lock_recovering(&owner).release();
             turn_active.store(false, Ordering::Release);
@@ -1097,6 +1110,7 @@ async fn receive_loop(
                 append_partial(&mut partial, text);
                 early::append_chunk(&mut user_text, text);
                 allow_speech = !is_command_like(&user_text) || crate::tts_text::asked_question(&user_text);
+                stream_changed_at = Some(Instant::now());
             }
             if let Some(command) = crate::listen::parse_voice_command(&partial) {
                 match command {
@@ -1108,6 +1122,7 @@ async fn receive_loop(
                         user_text.clear();
                         partial.clear();
                         allow_speech = false;
+                        stream_changed_at = None;
                         crate::lock_recovering(&stream_done).clear();
                     }
                     VoiceCommand::GoOn if handled_command != Some(VoiceCommand::GoOn) => {
@@ -1177,6 +1192,7 @@ async fn receive_loop(
             user_text.clear();
             partial.clear();
             allow_speech = false;
+            stream_changed_at = None;
             crate::lock_recovering(&stream_done).clear();
         }
         if content["turnComplete"] == true {
@@ -1187,6 +1203,7 @@ async fn receive_loop(
             user_text.clear();
             partial.clear();
             allow_speech = false;
+            stream_changed_at = None;
             crate::lock_recovering(&stream_done).clear();
             let rest = transcript.trim().to_string();
             transcript.clear();

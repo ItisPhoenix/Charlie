@@ -427,6 +427,13 @@ fn near_duplicate_sentence_dropped() {
 }
 
 #[test]
+fn spoken_commands_stay_silent_while_conversation_is_spoken() {
+    assert!(is_command_like("open notepad and write something about yourself"));
+    assert!(is_command_like("Can you click the save button?"), "polite command stays silent");
+    assert!(!is_command_like("Tell me a joke"), "conversation is spoken");
+}
+
+#[test]
 fn frames_paused_while_speaking() {
     let activity = Arc::new(Activity::default());
     assert!(!activity.paused_for_screen());
@@ -491,14 +498,22 @@ fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
 #[test]
 fn spoken_steps_run_clear_commands_quickly() {
     assert_eq!(
-        fast_spoken_steps("Open Notepad and write something about yourself"),
+        fast_spoken_steps("Open Notepad and write something about yourself", false),
         vec![json!({ "action": "open", "app": "Notepad" })]
     );
-    assert_eq!(fast_spoken_steps("click the Save button"), vec![json!({ "action": "click", "name": "Save" })]);
-    assert_eq!(fast_spoken_steps("press ctrl+s"), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
-    assert_eq!(fast_spoken_steps("scroll up"), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
-    assert!(fast_spoken_steps("what is on my screen").is_empty());
-    assert!(fast_spoken_steps("write something about yourself").is_empty(), "generation is left to the live model");
+    assert_eq!(fast_spoken_steps("click the Save button", false), vec![json!({ "action": "click", "name": "Save" })]);
+    assert_eq!(fast_spoken_steps("press ctrl+s", false), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
+    assert_eq!(fast_spoken_steps("scroll up", false), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(
+        fast_spoken_steps("open notepad and type hello", false),
+        vec![json!({ "action": "open", "app": "notepad" })]
+    );
+    assert_eq!(
+        fast_spoken_steps("open notepad and type hello", true),
+        vec![json!({ "action": "open", "app": "notepad" }), json!({ "action": "type", "text": "hello" })]
+    );
+    assert!(fast_spoken_steps("what is on my screen", false).is_empty());
+    assert!(fast_spoken_steps("write something about yourself", true).is_empty(), "generation is left to the live model");
 }
 
 #[test]

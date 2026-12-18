@@ -176,6 +176,15 @@ export function startNotch(): void {
         void invoke("companion_open_chat").catch(() => undefined);
         return;
       }
+      if (action === "live-stop") {
+        void invoke("live_stop_now").catch(() => undefined);
+        return;
+      }
+      if (action === "listen-mute" || action === "screen-pause") {
+        if (action === "listen-mute") toggleLivePause();
+        else toggleLiveScreen();
+        return;
+      }
       const control = /^media-(play|pause|next|previous)$/.exec(action)?.[1];
       if (control) void islandBridge.mediaControl(control).then(refreshMedia, () => undefined);
     },
