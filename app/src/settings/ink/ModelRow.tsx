@@ -36,14 +36,14 @@ export function ModelRow({ model, onDownload, onStop, onUse, onRemove, onPlaySam
           <span className="ink-model-short">{row.short}</span>
         </div>
         <div className="ink-model-acts">
-          {row.phase === "download" && (
+          {row.rowState === "download" && (
             <button type="button" className="ink-model-download" aria-label={`Download ${row.name}, ${row.sizeLabel}`} onClick={() => onDownload(model.id)}>
               {DOWNLOAD_ICON}
               Download
               <span>{row.sizeLabel}</span>
             </button>
           )}
-          {row.phase === "downloading" && (
+          {row.rowState === "downloading" && (
             <>
               <span
                 className="ink-model-progress"
@@ -63,7 +63,7 @@ export function ModelRow({ model, onDownload, onStop, onUse, onRemove, onPlaySam
               </button>
             </>
           )}
-          {row.phase === "use" && (
+          {row.rowState === "use" && (
             <button type="button" className="ink-model-use" onClick={() => onUse(model.id)}>
               Use
             </button>

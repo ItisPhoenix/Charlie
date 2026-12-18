@@ -40,14 +40,14 @@ describe("model rows", () => {
   it("model_row_state_machine", () => {
     const ready = model("stt-parakeet-v2", "stt", "not_downloaded", { size: 631 * MB });
     expect(formatBytes(631 * MB)).toBe("631 MB");
-    expect(modelRowView(ready)).toMatchObject({ phase: "download", sizeLabel: "631 MB", percent: 0, canRemove: false, installed: false });
+    expect(modelRowView(ready)).toMatchObject({ rowState: "download", sizeLabel: "631 MB", percent: 0, canRemove: false, installed: false });
     const downloading = model("stt-parakeet-v2", "stt", "downloading", { pct: 37, size: 631 * MB });
-    expect(modelRowView(downloading)).toMatchObject({ phase: "downloading", percent: 37, installed: false });
+    expect(modelRowView(downloading)).toMatchObject({ rowState: "downloading", percent: 37, installed: false });
     const downloaded = model("tts-kokoro", "tts", "downloaded", { size: 94 * MB });
-    expect(modelRowView(downloaded)).toMatchObject({ phase: "use", canRemove: true, installed: true, inUse: false });
+    expect(modelRowView(downloaded)).toMatchObject({ rowState: "use", canRemove: true, installed: true, inUse: false });
     const active = model("stt", "stt", "in_use", { size: 765 * MB });
     const activeRow = modelRowView(active);
-    expect(activeRow).toMatchObject({ phase: "in_use", inUse: true, canRemove: false, installed: true });
+    expect(activeRow).toMatchObject({ rowState: "in_use", inUse: true, canRemove: false, installed: true });
     expect(activeRow.facts.map((fact) => fact.key)).toEqual(["Size", "Languages", "Speed", "Accuracy", "Licence", "Saved"]);
     expect(activeRow.facts.find((fact) => fact.key === "Saved")?.value).toBe("On this PC");
     expect(modelRowView(model("tts", "tts", "in_use")).facts.map((fact) => fact.key)).toContain("Sound");
@@ -74,7 +74,7 @@ describe("model rows", () => {
       expect(MODEL_META[id], id).toBeTruthy();
       const installed = model(id, id === "laya" ? "click" : id === "wake" || id === "silero-vad" ? "listen" : "tts", "in_use", { needed: true, size: 2 * MB });
       const row = modelRowView(installed);
-      expect(row.phase, id).toBe("ready");
+      expect(row.rowState, id).toBe("ready");
       expect(row.canRemove, id).toBe(false);
       const markup = renderToStaticMarkup(createElement(ModelRow, { model: installed, onDownload: noop, onStop: noop, onUse: noop, onRemove: noop }));
       expect(markup, id).toContain("Ready");
@@ -83,12 +83,12 @@ describe("model rows", () => {
     }
     const optional = model("icons", "click", "downloaded", { size: 12 * MB });
     const optionalRow = modelRowView(optional);
-    expect(optionalRow.phase).toBe("ready");
+    expect(optionalRow.rowState).toBe("ready");
     expect(optionalRow.canRemove).toBe(true);
     const markup = renderToStaticMarkup(createElement(ModelRow, { model: optional, onDownload: noop, onStop: noop, onUse: noop, onRemove: noop }));
     expect(markup).toContain("ink-model-bin");
     const missing = model("silero-vad", "listen", "not_downloaded", { needed: true, size: 2 * MB });
-    expect(modelRowView(missing).phase).toBe("download");
+    expect(modelRowView(missing).rowState).toBe("download");
   });
 
   it("remove_asks_first", () => {

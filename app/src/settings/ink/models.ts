@@ -29,7 +29,7 @@ export interface ModelFact {
   value: string;
 }
 
-export type ModelPhase = "download" | "downloading" | "use" | "in_use" | "ready";
+export type ModelRowState = "download" | "downloading" | "use" | "in_use" | "ready";
 
 export interface ModelRowView {
   id: string;
@@ -37,7 +37,7 @@ export interface ModelRowView {
   name: string;
   short: string;
   sizeLabel: string;
-  phase: ModelPhase;
+  rowState: ModelRowState;
   percent: number;
   canRemove: boolean;
   installed: boolean;
@@ -103,17 +103,17 @@ export function modelRowView(model: ModelView): ModelRowView {
   const downloading = model.state === "downloading";
   const pick = model.kind === "stt" || model.kind === "tts";
   const inUse = pick && model.state === "in_use";
-  let phase: ModelPhase;
+  let rowState: ModelRowState;
   let canRemove = false;
-  if (downloading) phase = "downloading";
+  if (downloading) rowState = "downloading";
   else if (!pick) {
-    phase = installed ? "ready" : "download";
+    rowState = installed ? "ready" : "download";
     canRemove = installed && !model.needed;
-  } else if (inUse) phase = "in_use";
+  } else if (inUse) rowState = "in_use";
   else if (installed) {
-    phase = "use";
+    rowState = "use";
     canRemove = !model.needed;
-  } else phase = "download";
+  } else rowState = "download";
   const sizeLabel = formatBytes(model.size);
   const short = meta?.short ?? model.description;
   const languages = meta?.languages ?? model.languages;
@@ -135,12 +135,12 @@ export function modelRowView(model: ModelView): ModelRowView {
     name,
     short,
     sizeLabel,
-    phase,
+    rowState,
     percent: downloading ? Math.min(100, Math.max(0, Math.round(model.pct ?? 0))) : 0,
     canRemove,
     installed,
     inUse,
-    ready: phase === "ready",
+    ready: rowState === "ready",
     note,
     facts,
   };
