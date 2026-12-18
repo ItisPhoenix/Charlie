@@ -945,6 +945,15 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     ask_inner(app, window.label().to_string(), turn, source, text, region, history, AskVoice::Take).await
 }
 
+fn continue_left_text(command: crate::listen::VoiceCommand) -> Option<String> {
+    match command {
+        crate::listen::VoiceCommand::GoOn if !crate::act::has_resume() => crate::act::left_line()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| format!("Continue with what is left from your last try: {line}")),
+        _ => None,
+    }
+}
+
 /// Answers one typed or spoken question for the overlay labelled `label`; the background listener calls this with a pre-transcribed question.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_inner(
@@ -952,7 +961,7 @@ pub(crate) async fn ask_inner(
     label: String,
     turn: u32,
     source: String,
-    text: Option<String>,
+    mut text: Option<String>,
     region: Option<Region>,
     history: Option<Vec<crate::brain::Exchange>>,
     voice: AskVoice,
@@ -960,7 +969,11 @@ pub(crate) async fn ask_inner(
     let _busy = crate::listen_loop::busy();
     let hands_free = matches!(voice, AskVoice::Transcribed);
     if let Some(command) = text.as_deref().and_then(crate::listen::parse_voice_command) {
-        return answer_command(&app, &label, turn, command).await;
+        if let Some(next) = continue_left_text(command) {
+            text = Some(next);
+        } else {
+            return answer_command(&app, &label, turn, command).await;
+        }
     }
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
     // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
@@ -1046,7 +1059,11 @@ pub(crate) async fn ask_inner(
         text = Some(crate::brain::transcribe_wav(wav.take().unwrap_or_default()).await?);
     }
     if let Some(command) = text.as_deref().and_then(crate::listen::parse_voice_command) {
-        return answer_command(&app, &label, turn, command).await;
+        if let Some(next) = continue_left_text(command) {
+            text = Some(next);
+        } else {
+            return answer_command(&app, &label, turn, command).await;
+        }
     }
     crate::act::clear_resume();
     if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {

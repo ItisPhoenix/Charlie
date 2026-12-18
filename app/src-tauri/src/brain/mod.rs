@@ -1,4 +1,4 @@
-//! The Classic brain: an OpenAI-compatible endpoint or a signed-in CLI (`cli`), one streamed reply per round, carrying the screenshot, the user's audio or text, and a line-per-JSON reply grammar.
+//! The text brain: an OpenAI-compatible endpoint or a signed-in CLI (`cli`), one streamed reply per round, carrying the screenshot, the user's audio or text, and a line-per-JSON reply grammar. Voice is transcribed locally before the call and answers are spoken with the chosen local voice when installed.
 
 use std::path::PathBuf;
 
@@ -764,7 +764,7 @@ fn chat_capable(model: &str) -> bool {
 fn round_content(gate: &mut crate::frame_gate::FrameGate, fresh: &crate::act::ActResult, forced: bool, last: bool) -> Vec<Value> {
     let bytes = fresh.photo.as_ref().map_or(0, Vec::len);
     let step = gate.observe(crate::frame_gate::GateMode::Text, fresh.pixel_signature.as_ref(), fresh.screen.as_ref(), forced, bytes);
-    let tail = if last { "\nThis is your last reply for this question: do not act again; tell the user where you got to." } else { "" };
+    let tail = if last { "\nThis is your last reply for this question: do not act again. In one or two short sentences say what you did, what is left, and tell the user to say \"go on\" to continue." } else { "" };
     let mut content = vec![json!({ "type": "text", "text": format!("Result of your act steps:\n{}{tail}", fresh.report) })];
     if step.full_list {
         if let Some(screen) = &fresh.screen {
@@ -818,11 +818,18 @@ where
     gate.seed(input.pixel_signature.as_ref(), input.screen.as_ref());
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
+        let mut said = String::new();
         let mut take = |mut line: Line| {
             if !input.read_only {
                 steps.append(&mut line.act);
             }
             if has_visible_output(&line) {
+                if !line.say.trim().is_empty() {
+                    if !said.is_empty() {
+                        said.push(' ');
+                    }
+                    said.push_str(line.say.trim());
+                }
                 spoken += 1;
                 on_line(line);
             }
@@ -878,8 +885,22 @@ where
             }
         }
         lines.finish().into_iter().for_each(&mut take);
-        // The last round only speaks: it was told it is out of rounds.
-        if steps.is_empty() || round == ACT_ROUNDS {
+        if round == ACT_ROUNDS {
+            let leftover: Vec<crate::act::Step> = std::mem::take(&mut steps)
+                .iter()
+                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                .collect();
+            if leftover.is_empty() {
+                crate::act::remember_left_line(&said, &[]);
+            } else {
+                let done = if said.trim().is_empty() { "did what I could" } else { said.trim() };
+                let report = crate::act::round_cap_report(done, &leftover);
+                spoken += 1;
+                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+            }
+            break;
+        }
+        if steps.is_empty() {
             break;
         }
         acted = true;
@@ -901,7 +922,7 @@ where
 /// Classic voice transcript: one local STT pass before any brain request.
 pub(crate) async fn transcribe_wav(wav: Vec<u8>) -> Result<String, String> {
     if !crate::voice::stt_installed() {
-        return Err("Download local speech-to-text in Settings → Downloads to ask by voice in Classic mode.".into());
+        return Err("Download local speech-to-text in Settings → Downloads to ask by voice.".into());
     }
     let text = tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe_wav(&wav)).await.map_err(|error| error.to_string())??;
     let text = text.trim().to_string();
@@ -1205,6 +1226,17 @@ mod tests {
         assert_eq!(content[0]["text"], "Result of your act steps:\nLooked.");
         let stats = crate::frame_gate::read_stats(&path);
         assert_eq!((stats.considered, stats.sent, stats.skipped), (1, 0, 1));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn last_round_prompt_asks_for_left_line_and_go_on() {
+        let path = std::env::temp_dir().join(format!("charlie-brain-last-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
+        let fresh = crate::act::ActResult { report: "Looked.".into(), photo: None, pixel_signature: None, screen: None };
+        let content = round_content(&mut gate, &fresh, true, true);
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.contains("last reply") && text.contains("what is left") && text.contains("go on"), "{text}");
         let _ = std::fs::remove_file(path);
     }
 

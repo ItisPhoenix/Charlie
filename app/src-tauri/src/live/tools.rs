@@ -12,8 +12,94 @@ use crate::draw::draw_ops::{validate_scene_3d, RawScene3d};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+/// One short step result for Live: one line, bounded so the model can react to each step.
+pub(super) fn compact_step_result(report: &str) -> String {
+    let line = report.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 220 {
+        line
+    } else {
+        format!("{}…", line.chars().take(219).collect::<String>())
+    }
+}
+
+/// The fresh numbered list part of an act report, or empty when there is none.
+pub(super) fn screen_list_part(report: &str) -> String {
+    let lines: Vec<&str> = report
+        .lines()
+        .filter(|line| {
+            line.starts_with("Front window:")
+                || line.starts_with('[')
+                || line.starts_with("Desktop windows")
+                || line.starts_with("- \"")
+                || line.starts_with("Lesson from before:")
+                || line.starts_with("(")
+                || line.starts_with("items (")
+                || line.starts_with("primary")
+        })
+        .collect();
+    lines.join("\n").chars().take(9000).collect()
+}
+
+fn current_candidates() -> Vec<crate::brain::judge::Candidate> {
+    crate::act::current_summary()
+        .map(|summary| {
+            summary
+                .items
+                .into_iter()
+                .map(|item| crate::brain::judge::Candidate::new(item.id, item.role, &item.name, &item.value, item.rect))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pure-injectable check: judge done over the supplied facts and stale over the supplied current items.
+pub(super) fn check_result_with(
+    args: &Value,
+    done: impl FnOnce(&str, &str, &str, &str, &str) -> crate::brain::judge::DoneResult,
+    stale: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> bool,
+    items: &[crate::brain::judge::Candidate],
+) -> String {
+    let field = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    let (goal, step, before, after, evidence, plan) = (
+        field("goal"),
+        field("step"),
+        field("before"),
+        field("after"),
+        field("evidence"),
+        field("plan"),
+    );
+    let done = done(&goal, &step, &before, &after, &evidence);
+    let stale = if plan.is_empty() { false } else { stale(&plan, items) };
+    json!({ "done": done.done, "confidence": done.confidence, "stale": stale }).to_string()
+}
+
+/// Local judge check tool: done (from the supplied before/after/evidence) plus stale against the current screen list.
+pub(super) fn check_tool_result(args: &Value) -> String {
+    let items = current_candidates();
+    check_result_with(
+        args,
+        |goal, step, before, after, evidence| crate::brain::judge::done(goal, step, before, after, evidence),
+        |plan, items| crate::brain::judge::stale(plan, items),
+        &items,
+    )
+}
+
+/// Sends one Live tool result immediately so the model can react before the remaining steps finish.
+async fn send_step_result(
+    sink: &Sink,
+    guard: &Arc<StdMutex<TurnGuard>>,
+    id: &str,
+    name: &str,
+    result: String,
+) -> Value {
+    let response = json!({ "id": id, "name": name, "response": { "result": result } });
+    let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
+    crate::lock_recovering(guard).tool_result();
+    response
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tool_calls(
@@ -127,23 +213,77 @@ pub(super) async fn handle_tool_calls(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
-                    let crate::act::ActResult { report, photo, .. } = crate::act::call(&steps, live, &hands).await;
+                    let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let mut call = Box::pin(crate::act::call_with_progress(&steps, live, &hands, move |line| {
+                        let _ = step_tx.send(line);
+                    }));
+                    let mut last_response: Option<Value> = None;
+                    let result = loop {
+                        while let Ok(line) = step_rx.try_recv() {
+                            if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
+                                return;
+                            }
+                            let response = send_step_result(
+                                &task_sink,
+                                &task_guard,
+                                &task_id,
+                                &task_name,
+                                compact_step_result(&line),
+                            )
+                            .await;
+                            last_response = Some(response);
+                        }
+                        match tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await {
+                            Ok(result) => break result,
+                            Err(_) => continue,
+                        }
+                    };
+                    while let Ok(line) = step_rx.try_recv() {
+                        if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        let response = send_step_result(
+                            &task_sink,
+                            &task_guard,
+                            &task_id,
+                            &task_name,
+                            compact_step_result(&line),
+                        )
+                        .await;
+                        last_response = Some(response);
+                    }
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
                         return;
                     }
+                    let crate::act::ActResult { report, photo, .. } = result;
                     if let Some(jpeg) = photo {
                         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                         let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
                     }
-                    let response = json!({ "id": task_id, "name": task_name, "response": { "result": act_result(&report) } });
-                    crate::lock_recovering(&task_ledger).remember(&task_id, response.clone());
-                    crate::lock_recovering(&task_guard).tool_result();
-                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
+                    let list = screen_list_part(&report);
+                    if !list.is_empty() {
+                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, list).await);
+                    }
+                    if last_response.is_none() {
+                        last_response = Some(send_step_result(&task_sink, &task_guard, &task_id, &task_name, act_result(&report)).await);
+                    }
+                    if let Some(response) = last_response {
+                        crate::lock_recovering(&task_ledger).remember(&task_id, response);
+                    }
                     if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
                         let _ = task_app.emit_to("island", "notch://state", listen_state());
                     }
                 });
                 crate::lock_recovering(tasks).push(handle);
+            }
+            "check" => {
+                let args = args.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || check_tool_result(&args))
+                    .await
+                    .unwrap_or_else(|error| format!("Check failed: {error}"));
+                let response = json!({ "id": id, "name": name, "response": { "result": result } });
+                crate::lock_recovering(ledger).remember(&id, response.clone());
+                responses.push(response);
             }
             "delegate" if !options.delegate_hermes => {
                 let response = json!({ "id": id, "name": name, "response": { "result": DELEGATE_UNAVAILABLE } });
@@ -242,5 +382,66 @@ pub(super) async fn handle_tool_calls(
     if !responses.is_empty() {
         crate::lock_recovering(guard).tool_result();
         let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": responses } })).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::judge::{Candidate, DoneResult};
+
+    #[test]
+    fn check_reports_done_and_stale_from_judge() {
+        let args = json!({
+            "goal": "Save the file",
+            "step": "click Save",
+            "before": "dialog open",
+            "after": "dialog closed",
+            "evidence": "frame_region_changed",
+            "plan": "click Save then close",
+        });
+        let items = vec![Candidate::new(1, "button", "Cancel", "", (0, 0, 40, 20))];
+        let mut saw_done = false;
+        let result = check_result_with(
+            &args,
+            |goal, step, before, after, evidence| {
+                saw_done = goal == "Save the file" && step == "click Save" && before == "dialog open" && after == "dialog closed" && evidence == "frame_region_changed";
+                DoneResult { done: true, confidence: 0.92 }
+            },
+            |plan, candidates| {
+                assert_eq!(plan, "click Save then close");
+                assert_eq!(candidates.len(), 1);
+                true
+            },
+            &items,
+        );
+        assert!(saw_done);
+        let parsed: Value = serde_json::from_str(&result).expect("check json");
+        assert_eq!(parsed["done"], true);
+        assert_eq!(parsed["stale"], true);
+        assert!((parsed["confidence"].as_f64().unwrap_or_default() - 0.92).abs() < 0.001);
+        let no_plan = check_result_with(
+            &json!({ "goal": "g", "step": "s", "before": "b", "after": "a", "evidence": "e" }),
+            |_, _, _, _, _| DoneResult { done: false, confidence: 0.1 },
+            |_, _| panic!("empty plan must not call stale"),
+            &[],
+        );
+        let parsed: Value = serde_json::from_str(&no_plan).unwrap();
+        assert_eq!(parsed["done"], false);
+        assert_eq!(parsed["stale"], false);
+    }
+
+    #[test]
+    fn compact_step_result_is_one_bounded_line() {
+        let compact = compact_step_result("Clicked \"Save\".\n[1] button \"Save\"\nFront window: \"App\"");
+        assert!(!compact.contains('\n'));
+        assert!(compact.contains("Clicked \"Save\"."));
+        assert!(compact.chars().count() <= 220);
+        let long = compact_step_result(&"word ".repeat(200));
+        assert!(long.chars().count() <= 220);
+        let list = screen_list_part("Clicked \"Save\".\nFront window: \"App\" (app.exe). Items:\n[1] button \"Save\"\nDesktop windows:\n- \"App\" (app.exe)");
+        assert!(list.contains("Front window: \"App\""));
+        assert!(list.contains("[1] button \"Save\""));
+        assert!(!list.contains("Clicked"));
     }
 }

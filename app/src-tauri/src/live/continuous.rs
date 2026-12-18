@@ -156,6 +156,8 @@ pub(crate) fn interrupt_continuous() {
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         handle.interrupt.store(true, Ordering::Release);
     }
+    // Cancel the active acting generation immediately so a running step stops and releases input without waiting a tick.
+    crate::companion::cancel_generation();
 }
 
 /// Adds a short context note (such as a circled area) to the running hands-free session.

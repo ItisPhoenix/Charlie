@@ -661,12 +661,46 @@ where
                             }
                         }
                         (Some("act"), Some(hands)) => {
-                            let crate::act::ActResult { report, photo, .. } = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
-                            if let Some(jpeg) = photo {
-                                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                                send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+                            let steps = call["args"]["steps"].clone();
+                            let call_id = call["id"].as_str().unwrap_or_default().to_string();
+                            let call_name = call["name"].as_str().unwrap_or_default().to_string();
+                            let (step_tx, mut step_rx) = mpsc::unbounded_channel::<String>();
+                            let mut call_future = Box::pin(crate::act::call_with_progress(&steps, live.clone(), hands, move |line| {
+                                let _ = step_tx.send(line);
+                            }));
+                            let report = loop {
+                                while let Ok(line) = step_rx.try_recv() {
+                                    let response = json!({
+                                        "id": call_id,
+                                        "name": call_name,
+                                        "response": { "result": tools::compact_step_result(&line) },
+                                    });
+                                    send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": [response] } })).await?;
+                                }
+                                match tokio::time::timeout(Duration::from_millis(25), call_future.as_mut()).await {
+                                    Ok(result) => {
+                                        let crate::act::ActResult { report: act_report, photo, .. } = result;
+                                        if let Some(jpeg) = photo {
+                                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                                            send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+                                        }
+                                        break act_report;
+                                    }
+                                    Err(_) => continue,
+                                }
+                            };
+                            let list = tools::screen_list_part(&report);
+                            if !list.is_empty() {
+                                let response = json!({ "id": call_id, "name": call_name, "response": { "result": list } });
+                                send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": [response] } })).await?;
                             }
                             act_result(&report)
+                        }
+                        (Some("check"), _) => {
+                            let args = call["args"].clone();
+                            tauri::async_runtime::spawn_blocking(move || tools::check_tool_result(&args))
+                                .await
+                                .unwrap_or_else(|error| format!("Check failed: {error}"))
                         }
                         (Some("delegate"), _) if !options.delegate_hermes => DELEGATE_UNAVAILABLE.to_string(),
                         (Some("delegate"), _) => {

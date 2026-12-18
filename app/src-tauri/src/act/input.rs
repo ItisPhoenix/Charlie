@@ -502,12 +502,130 @@ pub(crate) fn drag_modifier_vks(hold: &[String]) -> Option<Vec<u16>> {
 
 const DRAG_STEPS: u32 = 20;
 
-/// Drag with the real cursor between two virtual-desktop fractions, optionally holding modifiers; always releases on failure.
-pub(crate) fn mouse_drag_screen(
+/// A key or mouse button currently held down by Charlie's input batch, so a stop can release everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldControl {
+    Key(u16),
+    Mouse(MouseButton),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct HeldInputs {
+    controls: Vec<HeldControl>,
+}
+
+impl HeldInputs {
+    pub(crate) fn press_key(&mut self, vk: u16) {
+        if !self.controls.contains(&HeldControl::Key(vk)) {
+            self.controls.push(HeldControl::Key(vk));
+        }
+    }
+
+    pub(crate) fn press_mouse(&mut self, button: MouseButton) {
+        if !self.controls.contains(&HeldControl::Mouse(button)) {
+            self.controls.push(HeldControl::Mouse(button));
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.controls.is_empty()
+    }
+
+    /// Drains every held control in release order (last pressed first).
+    pub(crate) fn release(&mut self) -> Vec<HeldControl> {
+        let mut controls = std::mem::take(&mut self.controls);
+        controls.reverse();
+        controls
+    }
+}
+
+/// How often a held input wait checks the stop flag: well inside the 100 ms stop-release budget.
+pub(crate) const STOP_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Waits while inputs are held, waking in short slices. On stop it releases everything immediately and returns Err.
+/// Injectable sleep and release callbacks keep the timing/stop contract testable without sending real input.
+pub(crate) fn hold_with_stop(
+    held: &mut HeldInputs,
+    duration: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut send_release: impl FnMut(&[HeldControl]) -> bool,
+) -> Result<(), String> {
+    let mut remaining = duration;
+    loop {
+        if stop() {
+            let released = held.release();
+            if !released.is_empty() {
+                let _ = send_release(&released);
+            }
+            return Err("stopped".into());
+        }
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let slice = remaining.min(STOP_SLICE);
+        sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+}
+
+/// Controls Charlie currently holds down across a slow batch; only these are released on stop.
+static HELD_GLOBAL: std::sync::Mutex<HeldInputs> = std::sync::Mutex::new(HeldInputs { controls: Vec::new() });
+
+/// Safety net for stop paths: releases only the modifiers and mouse buttons Charlie's input batches left down.
+pub(crate) fn release_held_inputs() {
+    let controls = crate::lock_recovering(&HELD_GLOBAL).release();
+    if controls.is_empty() {
+        return;
+    }
+    send_control_releases(&controls);
+}
+
+#[cfg(windows)]
+fn send_control_releases(controls: &[HeldControl]) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    };
+    let key = |vk: u16| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    let mouse = |flags: u32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    let mut inputs: Vec<INPUT> = controls
+        .iter()
+        .map(|control| match control {
+            HeldControl::Key(vk) => key(*vk),
+            HeldControl::Mouse(MouseButton::Right) => mouse(MOUSEEVENTF_RIGHTUP),
+            HeldControl::Mouse(MouseButton::Middle) => mouse(MOUSEEVENTF_MIDDLEUP),
+            HeldControl::Mouse(MouseButton::Left) => mouse(MOUSEEVENTF_LEFTUP),
+        })
+        .collect();
+    if inputs.is_empty() {
+        return;
+    }
+    unsafe {
+        SendInput(inputs.len() as u32, inputs.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+fn send_control_releases(_controls: &[HeldControl]) {}
+
+/// Drag with the real cursor between two virtual-desktop fractions, checking `stop` in short slices and releasing held keys and buttons immediately.
+pub(crate) fn mouse_drag_screen_checked(
     from: (f64, f64),
     to: (f64, f64),
     button: MouseButton,
     hold: &[String],
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     if !mouse_fraction_valid(from.0, from.1) || !mouse_fraction_valid(to.0, to.1) {
         return Err("mouse fractions must be finite numbers from 0 to 1".to_string());
@@ -527,11 +645,11 @@ pub(crate) fn mouse_drag_screen(
             normalized_absolute(px, py, vs)
         })
         .collect();
-    verified_mouse_send(send_drag_native(&path, button, &modifiers), end.0, end.1)
+    verified_mouse_send(send_drag_native(&path, button, &modifiers, stop), end.0, end.1)
 }
 
 #[cfg(windows)]
-fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16]) -> Result<(), String> {
+fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16], stop: &dyn Fn() -> bool) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
@@ -573,44 +691,133 @@ fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16])
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
     let moving = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    let release = || {
-        let mut ups = vec![mouse(up, (0, 0))];
-        ups.extend(modifiers.iter().rev().map(|vk| key(*vk, true)));
-        send(&ups);
+    let release_controls = |controls: &[HeldControl]| -> bool {
+        let _ = crate::lock_recovering(&HELD_GLOBAL).release();
+        let mut ups = Vec::with_capacity(controls.len());
+        for control in controls {
+            match control {
+                HeldControl::Key(vk) => ups.push(key(*vk, true)),
+                HeldControl::Mouse(button) => {
+                    let flag = match button {
+                        MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+                        _ => MOUSEEVENTF_LEFTUP,
+                    };
+                    ups.push(mouse(flag, (0, 0)));
+                }
+            }
+        }
+        !ups.is_empty() && send(&ups)
     };
     let (first, rest) = path.split_first().ok_or("drag path is empty")?;
     let mut press: Vec<INPUT> = vec![mouse(moving, *first)];
     press.extend(modifiers.iter().map(|vk| key(*vk, false)));
     press.push(mouse(down, (0, 0)));
     if !send(&press) {
-        release();
+        let mut all = HeldInputs::default();
+        all.press_mouse(button);
+        for vk in modifiers {
+            all.press_key(*vk);
+        }
+        let released = all.release();
+        release_controls(&released);
         return Err("drag could not start".to_string());
     }
+    let mut held = HeldInputs::default();
+    held.press_mouse(button);
+    for vk in modifiers {
+        held.press_key(*vk);
+    }
+    {
+        let mut global = crate::lock_recovering(&HELD_GLOBAL);
+        global.press_mouse(button);
+        for vk in modifiers {
+            global.press_key(*vk);
+        }
+    }
+    let release_held = |held: &mut HeldInputs| {
+        let released = held.release();
+        if !released.is_empty() {
+            release_controls(&released);
+        }
+    };
     // Shell drag-and-drop needs time to start its drag loop, steady movement, and a hover over the drop target before release.
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    if hold_with_stop(
+        &mut held,
+        std::time::Duration::from_millis(150),
+        stop,
+        std::thread::sleep,
+        |controls| release_controls(controls),
+    )
+    .is_err()
+    {
+        return Err("stopped".to_string());
+    }
     for point in rest {
+        if stop() {
+            release_held(&mut held);
+            return Err("stopped".to_string());
+        }
         if !send(&[mouse(moving, *point)]) {
-            release();
+            release_held(&mut held);
             return Err("drag movement was not fully sent".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        if hold_with_stop(
+            &mut held,
+            std::time::Duration::from_millis(25),
+            stop,
+            std::thread::sleep,
+            |controls| release_controls(controls),
+        )
+        .is_err()
+        {
+            return Err("stopped".to_string());
+        }
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    if hold_with_stop(
+        &mut held,
+        std::time::Duration::from_millis(200),
+        stop,
+        std::thread::sleep,
+        |controls| release_controls(controls),
+    )
+    .is_err()
+    {
+        return Err("stopped".to_string());
+    }
     if let Some(last) = rest.last() {
         send(&[mouse(moving, *last)]);
     }
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    if hold_with_stop(
+        &mut held,
+        std::time::Duration::from_millis(150),
+        stop,
+        std::thread::sleep,
+        |controls| release_controls(controls),
+    )
+    .is_err()
+    {
+        return Err("stopped".to_string());
+    }
     let mut finish = vec![mouse(up, (0, 0))];
     finish.extend(modifiers.iter().rev().map(|vk| key(*vk, true)));
-    if !send(&finish) {
-        release();
+    let _ = held.release();
+    let sent_finish = send(&finish);
+    let _ = crate::lock_recovering(&HELD_GLOBAL).release();
+    if !sent_finish {
+        let mut all = HeldInputs::default();
+        all.press_mouse(button);
+        for vk in modifiers {
+            all.press_key(*vk);
+        }
+        let released = all.release();
+        release_controls(&released);
         return Err("drag release was not fully sent".to_string());
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn send_drag_native(_path: &[(u32, u32)], _button: MouseButton, _modifiers: &[u16]) -> Result<(), String> {
+fn send_drag_native(_path: &[(u32, u32)], _button: MouseButton, _modifiers: &[u16], _stop: &dyn Fn() -> bool) -> Result<(), String> {
     Err("mouse input unavailable".to_string())
 }
 
@@ -837,5 +1044,56 @@ mod tests {
         assert_eq!(key_vk(""), None);
         assert_eq!(modifier_vk("CTRL"), modifier_vk("ctrl"));
         assert_eq!(modifier_vk("Windows"), Some(0x5B));
+    }
+
+    #[test]
+    fn stop_releases_keys_within_100ms() {
+        let started = std::time::Instant::now();
+        let stop_at = started + std::time::Duration::from_millis(15);
+        let stop = || std::time::Instant::now() >= stop_at;
+        let mut held = HeldInputs::default();
+        held.press_mouse(MouseButton::Left);
+        held.press_key(0x11);
+        held.press_key(0x10);
+        let mut released: Vec<HeldControl> = Vec::new();
+        let mut sends = 0usize;
+        let outcome = hold_with_stop(
+            &mut held,
+            std::time::Duration::from_secs(5),
+            &stop,
+            |slice| std::thread::sleep(slice),
+            |controls| {
+                sends += 1;
+                released.extend_from_slice(controls);
+                true
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, Err("stopped".into()));
+        assert!(elapsed < std::time::Duration::from_millis(100), "stop took {elapsed:?}");
+        assert_eq!(sends, 1, "all held controls release in one batch");
+        assert!(held.is_empty(), "no control stays held after stop");
+        for control in [
+            HeldControl::Mouse(MouseButton::Left),
+            HeldControl::Key(0x11),
+            HeldControl::Key(0x10),
+        ] {
+            assert!(released.contains(&control), "missing release of {control:?}: {released:?}");
+        }
+        let mut unstopped = HeldInputs::default();
+        unstopped.press_key(0x41);
+        let mut completed_release = false;
+        let done = hold_with_stop(
+            &mut unstopped,
+            std::time::Duration::from_millis(1),
+            &|| false,
+            |_| {},
+            |_| {
+                completed_release = true;
+                true
+            },
+        );
+        assert_eq!(done, Ok(()));
+        assert!(!completed_release, "a completed hold releases in its own finish path");
     }
 }

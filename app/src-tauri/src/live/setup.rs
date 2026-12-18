@@ -189,6 +189,22 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             "description": act_description(options.control_mode),
             "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
         }),
+        json!({
+            "name": "check",
+            "description": "Checks locally whether an action is done and whether a plan is stale before acting again.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "goal": text,
+                    "step": text,
+                    "before": text,
+                    "after": text,
+                    "evidence": text,
+                    "plan": text,
+                },
+                "required": ["goal", "step", "before", "after", "evidence", "plan"],
+            },
+        }),
     ];
     if options.delegate_hermes {
         tools.push(json!({

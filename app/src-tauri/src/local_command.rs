@@ -166,6 +166,16 @@ pub(crate) fn may_run_locally(mode: crate::behavior::ControlMode, target: Option
     mode == crate::behavior::ControlMode::Drive && target.is_none_or(|name| crate::confirm::classify("click", Some(name), None, &[], "", "").is_none())
 }
 
+/// Click report for the local fast lane: an unverified click never claims a plain "Clicked X.".
+fn click_report(result: &crate::fast_lane::FastLaneResult, fallback: &str) -> String {
+    let label = result.candidate.clone().unwrap_or_else(|| fallback.to_string());
+    if result.verified {
+        format!("Clicked {label}.")
+    } else {
+        format!("Clicked {label}, nothing changed.")
+    }
+}
+
 fn run_command(command: LocalCommand, mode: crate::behavior::ControlMode, started: Instant) -> Option<String> {
     match command {
         LocalCommand::Open(target) => {
@@ -198,7 +208,7 @@ fn run_command(command: LocalCommand, mode: crate::behavior::ControlMode, starte
                 result.reason,
                 if result.verified { "verified" } else { "unverified" }
             );
-            Some(format!("Clicked {label}."))
+            Some(click_report(&result, &target))
         }
     }
 }
@@ -259,5 +269,31 @@ mod tests {
         assert_eq!(parse_command("éééé please click Save"), None);
         assert_eq!(parse_command("click ééé click"), Some(LocalCommand::Click("ééé click".into())));
         assert_eq!(parse_command("open Notepad 😀"), Some(LocalCommand::Open("Notepad 😀".into())));
+    }
+
+    fn fast_lane_result(label: &str, verified: bool) -> crate::fast_lane::FastLaneResult {
+        crate::fast_lane::FastLaneResult {
+            auto_click: true,
+            clicked: true,
+            verified,
+            aborted: false,
+            reason: if verified { "verified" } else { "unverified" }.into(),
+            confidence: 1.0,
+            candidate: Some(label.into()),
+            center: Some((10, 10)),
+            scorer: "lexical",
+        }
+    }
+
+    #[test]
+    fn fast_lane_unverified_not_reported_as_clicked() {
+        let unverified = click_report(&fast_lane_result("Save", false), "Save");
+        assert_eq!(unverified, "Clicked Save, nothing changed.");
+        assert!(unverified.contains("nothing changed"));
+        assert_ne!(unverified, "Clicked Save.");
+        let verified = click_report(&fast_lane_result("Save", true), "Save");
+        assert_eq!(verified, "Clicked Save.");
+        let labelled = click_report(&fast_lane_result("#3", false), "fallback");
+        assert!(labelled == "Clicked #3, nothing changed.", "{labelled}");
     }
 }

@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use crate::frame_gate::ChangedBox;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -337,28 +338,55 @@ pub(crate) fn front_window_text_in_rect(rect: (i32, i32, i32, i32)) -> String {
 
 /// Run steps in order, stop at the first failure, when the owner says stop or when `before` refuses a step, then return what happened plus the fresh element list.
 pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, before: &mut dyn FnMut(&Step) -> Result<(), String>) -> Result<String, String> {
+    run_reporting(steps, stop, before, &mut |_| {})
+}
+
+/// Same as `run`, and hands each completed or failed step line to `on_step` as soon as it finishes.
+pub(crate) fn run_reporting(
+    steps: &[Step],
+    stop: &dyn Fn() -> bool,
+    before: &mut dyn FnMut(&Step) -> Result<(), String>,
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let mut report = Vec::new();
     for step in steps {
         validate(step)?;
     }
+    let watch = UiaEventWatch::start();
     for (index, step) in steps.iter().enumerate() {
         if stop() {
+            crate::act::input::release_held_inputs();
             return Err("stopped".into());
         }
         if let Err(reason) = before(step) {
-            report.push(format!("Stopped before step {} ({}): {reason}", index + 1, step.action));
+            if reason.starts_with("target_lost") {
+                reread_after_loss();
+            }
+            let line = format!("Stopped before step {} ({}): {reason}", index + 1, step.action);
+            on_step(&line);
+            report.push(line);
             break;
         }
-        match perform(step, stop) {
-            Ok(line) => report.push(line),
+        match perform_verified(step, stop, &watch) {
+            Ok(line) => {
+                on_step(&line);
+                report.push(line);
+            }
             Err(error) => {
-                report.push(format!("Step {} ({}) failed: {error}. Later steps were not run.", index + 1, step.action));
+                if stop() || error == "stopped" {
+                    crate::act::input::release_held_inputs();
+                    return Err("stopped".into());
+                }
+                if error.starts_with("target_lost") {
+                    reread_after_loss();
+                }
+                let line = format!("Step {} ({}) failed: {error}. Later steps were not run.", index + 1, step.action);
+                on_step(&line);
+                report.push(line);
                 break;
             }
         }
     }
-    // Let the UI settle before reading it back; after something that can load a page, wait until two reads agree.
-    std::thread::sleep(Duration::from_millis(300));
     let navigated = steps.iter().any(|s| matches!(s.action.as_str(), "click" | "double_click" | "key" | "open" | "focus"));
     let look_request = steps
         .iter()
@@ -368,15 +396,192 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, before: &mut dyn FnMu
             Some(amount) => LookPage::Page(amount.max(1)),
             None => LookPage::Next,
         });
-    match look_settled(navigated, look_request) {
-        Ok(elements) => report.push(elements),
+    if stop() {
+        crate::act::input::release_held_inputs();
+        return Err("stopped".into());
+    }
+    match look_settled_with(navigated, look_request, &watch, stop) {
+        Ok(elements) => {
+            if stop() {
+                crate::act::input::release_held_inputs();
+                return Err("stopped".into());
+            }
+            report.push(elements);
+        }
         Err(error) => {
+            if stop() {
+                crate::act::input::release_held_inputs();
+                return Err("stopped".into());
+            }
             // Steps already ran: report them, and force a photo next time instead of failing the whole call.
             *crate::lock_recovering(&LAST) = None;
             report.push(format!("The window's elements could not be read ({error}); add a photo step to see the result."));
         }
     }
     Ok(report.join("\n"))
+}
+
+fn reread_after_loss() {
+    let _ = read_front_window();
+}
+
+fn attach_frame_rect(before: &StepSignals, after: &mut StepSignals, probe: Option<&FrameProbe>) {
+    let Some(probe) = probe else { return };
+    let Some(rect) = after.target_rect.or(before.target_rect) else { return };
+    after.target_frame_rect = frame_rect_for_target(rect, probe.monitor, probe.width, probe.height);
+}
+
+fn judge_done(goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> bool {
+    crate::brain::judge::done(goal, step, before, after, evidence).done
+}
+
+fn verify_performed_step(
+    step: &Step,
+    before: &StepSignals,
+    after: &mut StepSignals,
+    frame_before: Option<&FrameProbe>,
+    frame_after: Option<&FrameProbe>,
+    watch: &UiaEventWatch,
+) -> VerifyOutcome {
+    attach_frame_rect(before, after, frame_after.or(frame_before));
+    let changed_box = frame_changed_box(frame_before, frame_after);
+    let target = before.target_name.as_deref().or(after.target_name.as_deref());
+    let event_name = watch.last_name();
+    verify_step(step, target, before, after, event_name.as_deref(), changed_box, judge_done)
+}
+
+fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch) -> Result<String, String> {
+    if !verifiable_action(step) {
+        return perform(step, stop);
+    }
+    watch.clear();
+    let before = observe_signals(step, false);
+    let frame_before = capture_frame_probe();
+    watch.clear();
+    let performed = perform(step, stop);
+    if stop() {
+        return Err("stopped".into());
+    }
+    let line = performed?;
+    let _ = watch.wait(Duration::from_millis(40));
+    if stop() {
+        return Err("stopped".into());
+    }
+    let mut after = observe_signals(step, true);
+    let frame_after = capture_frame_probe();
+    if stop() {
+        return Err("stopped".into());
+    }
+    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), watch);
+    if outcome.is_changed() || (step.action == "type" && line.starts_with("Typed")) {
+        return Ok(line);
+    }
+    let label = before
+        .target_name
+        .clone()
+        .or_else(|| after.target_name.clone())
+        .or_else(|| step.name.clone())
+        .or_else(|| step.id.map(|id| format!("#{id}")))
+        .unwrap_or_else(|| step_label(step));
+    let named = step
+        .name
+        .clone()
+        .or_else(|| listed_target_for(step).map(|item| item.name).filter(|name| !name.trim().is_empty()));
+    let uia_supported = named.as_deref().is_some_and(uia_invoke_supported);
+    let decision = super::failure_policy(
+        crate::behavior::ControlMode::Drive,
+        &step.action,
+        &label,
+        outcome,
+        1,
+        uia_supported,
+    );
+    match decision {
+        super::StepDecision::Continue => Ok(line),
+        super::StepDecision::RetryViaUiaInvoke => {
+            let Some(named) = named else {
+                return Err(format!(
+                    "{} \"{label}\" was not verified ({}); stopping to ask.",
+                    step.action.replace('_', " "),
+                    describe_verify_outcome(outcome)
+                ));
+            };
+            watch.clear();
+            let retry_before = observe_signals(step, false);
+            let retry_frame_before = capture_frame_probe();
+            watch.clear();
+            let retry_line = uia_invoke(&named)?;
+            if stop() {
+                return Err("stopped".into());
+            }
+            let _ = watch.wait(Duration::from_millis(40));
+            if stop() {
+                return Err("stopped".into());
+            }
+            let mut retry_after = observe_signals(step, true);
+            let retry_frame_after = capture_frame_probe();
+            if stop() {
+                return Err("stopped".into());
+            }
+            let retry_outcome = verify_performed_step(
+                step,
+                &retry_before,
+                &mut retry_after,
+                retry_frame_before.as_ref(),
+                retry_frame_after.as_ref(),
+                watch,
+            );
+            if retry_outcome.is_changed() {
+                return Ok(retry_line);
+            }
+            match super::failure_policy(
+                crate::behavior::ControlMode::Drive,
+                &step.action,
+                &label,
+                retry_outcome,
+                2,
+                false,
+            ) {
+                super::StepDecision::ReportTargetLost { message } => {
+                    reread_after_loss();
+                    Err(message)
+                }
+                super::StepDecision::StopAndAsk { prompt } => Err(prompt),
+                super::StepDecision::Continue => Ok(retry_line),
+                super::StepDecision::RetryViaUiaInvoke | super::StepDecision::AskHandsOn { .. } => Err(format!(
+                    "{} \"{label}\" did not work after two tries; stopping to ask.",
+                    step.action.replace('_', " ")
+                )),
+            }
+        }
+        super::StepDecision::AskHandsOn { prompt } | super::StepDecision::StopAndAsk { prompt } => Err(prompt),
+        super::StepDecision::ReportTargetLost { message } => {
+            reread_after_loss();
+            Err(message)
+        }
+    }
+}
+
+/// Background-mode action verification: UIA Invoke/pattern action, then the same verify_step checks as Drive.
+pub(crate) fn verify_background_action(step: &Step, action: impl FnOnce() -> Result<String, String>) -> Result<(String, VerifyOutcome), String> {
+    if !verifiable_action(step) {
+        return action().map(|line| (line, VerifyOutcome::Changed));
+    }
+    let watch = UiaEventWatch::start();
+    watch.clear();
+    let before = observe_signals(step, false);
+    let frame_before = capture_frame_probe();
+    watch.clear();
+    let line = action()?;
+    let _ = watch.wait(Duration::from_millis(40));
+    let mut after = observe_signals(step, true);
+    let frame_after = capture_frame_probe();
+    let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), &watch);
+    Ok((line, outcome))
+}
+
+pub(crate) fn reread_after_target_lost() {
+    reread_after_loss();
 }
 
 fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
@@ -452,7 +657,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
                     return Err(super::stops::refusal(stop));
                 }
             }
-            type_verified_inner(text, false, stop, false)
+            type_verified_inner(text, false, &|| stop() || super::take_back::check().is_err(), false)
         }
         "key" => {
             refuse_command_line()?;
@@ -485,7 +690,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             let coordinate = step.id.is_none() && step.name.is_none() && step.to_id.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(from.0, from.1) } else { None };
-            super::input::mouse_drag_screen(fraction(from)?, fraction(to)?, super::input::MouseButton::Left, &[])?;
+            super::input::mouse_drag_screen_checked(fraction(from)?, fraction(to)?, super::input::MouseButton::Left, &[], &|| stop())?;
             if coordinate {
                 sync_snapshot_to_foreground(before, root);
             } else if step.id.is_some() {
@@ -494,7 +699,19 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             Ok(format!("Dragged {} to {}.", start.describe(), describe(step.to_id)))
         }
         "wait" => {
-            std::thread::sleep(Duration::from_millis(u64::from(step.amount.unwrap_or(1000).min(5000))));
+            let millis = u64::from(step.amount.unwrap_or(1000).min(5000));
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            loop {
+                if stop() || super::take_back::check().is_err() {
+                    return Err("stopped".into());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let slice = deadline.saturating_duration_since(now).min(Duration::from_millis(15));
+                std::thread::sleep(slice);
+            }
             Ok("Waited.".into())
         }
         "learn" => {
@@ -566,6 +783,391 @@ impl ResolvedTarget {
     }
 }
 
+/// Outcome of checking whether a step visibly changed the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyOutcome {
+    Changed,
+    NoChange,
+    /// Pixels changed, but only outside the target region and with no target UIA event.
+    ChangedElsewhere,
+    TargetLost,
+}
+
+impl VerifyOutcome {
+    pub(crate) fn is_changed(self) -> bool {
+        matches!(self, Self::Changed)
+    }
+
+    pub(crate) fn is_no_change(self) -> bool {
+        matches!(self, Self::NoChange | Self::ChangedElsewhere)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::NoChange => "no_change",
+            Self::ChangedElsewhere => "changed_elsewhere",
+            Self::TargetLost => "target_lost",
+        }
+    }
+}
+
+/// Everything verification reads before and after one step.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StepSignals {
+    pub target_lost: bool,
+    pub target_present: bool,
+    pub target_name: Option<String>,
+    pub target_rect: Option<(i32, i32, i32, i32)>,
+    /// Target rectangle converted into the frame gate's pixel coordinates.
+    pub target_frame_rect: Option<(i32, i32, i32, i32)>,
+    pub target_value: String,
+    pub target_selected: Option<bool>,
+    pub target_toggled: Option<bool>,
+    pub target_focused: bool,
+    pub focused: String,
+    pub focused_value: String,
+    pub scroll_percent: Option<f64>,
+    pub scroll_horizontal_percent: Option<f64>,
+}
+
+fn names_target(event: &str, target: &str) -> bool {
+    let event = event.trim().to_lowercase();
+    let target = target.trim().to_lowercase();
+    !event.is_empty() && !target.is_empty() && (event == target || event.contains(&target))
+}
+
+fn signals_summary(signals: &StepSignals) -> String {
+    format!(
+        "present={} name={:?} value={:?} selected={:?} toggled={:?} focused={} focused_value={:?} scroll={:?} scroll_x={:?}",
+        signals.target_present,
+        signals.target_name.as_deref().unwrap_or(""),
+        signals.target_value,
+        signals.target_selected,
+        signals.target_toggled,
+        signals.focused,
+        signals.focused_value,
+        signals.scroll_percent,
+        signals.scroll_horizontal_percent
+    )
+}
+
+fn step_label(step: &Step) -> String {
+    let what = step
+        .name
+        .clone()
+        .or_else(|| step.id.map(|id| format!("#{id}")))
+        .or_else(|| step.text.clone().map(|text| text.chars().take(24).collect::<String>()))
+        .unwrap_or_else(|| step.action.replace('_', " "));
+    format!("{} {}", step.action.replace('_', " "), what).trim().to_string()
+}
+
+/// One verification path for every step: UIA events naming the target, SelectionItem/Toggle/scroll/focus/value
+/// read-back, and the frame gate's changed box overlapping the target region, then the local judge's done check.
+/// A change only elsewhere is `changed_elsewhere`, which callers treat like no change.
+pub(crate) fn verify_step(
+    step: &Step,
+    target: Option<&str>,
+    before: &StepSignals,
+    after: &StepSignals,
+    event_target: Option<&str>,
+    changed_box: Option<ChangedBox>,
+    judge: impl FnOnce(&str, &str, &str, &str, &str) -> bool,
+) -> VerifyOutcome {
+    if before.target_lost || after.target_lost {
+        return VerifyOutcome::TargetLost;
+    }
+    let target_name = target
+        .or(before.target_name.as_deref())
+        .or(after.target_name.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut evidence: Vec<&str> = Vec::new();
+    if event_target.is_some_and(|event| names_target(event, &target_name)) {
+        evidence.push("uia_event_target");
+    }
+    if before.target_selected != after.target_selected && (before.target_selected.is_some() || after.target_selected.is_some()) {
+        evidence.push("selection_state_changed");
+    }
+    if before.target_toggled != after.target_toggled && (before.target_toggled.is_some() || after.target_toggled.is_some()) {
+        evidence.push("toggle_state_changed");
+    }
+    if let (Some(before_scroll), Some(after_scroll)) = (before.scroll_percent, after.scroll_percent) {
+        if (before_scroll - after_scroll).abs() >= 0.005 {
+            evidence.push("scroll_percent_changed");
+        }
+    }
+    if let (Some(before_scroll), Some(after_scroll)) = (before.scroll_horizontal_percent, after.scroll_horizontal_percent) {
+        if (before_scroll - after_scroll).abs() >= 0.005 {
+            evidence.push("scroll_percent_changed");
+        }
+    }
+    if before.focused_value != after.focused_value
+        && (step.action == "type" || !before.focused_value.is_empty() || !after.focused_value.is_empty())
+    {
+        evidence.push("focused_value_changed");
+    }
+    if before.focused != after.focused && (names_target(&after.focused, &target_name) || names_target(&before.focused, &target_name)) {
+        evidence.push("focus_changed");
+    }
+    if !before.target_focused && after.target_focused {
+        evidence.push("target_focused");
+    }
+    if before.target_value != after.target_value && (before.target_present || after.target_present) {
+        evidence.push("target_value_changed");
+    }
+    if before.target_present && !after.target_present {
+        evidence.push("target_disappeared");
+    }
+    if let (Some(before_rect), Some(after_rect)) = (before.target_rect, after.target_rect) {
+        let moved = (before_rect.0 - after_rect.0).abs() > 4
+            || (before_rect.1 - after_rect.1).abs() > 4
+            || (before_rect.2 - after_rect.2).abs() > 4
+            || (before_rect.3 - after_rect.3).abs() > 4;
+        if moved || before.target_name != after.target_name {
+            evidence.push("target_moved_or_renamed");
+        }
+    }
+    let target_frame_rect = after
+        .target_frame_rect
+        .or(before.target_frame_rect)
+        .or(after.target_rect)
+        .or(before.target_rect);
+    let frame_overlap = changed_box
+        .zip(target_frame_rect)
+        .is_some_and(|(changed, target)| rects_overlap((changed.left, changed.top, changed.right, changed.bottom), target));
+    if frame_overlap {
+        evidence.push("frame_region_changed");
+    }
+    let elsewhere = changed_box.is_some() && !frame_overlap;
+    let evidence_text = if evidence.is_empty() {
+        if elsewhere {
+            "changed_elsewhere: pixels changed only outside the target".to_string()
+        } else {
+            "no_change".to_string()
+        }
+    } else {
+        evidence.join(", ")
+    };
+    let before_summary = signals_summary(before);
+    let after_summary = signals_summary(after);
+    let label = step_label(step);
+    let judged_done = judge(&step.action, &label, &before_summary, &after_summary, &evidence_text);
+    if !evidence.is_empty() {
+        return VerifyOutcome::Changed;
+    }
+    if elsewhere {
+        return VerifyOutcome::ChangedElsewhere;
+    }
+    if judged_done {
+        VerifyOutcome::Changed
+    } else {
+        VerifyOutcome::NoChange
+    }
+}
+
+/// Maps a physical target rectangle into frame-gate pixels for the monitor the frame covers.
+pub(crate) fn frame_rect_for_target(
+    rect: (i32, i32, i32, i32),
+    monitor: (i32, i32, u32, u32),
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    let (mx, my, mw, mh) = monitor;
+    if frame_width == 0 || frame_height == 0 || mw == 0 || mh == 0 {
+        return None;
+    }
+    let sx = f64::from(frame_width) / f64::from(mw);
+    let sy = f64::from(frame_height) / f64::from(mh);
+    let left = (((f64::from(rect.0) - f64::from(mx)) * sx).floor() as i64).clamp(0, i64::from(frame_width)) as i32;
+    let top = (((f64::from(rect.1) - f64::from(my)) * sy).floor() as i64).clamp(0, i64::from(frame_height)) as i32;
+    let right = (((f64::from(rect.2) - f64::from(mx)) * sx).ceil() as i64).clamp(0, i64::from(frame_width)) as i32;
+    let bottom = (((f64::from(rect.3) - f64::from(my)) * sy).ceil() as i64).clamp(0, i64::from(frame_height)) as i32;
+    (right > left && bottom > top).then_some((left, top, right, bottom))
+}
+
+/// A keyboard shortcut read from a listed item's label, offered instead of clicking an absent target or one
+/// without a UIA Invoke pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyboardRoute {
+    pub item_id: Option<usize>,
+    pub label: String,
+    pub keys: Vec<String>,
+}
+
+impl KeyboardRoute {
+    pub(crate) fn shortcut(&self) -> String {
+        self.keys
+            .iter()
+            .map(|key| match key.as_str() {
+                "ctrl" => "Ctrl".to_string(),
+                "alt" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                "win" => "Win".to_string(),
+                other => other.to_uppercase(),
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    pub(crate) fn offer(&self) -> String {
+        format!(
+            "keyboard_route: \"{}\" has shortcut {}; next step: key {} instead of clicking",
+            self.label,
+            self.shortcut(),
+            serde_json::to_string(&self.keys).unwrap_or_else(|_| "[]".into())
+        )
+    }
+}
+
+fn shortcut_keys(token: &str) -> Option<Vec<String>> {
+    let trimmed = token.trim().trim_matches(|c| matches!(c, '(' | ')' | '[' | ']')).trim();
+    if !trimmed.contains('+') {
+        return None;
+    }
+    let keys: Vec<String> = trimmed
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if keys.is_empty() || super::input::global_hotkey_vks(&keys).is_err() {
+        return None;
+    }
+    Some(keys)
+}
+
+/// Pure: splits "Save Ctrl+S" or "Save (Ctrl+S)" into its visible label and a valid key chord.
+pub(crate) fn label_shortcut(name: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.rsplitn(2, char::is_whitespace);
+    let tail = parts.next().unwrap_or_default();
+    let head = parts.next().unwrap_or_default().trim();
+    if let Some(keys) = shortcut_keys(tail) {
+        if !head.is_empty() {
+            return Some((head.to_string(), keys));
+        }
+    }
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') {
+            let keys = shortcut_keys(&trimmed[open + 1..trimmed.len() - 1])?;
+            let head = trimmed[..open].trim();
+            if !head.is_empty() {
+                return Some((head.to_string(), keys));
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('&') {
+        let mut chars = rest.chars();
+        if let Some(letter) = chars.next().filter(|c| c.is_ascii_alphanumeric()) {
+            let label = format!("{}{}", letter, chars.as_str()).trim().to_string();
+            let keys = vec!["alt".to_string(), letter.to_ascii_lowercase().to_string()];
+            if super::input::global_hotkey_vks(&keys).is_ok() {
+                return Some((label, keys));
+            }
+        }
+    }
+    None
+}
+
+/// Pure: finds an item whose visible label or shortcut matches `target`, returning the key chord to press.
+pub(crate) fn keyboard_route(target: &str, items: &[ItemSnapshot]) -> Option<KeyboardRoute> {
+    let wanted = target.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<KeyboardRoute> = items
+        .iter()
+        .filter_map(|item| {
+            let (label, keys) = label_shortcut(&item.name)?;
+            let base = label.trim().to_lowercase();
+            let whole = item.name.trim().to_lowercase();
+            (base == wanted || whole == wanted).then(|| KeyboardRoute {
+                item_id: Some(item.id),
+                label,
+                keys,
+            })
+        })
+        .collect();
+    candidates.sort_by_key(|route| route.item_id);
+    candidates.into_iter().next()
+}
+
+pub(crate) fn keyboard_route_for(target: &str) -> Option<KeyboardRoute> {
+    if let Some(summary) = current_summary() {
+        if let Some(route) = keyboard_route(target, &summary.items) {
+            return Some(route);
+        }
+    }
+    let (_, _, elements) = read_front_window().ok()?;
+    let items: Vec<ItemSnapshot> = elements.iter().map(element_snapshot).collect();
+    keyboard_route(target, &items)
+}
+
+fn element_snapshot(element: &Element) -> ItemSnapshot {
+    ItemSnapshot {
+        id: element.id,
+        source: element.source.as_str(),
+        role: element.role,
+        name: element.name.clone(),
+        value: element.value.clone(),
+        rect: element.rect,
+    }
+}
+
+/// Pure: retained-absence policy. A high absence score scrolls the container up to three times or expands a
+/// named menu first, then asks rather than clicking a guessed nearby target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AbsentOutcome {
+    Found,
+    Ask(String),
+}
+
+pub(crate) const ABSENT_SCROLL_TRIES: usize = 3;
+
+pub(crate) fn recover_absent(
+    target: &str,
+    absent: f32,
+    threshold: f32,
+    menu: Option<&str>,
+    mut find: impl FnMut() -> bool,
+    mut expand: impl FnMut(&str) -> bool,
+    mut scroll: impl FnMut() -> bool,
+) -> AbsentOutcome {
+    if !absent.is_finite() || absent < threshold {
+        return AbsentOutcome::Ask(format!("target_not_in_list: no element named \"{target}\"; look again or ask the user"));
+    }
+    if let Some(menu) = menu.map(str::trim).filter(|menu| !menu.is_empty()) {
+        if expand(menu) && find() {
+            return AbsentOutcome::Found;
+        }
+    }
+    for _ in 0..ABSENT_SCROLL_TRIES {
+        if !scroll() {
+            break;
+        }
+        if find() {
+            return AbsentOutcome::Found;
+        }
+    }
+    AbsentOutcome::Ask(format!(
+        "couldn't find \"{target}\" after scrolling; ask the user where it is instead of clicking nearby"
+    ))
+}
+
+struct NamedGrounding {
+    element: Result<Element, String>,
+    absent: f32,
+}
+
+fn judge_pick(goal: &str, candidates: &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult {
+    let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
+    crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
+}
+
 /// Exact visible label matched against a fresh read of the front window, with
 /// the local judge ranking the candidates when the exact name does not uniquely match.
 fn named_target(step: &Step) -> Result<Element, String> {
@@ -573,21 +1175,96 @@ fn named_target(step: &Step) -> Result<Element, String> {
     let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
     let (_, _, elements) = read_front_window()
         .map_err(|error| format!("could not re-read the front window to find \"{name}\": {error}"))?;
+    let thresholds = crate::behavior::judge_thresholds();
     let matches = matching_element_indices(&elements, name, role);
-    match matches.as_slice() {
-        [] => ground_named_with_judge(&elements, name, role, 0, crate::behavior::judge_thresholds(), |goal, candidates| {
-            let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
-            crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
-        }),
+    let items: Vec<ItemSnapshot> = elements.iter().map(element_snapshot).collect();
+    let grounding = match matches.as_slice() {
+        [] => ground_named_absent(&elements, name, role, 0, thresholds, judge_pick),
         [index] => {
             let element = elements[*index].clone();
             record_last_target(element.rect);
-            Ok(element)
+            return Ok(element);
         }
-        many => ground_named_with_judge(&elements, name, role, many.len(), crate::behavior::judge_thresholds(), |goal, candidates| {
-            let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
-            crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
-        }),
+        many => ground_named_absent(&elements, name, role, many.len(), thresholds, judge_pick),
+    };
+    match grounding.element {
+        Ok(element) => Ok(element),
+        Err(error) => {
+            if role.is_none() {
+                if let Some(route) = keyboard_route(name, &items) {
+                    return Err(route.offer());
+                }
+            }
+            if grounding.absent >= thresholds.absent {
+                if let Some(element) = recover_named_absent(step, name, role, grounding.absent, thresholds.absent) {
+                    return Ok(element);
+                }
+                return Err(format!(
+                    "couldn't find \"{name}\" after scrolling; ask the user where it is instead of clicking nearby"
+                ));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn recover_named_absent(step: &Step, name: &str, role: Option<&str>, absent: f32, threshold: f32) -> Option<Element> {
+    let menu = step
+        .name
+        .as_deref()
+        .and_then(|name| name.split_once(" > "))
+        .map(|(menu, _)| menu.trim().to_string())
+        .filter(|menu| !menu.is_empty());
+    let label = step
+        .name
+        .as_deref()
+        .and_then(|name| name.split_once(" > "))
+        .map(|(_, label)| label.trim())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(name)
+        .to_string();
+    let mode = crate::behavior::load().mode;
+    let mut recovered: Option<Element> = None;
+    let outcome = recover_absent(
+        &label,
+        absent,
+        threshold,
+        menu.as_deref(),
+        || {
+            let Ok((_, _, elements)) = read_front_window() else { return false };
+            let indices = matching_element_indices(&elements, &label, role);
+            if indices.len() == 1 {
+                recovered = elements.get(indices[0]).cloned();
+                recovered.is_some()
+            } else {
+                false
+            }
+        },
+        |menu_name| {
+            let Ok((_, _, elements)) = read_front_window() else { return false };
+            let Some(index) = matching_element_indices(&elements, menu_name, None).first().copied() else {
+                return false;
+            };
+            let Some(menu) = elements.get(index) else { return false };
+            let (x, y) = centre(menu.rect);
+            if mode == crate::behavior::ControlMode::Background {
+                uia_invoke(menu_name).is_ok()
+            } else {
+                super::input::mouse_click_pixels_button(x, y, super::input::MouseButton::Left, false).is_ok()
+            }
+        },
+        || {
+            if mode == crate::behavior::ControlMode::Background {
+                uia_scroll_down()
+            } else {
+                let Some((x, y)) = foreground_center() else { return false };
+                scroll(x, y, "down", 3).is_ok()
+            }
+        },
+    );
+    match outcome {
+        AbsentOutcome::Found => recovered,
+        AbsentOutcome::Ask(_) => None,
     }
 }
 
@@ -602,6 +1279,17 @@ fn ground_named_with_judge(
     thresholds: crate::brain::judge::JudgeThresholds,
     pick: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult,
 ) -> Result<Element, String> {
+    ground_named_absent(elements, name, role, exact_matches, thresholds, pick).element
+}
+
+fn ground_named_absent(
+    elements: &[Element],
+    name: &str,
+    role: Option<&str>,
+    exact_matches: usize,
+    thresholds: crate::brain::judge::JudgeThresholds,
+    pick: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult,
+) -> NamedGrounding {
     let role_label = role.map(str::to_ascii_lowercase).unwrap_or_else(|| "element".into());
     let filtered: Vec<(usize, &Element)> = elements
         .iter()
@@ -618,21 +1306,23 @@ fn ground_named_with_judge(
     } else {
         pick(name, &candidates)
     };
+    let absent = result.absent;
     if result.confident(thresholds) {
         if let Some(id) = result.id {
             if let Some((_, element)) = filtered.iter().find(|(index, _)| *index == id) {
                 record_last_target(element.rect);
-                return Ok((*element).clone());
+                return NamedGrounding { element: Ok((*element).clone()), absent };
             }
         }
     }
-    if exact_matches > 1 {
-        Err(format!(
+    let error = if exact_matches > 1 {
+        format!(
             "ambiguous: {exact_matches} elements match {role_label} \"{name}\"; look again or use an id from the last list or add a role to narrow"
-        ))
+        )
     } else {
-        Err(format!("target_not_in_list: no {role_label} named \"{name}\" in the front window; look again"))
-    }
+        format!("target_not_in_list: no {role_label} named \"{name}\" in the front window; look again")
+    };
+    NamedGrounding { element: Err(error), absent }
 }
 
 fn target_lost_message(subject: &str) -> String {
@@ -1002,6 +1692,10 @@ enum LookPage {
     Page(u32),
 }
 
+const SETTLE_CAP: Duration = Duration::from_secs(2);
+const SETTLE_QUIET: Duration = Duration::from_millis(180);
+const SETTLE_EVENT_QUIET: Duration = Duration::from_millis(80);
+
 fn look_page_number(request: LookPage, previous: Option<u32>) -> u32 {
     match request {
         LookPage::First => 1,
@@ -1010,30 +1704,94 @@ fn look_page_number(request: LookPage, previous: Option<u32>) -> u32 {
     }
 }
 
-/// Read the front window's elements (after a page settles when asked), keep them for the next steps, and render them for the model.
+/// Event-driven settle: waits for UIA focus/structure events in short slices, reads after each quiet period,
+/// and stops once the view agrees or the quiet window passes after events; bounded by `cap` and `stop`.
+fn settle_view<V>(
+    mut view: V,
+    cap: Duration,
+    stop: &dyn Fn() -> bool,
+    mut wait_event: impl FnMut(Duration) -> bool,
+    mut read: impl FnMut() -> Result<V, String>,
+    same: impl Fn(&V, &V) -> bool,
+) -> V {
+    let started = Instant::now();
+    let mut saw_event = false;
+    let mut quiet_elapsed = Duration::ZERO;
+    loop {
+        if stop() || started.elapsed() >= cap {
+            break;
+        }
+        let remaining = cap.saturating_sub(started.elapsed());
+        let quiet = if saw_event { SETTLE_EVENT_QUIET } else { SETTLE_QUIET };
+        let slice = SETTLE_SLICE.min(quiet).min(remaining);
+        if wait_event(slice) {
+            saw_event = true;
+        } else {
+            quiet_elapsed += slice;
+            if quiet_elapsed < quiet && started.elapsed() < cap && !stop() {
+                continue;
+            }
+        }
+        quiet_elapsed = Duration::ZERO;
+        let Ok(next) = read() else {
+            continue;
+        };
+        let stable = same(&view, &next);
+        view = next;
+        if stable {
+            if saw_event {
+                // Let a burst of follow-up events finish before accepting the view.
+                let mut quiet = Duration::ZERO;
+                while quiet < SETTLE_EVENT_QUIET && started.elapsed() < cap && !stop() {
+                    let remaining = cap.saturating_sub(started.elapsed());
+                    let slice = SETTLE_SLICE.min(SETTLE_EVENT_QUIET - quiet).min(remaining);
+                    if wait_event(slice) {
+                        quiet = Duration::ZERO;
+                    } else {
+                        quiet += slice;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    view
+}
+
+const SETTLE_SLICE: Duration = Duration::from_millis(15);
+
+/// Read the front window's elements (after a UIA event-driven settle when asked), keep them for the next steps, and render them for the model.
 fn look_settled(settle: bool, request: LookPage) -> Result<String, String> {
+    let watch = UiaEventWatch::start();
+    look_settled_with(settle, request, &watch, &|| false)
+}
+
+fn look_settled_with(settle: bool, request: LookPage, watch: &UiaEventWatch, stop: &dyn Fn() -> bool) -> Result<String, String> {
     let items_gen = ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire);
     // A page that is still loading makes UI Automation fail for a moment; retry briefly.
     let mut attempt = read_front_window();
     for _ in 0..3 {
-        if attempt.is_ok() {
+        if attempt.is_ok() || stop() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(400));
+        for _ in 0..8 {
+            if stop() {
+                break;
+            }
+            watch.wait(SETTLE_SLICE);
+        }
         attempt = read_front_window();
     }
     let mut view = attempt?;
     if settle {
-        // ponytail: fixed 400 ms polls, at most 2 s; an event-driven wait (UIA structure-changed) if this is too slow.
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(400));
-            let Ok(next) = read_front_window() else { break };
-            let stable = same_view(&view, &next);
-            view = next;
-            if stable {
-                break;
-            }
-        }
+        view = settle_view(
+            view,
+            SETTLE_CAP,
+            stop,
+            |timeout| watch.wait(timeout),
+            read_front_window,
+            same_view,
+        );
     }
     let (title, process, elements) = view;
     let key = lesson_key(&process, &elements);
@@ -2033,6 +2791,23 @@ fn uia_element(wanted: &str) -> Result<windows::Win32::UI::Accessibility::IUIAut
     }
 }
 
+/// Background mode: whether the named control exposes the UIA Invoke pattern (used before a Drive retry).
+#[cfg(windows)]
+pub(crate) fn uia_invoke_supported(name: &str) -> bool {
+    use windows::Win32::UI::Accessibility::*;
+    let Ok(element) = uia_element(name.trim()) else { return false };
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            .is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn uia_invoke_supported(_name: &str) -> bool {
+    false
+}
+
 /// Background mode: activates a control through its UI Automation Invoke pattern without touching the mouse or keyboard.
 #[cfg(windows)]
 pub(crate) fn uia_invoke(name: &str) -> Result<String, String> {
@@ -2393,6 +3168,465 @@ fn focus_or_open(app: &str) -> Value {
         }
     }
     focused
+}
+
+/// Registers UIA focus and structure-changed handlers for one settle/verify window; falls back to no events if UIA fails.
+struct UiaEventWatch {
+    #[cfg(windows)]
+    inner: uia_events::Watch,
+}
+
+impl UiaEventWatch {
+    fn start() -> Self {
+        #[cfg(windows)]
+        {
+            Self { inner: uia_events::Watch::start() }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    fn clear(&self) {
+        #[cfg(windows)]
+        self.inner.clear();
+    }
+
+    /// Waits up to `timeout` for a focus or structure-changed event; true when one arrived.
+    fn wait(&self, timeout: Duration) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.wait(timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout;
+            false
+        }
+    }
+
+    fn last_name(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.inner.last_name()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+mod uia_events {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use windows::core::{GUID, HRESULT, Interface};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationFocusChangedEventHandler,
+        IUIAutomationStructureChangedEventHandler, StructureChangeType, TreeScope_Subtree,
+    };
+
+    use super::{automation, front_window};
+
+    #[derive(Default)]
+    struct Inner {
+        generation: u64,
+        last_name: String,
+    }
+
+    #[derive(Default)]
+    struct State {
+        inner: Mutex<Inner>,
+        changed: Condvar,
+    }
+
+    impl State {
+        fn record(&self, name: String) {
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            if !name.trim().is_empty() {
+                inner.last_name = name;
+            }
+            self.changed.notify_all();
+        }
+
+        fn name(&self) -> Option<String> {
+            let inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            (!inner.last_name.trim().is_empty()).then(|| inner.last_name.clone())
+        }
+    }
+
+    #[repr(C)]
+    struct Handler {
+        vtable: *const c_void,
+        refs: AtomicU32,
+        state: Arc<State>,
+    }
+
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type RefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    #[repr(C)]
+    struct FocusVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: RefFn,
+        release: RefFn,
+        handle_focus: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct StructureVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: RefFn,
+        release: RefFn,
+        handle_structure: unsafe extern "system" fn(*mut c_void, *mut c_void, StructureChangeType, *const c_void) -> HRESULT,
+    }
+
+    fn handler(this: *mut c_void) -> &'static Handler {
+        unsafe { &*(this as *const Handler) }
+    }
+
+    fn element_name(sender: *mut c_void) -> String {
+        if sender.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let Some(element) = <IUIAutomationElement as Interface>::from_raw_borrowed(&sender) else {
+                return String::new();
+            };
+            element.CurrentName().ok().map(|name| name.to_string()).unwrap_or_default()
+        }
+    }
+
+    unsafe extern "system" fn focus_query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        query_interface(this, iid, out, <IUIAutomationFocusChangedEventHandler as Interface>::IID)
+    }
+
+    unsafe extern "system" fn structure_query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        query_interface(this, iid, out, <IUIAutomationStructureChangedEventHandler as Interface>::IID)
+    }
+
+    fn query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void, interface_iid: GUID) -> HRESULT {
+        if iid.is_null() || out.is_null() {
+            return HRESULT(0x8000_4003u32 as i32);
+        }
+        let iid = unsafe { *iid };
+        if iid == <windows::core::IUnknown as Interface>::IID || iid == interface_iid {
+            unsafe {
+                *out = this;
+                add_ref(this);
+            }
+            HRESULT(0)
+        } else {
+            unsafe { *out = std::ptr::null_mut() };
+            HRESULT(0x8000_4002u32 as i32)
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        handler(this).refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let current = handler(this);
+        let before = current.refs.fetch_sub(1, Ordering::Release);
+        if before == 1 {
+            unsafe {
+                drop(Box::from_raw(this as *mut Handler));
+            }
+            0
+        } else {
+            before - 1
+        }
+    }
+
+    unsafe extern "system" fn focus_handle_focus(this: *mut c_void, sender: *mut c_void) -> HRESULT {
+        if !this.is_null() {
+            handler(this).state.record(element_name(sender));
+        }
+        HRESULT(0)
+    }
+
+    unsafe extern "system" fn structure_handle_change(this: *mut c_void, sender: *mut c_void, _change: StructureChangeType, _runtime_id: *const c_void) -> HRESULT {
+        if !this.is_null() {
+            handler(this).state.record(element_name(sender));
+        }
+        HRESULT(0)
+    }
+
+    static FOCUS_VTABLE: FocusVtbl = FocusVtbl {
+        query_interface: focus_query_interface,
+        add_ref,
+        release,
+        handle_focus: focus_handle_focus,
+    };
+    static STRUCTURE_VTABLE: StructureVtbl = StructureVtbl {
+        query_interface: structure_query_interface,
+        add_ref,
+        release,
+        handle_structure: structure_handle_change,
+    };
+
+    fn new_handler(vtable: *const c_void, state: Arc<State>) -> *mut c_void {
+        Box::into_raw(Box::new(Handler { vtable, refs: AtomicU32::new(1), state })) as *mut c_void
+    }
+
+    pub(super) struct Watch {
+        state: Arc<State>,
+        registration: Option<Registration>,
+    }
+
+    struct Registration {
+        automation: windows::Win32::UI::Accessibility::IUIAutomation,
+        focus: Option<IUIAutomationFocusChangedEventHandler>,
+        structure: Option<(IUIAutomationElement, IUIAutomationStructureChangedEventHandler)>,
+    }
+
+    impl Watch {
+        pub(super) fn start() -> Self {
+            let state = Arc::new(State::default());
+            let registration = register(state.clone());
+            Self { state, registration }
+        }
+
+        pub(super) fn clear(&self) {
+            let mut inner = self.state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.last_name.clear();
+        }
+
+        pub(super) fn wait(&self, timeout: std::time::Duration) -> bool {
+            let inner = self.state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let generation = inner.generation;
+            let (inner, _) = self
+                .state
+                .changed
+                .wait_timeout_while(inner, timeout, |inner| inner.generation == generation)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.generation != generation
+        }
+
+        pub(super) fn last_name(&self) -> Option<String> {
+            self.state.name()
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let Some(registration) = self.registration.take() else { return };
+            unsafe {
+                if let Some(focus) = &registration.focus {
+                    let _ = registration.automation.RemoveFocusChangedEventHandler(focus);
+                }
+                if let Some((root, structure)) = &registration.structure {
+                    let _ = registration.automation.RemoveStructureChangedEventHandler(root, structure);
+                }
+            }
+        }
+    }
+
+    fn register(state: Arc<State>) -> Option<Registration> {
+        let automation = automation().ok()?;
+        let root = unsafe {
+            front_window()
+                .and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok())
+                .or_else(|| automation.GetRootElement().ok())
+        };
+        let focus_raw = new_handler(&FOCUS_VTABLE as *const _ as *const c_void, state.clone());
+        let focus: IUIAutomationFocusChangedEventHandler = unsafe { Interface::from_raw(focus_raw) };
+        let focus = unsafe { automation.AddFocusChangedEventHandler(None::<&IUIAutomationCacheRequest>, &focus) }
+            .ok()
+            .map(|_| focus);
+        let structure = root.and_then(|root| {
+            let raw = new_handler(&STRUCTURE_VTABLE as *const _ as *const c_void, state);
+            let handler: IUIAutomationStructureChangedEventHandler = unsafe { Interface::from_raw(raw) };
+            unsafe {
+                automation
+                    .AddStructureChangedEventHandler(&root, TreeScope_Subtree, None::<&IUIAutomationCacheRequest>, &handler)
+                    .ok()
+            }
+            .map(|_| (root, handler))
+        });
+        (!focus.is_none() || structure.is_some()).then_some(Registration { automation, focus, structure })
+    }
+}
+
+/// A before/after screen capture for frame-region verification.
+struct FrameProbe {
+    signature: crate::frame_gate::PixelSignature,
+    width: u32,
+    height: u32,
+    monitor: (i32, i32, u32, u32),
+}
+
+fn capture_frame_probe() -> Option<FrameProbe> {
+    let monitor = crate::platform::monitors::active_monitor_rect()?;
+    let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)).ok()?;
+    let signature = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+    Some(FrameProbe { signature, width: frame.width, height: frame.height, monitor })
+}
+
+fn frame_changed_box(before: Option<&FrameProbe>, after: Option<&FrameProbe>) -> Option<ChangedBox> {
+    let (before, after) = (before?, after?);
+    crate::frame_gate::pixel_changes(&before.signature, &after.signature, crate::behavior::frame_threshold())
+}
+
+fn listed_target_for(step: &Step) -> Option<ItemSnapshot> {
+    let summary = current_summary()?;
+    if let Some(id) = step.id {
+        return summary.items.iter().find(|item| item.id == id).cloned();
+    }
+    if let Some(name) = step.name.as_deref() {
+        let wanted = name.trim().to_lowercase();
+        let matches: Vec<&ItemSnapshot> = summary
+            .items
+            .iter()
+            .filter(|item| {
+                item.name.trim().to_lowercase() == wanted
+                    && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0].clone());
+        }
+        return summary.items.iter().find(|item| item.name.trim().to_lowercase() == wanted).cloned();
+    }
+    None
+}
+
+#[cfg(windows)]
+fn uia_target_state(name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Option<f64>, bool) {
+    use windows::Win32::UI::Accessibility::*;
+    let Ok(element) = uia_element(name) else {
+        return (None, None, None, None, false);
+    };
+    unsafe {
+        let selected = element
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .ok()
+            .and_then(|pattern| pattern.CurrentIsSelected().ok().map(|flag| flag.as_bool()));
+        let toggled = element
+            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            .ok()
+            .and_then(|pattern| pattern.CurrentToggleState().ok().map(|state| state != ToggleState_Off));
+        let (scroll_vertical, scroll_horizontal) = element
+            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            .ok()
+            .map(|pattern| {
+                let vertical = pattern.CurrentVerticalScrollPercent().ok().filter(|percent| percent.is_finite());
+                let horizontal = pattern.CurrentHorizontalScrollPercent().ok().filter(|percent| percent.is_finite());
+                (vertical, horizontal)
+            })
+            .unwrap_or((None, None));
+        let focused = element.CurrentHasKeyboardFocus().ok().is_some_and(|flag| flag.as_bool());
+        (selected, toggled, scroll_vertical, scroll_horizontal, focused)
+    }
+}
+
+#[cfg(not(windows))]
+fn uia_target_state(_name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Option<f64>, bool) {
+    (None, None, None, None, false)
+}
+
+#[cfg(windows)]
+fn uia_scroll_down() -> bool {
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::Foundation::HWND;
+    unsafe {
+        let Ok(automation) = automation() else { return false };
+        let candidates = [
+            automation.GetFocusedElement().ok(),
+            front_window().and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok()),
+        ];
+        for element in candidates.into_iter().flatten() {
+            if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) {
+                if pattern.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn uia_scroll_down() -> bool {
+    false
+}
+
+fn observe_signals(step: &Step, after_action: bool) -> StepSignals {
+    let mut signals = StepSignals {
+        focused: focused_descriptor(),
+        focused_value: focused_text().unwrap_or_default(),
+        ..Default::default()
+    };
+    let has_explicit_target = step.id.is_some() || step.name.is_some();
+    let needs_target = has_explicit_target
+        || (matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "drag")
+            && step.x.is_some()
+            && step.y.is_some());
+    if let Some(item) = listed_target_for(step) {
+        signals.target_present = true;
+        signals.target_name = Some(item.name.clone());
+        signals.target_rect = Some(item.rect);
+        signals.target_value = item.value.clone();
+    } else if let Some(rect) = last_target_rect().filter(|_| needs_target && !has_explicit_target) {
+        signals.target_rect = Some(rect);
+    } else if let Some(name) = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        signals.target_name = Some(name.to_string());
+    } else if let Some(id) = step.id {
+        signals.target_name = Some(format!("#{id}"));
+    }
+    if has_explicit_target && !signals.target_present {
+        let fresh = read_front_window().ok().and_then(|(_, _, elements)| {
+            if step.id.is_some() {
+                return None;
+            }
+            let name = step.name.as_deref()?;
+            let role = step.role.as_deref();
+            matching_element_indices(&elements, name, role).first().map(|index| {
+                let element = elements[*index].clone();
+                (element.role.to_string(), element.name.clone(), element.value.clone(), element.rect)
+            })
+        });
+        if let Some((_role, name, value, rect)) = fresh {
+            signals.target_present = true;
+            signals.target_name = Some(name);
+            signals.target_rect = Some(rect);
+            signals.target_value = value;
+        } else if !after_action {
+            signals.target_lost = true;
+        }
+    }
+    if let Some(name) = signals.target_name.as_deref().filter(|_| signals.target_present) {
+        let (selected, toggled, scroll_vertical, scroll_horizontal, focused) = uia_target_state(name);
+        signals.target_selected = selected;
+        signals.target_toggled = toggled;
+        signals.scroll_percent = scroll_vertical;
+        signals.scroll_horizontal_percent = scroll_horizontal;
+        signals.target_focused = focused;
+    }
+    signals
+}
+
+fn verifiable_action(step: &Step) -> bool {
+    matches!(
+        step.action.as_str(),
+        "click" | "double_click" | "right_click" | "type" | "key" | "scroll" | "drag"
+    )
+}
+
+fn describe_verify_outcome(outcome: VerifyOutcome) -> &'static str {
+    match outcome {
+        VerifyOutcome::Changed => "changed",
+        VerifyOutcome::NoChange => "nothing changed",
+        VerifyOutcome::ChangedElsewhere => "changed_elsewhere",
+        VerifyOutcome::TargetLost => "target_lost",
+    }
 }
 
 #[cfg(test)]

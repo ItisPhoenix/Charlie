@@ -501,3 +501,34 @@ fn listen_state_carries_style_cloud_audio_and_screen_pause() {
     assert!(matches!(state["style"].as_str(), Some("hold" | "wake" | "always")));
     assert!(state["screen_paused"].is_boolean());
 }
+
+#[test]
+fn live_check_tool_schema_valid() {
+    let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
+    let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
+    let check = tools
+        .iter()
+        .find(|tool| tool["name"] == "check")
+        .expect("check tool declared");
+    assert!(check["description"].as_str().is_some_and(|description| !description.trim().is_empty()));
+    let parameters = &check["parameters"];
+    assert_eq!(parameters["type"], "OBJECT");
+    let properties = parameters["properties"].as_object().expect("check properties");
+    let required: Vec<&str> = parameters["required"]
+        .as_array()
+        .expect("check required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for field in ["goal", "step", "before", "after", "evidence", "plan"] {
+        assert_eq!(properties.get(field).expect(field)["type"], "STRING", "{field} schema");
+        assert!(required.contains(&field), "{field} must be required");
+    }
+    assert_eq!(required.len(), 6);
+    let acts = tools.iter().find(|tool| tool["name"] == "act").expect("act tool");
+    assert_eq!(acts["parameters"]["required"][0], "steps");
+    assert!(tools.iter().any(|tool| tool["name"] == "draw"));
+    let continuous = setup("gemini-4-live", None, true);
+    let continuous_tools = continuous["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
+    assert!(continuous_tools.iter().any(|tool| tool["name"] == "check"));
+}

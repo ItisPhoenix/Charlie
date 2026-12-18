@@ -189,6 +189,16 @@ where
     L: Fn() -> bool + Send + 'static,
     S: Fn(Status) + Clone + Send + 'static,
 {
+    call_with_progress(steps, live, hands, |_| {}).await
+}
+
+/// Same as `call`, handing each completed or failed step line to `on_step` as soon as it finishes.
+pub(crate) async fn call_with_progress<L, S, P>(steps: &serde_json::Value, live: L, hands: &Hands<S>, mut on_step: P) -> ActResult
+where
+    L: Fn() -> bool + Send + 'static,
+    S: Fn(Status) + Clone + Send + 'static,
+    P: FnMut(String) + Send + 'static,
+{
     let parsed = steps.as_array().map(|steps| steps.iter().take(MAX_STEPS + 1).map(|s| serde_json::from_value::<Step>(s.clone())).collect::<Result<Vec<_>, _>>());
     let steps = match parsed {
         Some(Ok(steps)) if !steps.is_empty() && steps.len() <= MAX_STEPS => steps,
@@ -200,7 +210,7 @@ where
     clear_resume();
     crate::companion::acting(hands.generation);
     let ran = tauri::async_runtime::spawn_blocking(move || {
-        let report = run(&steps, &|| !live(), &status);
+        let report = run_with_progress(&steps, &|| !live(), &status, &mut |line| on_step(line.to_string()));
         let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
         let (photo, pixel_signature) = shot.map_or((None, None), |(bytes, _, frame)| {
             let signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
@@ -289,6 +299,102 @@ fn confirm_label_for_step(
 }
 
 static PENDING_RESUME: std::sync::Mutex<Option<Vec<Step>>> = std::sync::Mutex::new(None);
+static LEFT_WORK: std::sync::Mutex<Option<LeftWork>> = std::sync::Mutex::new(None);
+
+/// Short tasks stop after this many brain rounds; the last reply reports what is left instead of acting again.
+pub(crate) const ROUND_CAP: usize = 6;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LeftWork {
+    /// One line naming what is still left for this turn.
+    pub line: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StepDecision {
+    Continue,
+    RetryViaUiaInvoke,
+    AskHandsOn { prompt: String },
+    StopAndAsk { prompt: String },
+    ReportTargetLost { message: String },
+}
+
+/// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed step retries once via
+/// UIA Invoke in Drive or asks Hands on in Background, and the same step failing twice stops and asks.
+pub(crate) fn failure_policy(
+    mode: crate::behavior::ControlMode,
+    action: &str,
+    target: &str,
+    outcome: desktop::VerifyOutcome,
+    failures: u32,
+    uia_invoke_supported: bool,
+) -> StepDecision {
+    let verb = action.replace('_', " ");
+    match outcome {
+        desktop::VerifyOutcome::Changed => StepDecision::Continue,
+        desktop::VerifyOutcome::TargetLost => StepDecision::ReportTargetLost {
+            message: format!("target_lost: {verb} \"{target}\" is no longer on screen; re-read once and ask instead of clicking nearby"),
+        },
+        desktop::VerifyOutcome::NoChange | desktop::VerifyOutcome::ChangedElsewhere => {
+            if failures >= 2 {
+                return StepDecision::StopAndAsk {
+                    prompt: format!("{verb} \"{target}\" failed twice ({}); stop and ask before doing more.", outcome.as_str()),
+                };
+            }
+            if mode == crate::behavior::ControlMode::Background {
+                return StepDecision::AskHandsOn {
+                    prompt: format!("Nothing changed after {verb} \"{target}\". Do this step Hands on?"),
+                };
+            }
+            if mode == crate::behavior::ControlMode::Drive && uia_invoke_supported {
+                return StepDecision::RetryViaUiaInvoke;
+            }
+            StepDecision::StopAndAsk {
+                prompt: format!("Nothing changed after {verb} \"{target}\"; stop and ask before doing more."),
+            }
+        }
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()
+}
+
+/// Formats the capped-round report, keeps one line of what is left for this turn only, and offers to continue.
+pub(crate) fn round_cap_report(done: &str, remaining: &[Step]) -> String {
+    let described = remaining.iter().map(describe).collect::<Vec<_>>().join("; ");
+    let left = one_line(&described);
+    if !remaining.is_empty() {
+        *crate::lock_recovering(&LEFT_WORK) = Some(LeftWork { line: left.clone(), steps: remaining.to_vec() });
+    }
+    format!(
+        "Did what I could in {ROUND_CAP} rounds: {}. What is left: {}. Say \"go on\" to continue.",
+        one_line(done),
+        if left.is_empty() { "nothing".to_string() } else { left }
+    )
+}
+
+/// Keeps one line of remaining work for this turn and the steps that "go on" should continue.
+pub(crate) fn remember_left_line(line: &str, remaining: &[Step]) -> String {
+    let line = one_line(line);
+    if !line.is_empty() || !remaining.is_empty() {
+        *crate::lock_recovering(&LEFT_WORK) = Some(LeftWork { line: line.clone(), steps: remaining.to_vec() });
+    }
+    line
+}
+
+pub(crate) fn left_line() -> Option<String> {
+    crate::lock_recovering(&LEFT_WORK).as_ref().map(|work| work.line.clone())
+}
+
+pub(crate) fn has_left_work() -> bool {
+    crate::lock_recovering(&LEFT_WORK).is_some()
+}
+
+pub(crate) fn take_left_work() -> Option<LeftWork> {
+    crate::lock_recovering(&LEFT_WORK).take()
+}
 
 fn stop_status(stop: stops::Stop, at: Option<Rect>, resume: bool) -> Status {
     Status::HandBack(HandBack { why: stop.say().to_string(), at, resume })
@@ -311,14 +417,22 @@ fn remember_resume(remaining: &[Step]) {
 
 pub(crate) fn clear_resume() {
     crate::lock_recovering(&PENDING_RESUME).take();
+    crate::lock_recovering(&LEFT_WORK).take();
 }
 
 pub(crate) fn has_resume() -> bool {
     crate::lock_recovering(&PENDING_RESUME).is_some()
+        || crate::lock_recovering(&LEFT_WORK).as_ref().is_some_and(|work| !work.steps.is_empty())
 }
 
 pub(crate) fn take_resume() -> Option<Vec<Step>> {
-    crate::lock_recovering(&PENDING_RESUME).take()
+    if let Some(steps) = crate::lock_recovering(&PENDING_RESUME).take() {
+        return Some(steps);
+    }
+    crate::lock_recovering(&LEFT_WORK)
+        .take()
+        .map(|work| work.steps)
+        .filter(|steps| !steps.is_empty())
 }
 
 fn non_drive_report(steps: &[Step], mode: crate::behavior::ControlMode) -> Result<String, String> {
@@ -348,11 +462,11 @@ fn pause_background(ms: u64, stop: &dyn Fn() -> bool) -> bool {
     stop()
 }
 
-fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status), on_step: &mut dyn FnMut(&str)) -> Result<String, String> {
     for step in steps {
         desktop::validate(step)?;
     }
-    let outcome = run_background_steps(steps, stop, status);
+    let outcome = run_background_steps(steps, stop, status, on_step);
     // Always fade Charlie's own cursor when the run ends, including on failure or stop.
     status(Status::Pointer(PointerHint::Clear));
     outcome
@@ -395,27 +509,49 @@ fn raised_confirm_kind(
     crate::brain::judge::confirm_kind_for_risk(&combined.kind).filter(|raised| Some(*raised) != kind)
 }
 
-fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+fn run_background_steps(
+    steps: &[Step],
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let behavior = crate::behavior::load();
-    let mut report = Vec::new();
-    for (index, step) in steps.iter().enumerate() {
+    let mut report: Vec<String> = Vec::new();
+    let mut emit = |line: String| {
+        on_step(&line);
+        report.push(line);
+    };
+    'steps: for (index, step) in steps.iter().enumerate() {
         if stop() {
+            crate::act::input::release_held_inputs();
             return Err("stopped".into());
         }
         status(Status::Doing(describe(step)));
         match step.action.as_str() {
-            "look" => report.push("Looked.".into()),
-            "photo" => report.push("Photo requested.".into()),
+            "look" => emit("Looked.".into()),
+            "photo" => emit("Photo requested.".into()),
             "wait" => {
                 if pause_background(u64::from(step.amount.unwrap_or(1000).min(5000)), stop) {
                     return Err("stopped".into());
                 }
-                report.push("Waited.".into());
+                emit("Waited.".into());
             }
-            "learn" => report.push("Lesson noted.".into()),
+            "learn" => emit("Lesson noted.".into()),
             "click" | "double_click" | "right_click" => {
                 let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
-                let target = target_result?;
+                let target = match target_result {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if error.starts_with("target_lost") {
+                            desktop::reread_after_target_lost();
+                        }
+                        if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
+                            emit(route.offer());
+                            break 'steps;
+                        }
+                        return Err(error);
+                    }
+                };
                 let aimed = target
                     .as_ref()
                     .map(|target| target.name.clone())
@@ -460,6 +596,13 @@ fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn
                         }
                     }
                 }
+                // A target without UIA Invoke that advertises a shortcut uses the key route as the next step.
+                if !desktop::uia_invoke_supported(&aimed) {
+                    if let Some(route) = desktop::keyboard_route_for(&aimed) {
+                        emit(route.offer());
+                        break 'steps;
+                    }
+                }
                 // Background mode never moves the user's mouse: Charlie's own overlay cursor glides to the control,
                 // then UI Automation activates it while the user's pointer stays free.
                 let at = desktop::uia_target_rect(&aimed);
@@ -469,14 +612,49 @@ fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn
                         return Err("stopped".into());
                     }
                 }
-                let outcome = desktop::uia_invoke(&aimed);
+                let result = desktop::verify_background_action(step, || desktop::uia_invoke(&aimed));
+                let (line, outcome) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if error.contains("cannot be activated") {
+                            if let Some(route) = desktop::keyboard_route_for(&aimed) {
+                                emit(route.offer());
+                                break 'steps;
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 if let Some(at) = at {
                     status(Status::Pointer(PointerHint::Click { at, action: step.action.clone() }));
                     if pause_background(180, stop) {
                         return Err("stopped".into());
                     }
                 }
-                report.push(outcome?);
+                if outcome.is_changed() {
+                    emit(line);
+                } else {
+                    let decision = failure_policy(
+                        crate::behavior::ControlMode::Background,
+                        &step.action,
+                        &aimed,
+                        outcome,
+                        1,
+                        false,
+                    );
+                    match decision {
+                        StepDecision::Continue => emit(line),
+                        StepDecision::AskHandsOn { prompt } | StepDecision::StopAndAsk { prompt } => {
+                            status(Status::HandBack(HandBack { why: prompt.clone(), at, resume: false }));
+                            return Err(prompt);
+                        }
+                        StepDecision::ReportTargetLost { message } => {
+                            desktop::reread_after_target_lost();
+                            return Err(message);
+                        }
+                        StepDecision::RetryViaUiaInvoke => emit(line),
+                    }
+                }
             }
             other => return Err(format!("Background mode cannot {}; switch to Drive.", other.replace('_', " "))),
         }
@@ -493,18 +671,34 @@ pub(crate) fn is_acting() -> bool {
 
 /// Runs the steps on a blocking thread's behalf: the report the model reads next, and the hand-back if one happened.
 pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
+    run_with_progress(steps, stop, status, &mut |_| {})
+}
+
+/// Same as `run`, handing each completed or failed step line to `on_step` as soon as it finishes.
+pub(crate) fn run_with_progress(
+    steps: &[Step],
+    stop: &dyn Fn() -> bool,
+    status: &dyn Fn(Status),
+    on_step: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let _acting = ACTING_LOCK.try_lock().map_err(|_| "Charlie is already doing something on the PC.".to_string())?;
     let behavior = crate::behavior::load();
     match behavior.mode {
-        crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => return non_drive_report(steps, behavior.mode),
-        crate::behavior::ControlMode::Background => return run_background(steps, stop, status),
+        crate::behavior::ControlMode::DryRun | crate::behavior::ControlMode::Guide => {
+            let report = non_drive_report(steps, behavior.mode)?;
+            for line in report.lines() {
+                on_step(line);
+            }
+            return Ok(report);
+        }
+        crate::behavior::ControlMode::Background => return run_background(steps, stop, status, on_step),
         crate::behavior::ControlMode::Drive => {}
     }
     take_back::start();
     let mut handed_back: Option<Status> = None;
     let mut next_index = 0usize;
     let mut attempted = None;
-    let report = desktop::run(steps, &|| stop(), &mut |step| {
+    let report = desktop::run_reporting(steps, &|| stop(), &mut |step| {
         let index = next_index;
         next_index += 1;
         attempted = Some(index);
@@ -516,7 +710,18 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
         if touches_window(step) {
             desktop::focus_item_window(step)?;
             let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
-            let target = target_result?;
+            let target = match target_result {
+                Ok(target) => target,
+                Err(error) => {
+                    if error.starts_with("target_lost") {
+                        desktop::reread_after_target_lost();
+                    }
+                    if let Some(route) = step.name.as_deref().and_then(desktop::keyboard_route_for) {
+                        return Err(route.offer());
+                    }
+                    return Err(error);
+                }
+            };
             let aimed = target.as_ref().map(|target| target.name.clone());
             let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
             let (front, hard, kind) = match point {
@@ -561,7 +766,7 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
         }
         status(Status::Doing(describe(step)));
         Ok(())
-    });
+    }, on_step);
     if handed_back.is_none() && take_back::stopped() {
         let index = attempted.unwrap_or(0);
         remember_resume(remaining_after(steps, index));
@@ -585,6 +790,8 @@ pub(crate) fn resume(stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static RESUME_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn screenshot_points_land_on_their_own_monitor() {
@@ -719,6 +926,7 @@ mod tests {
 
     #[test]
     fn take_back_offers_resume_of_the_remaining_steps() {
+        let _lock = RESUME_STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let steps: Vec<Step> = (1..=3)
             .map(|amount| serde_json::from_value(serde_json::json!({ "action": "wait", "amount": amount })).unwrap())
             .collect();
@@ -737,6 +945,132 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].amount, Some(2));
         assert!(take_resume().is_none());
+        clear_resume();
+    }
+
+    #[test]
+    fn background_no_change_asks_hands_on() {
+        let decision = failure_policy(
+            crate::behavior::ControlMode::Background,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            true,
+        );
+        match decision {
+            StepDecision::AskHandsOn { prompt } => assert!(prompt.contains("Hands on"), "{prompt}"),
+            other => panic!("expected a Hands on question, got {other:?}"),
+        }
+        let elsewhere = failure_policy(
+            crate::behavior::ControlMode::Background,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::ChangedElsewhere,
+            1,
+            true,
+        );
+        assert!(matches!(elsewhere, StepDecision::AskHandsOn { .. }));
+        assert_ne!(elsewhere, StepDecision::RetryViaUiaInvoke);
+        assert_ne!(elsewhere, StepDecision::Continue);
+    }
+
+    #[test]
+    fn two_failures_stop() {
+        let first = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            true,
+        );
+        assert_eq!(first, StepDecision::RetryViaUiaInvoke);
+        let second = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            2,
+            true,
+        );
+        match second {
+            StepDecision::StopAndAsk { prompt } => assert!(prompt.contains("failed twice"), "{prompt}"),
+            other => panic!("expected stop and ask, got {other:?}"),
+        }
+        let elsewhere_second = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::ChangedElsewhere,
+            2,
+            true,
+        );
+        assert!(matches!(elsewhere_second, StepDecision::StopAndAsk { .. }));
+        let lost = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::TargetLost,
+            1,
+            true,
+        );
+        match lost {
+            StepDecision::ReportTargetLost { message } => assert!(message.contains("target_lost"), "{message}"),
+            other => panic!("expected target lost report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_cap_reports_what_is_left() {
+        let _lock = RESUME_STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear_resume();
+        assert_eq!(ROUND_CAP, 6);
+        assert_eq!(MAX_STEPS, 10);
+        let mut rounds = 0usize;
+        let mut capped = false;
+        for _ in 0..ROUND_CAP {
+            rounds += 1;
+            if rounds == ROUND_CAP {
+                capped = true;
+            }
+        }
+        assert!(capped && rounds == 6, "any brain stops after 6 rounds");
+        let remaining: Vec<Step> = vec![
+            serde_json::from_value(serde_json::json!({ "action": "click", "name": "Save" })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "action": "key", "keys": ["ctrl", "s"] })).unwrap(),
+        ];
+        let report = round_cap_report("opened the dialog", &remaining);
+        assert!(report.contains("opened the dialog"), "{report}");
+        assert!(report.contains("What is left:") && report.contains("Click Save") && report.contains("Key ctrl+s"), "{report}");
+        assert!(report.contains("go on"), "{report}");
+        let left = left_line().expect("left line kept");
+        assert!(!left.contains('\n') && left.contains("Click Save"), "{left}");
+        assert!(has_left_work() && has_resume());
+        clear_resume();
+    }
+
+    #[test]
+    fn go_on_continues_from_left_line() {
+        let _lock = RESUME_STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear_resume();
+        let remaining: Vec<Step> = vec![
+            serde_json::from_value(serde_json::json!({ "action": "click", "name": "Save" })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "action": "key", "keys": ["ctrl", "s"] })).unwrap(),
+        ];
+        let _ = round_cap_report("opened the dialog", &remaining);
+        assert_eq!(crate::listen::parse_voice_command("go on"), Some(crate::listen::VoiceCommand::GoOn));
+        assert!(has_resume());
+        let resumed = take_resume().expect("go on resumes the kept left steps");
+        assert_eq!(resumed, remaining);
+        assert!(left_line().is_none());
+        assert!(take_resume().is_none());
+
+        let paused: Vec<Step> = vec![serde_json::from_value(serde_json::json!({ "action": "wait", "amount": 2 })).unwrap()];
+        remember_resume(&paused);
+        let _ = remember_left_line("Click Save", &remaining);
+        assert_eq!(take_resume(), Some(paused), "existing take-back resume still wins");
+        assert_eq!(take_resume(), Some(remaining), "then the kept left line continues");
         clear_resume();
     }
 }

@@ -807,3 +807,196 @@ fn phrase_grounding_uses_judge_and_refuses_when_unsure() {
     let ambiguous = ground_named_with_judge(&duplicates, "Save", None, 2, JudgeThresholds::default(), |_, candidates| PickResult::empty(candidates.len())).unwrap_err();
     assert!(ambiguous.contains("ambiguous") && ambiguous.contains("look again"), "{ambiguous}");
 }
+
+fn click_step() -> Step {
+    serde_json::from_value(json!({ "action": "click", "name": "Save" })).unwrap()
+}
+
+fn click_signals() -> StepSignals {
+    StepSignals {
+        target_present: true,
+        target_name: Some("Save".into()),
+        target_rect: Some((100, 100, 200, 140)),
+        target_frame_rect: Some((100, 100, 200, 140)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn verify_click_changed_by_event() {
+    let step = click_step();
+    let before = click_signals();
+    let after = click_signals();
+    let mut judge_called = false;
+    let outcome = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |action, label, _b, _a, evidence| {
+        judge_called = true;
+        assert_eq!(action, "click");
+        assert!(label.contains("Save"), "{label}");
+        assert!(evidence.contains("uia_event_target"), "{evidence}");
+        false
+    });
+    assert_eq!(outcome, VerifyOutcome::Changed);
+    assert!(outcome.is_changed());
+    assert!(judge_called, "verify_step still asks judge.done with the evidence");
+    let clicked = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |_, _, _, _, _| false);
+    assert_eq!(clicked, VerifyOutcome::Changed);
+}
+
+#[test]
+fn verify_click_no_change() {
+    let step = click_step();
+    let before = click_signals();
+    let after = click_signals();
+    let outcome = verify_step(&step, Some("Save"), &before, &after, None, None, |_, _, _, _, evidence| {
+        assert_eq!(evidence, "no_change");
+        false
+    });
+    assert_eq!(outcome, VerifyOutcome::NoChange);
+    assert!(outcome.is_no_change());
+    assert!(!outcome.is_changed());
+    let judged = verify_step(&step, Some("Save"), &before, &after, None, None, |_, _, _, _, _| true);
+    assert_eq!(judged, VerifyOutcome::Changed);
+}
+
+#[test]
+fn change_elsewhere_is_not_success() {
+    let step = click_step();
+    let before = click_signals();
+    let after = click_signals();
+    let elsewhere = crate::frame_gate::ChangedBox { left: 300, top: 300, right: 360, bottom: 360 };
+    let outcome = verify_step(&step, Some("Save"), &before, &after, None, Some(elsewhere), |_, _, _, _, evidence| {
+        assert!(evidence.starts_with("changed_elsewhere"), "{evidence}");
+        true
+    });
+    assert_eq!(outcome, VerifyOutcome::ChangedElsewhere);
+    assert!(!outcome.is_changed());
+    assert!(outcome.is_no_change());
+    let overlapping = crate::frame_gate::ChangedBox { left: 120, top: 110, right: 160, bottom: 130 };
+    let changed = verify_step(&step, Some("Save"), &before, &after, None, Some(overlapping), |_, _, _, _, _| false);
+    assert_eq!(changed, VerifyOutcome::Changed);
+    let policy = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true);
+    assert_eq!(policy, crate::act::StepDecision::RetryViaUiaInvoke);
+}
+
+#[test]
+fn keyboard_route_offered_from_item_shortcut() {
+    let item = |role: &'static str, name: &str| ItemSnapshot {
+        id: 1,
+        source: "uia",
+        role,
+        name: name.into(),
+        value: String::new(),
+        rect: (0, 0, 120, 30),
+    };
+    let route = keyboard_route("Save", &[item("menuitem", "Save Ctrl+S")]).expect("shortcut route");
+    assert_eq!(route.keys, vec!["ctrl", "s"]);
+    assert_eq!(route.label, "Save");
+    let offer = route.offer();
+    assert!(offer.contains("keyboard_route") && offer.contains("Ctrl+S") && offer.contains("key"), "{offer}");
+    assert!(offer.contains("ctrl"));
+    assert!(keyboard_route("Save", &[item("button", "Save")]).is_none());
+    assert!(keyboard_route("Save", &[item("menuitem", "Cancel Ctrl+C")]).is_none());
+    let shifted = keyboard_route("Save as", &[item("menuitem", "Save as (Ctrl+Shift+S)")]).expect("paren shortcut");
+    assert_eq!(shifted.keys, vec!["ctrl", "shift", "s"]);
+    assert!(keyboard_route("Run", &[item("menuitem", "Run Win+R")]).is_none(), "blocked Win+R is never offered");
+    let access = keyboard_route("Save", &[item("menuitem", "&Save")]).expect("access key");
+    assert_eq!(access.keys, vec!["alt", "s"]);
+}
+
+#[test]
+fn absent_triggers_scroll_then_ask() {
+    let mut scrolls = 0usize;
+    let outcome = recover_absent("Publish", 0.8, 0.5, None, || false, |_| false, || {
+        scrolls += 1;
+        true
+    });
+    assert_eq!(scrolls, 3);
+    match outcome {
+        AbsentOutcome::Ask(message) => {
+            assert!(message.contains("Publish") && message.contains("ask the user"), "{message}");
+        }
+        AbsentOutcome::Found => panic!("an absent target must not be found"),
+    }
+    let mut expanded = None;
+    let mut menu_scrolls = 0usize;
+    let outcome = recover_absent(
+        "Save",
+        0.9,
+        0.5,
+        Some("File"),
+        || false,
+        |menu| {
+            expanded = Some(menu.to_string());
+            false
+        },
+        || {
+            menu_scrolls += 1;
+            true
+        },
+    );
+    assert_eq!(expanded.as_deref(), Some("File"));
+    assert_eq!(menu_scrolls, 3);
+    assert!(matches!(outcome, AbsentOutcome::Ask(_)));
+    let mut low_scrolls = 0usize;
+    let low = recover_absent("Save", 0.2, 0.5, None, || false, |_| false, || {
+        low_scrolls += 1;
+        true
+    });
+    assert_eq!(low_scrolls, 0);
+    assert!(matches!(low, AbsentOutcome::Ask(_)));
+    let mut found_scrolls = 0usize;
+    let found = std::cell::Cell::new(false);
+    let outcome = recover_absent("Save", 0.9, 0.5, None, || found.get(), |_| false, || {
+        found_scrolls += 1;
+        if found_scrolls >= 2 {
+            found.set(true);
+        }
+        true
+    });
+    assert_eq!(outcome, AbsentOutcome::Found);
+    assert_eq!(found_scrolls, 2);
+}
+
+#[test]
+fn settle_wait_uses_events_and_caps() {
+    let initial = ("App".to_string(), "app.exe".to_string(), vec![element("button", "Save", "", (0, 0, 10, 10))]);
+    let loaded = ("App".to_string(), "app.exe".to_string(), vec![
+        element("button", "Save", "", (0, 0, 10, 10)),
+        element("button", "Done", "", (20, 0, 30, 10)),
+    ]);
+    let mut waits = Vec::new();
+    let mut reads = 0usize;
+    let settled = settle_view(
+        initial.clone(),
+        Duration::from_secs(2),
+        &|| false,
+        |timeout| {
+            waits.push(timeout);
+            waits.len() == 1
+        },
+        || {
+            reads += 1;
+            Ok(loaded.clone())
+        },
+        same_view,
+    );
+    assert_eq!(settled, loaded);
+    assert_eq!(reads, 2, "read after the event and once quiet");
+    assert!(waits.iter().all(|wait| *wait <= Duration::from_millis(180)), "{waits:?}");
+    let mut ham_reads = 0usize;
+    let started = Instant::now();
+    let capped = settle_view(
+        0usize,
+        Duration::from_millis(5),
+        &|| false,
+        |_| true,
+        || {
+            ham_reads += 1;
+            Ok(ham_reads)
+        },
+        |a, b| a == b,
+    );
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(ham_reads >= 1);
+    assert_eq!(capped, ham_reads);
+}
