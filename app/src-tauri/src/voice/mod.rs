@@ -7,6 +7,9 @@ use std::path::Path;
 mod nemo128_fb;
 use nemo128_fb::NEMO128_FB;
 
+#[allow(dead_code)] pub(crate) mod vad;
+#[allow(dead_code)] pub(crate) mod wake;
+
 pub(crate) const SAMPLE_RATE: usize = 16_000;
 pub(crate) const FEATURE_SIZE: usize = 128;
 const FFT_SIZE: usize = 512;
@@ -288,12 +291,23 @@ fn file_digest(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[allow(dead_code)]
 pub(crate) fn verify_pinned_file(path: &Path, expected: &str) -> Result<(), String> {
     if file_digest(path)? != expected {
         return Err(format!("SHA-256 mismatch for pinned model file {}", path.display()));
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn ort_session(env: &ort::environment::Environment, path: &Path, label: &str) -> Result<ort::session::Session, String> {
+    ort::session::Session::builder(env)
+        .map_err(|error| format!("{label} session builder failed: {error}"))?
+        .with_intra_threads(4)
+        .map_err(|error| format!("{label} thread configuration failed: {error}"))?
+        .with_inter_threads(1)
+        .map_err(|error| format!("{label} thread configuration failed: {error}"))?
+        .commit_from_file(path)
+        .map_err(|error| format!("{label} model load failed at {}: {error}", path.display()))
 }
 
 /// Parses a mono or stereo 16-bit PCM WAV and resamples it to 16 kHz mono floats.

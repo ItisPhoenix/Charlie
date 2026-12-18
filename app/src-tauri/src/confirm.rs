@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn settings_relax_only_send_delete_pay_and_shell() {
-        let relaxed = Behavior { mode: crate::behavior::ControlMode::Drive, confirm_send: false, confirm_delete: false, confirm_pay: false, confirm_shell: false, frame_threshold: 2.0 };
+        let relaxed = Behavior { mode: crate::behavior::ControlMode::Drive, confirm_send: false, confirm_delete: false, confirm_pay: false, confirm_shell: false, ..Behavior::default() };
         assert!(!needs_confirm(ConfirmKind::Send, &relaxed));
         assert!(!needs_confirm(ConfirmKind::Delete, &relaxed));
         assert!(!needs_confirm(ConfirmKind::Pay, &relaxed));

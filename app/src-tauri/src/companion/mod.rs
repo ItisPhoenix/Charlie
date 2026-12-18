@@ -91,6 +91,63 @@ static BACKUP_NOTICE: Mutex<crate::brain::adapter::DisconnectNotice> = Mutex::ne
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The overlay a Rewind reopen gave the chat to, picked up by the input loop as the gesture owner.
 static REOPENED: Mutex<Option<String>> = Mutex::new(None);
+/// A screen read started on key down or wake word stays reusable for this long.
+const SNAPSHOT_FRESH: Duration = Duration::from_secs(10);
+
+type FinishSnapshot = Box<
+    dyn FnOnce((i32, i32, u32, u32), Option<&crate::platform::capture_dxgi::CapturedFrame>, &crate::act::Focus) -> (Option<String>, Option<crate::act::ScreenSummary>) + Send,
+>;
+
+/// A value that can be handed over once while fresh; a stale or already used value is dropped.
+struct FreshSlot<T> {
+    value: Option<(Instant, T)>,
+}
+
+impl<T> Default for FreshSlot<T> {
+    fn default() -> Self {
+        Self { value: None }
+    }
+}
+
+impl<T> FreshSlot<T> {
+    fn put(&mut self, at: Instant, value: T) {
+        self.value = Some((at, value));
+    }
+
+    fn take(&mut self, now: Instant, max_age: Duration) -> Option<T> {
+        match self.value.take() {
+            Some((at, value)) if now.saturating_duration_since(at) <= max_age => Some(value),
+            _ => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.value = None;
+    }
+}
+
+static PENDING_SNAPSHOT: Mutex<FreshSlot<FinishSnapshot>> = Mutex::new(FreshSlot { value: None });
+
+fn start_snapshot_read() -> FinishSnapshot {
+    let reading = crate::act::start_items_read();
+    Box::new(move |monitor, frame, focus| {
+        let items = reading.finish(monitor, frame, focus);
+        crate::act::use_items_with_summary(Some(items))
+    })
+}
+
+/// Starts the numbered-item read as soon as the talk gesture or wake word arrives.
+pub(crate) fn begin_pending_snapshot() {
+    crate::lock_recovering(&PENDING_SNAPSHOT).put(Instant::now(), start_snapshot_read());
+}
+
+fn take_pending_snapshot() -> Option<FinishSnapshot> {
+    crate::lock_recovering(&PENDING_SNAPSHOT).take(Instant::now(), SNAPSHOT_FRESH)
+}
+
+pub(crate) fn clear_pending_snapshot() {
+    crate::lock_recovering(&PENDING_SNAPSHOT).clear();
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Overlay {
@@ -224,6 +281,35 @@ fn set_pointer_capture(captured: &mut Vec<String>, label: &str, capture: bool) {
     }
 }
 
+/// Sends the current snapshot's item boxes to overlays while the diagnostics debug view is on.
+fn emit_debug_items(app: &AppHandle, overlays: &[Overlay], summary: Option<&crate::act::ScreenSummary>) {
+    for overlay in overlays {
+        let mut items = Vec::new();
+        if let Some(summary) = summary {
+            for item in &summary.items {
+                let (left, top, right, bottom) = item.rect;
+                if right <= left || bottom <= top {
+                    continue;
+                }
+                let center_x = (f64::from(left) + f64::from(right)) * 0.5;
+                let center_y = (f64::from(top) + f64::from(bottom)) * 0.5;
+                if !overlay.contains(center_x.round() as i32, center_y.round() as i32) {
+                    continue;
+                }
+                let (x, y) = overlay.to_local(left, top);
+                let width = f64::from(right - left) / overlay.scale;
+                let height = f64::from(bottom - top) / overlay.scale;
+                items.push(serde_json::json!({
+                    "id": item.id,
+                    "source": item.source,
+                    "rect": { "x": x, "y": y, "width": width, "height": height },
+                }));
+            }
+        }
+        let _ = app.emit_to(&overlay.label, "companion://debug-items", serde_json::json!({ "items": items }));
+    }
+}
+
 fn input_loop(app: AppHandle) {
     let start = Instant::now();
     let mut gesture = Gesture::Idle;
@@ -231,6 +317,8 @@ fn input_loop(app: AppHandle) {
     let mut owner: Option<String> = None;
     let mut last_cursor = None;
     let mut last_refresh = Instant::now();
+    let mut last_debug = Instant::now();
+    let mut last_debug_gen: Option<u64> = None;
     let mut esc_was = false;
     loop {
         if last_refresh.elapsed() >= GEOMETRY_REFRESH {
@@ -250,6 +338,20 @@ fn input_loop(app: AppHandle) {
             for overlay in &overlays {
                 let (lx, ly) = overlay.to_local(x, y);
                 let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": overlay.contains(x, y) }));
+            }
+        }
+        if last_debug.elapsed() >= Duration::from_millis(250) {
+            last_debug = Instant::now();
+            if crate::notch::load_prefs(&app).debug_boxes {
+                let summary = crate::act::current_summary();
+                let generation = summary.as_ref().map(|summary| summary.generation);
+                if generation != last_debug_gen {
+                    last_debug_gen = generation;
+                    emit_debug_items(&app, &overlays, summary.as_ref());
+                }
+            } else if last_debug_gen.is_some() {
+                last_debug_gen = None;
+                emit_debug_items(&app, &overlays, None);
             }
         }
 
@@ -316,6 +418,7 @@ fn start_dictation(app: &AppHandle) {
         return;
     }
     crate::live::pause_continuous(true);
+    crate::listen_loop::set_hold(true);
     mic::start_with_stream(None);
     let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "listen", "from": "dictation" }));
 }
@@ -323,6 +426,7 @@ fn start_dictation(app: &AppHandle) {
 fn finish_dictation(app: &AppHandle) {
     let Some(take) = mic::stop() else {
         crate::live::pause_continuous(false);
+        crate::listen_loop::set_hold(false);
         return;
     };
     let app = app.clone();
@@ -330,6 +434,7 @@ fn finish_dictation(app: &AppHandle) {
     std::thread::spawn(move || {
         let outcome = take.wav().and_then(|wav| crate::dictation::dictate_wav(&wav));
         crate::live::pause_continuous(false);
+        crate::listen_loop::set_hold(false);
         match outcome {
             Ok(()) => {
                 let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": "dictation" }));
@@ -345,6 +450,7 @@ fn finish_dictation(app: &AppHandle) {
 fn cancel_dictation(app: &AppHandle) {
     mic::cancel();
     crate::live::pause_continuous(false);
+    crate::listen_loop::set_hold(false);
     let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": "dictation" }));
 }
 
@@ -355,6 +461,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             GENERATION.fetch_add(1, Ordering::AcqRel);
             crate::lock_recovering(&LAST_AUDIO).take();
             remember_foreground();
+            crate::listen_loop::set_hold(true);
             let mut stream = None;
             let settings = crate::brain::load_settings(app);
             let live_path = crate::brain::adapter::select(&settings).live_path();
@@ -373,6 +480,8 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
                         stream = Some(tx);
                     }
                 }
+            } else {
+                begin_pending_snapshot();
             }
             if !crate::live::continuous_active() || !live_path {
                 mic::start_with_stream(stream);
@@ -382,6 +491,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
         GestureEvent::TalkEnd => {
             // Stopped before the event goes out, so the overlay's ask always finds this recording.
             *crate::lock_recovering(&LAST_AUDIO) = mic::stop();
+            crate::listen_loop::set_hold(false);
             restore_foreground();
         }
         GestureEvent::Rewind | GestureEvent::RewindEnd | GestureEvent::DictateStart | GestureEvent::DictateEnd | GestureEvent::DictateCancel => {}
@@ -390,6 +500,8 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             crate::lock_recovering(&LAST_AUDIO).take();
             mic::cancel();
             crate::live::cancel_hold();
+            clear_pending_snapshot();
+            crate::listen_loop::set_hold(false);
             TEXT_OPEN.store(false, Ordering::Release);
             restore_foreground();
         }
@@ -433,6 +545,8 @@ struct Say {
     next: Vec<String>,
     /// Already heard in Gemini Live's own voice, so the overlay shows it without speaking it again.
     voiced: bool,
+    /// Lines from the background listener are accepted by the overlay without sharing its turn counter.
+    hands_free: bool,
 }
 
 /// Plays Classic lines with the local Supertonic voice, emitting each caption and its marks as its audio starts.
@@ -447,10 +561,11 @@ struct LocalVoice {
     lang: String,
     failed: bool,
     started: bool,
+    hands_free: bool,
 }
 
 impl LocalVoice {
-    fn start(app: AppHandle, label: String, turn: u32) -> Option<Self> {
+    fn start(app: AppHandle, label: String, turn: u32, hands_free: bool) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
         let player = crate::speech::SpeechPlayer::open(tx).ok()?;
         let generation = player.begin_stream();
@@ -465,7 +580,7 @@ impl LocalVoice {
                 match event {
                     crate::speech::SpeechEvent::CaptionStarted { text, generation: event_generation } if event_generation == generation => {
                         let (draw, scene, next) = crate::lock_recovering(&thread_queue).pop_front().unwrap_or((None, Vec::new(), Vec::new()));
-                        let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: text, draw, scene, next, voiced: true });
+                        let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: text, draw, scene, next, voiced: true, hands_free });
                     }
                     crate::speech::SpeechEvent::CaptionFinished { generation: event_generation } | crate::speech::SpeechEvent::Stopped { generation: event_generation } if event_generation == generation => {
                         break;
@@ -477,7 +592,7 @@ impl LocalVoice {
             *crate::lock_recovering(lock) = true;
             ready.notify_all();
         });
-        Some(Self { player, generation, turn, app, label, queue, done, lang: "en".into(), failed: false, started: false })
+        Some(Self { player, generation, turn, app, label, queue, done, lang: "en".into(), failed: false, started: false, hands_free })
     }
 
     fn speak_line(&mut self, say: &str, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>) -> bool {
@@ -485,7 +600,7 @@ impl LocalVoice {
             return false;
         }
         if say.trim().is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: String::new(), draw, scene, next, voiced: true });
+            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: String::new(), draw, scene, next, voiced: true, hands_free: self.hands_free });
             return true;
         }
         let speech = match crate::tts::synthesize_units(say, &self.lang) {
@@ -533,14 +648,15 @@ struct TurnSink {
     turn: u32,
     monitor: (i32, i32, u32, u32),
     voiced: bool,
+    hands_free: bool,
     said: Vec<crate::rewind::Said>,
     index: usize,
     local_voice: Option<LocalVoice>,
 }
 
 impl TurnSink {
-    fn new(app: AppHandle, label: String, turn: u32, monitor: (i32, i32, u32, u32), voiced: bool, local_tts: bool) -> Self {
-        let mut sink = Self { app, label, turn, monitor, voiced, said: Vec::new(), index: 0, local_voice: None };
+    fn new(app: AppHandle, label: String, turn: u32, monitor: (i32, i32, u32, u32), voiced: bool, local_tts: bool, hands_free: bool) -> Self {
+        let mut sink = Self { app, label, turn, monitor, voiced, hands_free, said: Vec::new(), index: 0, local_voice: None };
         if local_tts {
             sink.enable_local_voice();
         }
@@ -553,13 +669,16 @@ impl TurnSink {
         }
         let configured = crate::dictation::configured_language();
         let lang = if crate::tts::is_valid_lang(&configured) { configured } else { "en".into() };
-        self.local_voice = LocalVoice::start(self.app.clone(), self.label.clone(), self.turn).map(|mut voice| {
+        self.local_voice = LocalVoice::start(self.app.clone(), self.label.clone(), self.turn, self.hands_free).map(|mut voice| {
             voice.lang = lang;
             voice
         });
     }
 
     fn handle(&mut self, mut line: crate::brain::Line) {
+        if self.hands_free && !line.say.trim().is_empty() {
+            let _ = self.app.emit_to("island", "notch://state", serde_json::json!({ "kind": "speak", "caption": line.say, "from": "listen" }));
+        }
         self.index += 1;
         let raw_draw = line.draw.clone();
         crate::draw::draw_ops::place_on_items(&mut line.draw, self.monitor, crate::act::item_rect);
@@ -576,7 +695,7 @@ impl TurnSink {
                 return;
             }
         }
-        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: line.say, draw, scene, next, voiced: self.voiced });
+        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: line.say, draw, scene, next, voiced: self.voiced, hands_free: self.hands_free });
     }
 
     fn announce(&mut self, say: &str) {
@@ -720,41 +839,69 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
     let _ = app.emit_to(&label, "companion://point", payload);
 }
 
-/// Continues the steps left after a take-back.
-#[tauri::command]
-pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> Result<bool, String> {
-    crate::require_window(&window, &["island"])?;
+/// Continues the paused steps in the background; true when there were steps to resume.
+pub(crate) fn resume_pending(app: &AppHandle) -> bool {
     if !crate::act::has_resume() {
-        return Ok(false);
+        return false;
     }
     let (generation, guard) = start_action();
     let status_app = app.clone();
     let ended_in_hand = Arc::new(AtomicBool::new(false));
     let flag = ended_in_hand.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        let live = move || still_current(generation);
-        let status = move |status: crate::act::Status| {
-            flag.store(matches!(status, crate::act::Status::HandBack(_)), Ordering::Release);
-            let sink = StatusSink { from: "resume".into(), overlay: None, monitor: None };
-            emit_status(&status_app, &sink, status);
-        };
-        crate::act::resume(&live, &status)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    if let Some(Err(error)) = outcome {
-        eprintln!("charlie resume: {error}");
-    }
-    if !ended_in_hand.load(Ordering::Acquire) {
-        // A newer ask that claimed the notch owns it now, so its own state stays; otherwise this clears the resume line.
-        let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": "resume" }));
-    }
-    Ok(true)
+    let finish_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            let live = move || still_current(generation);
+            let status = move |status: crate::act::Status| {
+                flag.store(matches!(status, crate::act::Status::HandBack(_)), Ordering::Release);
+                let sink = StatusSink { from: "resume".into(), overlay: None, monitor: None };
+                emit_status(&status_app, &sink, status);
+            };
+            crate::act::resume(&live, &status)
+        })
+        .await;
+        match outcome {
+            Ok(Some(Err(error))) => eprintln!("charlie resume: {error}"),
+            Err(error) => eprintln!("charlie resume: {error}"),
+            _ => {}
+        }
+        if !ended_in_hand.load(Ordering::Acquire) {
+            // A newer ask that claimed the notch owns it now, so its own state stays; otherwise this clears the resume line.
+            let _ = finish_app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": "resume" }));
+        }
+    });
+    true
 }
 
-fn send_circle_note(window: &tauri::WebviewWindow, region: Region) -> Result<(), String> {
-    let overlay = overlays().into_iter().find(|o| o.label == window.label()).ok_or("Unknown overlay.")?;
+/// Continues the steps left after a take-back.
+#[tauri::command]
+pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
+    Ok(resume_pending(&app))
+}
+
+/// Stops Charlie's speech, marks and acting runs without asking a brain; short voice commands run locally.
+pub(crate) fn stop_locally(app: &AppHandle) {
+    let _ = cancel_generation();
+    crate::live::interrupt_continuous();
+    crate::act::clear_resume();
+    crate::live::clear_graphics(Some(app));
+}
+
+async fn answer_command(app: &AppHandle, label: &str, turn: u32, command: crate::listen::VoiceCommand) -> Result<(), String> {
+    match command {
+        crate::listen::VoiceCommand::Stop => stop_locally(app),
+        crate::listen::VoiceCommand::GoOn => {
+            resume_pending(app);
+        }
+    }
+    let _ = app.emit_to(label, "companion://say-end", turn);
+    Ok(())
+}
+
+fn send_circle_note(label: &str, region: Region) -> Result<(), String> {
+    let overlay = overlays().into_iter().find(|o| o.label == label).ok_or("Unknown overlay.")?;
     let (x, y, w, h) = overlay.to_global(&region);
     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
     let Some((cx, cy, cw, ch)) = crate::draw::draw_ops::physical_rect_to_canvas((x, y, x + w as i32, y + h as i32), monitor) else { return Ok(()); };
@@ -765,7 +912,7 @@ fn send_circle_note(window: &tauri::WebviewWindow, region: Region) -> Result<(),
 /// Sends the region the user circled while talking hands-free to the continuous Live session as context.
 #[tauri::command]
 pub fn live_circle(window: tauri::WebviewWindow, region: Region) -> Result<(), String> {
-    send_circle_note(&window, region)
+    send_circle_note(window.label(), region)
 }
 
 /// True while the hands-free Realtime session is connected, so a reloaded overlay knows without waiting for an event.
@@ -784,12 +931,39 @@ pub fn overlay_pointer(window: tauri::WebviewWindow, capture: bool) -> Result<()
     Ok(())
 }
 
+/// How the incoming voice question's audio was captured.
+pub(crate) enum AskVoice {
+    /// The overlay path takes the push-to-talk recording (and live hold) itself.
+    Take,
+    /// The background listener already recorded and transcribed the speech.
+    Transcribed,
+}
+
 #[tauri::command]
 pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u32, source: String, text: Option<String>, region: Option<Region>, history: Option<Vec<crate::brain::Exchange>>) -> Result<(), String> {
     crate::require_window(&window, &["overlay-*"])?;
+    ask_inner(app, window.label().to_string(), turn, source, text, region, history, AskVoice::Take).await
+}
+
+/// Answers one typed or spoken question for the overlay labelled `label`; the background listener calls this with a pre-transcribed question.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_inner(
+    app: AppHandle,
+    label: String,
+    turn: u32,
+    source: String,
+    text: Option<String>,
+    region: Option<Region>,
+    history: Option<Vec<crate::brain::Exchange>>,
+    voice: AskVoice,
+) -> Result<(), String> {
+    let _busy = crate::listen_loop::busy();
+    let hands_free = matches!(voice, AskVoice::Transcribed);
+    if let Some(command) = text.as_deref().and_then(crate::listen::parse_voice_command) {
+        return answer_command(&app, &label, turn, command).await;
+    }
     // Each spoken line goes to the asking overlay as soon as it streams in; the command resolves when the reply is complete.
     // Each ask is its own generation, so a chat follow-up stops the answer still streaming before it.
-    crate::act::clear_resume();
     crate::onboarding::note_ask();
     let settings = crate::brain::load_settings(&app);
     let selected = adapter::select(&settings);
@@ -805,16 +979,17 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
         }
     }
     if using_live && crate::live::continuous_active() {
+        crate::act::clear_resume();
         // Hands-free Live already owns the mic and session: typed text and circles join it as context instead of opening a second session.
         if let Some(region) = region {
-            let _ = send_circle_note(&window, region);
+            let _ = send_circle_note(&label, region);
         }
         if source == "text" {
             if let Some(text) = text.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
                 crate::live::note_continuous(&format!("The user asks: {text}"));
             }
         }
-        let _ = app.emit_to(window.label(), "companion://say-end", turn);
+        let _ = app.emit_to(&label, "companion://say-end", turn);
         return Ok(());
     }
     let hold_generation = GENERATION.load(Ordering::Acquire);
@@ -823,7 +998,7 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let mut hold_info: Option<crate::live::HoldInfo> = None;
     let mut backup_wav: Option<Vec<u8>> = None;
     let mut wav: Option<Vec<u8>> = None;
-    if source == "voice" {
+    if source == "voice" && matches!(voice, AskVoice::Take) {
         let take = crate::lock_recovering(&LAST_AUDIO).take();
         let hold = using_live.then(|| crate::live::take_hold(hold_generation)).flatten();
         if let Some(done) = hold {
@@ -870,16 +1045,19 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
         // Every text brain (including a Live backup) transcribes voice locally once, before the fast lane and the brain.
         text = Some(crate::brain::transcribe_wav(wav.take().unwrap_or_default()).await?);
     }
+    if let Some(command) = text.as_deref().and_then(crate::listen::parse_voice_command) {
+        return answer_command(&app, &label, turn, command).await;
+    }
+    crate::act::clear_resume();
     if let Some(spoken) = adapter::local_fast_lane_transcript(adapter, source.as_str(), streamed, text.as_deref()) {
         let spoken = spoken.to_string();
         if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
-            let label = window.label().to_string();
-            let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false });
+            let _ = app.emit_to(&label, "companion://say", Say { turn, say: local.clone(), draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free });
             let _ = app.emit_to(&label, "companion://say-end", turn);
             return Ok(());
         }
     }
-    let overlay = overlays().into_iter().find(|o| o.label == window.label()).ok_or("Unknown overlay.")?;
+    let overlay = overlays().into_iter().find(|o| o.label == label).ok_or("Unknown overlay.")?;
     let circled_global = region.map(|r| overlay.to_global(&r)).map(|(x, y, w, h)| (x, y, x + w as i32, y + h as i32));
     let circled = circled_global.and_then(|rect| crate::draw::draw_ops::physical_rect_to_canvas(rect, (overlay.x, overlay.y, overlay.width, overlay.height)));
     // The overlay is one pixel short of its monitor; the screenshot is the whole monitor.
@@ -887,7 +1065,7 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let (jpeg, items, pixel_signature, screen_summary) = match hold_info {
         Some(info) => (info.jpeg, info.items, info.pixel_signature, info.screen),
         None => {
-            let reading = crate::act::start_items_read();
+            let reading = take_pending_snapshot().unwrap_or_else(start_snapshot_read);
             let shot = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_question(monitor))
                 .await
                 .map_err(|e| e.to_string())?
@@ -899,11 +1077,11 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
             // The numbered items the model points and clicks by; only OCR waits for the frame, and a slow read is skipped rather than holding the question up.
             let focus = crate::act::Focus { cursor: cursor_position(), region: circled_global };
             let started = std::time::Instant::now();
-            let reading = tauri::async_runtime::spawn_blocking(move || reading.finish(monitor, frame.as_ref(), &focus));
-            let (items, screen) = crate::act::use_items_with_summary(match tokio::time::timeout(ITEMS_WAIT, reading).await {
-                Ok(Ok(items)) => Some(items),
-                _ => None,
-            });
+            let reading = tauri::async_runtime::spawn_blocking(move || reading(monitor, frame.as_ref(), &focus));
+            let (items, screen) = match tokio::time::timeout(ITEMS_WAIT, reading).await {
+                Ok(Ok(pair)) => pair,
+                _ => (None, None),
+            };
             eprintln!("charlie items: {} in {} ms", items.as_deref().map_or(0, |t| t.lines().count()), started.elapsed().as_millis());
             (jpeg, items, pixel_signature, screen)
         }
@@ -915,8 +1093,8 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
     let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
-    let mut sink = TurnSink::new(app.clone(), window.label().to_string(), turn, monitor, using_live, !using_live && adapter.uses_local_tts());
-    let (notch_app, from) = (app.clone(), window.label().to_string());
+    let mut sink = TurnSink::new(app.clone(), label.clone(), turn, monitor, using_live, !using_live && adapter.uses_local_tts(), hands_free);
+    let (notch_app, from) = (app.clone(), label.clone());
     let status = move |status: crate::act::Status| {
         let sink = StatusSink { from: from.clone(), overlay: Some(from.clone()), monitor: Some(monitor) };
         emit_status(&notch_app, &sink, status);
@@ -986,7 +1164,6 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let alive = live();
     sink.finish_voice(result.is_ok() && alive, alive);
     // Sent after the last line, so the overlay knows every sentence has arrived before it settles.
-    let label = window.label().to_string();
     let _ = app.emit_to(&label, "companion://say-end", turn);
     if let Err(error) = &result {
         eprintln!("charlie ask: {error}");
@@ -1166,5 +1343,24 @@ mod tests {
         assert_eq!(held, vec!["overlay-1"]);
         set_pointer_capture(&mut held, "overlay-1", false);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn snapshot_starts_on_key_down() {
+        let key_down = Instant::now();
+        let mut slot: FreshSlot<&str> = FreshSlot::default();
+        let mut reads = 0;
+        let start = |reads: &mut usize| {
+            *reads += 1;
+            "numbered items"
+        };
+        slot.put(key_down, start(&mut reads));
+        assert_eq!(reads, 1, "key down starts the read before the turn ends");
+        let turn_end = key_down + Duration::from_millis(400);
+        assert_eq!(slot.take(turn_end, SNAPSHOT_FRESH), Some("numbered items"), "turn end reuses the read started on key down");
+        assert_eq!(slot.take(turn_end, SNAPSHOT_FRESH), None, "a pending read is handed over once");
+        assert_eq!(reads, 1, "the reused read does not start another");
+        slot.put(key_down, "old");
+        assert_eq!(slot.take(key_down + SNAPSHOT_FRESH + Duration::from_millis(1), SNAPSHOT_FRESH), None, "a stale read is dropped");
     }
 }

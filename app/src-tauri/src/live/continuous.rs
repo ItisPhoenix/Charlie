@@ -1,32 +1,28 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{failure_status, log_live, reconnecting_status, Activity, EchoGate, LiveKeyCache, SpeechGuard, TurnGuard, ECHO_CANCELLATION_RUNNING};
+use super::guards::{failure_status, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, ScreenShare, SpeechGuard, TurnGuard, ECHO_CANCELLATION_RUNNING};
+use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use crate::brain::{BrainSettings, Line};
 use crate::draw::draw_ops::{build_draw3d_payload, place_on_items, validate_scene_3d, RawScene3d};
+use crate::listen::{ListenStyle, VoiceCommand, WakeGate};
 use crate::platform::audio_output::{self, OutputKind, OutputTracker};
+use crate::voice::wake::{WakeDetector, WAKE_CHECK_INTERVAL_MS, WAKE_RING_SAMPLES};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::Arc;
 use tauri::Emitter;
 
 pub(super) const OWNER: &str = "live";
-const SCREEN_EVERY: Duration = Duration::from_millis(500);
 
 type Monitor = (i32, i32, u32, u32);
 pub(super) type Sink = early::Sink;
-
-#[derive(Clone)]
-pub(crate) struct FocusRequest {
-    owner: String,
-    monitor: Monitor,
-    focus: crate::act::Focus,
-}
 
 struct Handle {
     key: String,
     model: String,
     options: LiveOptions,
+    style: ListenStyle,
     session: u64,
     stop: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
@@ -150,6 +146,7 @@ pub(crate) fn live_ready() -> bool {
 pub(crate) fn focus_continuous(owner: &str, monitor: Monitor, focus: crate::act::Focus) {
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         let _ = handle.focus.send(FocusRequest { owner: owner.to_string(), monitor, focus });
+        request_screen();
     }
     // A receiver exists only while connected; a focus that arrives between reconnects is simply dropped.
 }
@@ -165,6 +162,7 @@ pub(crate) fn interrupt_continuous() {
 pub(crate) fn note_continuous(text: &str) {
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         let _ = handle.note.send(text.to_string());
+        request_screen();
     }
 }
 
@@ -178,11 +176,28 @@ pub(crate) fn pause_continuous(paused: bool) {
 
 /// The island pill for the always-listening Realtime session, with its pause state and effective output.
 pub(super) fn listen_state() -> Value {
-    json!({ "kind": "listen", "continuous": true, "paused": USER_PAUSED.load(Ordering::Acquire), "output": output_label(), "from": OWNER })
+    json!({
+        "kind": "listen",
+        "continuous": true,
+        "paused": USER_PAUSED.load(Ordering::Acquire),
+        "screen_paused": screen_paused(),
+        "style": style_name(super::guards::listen_style()),
+        "cloud_audio": true,
+        "output": output_label(),
+        "from": OWNER,
+    })
 }
 
 pub(crate) fn live_set_paused(app: &AppHandle, paused: bool) -> bool {
     pause_continuous(paused);
+    if continuous_active() {
+        let _ = app.emit_to("island", "notch://state", listen_state());
+    }
+    paused
+}
+
+pub(crate) fn live_set_screen_paused(app: &AppHandle, paused: bool) -> bool {
+    set_screen_paused(paused);
     if continuous_active() {
         let _ = app.emit_to("island", "notch://state", listen_state());
     }
@@ -209,11 +224,13 @@ fn emit_idle(app: &AppHandle) {
     let _ = app.emit_to("island", "notch://state", json!({ "kind": "idle", "from": OWNER }));
 }
 
-/// Keeps the hands-free session in step with Settings: Gemini Live needs a key and model; other brains stop it.
+/// Keeps the hands-free session in step with Settings: Gemini Live needs a key, a model and Wake or Always listening; other brains and Hold stop it.
 pub(crate) fn sync(app: &AppHandle) {
     let settings = crate::brain::load_settings(app);
     let realtime = settings.brain_kind == crate::brain::BrainKind::GeminiLive;
-    if !realtime {
+    let style = crate::listen::effective_style(settings.listen, crate::voice::wake::installed());
+    set_listen_style(style);
+    if !realtime || style == ListenStyle::Hold {
         let stopped = stop_handle();
         *crate::lock_recovering(failures()) = (0, None);
         crate::lock_recovering(key_cache()).invalidate();
@@ -241,11 +258,11 @@ pub(crate) fn sync(app: &AppHandle) {
     let options = LiveOptions::from_settings(&settings);
     let running = {
         let slot = crate::lock_recovering(handle_slot());
-        slot.as_ref().map(|handle| (handle.key.clone(), handle.model.clone(), handle.options.clone(), handle.stop.load(Ordering::Acquire)))
+        slot.as_ref().map(|handle| (handle.key.clone(), handle.model.clone(), handle.options.clone(), handle.style, handle.stop.load(Ordering::Acquire)))
     };
     let cache_current = crate::lock_recovering(key_cache()).is_current(revision, &settings.live_model);
-    if let Some((key, model, running_options, stop)) = &running {
-        if !stop && cache_current && &settings.live_model == model && &options == running_options && crate::lock_recovering(key_cache()).key().as_deref() == Some(key.as_str()) {
+    if let Some((key, model, running_options, running_style, stop)) = &running {
+        if !stop && cache_current && &settings.live_model == model && &options == running_options && style == *running_style && crate::lock_recovering(key_cache()).key().as_deref() == Some(key.as_str()) {
             return;
         }
     }
@@ -260,8 +277,8 @@ pub(crate) fn sync(app: &AppHandle) {
     }
     // The protected key is read from DPAPI only when the settings revision/model changed, backoff ended or a new session starts.
     let mut key = crate::lock_recovering(key_cache()).get(revision, &settings.live_model, || crate::brain::google_key(app));
-    let needed = running.as_ref().is_none_or(|(running_key, model, running_options, stop)| {
-        key.as_deref() != Some(running_key.as_str()) || &settings.live_model != model || &options != running_options || *stop
+    let needed = running.as_ref().is_none_or(|(running_key, model, running_options, running_style, stop)| {
+        key.as_deref() != Some(running_key.as_str()) || &settings.live_model != model || &options != running_options || *running_style != style || *stop
     });
     if needed && cache_current {
         crate::lock_recovering(key_cache()).end_session();
@@ -305,6 +322,7 @@ pub(crate) fn sync(app: &AppHandle) {
         key: key.clone(),
         model: settings.live_model.clone(),
         options: options.clone(),
+        style,
         session,
         stop: stop.clone(),
         interrupt: interrupt.clone(),
@@ -319,7 +337,7 @@ pub(crate) fn sync(app: &AppHandle) {
     let model = settings.live_model;
     tauri::async_runtime::spawn(async move {
         let end = SessionEnd { session, ready: ready.clone(), app: Some(app.clone()) };
-        let result = run_session(&app, key, model, options, activity, stop, interrupt, ready, paused, focus, note).await;
+        let result = run_session(&app, key, model, options, style, activity, stop, interrupt, ready, paused, focus, note).await;
         if let Err(error) = &result {
             eprintln!("charlie live: {}", crate::brain::redact(error));
         }
@@ -374,74 +392,6 @@ impl Drop for SessionEnd {
     }
 }
 
-/// Which overlay and monitor the next reply or tool call belongs to.
-#[derive(Default)]
-pub(super) struct OwnerState {
-    pinned: Option<(String, Monitor)>,
-    fresh: bool,
-    current: Option<(String, Monitor)>,
-}
-
-impl OwnerState {
-    /// Hold-to-talk pins the cursor's screen for the next reply.
-    fn pin(&mut self, owner: String, monitor: Monitor) {
-        self.pinned = Some((owner, monitor));
-        self.fresh = true;
-    }
-
-    fn preview_target(&self) -> (String, Monitor) {
-        let pinned = if self.fresh { self.pinned.clone() } else { None };
-        pinned
-            .or_else(crate::companion::cursor_overlay)
-            .or_else(|| self.pinned.clone())
-            .or_else(|| crate::companion::overlay_rects().into_iter().next())
-            .unwrap_or_else(|| ("overlay-0".into(), (0, 0, 1920, 1080)))
-    }
-
-    /// A new reply follows the cursor's monitor unless an early tool call or push-to-talk already chose one for this turn.
-    fn target(&mut self) -> (String, Monitor) {
-        self.fresh = false;
-        if let Some(current) = self.current.clone() {
-            return current;
-        }
-        let picked = self.preview_target();
-        self.current = Some(picked.clone());
-        picked
-    }
-
-    /// Tool calls belong to the reply in progress; before it starts they preview its target without spending the pin.
-    pub(super) fn target_for_tool(&mut self, turn_active: bool) -> (String, Monitor) {
-        if turn_active {
-            if let Some(current) = self.current.clone() {
-                return current;
-            }
-        }
-        let picked = self.preview_target();
-        self.current = Some(picked.clone());
-        picked
-    }
-
-    /// The monitor the screen loop should watch: the active or pinned reply monitor, or None to follow the cursor.
-    fn screen_monitor(&self) -> Option<Monitor> {
-        self.current.as_ref().map(|(_, monitor)| *monitor).or_else(|| if self.fresh { self.pinned.as_ref().map(|(_, monitor)| *monitor) } else { None })
-    }
-
-    /// A reply ended (or was interrupted): the next one starts fresh from the cursor unless pinned again.
-    fn release(&mut self) {
-        self.pinned = None;
-        self.fresh = false;
-        self.current = None;
-    }
-
-    /// An interrupt ends the current turn but keeps a fresh push-to-talk pin that arrived with the same gesture.
-    fn interrupt(&mut self) {
-        self.current = None;
-        if !self.fresh {
-            self.pinned = None;
-        }
-    }
-}
-
 fn abort_tasks(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>) {
     let handles: Vec<_> = std::mem::take(&mut *crate::lock_recovering(tasks));
     for handle in handles {
@@ -453,27 +403,7 @@ fn abort_tasks(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>) {
 pub(super) struct SessionView {
     pub(super) jpeg: Option<Vec<u8>>,
     pub(super) items: Option<String>,
-    monitor: Option<Monitor>,
-}
-
-struct LiveCapture {
-    jpeg: Option<Vec<u8>>,
-    items: Option<String>,
-    screen: Option<crate::act::ScreenSummary>,
-    pixels: Option<crate::frame_gate::PixelSignature>,
-}
-
-fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCapture {
-    let started = Instant::now();
-    let reading = crate::act::start_items_read();
-    let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
-    let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
-    let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
-    let items = reading.finish(monitor, frame.as_ref(), &focus);
-    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
-    let screen = Some(items.summary());
-    let text = Some(items.text);
-    LiveCapture { jpeg, items: text, screen, pixels }
+    pub(super) monitor: Option<Monitor>,
 }
 
 pub(super) async fn send_out(sink: &Sink, value: Value) -> Result<(), String> {
@@ -546,6 +476,7 @@ async fn run_session(
     key: String,
     model: String,
     options: LiveOptions,
+    style: ListenStyle,
     activity: Arc<Activity>,
     stop: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
@@ -558,10 +489,19 @@ async fn run_session(
     let ledger = Arc::new(StdMutex::new(ToolLedger::default()));
     let view = Arc::new(StdMutex::new(SessionView::default()));
     let owner = Arc::new(StdMutex::new(OwnerState::default()));
+    let share = ScreenShare::from_setting(&options.screen);
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        let wake_detector = match style {
+            ListenStyle::Wake => Some(WakeDetector::load().map_err(|error| {
+                log_live("wake_unavailable", "load");
+                format!("Wake word detector unavailable: {error}")
+            })?),
+            _ => None,
+        };
+        let wake_gate = Arc::new(StdMutex::new(WakeGate::new()));
         let warm = open_warm(&key, &model, resumption.clone(), true, &options).await?;
         let Warm { ws, speaker, .. } = warm;
         let queue = speaker.queue.clone();
@@ -584,11 +524,13 @@ async fn run_session(
                 latest.monitor = Some(initial_monitor);
             }
             let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
-            let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), true, bytes);
-            if step.send_image {
-                if let Some(jpeg) = &capture.jpeg {
-                    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                    let _ = send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+            if share.sends(false) {
+                let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), true, bytes);
+                if step.send_image {
+                    if let Some(jpeg) = &capture.jpeg {
+                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                        let _ = send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+                    }
                 }
             }
         }
@@ -609,12 +551,49 @@ async fn run_session(
         let audio_stop = stop.clone();
         let audio_queue = queue.clone();
         let audio_gate = output_gate.clone();
+        let audio_wake_gate = wake_gate.clone();
         let audio = tokio::spawn(async move {
+            let mut wake_detector = wake_detector;
+            let mut wake_ring: Vec<f32> = Vec::new();
+            let mut last_wake_check = Instant::now().checked_sub(Duration::from_millis(WAKE_CHECK_INTERVAL_MS)).unwrap_or_else(Instant::now);
+            let mut wake_error_logged = false;
             // Speakers leak Charlie's voice back into the microphone. The gate keeps uploads closed from the first
             // model audio until turnComplete, a drained queue and the echo tail; earphones may stay open for barge-in.
             while let Some(chunk) = mic_rx.recv().await {
                 if audio_stop.load(Ordering::Acquire) {
                     break;
+                }
+                let allowed = match style {
+                    ListenStyle::Wake => {
+                        let open = crate::lock_recovering(&audio_wake_gate).allows_audio();
+                        if open {
+                            true
+                        } else if let Some(detector) = wake_detector.as_mut() {
+                            match feed_wake(&mut wake_ring, &chunk, detector, &mut last_wake_check, Instant::now()) {
+                                Ok(true) => {
+                                    crate::lock_recovering(&audio_wake_gate).on_wake();
+                                    wake_ring.clear();
+                                    true
+                                }
+                                Ok(false) => false,
+                                Err(error) => {
+                                    if !wake_error_logged {
+                                        wake_error_logged = true;
+                                        eprintln!("charlie live wake: {error}");
+                                        log_live("wake_failed", "inference");
+                                    }
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    ListenStyle::Always => super::guards::mic_chunk_allowed(style, true),
+                    ListenStyle::Hold => false,
+                };
+                if !allowed {
+                    continue;
                 }
                 let now = Instant::now();
                 let (kind, tail) = current_output();
@@ -634,7 +613,7 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, activity.clone()));
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, activity.clone(), share));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();
@@ -675,6 +654,7 @@ async fn run_session(
             activity.clone(),
             output_gate.clone(),
             guard.clone(),
+            wake_gate.clone(),
         )
         .await;
 
@@ -704,67 +684,18 @@ async fn run_session(
     }
 }
 
-async fn screen_loop(
-    sink: Sink,
-    stop: Arc<AtomicBool>,
-    mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>,
-    view: Arc<StdMutex<SessionView>>,
-    owner: Arc<StdMutex<OwnerState>>,
-    mut gate: crate::frame_gate::FrameGate,
-    activity: Arc<Activity>,
-) {
-    let mut forced_pending = false;
-    loop {
-        let mut monitor_override: Option<Monitor> = None;
-        let mut focus = crate::act::Focus::default();
-        match tokio::time::timeout(SCREEN_EVERY, focus_rx.recv()).await {
-            Ok(Ok(request)) => {
-                crate::lock_recovering(&owner).pin(request.owner, request.monitor);
-                monitor_override = Some(request.monitor);
-                focus = request.focus;
-                forced_pending = true;
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => forced_pending = true,
-            _ => {}
-        }
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        if activity.paused_for_screen() {
-            // Keep the gate's last observation so the next unpaused frame is compared against what was sent.
-            continue;
-        }
-        let forced = std::mem::take(&mut forced_pending);
-        let monitor = monitor_override
-            .or_else(|| crate::lock_recovering(&owner).screen_monitor())
-            .or_else(crate::platform::monitors::active_monitor_rect)
-            .or_else(|| crate::lock_recovering(&view).monitor)
-            .unwrap_or((0, 0, 1920, 1080));
-        let capture = match tauri::async_runtime::spawn_blocking(move || capture_live(monitor, focus)).await {
-            Ok(capture) => capture,
-            Err(_) => continue,
-        };
-        let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
-        let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), forced, bytes);
-        if step.forced || step.pixels_changed || step.items_changed {
-            let mut latest = crate::lock_recovering(&view);
-            latest.monitor = Some(monitor);
-            if let Some(jpeg) = &capture.jpeg {
-                latest.jpeg = Some(jpeg.clone());
-            }
-            if let Some(items) = &capture.items {
-                latest.items = Some(items.clone());
-            }
-        }
-        if step.send_image {
-            if let Some(jpeg) = &capture.jpeg {
-                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                if send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
-                    break;
-                }
-            }
-        }
+/// Buffers the last two seconds of mic audio and checks the wake word at the configured interval.
+fn feed_wake(ring: &mut Vec<f32>, chunk: &[i16], detector: &mut WakeDetector, last_check: &mut Instant, now: Instant) -> Result<bool, String> {
+    ring.extend(chunk.iter().map(|sample| f32::from(*sample) / 32768.0));
+    if ring.len() > WAKE_RING_SAMPLES {
+        let excess = ring.len() - WAKE_RING_SAMPLES;
+        ring.drain(..excess);
     }
+    if now.duration_since(*last_check) < Duration::from_millis(WAKE_CHECK_INTERVAL_MS) || ring.len() < 1_600 {
+        return Ok(false);
+    }
+    *last_check = now;
+    detector.is_triggered(ring)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,6 +717,7 @@ async fn receive_loop(
     activity: Arc<Activity>,
     output_gate: Arc<StdMutex<EchoGate>>,
     guard: Arc<StdMutex<TurnGuard>>,
+    wake_gate: Arc<StdMutex<WakeGate>>,
 ) -> Result<ConnectionEnd, String> {
     let mut held: Held = Held::new();
     let mut speech = SpeechGuard::new();
@@ -797,6 +729,7 @@ async fn receive_loop(
     let mut index = 0u32;
     let mut resumption: Option<String> = None;
     let mut early = early::EarlyWatch::new();
+    let mut handled_command: Option<VoiceCommand> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             stop_speaking(queue, &mut held);
@@ -805,26 +738,8 @@ async fn receive_loop(
             return Ok(ConnectionEnd::Stopped);
         }
         if interrupt.swap(false, Ordering::AcqRel) {
-            stop_speaking(queue, &mut held);
-            clear_graphics(Some(app));
-            crate::companion::cancel_generation();
-            crate::act::clear_resume();
-            tool_epoch.fetch_add(1, Ordering::AcqRel);
-            abort_tasks(&tasks);
-            crate::lock_recovering(&ledger).clear_pending();
-            transcript.clear();
-            early.reset();
-            response_open = false;
-            if let Some(done) = turn.take() {
-                finish_turn(app, done);
-            }
-            speaking = false;
-            activity.set_speaking(false);
-            crate::lock_recovering(&guard).interrupt();
-            crate::lock_recovering(&output_gate).interrupt();
-            crate::lock_recovering(&owner).interrupt();
-            turn_active.store(false, Ordering::Release);
-            let _ = app.emit_to("island", "notch://state", listen_state());
+            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, true, false);
+            handled_command = None;
         }
         early.tick(Instant::now(), sink, &stop, &tasks);
         let played = crate::lock_recovering(queue).played;
@@ -885,8 +800,26 @@ async fn receive_loop(
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             early.push(text);
-            if !text.trim().is_empty() {
-                crate::lock_recovering(&guard).user_spoke();
+            match crate::listen::parse_voice_command(early.transcript()) {
+                Some(command) if handled_command != Some(command) => {
+                    handled_command = Some(command);
+                    match command {
+                        VoiceCommand::Stop => {
+                            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, true, true);
+                        }
+                        VoiceCommand::GoOn => {
+                            crate::companion::resume_pending(app);
+                            early.reset();
+                        }
+                    }
+                }
+                None => {
+                    handled_command = None;
+                    if !text.trim().is_empty() {
+                        crate::lock_recovering(&guard).user_spoke();
+                    }
+                }
+                _ => {}
             }
         }
         let model_activity = content["modelTurn"].is_object() || content["outputTranscription"].is_object();
@@ -950,29 +883,14 @@ async fn receive_loop(
             }
         }
         if content["interrupted"] == true {
-            stop_speaking(queue, &mut held);
-            clear_graphics(Some(app));
-            crate::companion::cancel_generation();
-            tool_epoch.fetch_add(1, Ordering::AcqRel);
-            abort_tasks(&tasks);
-            crate::lock_recovering(&ledger).clear_pending();
-            transcript.clear();
-            early.reset();
-            response_open = false;
-            speaking = false;
-            activity.set_speaking(false);
-            crate::lock_recovering(&guard).interrupt();
-            crate::lock_recovering(&output_gate).interrupt();
-            if let Some(done) = turn.take() {
-                finish_turn(app, done);
-            }
-            crate::lock_recovering(&owner).interrupt();
-            turn_active.store(false, Ordering::Release);
-            let _ = app.emit_to("island", "notch://state", listen_state());
+            reset_live_turn(app, queue, &mut held, &mut transcript, &mut early, &mut response_open, &mut speaking, &activity, &guard, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &wake_gate, false, false);
+            handled_command = None;
         }
         if content["turnComplete"] == true {
             crate::lock_recovering(&guard).turn_complete();
             crate::lock_recovering(&output_gate).turn_complete();
+            crate::lock_recovering(&wake_gate).end_turn();
+            handled_command = None;
             response_open = false;
             let rest = transcript.trim().to_string();
             transcript.clear();
@@ -991,6 +909,57 @@ async fn receive_loop(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_live_turn(
+    app: &AppHandle,
+    queue: &Arc<StdMutex<playback::Queue>>,
+    held: &mut Held,
+    transcript: &mut String,
+    early: &mut early::EarlyWatch,
+    response_open: &mut bool,
+    speaking: &mut bool,
+    activity: &Activity,
+    guard: &Arc<StdMutex<TurnGuard>>,
+    output_gate: &Arc<StdMutex<EchoGate>>,
+    owner: &Arc<StdMutex<OwnerState>>,
+    tool_epoch: &Arc<AtomicU64>,
+    tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
+    ledger: &Arc<StdMutex<ToolLedger>>,
+    turn_active: &Arc<AtomicBool>,
+    turn: &mut Option<Turn>,
+    wake_gate: &Arc<StdMutex<WakeGate>>,
+    clear_resume: bool,
+    dismiss_prompt: bool,
+) {
+    stop_speaking(queue, held);
+    clear_graphics(Some(app));
+    crate::companion::cancel_generation();
+    if clear_resume {
+        crate::act::clear_resume();
+    }
+    tool_epoch.fetch_add(1, Ordering::AcqRel);
+    abort_tasks(tasks);
+    crate::lock_recovering(ledger).clear_pending();
+    transcript.clear();
+    early.reset();
+    *response_open = false;
+    if let Some(done) = turn.take() {
+        finish_turn(app, done);
+    }
+    *speaking = false;
+    activity.set_speaking(false);
+    if dismiss_prompt {
+        crate::lock_recovering(guard).dismiss();
+    } else {
+        crate::lock_recovering(guard).interrupt();
+    }
+    crate::lock_recovering(output_gate).interrupt();
+    crate::lock_recovering(owner).interrupt();
+    turn_active.store(false, Ordering::Release);
+    crate::lock_recovering(wake_gate).end_turn();
+    let _ = app.emit_to("island", "notch://state", listen_state());
 }
 
 #[cfg(test)]

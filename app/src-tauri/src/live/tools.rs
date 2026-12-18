@@ -1,9 +1,10 @@
 //! Tool-call handling for the hands-free Live session: draw, draw3d, act and delegate responses.
 
 use base64::Engine;
-use super::continuous::{emit_line, listen_state, send_out, OwnerState, SessionView, Sink, OWNER, TURN_ID};
+use super::continuous::{emit_line, listen_state, send_out, SessionView, Sink, OWNER, TURN_ID};
 use super::early::EarlyWatch;
-use super::guards::{act_result, delegate_result, Activity, TurnGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{act_result, delegate_result, steps_request_screen, Activity, TurnGuard, DELEGATE_UNAVAILABLE};
+use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{marks, LiveOptions, ToolLedger};
 use crate::brain::{Line, TurnInput};
@@ -91,6 +92,9 @@ pub(super) async fn handle_tool_calls(
                     continue;
                 }
                 let steps = args["steps"].clone();
+                if steps_request_screen(&steps) {
+                    request_screen();
+                }
                 if early.already_done(&steps, Instant::now()) {
                     let response = json!({ "id": id, "name": name, "response": { "result": "That was already done; do not repeat it." } });
                     crate::lock_recovering(ledger).remember(&id, response.clone());

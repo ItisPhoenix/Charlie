@@ -1,14 +1,15 @@
 /** Beside the cursor, or at the notch. */
 export type Place = "cursor" | "notch";
 export type Theme = "dark" | "light";
-export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false };
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean; debugBoxes: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false, debugBoxes: false };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
+export type ListenStyle = "hold" | "wake" | "always";
 export type NotchState =
   | { kind: "idle" }
-  | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string }
-  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string }
+  | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
+  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
   | { kind: "think" }
   | { kind: "speak"; caption: string; output?: string }
   | { kind: "act"; caption: string }
@@ -30,9 +31,11 @@ export function acceptMessage(owner: string | null, message: NotchMessage): { ac
 }
 
 export const PILL_HEIGHT = 36;
+export const LIVE_CONTROLS_RESERVE = 200;
 
-/** The pill's width: a little wider only while a sentence scrolls through it; more room for the Realtime pause/stop controls. */
+/** The pill's width: a little wider only while a sentence scrolls through it; more room for the Realtime pause/screen/stop controls. */
 export function pillWidth(state: NotchState, captions: Place, live = false): number {
+  const listenBase = state.kind === "listen" && (state.style !== undefined || state.cloud_audio) ? 320 : 208;
   const base =
     state.kind === "status"
       ? 360
@@ -40,13 +43,35 @@ export function pillWidth(state: NotchState, captions: Place, live = false): num
         ? 320
         : state.kind === "speak" && captions === "notch" && state.caption
           ? 380
-          : 208;
-  return live ? Math.max(base, 296) + 104 : base;
+          : listenBase;
+  return live ? Math.max(base, 296) + LIVE_CONTROLS_RESERVE : base;
+}
+
+/** Pill caption naming the active listening style. */
+export function listenCaption(style?: ListenStyle): string {
+  if (style === "hold") return "Hold Ctrl+Alt";
+  if (style === "wake") return 'Say "Hey Charlie"';
+  return "Listening";
+}
+
+/** Short tag shown when microphone audio leaves the PC to Gemini Live. */
+export function cloudAudioTag(cloudAudio?: boolean): string {
+  return cloudAudio ? "To Gemini" : "";
 }
 
 /** Readable output label for the pill's aria/title, e.g. "Earphones" or "Speakers". */
 export function withOutputLabel(base: string, output?: string): string {
   return output ? `${base} · Output: ${output}` : base;
+}
+
+/** Readable aria label that also names where audio goes when it leaves the PC. */
+export function withCloudAudioLabel(base: string, cloudAudio?: boolean): string {
+  return cloudAudio ? `${base} · To Gemini` : base;
+}
+
+/** Label and aria for the live pill's screen sharing pause/resume control. */
+export function screenControl(paused: boolean): { label: string; aria: string } {
+  return paused ? { label: "Screen on", aria: "Resume screen sharing" } : { label: "Screen off", aria: "Pause screen sharing" };
 }
 
 /** Realtime pill controls stay hidden while Settings or Rewind owns the notch, so they never float over another panel. */

@@ -5,18 +5,46 @@ use crate::behavior::ControlMode;
 use crate::brain::BrainSettings;
 use serde_json::{json, Value};
 
+pub(super) const DEFAULT_LIVE_SILENCE_MS: u32 = 700;
+pub(super) const DEFAULT_LIVE_SENSITIVITY: &str = "low";
+
 /// Settings threaded into every Live socket setup and tool decision.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveOptions {
     pub(crate) voice: String,
     pub(crate) language: String,
     pub(crate) delegate_hermes: bool,
     pub(crate) control_mode: ControlMode,
+    pub(crate) silence_ms: u32,
+    pub(crate) sensitivity: String,
+    pub(crate) screen: String,
+}
+
+impl Default for LiveOptions {
+    fn default() -> Self {
+        Self {
+            voice: String::new(),
+            language: String::new(),
+            delegate_hermes: false,
+            control_mode: ControlMode::default(),
+            silence_ms: DEFAULT_LIVE_SILENCE_MS,
+            sensitivity: DEFAULT_LIVE_SENSITIVITY.to_string(),
+            screen: "frames".to_string(),
+        }
+    }
 }
 
 impl LiveOptions {
     pub(crate) fn from_settings(settings: &BrainSettings) -> Self {
-        Self { voice: settings.live_voice.trim().to_string(), language: settings.live_language.trim().to_string(), delegate_hermes: settings.delegate_hermes, control_mode: crate::behavior::load().mode }
+        Self {
+            voice: settings.live_voice.trim().to_string(),
+            language: settings.live_language.trim().to_string(),
+            delegate_hermes: settings.delegate_hermes,
+            control_mode: crate::behavior::load().mode,
+            silence_ms: settings.live_silence_ms,
+            sensitivity: settings.live_sensitivity.clone(),
+            screen: settings.live_screen.clone(),
+        }
     }
 }
 
@@ -25,11 +53,33 @@ pub(super) struct SetupOptions<'a> {
     pub(super) language: &'a str,
     pub(super) delegate_hermes: bool,
     pub(super) control_mode: ControlMode,
+    pub(super) silence_ms: u32,
+    pub(super) sensitivity: &'a str,
+}
+
+impl Default for SetupOptions<'_> {
+    fn default() -> Self {
+        Self {
+            voice: "",
+            language: "",
+            delegate_hermes: true,
+            control_mode: ControlMode::default(),
+            silence_ms: DEFAULT_LIVE_SILENCE_MS,
+            sensitivity: DEFAULT_LIVE_SENSITIVITY,
+        }
+    }
 }
 
 impl<'a> SetupOptions<'a> {
     pub(super) fn from_live(options: &'a LiveOptions) -> Self {
-        Self { voice: &options.voice, language: &options.language, delegate_hermes: options.delegate_hermes, control_mode: options.control_mode }
+        Self {
+            voice: &options.voice,
+            language: &options.language,
+            delegate_hermes: options.delegate_hermes,
+            control_mode: options.control_mode,
+            silence_ms: options.silence_ms,
+            sensitivity: &options.sensitivity,
+        }
     }
 }
 
@@ -61,7 +111,7 @@ fn speech_config(voice: &str, language: &str) -> Option<Value> {
 
 /// Test helper matching the former defaults; production builds `SetupOptions` from `LiveOptions`.
 pub(super) fn setup(model: &str, resumption: Option<&str>, continuous: bool) -> Value {
-    setup_with(model, resumption, continuous, &SetupOptions { voice: "", language: "", delegate_hermes: true, control_mode: ControlMode::Drive })
+    setup_with(model, resumption, continuous, &SetupOptions::default())
 }
 
 pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool, options: &SetupOptions<'_>) -> Value {
@@ -69,8 +119,8 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     let mark = json!({
         "type": "OBJECT",
         "properties": {
-            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "check", "cross", "path", "connect", "write", "clear"] },
-            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" },
+            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "point", "check", "cross", "path", "connect", "write", "clear"] },
+            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "monitor": { "type": "INTEGER" },
             "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
             "text": { "type": "STRING" },
             "color": { "type": "STRING" },
@@ -100,8 +150,9 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     }
     // Hands-free uses the server's voice activity detection so one warm session listens and acts while the user keeps talking.
     let activity = if continuous {
+        let sensitivity = if options.sensitivity == "high" { "END_SENSITIVITY_HIGH" } else { "END_SENSITIVITY_LOW" };
         json!({
-            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH", "silenceDurationMs": 350 },
+            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": sensitivity, "silenceDurationMs": options.silence_ms },
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
         })
     } else {
@@ -129,6 +180,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
                 "labels": { "type": "ARRAY", "items": { "type": "OBJECT", "properties": { "pos": { "type": "ARRAY", "items": { "type": "NUMBER" } }, "text": { "type": "STRING" } } } },
                 "title": { "type": "STRING" }, "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
                 "x": { "type": "NUMBER" }, "y": { "type": "NUMBER" }, "w": { "type": "NUMBER" }, "h": { "type": "NUMBER" },
+                "anchor": { "type": "OBJECT", "properties": { "id": { "type": "INTEGER" }, "x": number, "y": number, "w": number, "h": number } },
                 "spin_y": { "type": "NUMBER" }, "ttl_ms": { "type": "INTEGER" }, "clear": { "type": "BOOLEAN" }
             }, "required": ["parts"] } }, "required": ["scene"] },
         }),

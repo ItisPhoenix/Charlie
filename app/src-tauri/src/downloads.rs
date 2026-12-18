@@ -57,6 +57,16 @@ const ICON_FILES: &[ModelFile] = &[
     file("onnx/model.onnx", "onnx/model.onnx", "199626646b896fc40be49f30185f8c03a7ad066c24cb9ab73c17d0c6f3521f2c", 12136163),
 ];
 
+const SILERO_FILES: &[ModelFile] = &[
+    file("onnx/model.onnx", "onnx/model.onnx", "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808", 2243022),
+];
+
+const WAKE_FILES: &[ModelFile] = &[
+    file("melspectrogram.onnx", "melspectrogram.onnx", "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f", 1087958),
+    file("embedding_model.onnx", "embedding_model.onnx", "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f", 1326578),
+    file("charlie_v3.onnx", "charlie_v3.onnx", "a2d58ef8cd432c78da56e3a4ed0d3146cf5e21b1b0dce0fcfd317c4135c222ee", 790628),
+];
+
 const STT_FILES: &[ModelFile] = &[
     file("encoder-model.int8.onnx", "encoder-model.int8.onnx", "07ad77459bd3bb165c2c53e978ed1dfd64c6e129b18af2ec5ee38343be1d4451", 955592),
     file("encoder-model.int8.onnx.data", "encoder-model.int8.onnx.data", "d2f8bfbb1fa399f207cde85aa3fabee0d67f6730cb31cbf31832c10de69f9c3c", 745971712),
@@ -245,6 +255,30 @@ const CATALOG: &[ModelEntry] = &[
         revision: "c85c12777c40d51f22246579d37eef1126f3c311",
         folder: "omniparser-icon-detect",
         files: ICON_FILES,
+    },
+    ModelEntry {
+        id: "silero-vad",
+        kind: "listen",
+        title: "Silero VAD — voice activity detection",
+        description: "Ends your spoken turns when you pause on this PC.",
+        license: "MIT",
+        license_note: "Silero VAD model (MIT, Silero Team); runs locally with ONNX Runtime.",
+        repository: "onnx-community/silero-vad",
+        revision: "e71cae966052b992a7eca6b17738916ce0eca4ec",
+        folder: "silero-vad",
+        files: SILERO_FILES,
+    },
+    ModelEntry {
+        id: "wake",
+        kind: "listen",
+        title: "Wake word — Hey Charlie",
+        description: "Listens for your voice saying “Hey Charlie” on this PC.",
+        license: "Custom model (trained by the owner)",
+        license_note: "Charlie V3 wake model trained by the owner; runs through the openWakeWord ONNX pipeline (mel + embedding + classifier).",
+        repository: "local/charlie-wake",
+        revision: "local",
+        folder: "charlie-wake",
+        files: WAKE_FILES,
     },
 ];
 
@@ -462,7 +496,60 @@ fn hash_file(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn part_path(dest: &Path) -> PathBuf {
+    dest.with_extension(format!("{}.part", dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")))
+}
+
+fn local_wake_source() -> Result<PathBuf, String> {
+    let source = std::env::var_os("CHARLIE_WAKE_SOURCE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or("Wake word source folder is not set; set CHARLIE_WAKE_SOURCE to the folder with the wake model files.")?;
+    if !source.is_dir() {
+        return Err(format!("Wake word source folder does not exist: {}", source.display()));
+    }
+    Ok(source)
+}
+
+fn install_local_file(source: &Path, dest: &Path, file: &ModelFile) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|e| format!("Could not read wake word model file {}: {e}", source.display()))?;
+    let actual: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    if bytes.len() as u64 != file.size || actual != file.sha256 {
+        return Err(format!("SHA-256 check failed for {}: refused to install.", file.remote));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    let temp = part_path(dest);
+    std::fs::write(&temp, &bytes).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+    std::fs::rename(&temp, dest).map_err(|e| format!("Could not install {}: {e}", dest.display()))
+}
+
+fn install_local_wake(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), String> {
+    let source = local_wake_source()?;
+    let total: u64 = entry.files.iter().map(|file| file.size).sum();
+    let mut done = 0u64;
+    for file in entry.files {
+        let dest = file_path(entry, file);
+        if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|meta| meta.len() == file.size) && hash_file(&dest)? == file.sha256 {
+            done += file.size;
+            set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
+            continue;
+        }
+        install_local_file(&source.join(file.remote), &dest, file)?;
+        done += file.size;
+        set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
+    }
+    if !installed(entry) {
+        return Err("A file is missing after copy.".into());
+    }
+    Ok(())
+}
+
 async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), String> {
+    if entry.repository == "local/charlie-wake" {
+        return install_local_wake(app, entry);
+    }
     let client = reqwest::Client::builder().build().map_err(|e| e.to_string())?;
     let mut done = 0u64;
     let total: u64 = entry.files.iter().map(|file| file.size).sum();
@@ -485,7 +572,7 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
         if !response.status().is_success() {
             return Err(format!("Download failed with status {} for {}.", response.status(), file.relative));
         }
-        let temp = dest.with_extension(format!("{}.part", dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")));
+        let temp = part_path(&dest);
         let mut output = std::fs::File::create(&temp).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
         let mut hasher = Sha256::new();
         let mut received = 0u64;
@@ -528,11 +615,60 @@ mod tests {
             assert!(!entry.kind.is_empty() && !entry.license.is_empty());
             assert!(entry.files.iter().all(|file| file.sha256.len() == 64 && file.size > 0));
         }
-        for id in ["stt", "stt-parakeet-v2", "tts", "tts-2", "tts-kokoro", "tts-piper-amy"] {
+        for id in ["stt", "stt-parakeet-v2", "tts", "tts-2", "tts-kokoro", "tts-piper-amy", "silero-vad", "wake"] {
             assert!(CATALOG.iter().any(|entry| entry.id == id), "missing catalog entry {id}");
         }
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "stt").count(), 2);
         assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "tts").count(), 4);
+        assert_eq!(CATALOG.iter().filter(|entry| entry.kind == "listen").count(), 2);
+    }
+
+    #[test]
+    fn listen_entries_pin_vad_and_wake_files() {
+        let vad = entry("silero-vad").expect("silero vad entry");
+        assert_eq!((vad.kind, vad.repository, vad.folder, vad.license), ("listen", "onnx-community/silero-vad", "silero-vad", "MIT"));
+        assert_eq!(vad.files.len(), 1);
+        assert_eq!(vad.files[0].relative, "onnx/model.onnx");
+        assert_eq!(vad.files[0].sha256, "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808");
+        assert_eq!(vad.files[0].size, 2243022);
+
+        let wake = entry("wake").expect("wake entry");
+        assert_eq!((wake.kind, wake.repository, wake.revision, wake.folder), ("listen", "local/charlie-wake", "local", "charlie-wake"));
+        let files: Vec<(&str, &str, &str, u64)> = wake.files.iter().map(|file| (file.remote, file.relative, file.sha256, file.size)).collect();
+        assert_eq!(
+            files,
+            vec![
+                ("melspectrogram.onnx", "melspectrogram.onnx", "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f", 1087958),
+                ("embedding_model.onnx", "embedding_model.onnx", "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f", 1326578),
+                ("charlie_v3.onnx", "charlie_v3.onnx", "a2d58ef8cd432c78da56e3a4ed0d3146cf5e21b1b0dce0fcfd317c4135c222ee", 790628),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_wake_copy_verifies_size_and_sha_before_install() {
+        let temp = std::env::temp_dir().join(format!("charlie-wake-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let file = ModelFile {
+            remote: "model.bin",
+            relative: "model.bin",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+            source: None,
+        };
+        let source = temp.join("source.bin");
+        let dest = temp.join("models").join("model.bin");
+        std::fs::write(&source, b"abc").unwrap();
+        install_local_file(&source, &dest, &file).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+
+        std::fs::write(&source, b"abd").unwrap();
+        let refused = install_local_file(&source, &temp.join("bad.bin"), &file).unwrap_err();
+        assert!(refused.contains("SHA-256"), "{refused}");
+        std::fs::write(&source, b"abcd").unwrap();
+        assert!(install_local_file(&source, &temp.join("short.bin"), &file).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

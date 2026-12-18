@@ -1,0 +1,198 @@
+//! Hands-free screen loop: captures the monitor for Live, gates uploads by the screen setting and explicit requests.
+
+use base64::Engine;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use super::continuous::{send_out, SessionView, Sink};
+use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
+
+const SCREEN_EVERY: Duration = Duration::from_millis(500);
+
+type Monitor = (i32, i32, u32, u32);
+
+#[derive(Clone)]
+pub(crate) struct FocusRequest {
+    pub(super) owner: String,
+    pub(super) monitor: Monitor,
+    pub(super) focus: crate::act::Focus,
+}
+
+/// Which overlay and monitor the next reply or tool call belongs to.
+#[derive(Default)]
+pub(super) struct OwnerState {
+    pinned: Option<(String, Monitor)>,
+    pub(super) fresh: bool,
+    pub(super) current: Option<(String, Monitor)>,
+}
+
+impl OwnerState {
+    /// Hold-to-talk pins the cursor's screen for the next reply.
+    pub(super) fn pin(&mut self, owner: String, monitor: Monitor) {
+        self.pinned = Some((owner, monitor));
+        self.fresh = true;
+    }
+
+    fn preview_target(&self) -> (String, Monitor) {
+        let pinned = if self.fresh { self.pinned.clone() } else { None };
+        pinned
+            .or_else(crate::companion::cursor_overlay)
+            .or_else(|| self.pinned.clone())
+            .or_else(|| crate::companion::overlay_rects().into_iter().next())
+            .unwrap_or_else(|| ("overlay-0".into(), (0, 0, 1920, 1080)))
+    }
+
+    /// A new reply follows the cursor's monitor unless an early tool call or push-to-talk already chose one for this turn.
+    pub(super) fn target(&mut self) -> (String, Monitor) {
+        self.fresh = false;
+        if let Some(current) = self.current.clone() {
+            return current;
+        }
+        let picked = self.preview_target();
+        self.current = Some(picked.clone());
+        picked
+    }
+
+    /// Tool calls belong to the reply in progress; before it starts they preview its target without spending the pin.
+    pub(super) fn target_for_tool(&mut self, turn_active: bool) -> (String, Monitor) {
+        if turn_active {
+            if let Some(current) = self.current.clone() {
+                return current;
+            }
+        }
+        let picked = self.preview_target();
+        self.current = Some(picked.clone());
+        picked
+    }
+
+    /// The monitor the screen loop should watch: the active or pinned reply monitor, or None to follow the cursor.
+    pub(super) fn screen_monitor(&self) -> Option<Monitor> {
+        self.current.as_ref().map(|(_, monitor)| *monitor).or_else(|| if self.fresh { self.pinned.as_ref().map(|(_, monitor)| *monitor) } else { None })
+    }
+
+    /// A reply ended (or was interrupted): the next one starts fresh from the cursor unless pinned again.
+    pub(super) fn release(&mut self) {
+        self.pinned = None;
+        self.fresh = false;
+        self.current = None;
+    }
+
+    /// An interrupt ends the current turn but keeps a fresh push-to-talk pin that arrived with the same gesture.
+    pub(super) fn interrupt(&mut self) {
+        self.current = None;
+        if !self.fresh {
+            self.pinned = None;
+        }
+    }
+}
+
+static SCREEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Marks the next screen tick as an explicit look (focus, circle, typed ask or a tool need).
+pub(crate) fn request_screen() {
+    SCREEN_REQUESTED.store(true, Ordering::Release);
+}
+
+pub(super) struct LiveCapture {
+    pub(super) jpeg: Option<Vec<u8>>,
+    pub(super) items: Option<String>,
+    pub(super) screen: Option<crate::act::ScreenSummary>,
+    pub(super) pixels: Option<crate::frame_gate::PixelSignature>,
+}
+
+pub(super) fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCapture {
+    let started = Instant::now();
+    let reading = crate::act::start_items_read();
+    let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
+    let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+    let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
+    let items = reading.finish(monitor, frame.as_ref(), &focus);
+    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
+    let screen = Some(items.summary());
+    let text = Some(items.text);
+    LiveCapture { jpeg, items: text, screen, pixels }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn screen_loop(
+    sink: Sink,
+    stop: Arc<AtomicBool>,
+    mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>,
+    view: Arc<StdMutex<SessionView>>,
+    owner: Arc<StdMutex<OwnerState>>,
+    mut gate: crate::frame_gate::FrameGate,
+    activity: Arc<Activity>,
+    share: ScreenShare,
+) {
+    let mut forced_pending = false;
+    let mut requests = ScreenRequests::default();
+    loop {
+        let mut monitor_override: Option<Monitor> = None;
+        let mut focus = crate::act::Focus::default();
+        match tokio::time::timeout(SCREEN_EVERY, focus_rx.recv()).await {
+            Ok(Ok(request)) => {
+                crate::lock_recovering(&owner).pin(request.owner, request.monitor);
+                monitor_override = Some(request.monitor);
+                focus = request.focus;
+                forced_pending = true;
+                requests.request();
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => forced_pending = true,
+            _ => {}
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if screen_paused() || activity.paused_for_screen() {
+            // Keep the gate's last observation so the next unpaused frame is compared against what was sent.
+            continue;
+        }
+        if SCREEN_REQUESTED.swap(false, Ordering::AcqRel) {
+            requests.request();
+        }
+        let requested = requests.take();
+        let upload = share.sends(requested);
+        let forced = std::mem::take(&mut forced_pending) || (requested && share.request_sends());
+        let monitor = monitor_override
+            .or_else(|| crate::lock_recovering(&owner).screen_monitor())
+            .or_else(crate::platform::monitors::active_monitor_rect)
+            .or_else(|| crate::lock_recovering(&view).monitor)
+            .unwrap_or((0, 0, 1920, 1080));
+        let capture = match tauri::async_runtime::spawn_blocking(move || capture_live(monitor, focus)).await {
+            Ok(capture) => capture,
+            Err(_) => continue,
+        };
+        if !upload {
+            let mut latest = crate::lock_recovering(&view);
+            latest.monitor = Some(monitor);
+            if let Some(jpeg) = &capture.jpeg {
+                latest.jpeg = Some(jpeg.clone());
+            }
+            if let Some(items) = &capture.items {
+                latest.items = Some(items.clone());
+            }
+            continue;
+        }
+        let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
+        let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), forced, bytes);
+        if step.forced || step.pixels_changed || step.items_changed {
+            let mut latest = crate::lock_recovering(&view);
+            latest.monitor = Some(monitor);
+            if let Some(jpeg) = &capture.jpeg {
+                latest.jpeg = Some(jpeg.clone());
+            }
+            if let Some(items) = &capture.items {
+                latest.items = Some(items.clone());
+            }
+        }
+        if step.send_image {
+            if let Some(jpeg) = &capture.jpeg {
+                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                if send_out(&sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

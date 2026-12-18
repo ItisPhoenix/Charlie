@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HAND_MS, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, showsLiveControls, tickerMs, windowDuring, withOutputLabel } from "../src/notch/model";
+import { HAND_MS, LIVE_CONTROLS_RESERVE, acceptMessage, cloudAudioTag, confirmSecondsLeft, handClick, handLifetime, listenCaption, pillWidth, rewindStep, screenControl, showsLiveControls, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel } from "../src/notch/model";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
@@ -16,9 +16,27 @@ describe("notch pill", () => {
     expect(tickerMs("a much longer sentence than this")).toBeGreaterThan(tickerMs("short"));
   });
 
-  it("reserves room for Pause and Stop while the hands-free Realtime session owns the pill", () => {
-    expect(pillWidth({ kind: "listen", continuous: true }, "notch", true)).toBe(296 + 104);
-    expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380 + 104);
+  it("names the active listening style and marks audio going to Gemini", () => {
+    expect(listenCaption("hold")).toBe("Hold Ctrl+Alt");
+    expect(listenCaption("wake")).toBe('Say "Hey Charlie"');
+    expect(listenCaption("always")).toBe("Listening");
+    expect(listenCaption()).toBe("Listening");
+    expect(cloudAudioTag(true)).toBe("To Gemini");
+    expect(cloudAudioTag(false)).toBe("");
+    expect(withCloudAudioLabel("Listening", true)).toBe("Listening · To Gemini");
+    expect(withCloudAudioLabel("Listening", false)).toBe("Listening");
+    expect(pillWidth({ kind: "listen", style: "wake" }, "notch")).toBe(320);
+    expect(pillWidth({ kind: "listen", style: "always", cloud_audio: true, output: "Earphones" }, "notch", true)).toBe(320 + LIVE_CONTROLS_RESERVE);
+  });
+
+  it("labels the screen pause and resume control", () => {
+    expect(screenControl(false)).toEqual({ label: "Screen off", aria: "Pause screen sharing" });
+    expect(screenControl(true)).toEqual({ label: "Screen on", aria: "Resume screen sharing" });
+  });
+
+  it("reserves room for Pause, Screen and Stop while the hands-free Realtime session owns the pill", () => {
+    expect(pillWidth({ kind: "listen", continuous: true }, "notch", true)).toBe(296 + LIVE_CONTROLS_RESERVE);
+    expect(pillWidth({ kind: "speak", caption: "Done." }, "notch", true)).toBe(380 + LIVE_CONTROLS_RESERVE);
   });
 
   it("hides Realtime controls while Settings or Rewind owns the notch", () => {
@@ -34,11 +52,18 @@ describe("notch pill", () => {
   });
 
   it("shows the live reconnect/error status and effective output", () => {
-    expect(acceptMessage(null, { kind: "status", caption: "Gemini Live: reconnecting in 2 s", retry_in_s: 2, output: "Earphones", from: "live" })).toEqual({ accept: true, owner: "live" });
+    expect(acceptMessage(null, { kind: "status", caption: "Gemini Live: reconnecting in 2 s", retry_in_s: 2, output: "Earphones", style: "always", cloud_audio: true, screen_paused: false, from: "live" })).toEqual({ accept: true, owner: "live" });
     expect(acceptMessage("live", { kind: "status", caption: "Gemini Live: setup error", error: true, from: "live" }).accept).toBe(true);
     expect(pillWidth({ kind: "status", caption: "Gemini Live: reconnecting in 20 s", output: "Speakers" }, "notch")).toBe(360);
     expect(withOutputLabel("Listening", "Earphones")).toBe("Listening · Output: Earphones");
     expect(withOutputLabel("Listening", undefined)).toBe("Listening");
+  });
+
+  it("carries screen pause state beside the live listening pill", () => {
+    const payload = { kind: "listen" as const, continuous: true, paused: false, screen_paused: true, style: "wake" as const, cloud_audio: true, output: "Speakers", from: "live" };
+    expect(acceptMessage(null, payload)).toEqual({ accept: true, owner: "live" });
+    expect(listenCaption(payload.style)).toBe('Say "Hey Charlie"');
+    expect(withCloudAudioLabel(listenCaption(payload.style), payload.cloud_audio)).toBe('Say "Hey Charlie" · To Gemini');
   });
 });
 

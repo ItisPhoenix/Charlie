@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// No echo-cancellation provider is wired into this build, so speaker barge-in stays closed.
@@ -16,6 +16,99 @@ pub(super) const ACT_SILENT_DONE: &str = "Done; do not speak unless it failed or
 pub(super) const SPEECH_WINDOW: Duration = Duration::from_secs(20);
 /// Word-set Jaccard overlap at or above this drops the sentence.
 pub(super) const DUPLICATE_OVERLAP: f32 = 0.8;
+
+/// What the screen setting allows the hands-free session to upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenShare {
+    Frames,
+    OnAsk,
+    Off,
+}
+
+impl ScreenShare {
+    pub(super) fn from_setting(value: &str) -> Self {
+        match value {
+            "on_ask" => Self::OnAsk,
+            "off" => Self::Off,
+            _ => Self::Frames,
+        }
+    }
+
+    /// Whether a periodic screen tick may upload a frame; `requested` is a one-shot ask.
+    pub(super) fn sends(self, requested: bool) -> bool {
+        match self {
+            Self::Frames => true,
+            Self::OnAsk => requested,
+            Self::Off => false,
+        }
+    }
+
+    /// Whether an explicit request forces a fresh capture through the frame gate.
+    pub(super) fn request_sends(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// One-shot screen requests consumed by the screen loop.
+#[derive(Debug, Default)]
+pub(super) struct ScreenRequests {
+    pending: bool,
+}
+
+impl ScreenRequests {
+    pub(super) fn request(&mut self) {
+        self.pending = true;
+    }
+
+    pub(super) fn take(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Whether an act tool call needs a fresh look from the screen loop.
+pub(super) fn steps_request_screen(steps: &Value) -> bool {
+    steps.as_array().into_iter().flatten().any(|step| matches!(step["action"].as_str(), Some("look" | "photo")))
+}
+
+/// Whether a mic chunk may leave the PC: Wake waits for the local wake gate, Always streams, Hold never uses continuous audio.
+pub(super) fn mic_chunk_allowed(style: crate::listen::ListenStyle, wake_open: bool) -> bool {
+    match style {
+        crate::listen::ListenStyle::Always => true,
+        crate::listen::ListenStyle::Wake => wake_open,
+        crate::listen::ListenStyle::Hold => false,
+    }
+}
+
+static SCREEN_PAUSED: AtomicBool = AtomicBool::new(false);
+static LISTEN_STYLE: OnceLock<StdMutex<crate::listen::ListenStyle>> = OnceLock::new();
+
+pub(super) fn screen_paused() -> bool {
+    SCREEN_PAUSED.load(Ordering::Acquire)
+}
+
+pub(super) fn set_screen_paused(paused: bool) {
+    SCREEN_PAUSED.store(paused, Ordering::Release);
+}
+
+fn style_slot() -> &'static StdMutex<crate::listen::ListenStyle> {
+    LISTEN_STYLE.get_or_init(|| StdMutex::new(crate::listen::ListenStyle::Hold))
+}
+
+pub(super) fn set_listen_style(style: crate::listen::ListenStyle) {
+    *crate::lock_recovering(style_slot()) = style;
+}
+
+pub(super) fn listen_style() -> crate::listen::ListenStyle {
+    *crate::lock_recovering(style_slot())
+}
+
+pub(crate) fn style_name(style: crate::listen::ListenStyle) -> &'static str {
+    match style {
+        crate::listen::ListenStyle::Hold => "hold",
+        crate::listen::ListenStyle::Wake => "wake",
+        crate::listen::ListenStyle::Always => "always",
+    }
+}
 
 pub(super) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
@@ -138,6 +231,13 @@ impl TurnGuard {
     }
 
     pub(super) fn interrupt(&mut self) {
+        self.in_turn = false;
+        self.muted = false;
+    }
+
+    /// Drops the user prompt too, so a turn answering a locally handled voice command stays muted.
+    pub(super) fn dismiss(&mut self) {
+        self.prompted = false;
         self.in_turn = false;
         self.muted = false;
     }
@@ -317,6 +417,9 @@ pub(super) fn failure_status(error: &str, retry_in: Duration, output: &str) -> V
         "error": true,
         "retry_in_s": retry_in.as_secs().max(1),
         "output": output,
+        "style": style_name(listen_style()),
+        "cloud_audio": true,
+        "screen_paused": screen_paused(),
         "from": "live",
     })
 }
@@ -329,6 +432,9 @@ pub(super) fn reconnecting_status(remaining: Duration, output: &str) -> Value {
         "reconnecting": true,
         "retry_in_s": secs,
         "output": output,
+        "style": style_name(listen_style()),
+        "cloud_audio": true,
+        "screen_paused": screen_paused(),
         "from": "live",
     })
 }

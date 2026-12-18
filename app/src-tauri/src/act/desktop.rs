@@ -566,25 +566,72 @@ impl ResolvedTarget {
     }
 }
 
-/// Exact visible label matched against a fresh read of the front window.
+/// Exact visible label matched against a fresh read of the front window, with
+/// the local judge ranking the candidates when the exact name does not uniquely match.
 fn named_target(step: &Step) -> Result<Element, String> {
     let name = step.name.as_deref().unwrap_or_default().trim();
     let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
     let (_, _, elements) = read_front_window()
         .map_err(|error| format!("could not re-read the front window to find \"{name}\": {error}"))?;
     let matches = matching_element_indices(&elements, name, role);
-    let role_label = role.map(str::to_ascii_lowercase).unwrap_or_else(|| "element".into());
     match matches.as_slice() {
-        [] => Err(format!("no {role_label} named \"{name}\" in the front window; look again")),
+        [] => ground_named_with_judge(&elements, name, role, 0, crate::behavior::judge_thresholds(), |goal, candidates| {
+            let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
+            crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
+        }),
         [index] => {
             let element = elements[*index].clone();
             record_last_target(element.rect);
             Ok(element)
         }
-        many => Err(format!(
-            "{} elements match {role_label} \"{name}\"; use an id from the last list or add a role to narrow",
-            many.len()
-        )),
+        many => ground_named_with_judge(&elements, name, role, many.len(), crate::behavior::judge_thresholds(), |goal, candidates| {
+            let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
+            crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
+        }),
+    }
+}
+
+/// Phrase grounding fallback after exact-name matching did not uniquely match.
+/// A confident judge pick is used; otherwise the existing not-listed/ambiguous
+/// refusal asks the brain to look again instead of guessing.
+fn ground_named_with_judge(
+    elements: &[Element],
+    name: &str,
+    role: Option<&str>,
+    exact_matches: usize,
+    thresholds: crate::brain::judge::JudgeThresholds,
+    pick: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult,
+) -> Result<Element, String> {
+    let role_label = role.map(str::to_ascii_lowercase).unwrap_or_else(|| "element".into());
+    let filtered: Vec<(usize, &Element)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| role.is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim())))
+        .filter(|(_, element)| !element.name.trim().is_empty() || !element.value.trim().is_empty())
+        .collect();
+    let candidates: Vec<crate::brain::judge::Candidate> = filtered
+        .iter()
+        .map(|(index, element)| crate::brain::judge::Candidate::new(*index, element.role, &element.name, &element.value, element.rect))
+        .collect();
+    let result = if candidates.is_empty() {
+        crate::brain::judge::PickResult::empty(0)
+    } else {
+        pick(name, &candidates)
+    };
+    if result.confident(thresholds) {
+        if let Some(id) = result.id {
+            if let Some((_, element)) = filtered.iter().find(|(index, _)| *index == id) {
+                record_last_target(element.rect);
+                return Ok((*element).clone());
+            }
+        }
+    }
+    if exact_matches > 1 {
+        Err(format!(
+            "ambiguous: {exact_matches} elements match {role_label} \"{name}\"; look again or use an id from the last list or add a role to narrow"
+        ))
+    } else {
+        Err(format!("target_not_in_list: no {role_label} named \"{name}\" in the front window; look again"))
     }
 }
 

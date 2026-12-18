@@ -41,7 +41,8 @@ fn hands_free_setup_enables_server_voice_detection() {
     let live = setup("gemini-4-live", None, true);
     let input = &live["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
     assert_eq!(input["disabled"], false);
-    assert_eq!(input["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH");
+    assert_eq!(input["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW");
+    assert_eq!(input["silenceDurationMs"], 700);
     assert_eq!(live["setup"]["realtimeInputConfig"]["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
     assert!(live["setup"]["inputAudioTranscription"].is_object());
     let push = setup("gemini-4-live", None, false);
@@ -204,6 +205,7 @@ fn live_task_panic_clears_handle() {
         key: String::new(),
         model: String::new(),
         options: LiveOptions::default(),
+        style: ListenStyle::Always,
         session,
         stop: Arc::new(AtomicBool::new(false)),
         interrupt: Arc::new(AtomicBool::new(false)),
@@ -426,4 +428,76 @@ fn frames_paused_while_speaking() {
         assert!(activity.paused_for_screen());
     }
     assert!(!activity.paused_for_screen());
+}
+
+#[test]
+fn screen_on_ask_sends_no_periodic_frames() {
+    use crate::live::guards::{ScreenRequests, ScreenShare};
+    let mode = ScreenShare::OnAsk;
+    let mut requests = ScreenRequests::default();
+    for _ in 0..4 {
+        let requested = requests.take();
+        assert!(!mode.sends(requested), "an on_ask tick without a request sends nothing");
+    }
+    requests.request();
+    let requested = requests.take();
+    assert!(mode.sends(requested), "a request sends a frame");
+    assert!(!mode.sends(requests.take()), "the request is consumed once");
+    assert!(mode.request_sends());
+    assert!(!ScreenShare::Off.sends(true), "off never sends a frame");
+    assert!(!ScreenShare::Off.request_sends());
+    assert!(ScreenShare::Frames.sends(false), "frames keep the change gate");
+}
+
+#[test]
+fn wake_style_streams_only_after_wake_gate_opens() {
+    let mut gate = WakeGate::new();
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
+    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Always, gate.allows_audio()));
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Hold, gate.allows_audio()));
+    gate.on_wake();
+    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
+    gate.end_turn();
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
+}
+
+#[test]
+fn tool_look_or_photo_requests_screen() {
+    assert!(crate::live::guards::steps_request_screen(&json!([{ "action": "look" }])));
+    assert!(crate::live::guards::steps_request_screen(&json!([{ "action": "click", "name": "Save" }, { "action": "photo" }])));
+    assert!(!crate::live::guards::steps_request_screen(&json!([{ "action": "click", "name": "Save" }])));
+}
+
+#[test]
+fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
+    let mut guard = TurnGuard::new();
+    guard.user_spoke();
+    guard.dismiss();
+    assert!(!guard.begin_model_turn(), "a stopped spoken command must not prompt a model reply");
+    guard.turn_complete();
+    assert!(!guard.begin_model_turn(), "the prompt does not come back after the turn");
+}
+
+#[test]
+fn live_transcript_voice_commands_parse_before_the_model() {
+    let mut early = early::EarlyWatch::new();
+    early.push("please ");
+    early.push("stop.");
+    assert_eq!(crate::listen::parse_voice_command(early.transcript()), Some(VoiceCommand::Stop));
+    early.reset();
+    early.push("Go ");
+    early.push("on.");
+    assert_eq!(crate::listen::parse_voice_command(early.transcript()), Some(VoiceCommand::GoOn));
+    early.reset();
+    early.push("stop the download");
+    assert_eq!(crate::listen::parse_voice_command(early.transcript()), None);
+}
+
+#[test]
+fn listen_state_carries_style_cloud_audio_and_screen_pause() {
+    let state = listen_state();
+    assert_eq!(state["kind"], "listen");
+    assert_eq!(state["cloud_audio"], true);
+    assert!(matches!(state["style"].as_str(), Some("hold" | "wake" | "always")));
+    assert!(state["screen_paused"].is_boolean());
 }

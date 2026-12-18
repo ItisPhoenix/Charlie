@@ -12,7 +12,11 @@ import "./settings.css";
 type Provider = "compatible" | "codex" | "claude";
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type ModelChoice = { id: string; name: string; note: string };
-type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
+type ListenStyle = "hold" | "wake" | "always";
+type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string; listen: ListenStyle; live_silence_ms: number; live_sensitivity: string; live_screen: string };
+type BrainFields = { baseUrl: string; model: string; brainKind: BrainKind; liveModel: string; provider: Provider; cliModel: string; providerId: string; liveSilenceMs: number; liveSensitivity: string; liveScreen: string };
+const brainSnapshot = (fields: BrainFields): string =>
+  JSON.stringify([fields.baseUrl, fields.model, fields.brainKind, fields.liveModel, fields.provider, fields.cliModel, fields.providerId, fields.liveSilenceMs, fields.liveSensitivity, fields.liveScreen]);
 const TEXT_BRAINS: ReadonlyArray<{ id: BrainKind; name: string }> = [
   { id: "local", name: "On this PC" },
   { id: "cloud", name: "Online" },
@@ -21,6 +25,11 @@ const TEXT_BRAINS: ReadonlyArray<{ id: BrainKind; name: string }> = [
 const CLI_BRAINS: ReadonlyArray<{ id: Provider; name: string }> = [
   { id: "codex", name: "ChatGPT" },
   { id: "claude", name: "Claude" },
+];
+const LISTEN_STYLES: ReadonlyArray<{ id: ListenStyle; name: string; hint: string }> = [
+  { id: "hold", name: "Hold key only", hint: "Hold Ctrl+Alt while you talk." },
+  { id: "wake", name: "Wake word", hint: "Say “Hey Charlie” to start." },
+  { id: "always", name: "Always listening", hint: "Charlie listens hands-free." },
 ];
 type Page = "brain" | "voice" | "control" | "island" | "downloads" | "keys" | "diagnostics" | "about";
 
@@ -85,6 +94,9 @@ function Brain() {
   const [providerId, setProviderId] = useState(CUSTOM_PROVIDER);
   const [cliModel, setCliModel] = useState("");
   const [cliModels, setCliModels] = useState<ModelChoice[]>([]);
+  const [liveSilenceMs, setLiveSilenceMs] = useState(700);
+  const [liveSensitivity, setLiveSensitivity] = useState("low");
+  const [liveScreen, setLiveScreen] = useState("frames");
   const asked = useRef<Provider>("compatible");
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
@@ -150,7 +162,22 @@ function Brain() {
         setHasKey(view.has_key);
         setHasLiveKey(view.has_live_key);
         if (view.model) setModels([view.model]);
-        savedSnapshot.current = JSON.stringify([loadedUrl, view.model, view.brain_kind, view.live_model, view.provider, view.cli_model, resolvedProviderId(list, view.provider_id ?? "", loadedUrl)]);
+        setLiveSilenceMs(view.live_silence_ms);
+        setLiveSensitivity(view.live_sensitivity);
+        setLiveScreen(view.live_screen);
+        const loadedProviderId = resolvedProviderId(list, view.provider_id ?? "", loadedUrl);
+        savedSnapshot.current = brainSnapshot({
+          baseUrl: loadedUrl,
+          model: view.model,
+          brainKind: view.brain_kind,
+          liveModel: view.live_model,
+          provider: view.provider,
+          cliModel: view.cli_model,
+          providerId: loadedProviderId,
+          liveSilenceMs: view.live_silence_ms,
+          liveSensitivity: view.live_sensitivity,
+          liveScreen: view.live_screen,
+        });
         loaded.current = true;
         if (view.provider !== "compatible") void loadCliModels(view.provider);
       } catch (error) {
@@ -164,10 +191,10 @@ function Brain() {
     const typed = key.trim();
     const typedLive = liveKey.trim();
     const baseUrl = endpointUrlToSave(brainKind, provider, url, savedUrl.current);
-    const snapshot = JSON.stringify([baseUrl, model, brainKind, liveModel, provider, cliModel, providerId]);
+    const snapshot = brainSnapshot({ baseUrl, model, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen });
     try {
       // The brain kind and the text/Live connection settings are saved side by side; switching brains never overwrites either side.
-      await invoke("brain_save", { baseUrl, model, key: typed || null, liveKey: typedLive || null, brainKind, liveModel, provider, cliModel, providerId });
+      await invoke("brain_save", { baseUrl, model, key: typed || null, liveKey: typedLive || null, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen });
       if (typed) {
         setHasKey(true);
         setKey("");
@@ -179,7 +206,7 @@ function Brain() {
       const stored = normalizedEndpointUrl(baseUrl);
       savedUrl.current = stored;
       setUrl((current) => (current === stored ? current : stored));
-      savedSnapshot.current = JSON.stringify([stored, model, brainKind, liveModel, provider, cliModel, providerId]);
+      savedSnapshot.current = brainSnapshot({ baseUrl: stored, model, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen });
       if (pendingSave.current?.snapshot === snapshot) pendingSave.current = null;
       if (!quiet) setStatus("Saved.");
     } catch (error) {
@@ -192,9 +219,9 @@ function Brain() {
     if (!loaded.current) return;
     if (endpointUrlVisible(brainKind, provider) && url.trim() !== "" && !/^https?:\/\//i.test(url)) return;
     const baseUrl = endpointUrlToSave(brainKind, provider, url, savedUrl.current);
-    const snapshot = JSON.stringify([baseUrl, model, brainKind, liveModel, provider, cliModel, providerId]);
+    const snapshot = brainSnapshot({ baseUrl, model, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen });
     if (snapshot === savedSnapshot.current) return;
-    const payload = { baseUrl, model, key: null, liveKey: null, brainKind, liveModel, provider, cliModel, providerId };
+    const payload = { baseUrl, model, key: null, liveKey: null, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen };
     pendingSave.current = { snapshot, payload };
     const timer = window.setTimeout(() => {
       void invoke("brain_save", payload).then(
@@ -204,7 +231,7 @@ function Brain() {
             const stored = normalizedEndpointUrl(baseUrl);
             savedUrl.current = stored;
             setUrl((current) => (current === stored ? current : stored));
-            savedSnapshot.current = JSON.stringify([stored, model, brainKind, liveModel, provider, cliModel, providerId]);
+            savedSnapshot.current = brainSnapshot({ baseUrl: stored, model, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen });
             pendingSave.current = null;
           }
           setStatus("Saved.");
@@ -213,7 +240,7 @@ function Brain() {
       );
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [url, model, brainKind, liveModel, provider, cliModel, providerId]);
+  }, [url, model, brainKind, liveModel, provider, cliModel, providerId, liveSilenceMs, liveSensitivity, liveScreen]);
 
   // While the endpoint field is hidden, keep the last URL the backend kept instead of an unsaved invalid input.
   useEffect(() => {
@@ -525,8 +552,43 @@ function Brain() {
                 {REFRESH}
               </button>
             </Row>
-            <Row label="Hands-free listening" hint="Always listening while Gemini Live is on. Pause or stop from the notch pill; Ctrl+Alt interrupts, Esc stops speaking and acting. Local STT/TTS models under Voice are not used by Gemini Live.">
+            <Row label="Hands-free listening" hint="Always listening while Gemini Live is on. Pause or stop from the notch pill; Ctrl+Alt interrupts, Esc stops speaking and acting. Separate voice downloads under Voice are not used by Gemini Live.">
               <span className="state on">On</span>
+            </Row>
+            <Row label="Wait before answering" hint="How long Charlie waits through a pause before it answers">
+              <Select
+                ariaLabel="Wait before answering"
+                value={String(liveSilenceMs)}
+                options={[
+                  { value: "350", label: "Short" },
+                  { value: "700", label: "Normal" },
+                  { value: "1000", label: "Long" },
+                ]}
+                onChange={(next) => setLiveSilenceMs(Number(next))}
+              />
+            </Row>
+            <Row label="Hearing" hint="Whether Charlie hears quiet speech more readily">
+              <Select
+                ariaLabel="Hearing"
+                value={liveSensitivity}
+                options={[
+                  { value: "low", label: "Normal" },
+                  { value: "high", label: "Sensitive" },
+                ]}
+                onChange={setLiveSensitivity}
+              />
+            </Row>
+            <Row label="Share my screen" hint="When Charlie may look at your screen while Gemini Live is on">
+              <Select
+                ariaLabel="Share my screen"
+                value={liveScreen}
+                options={[
+                  { value: "frames", label: "When it changes" },
+                  { value: "on_ask", label: "Only when I ask" },
+                  { value: "off", label: "Never" },
+                ]}
+                onChange={setLiveScreen}
+              />
             </Row>
           </>
         )}
@@ -664,11 +726,13 @@ function parseDictionary(text: string): [string, string][] {
 function Voice() {
   const [view, setView] = useState<DictationView | null>(null);
   const [models, setModels] = useState<VoiceModelsView | null>(null);
-  const [brainKind, setBrainKind] = useState<BrainKind>("cloud");
+  const [brain, setBrain] = useState<BrainView | null>(null);
+  const [listen, setListen] = useState<ListenStyle>("hold");
   const [language, setLanguage] = useState("auto");
   const [dictionary, setDictionary] = useState("");
   const [status, setStatus] = useState("");
   const loaded = useRef(false);
+  const brainKind = brain?.brain_kind ?? "cloud";
   const apply = (next: DictationView, markLoaded = true): void => {
     setView(next);
     setLanguage(next.language);
@@ -678,8 +742,30 @@ function Voice() {
   useEffect(() => {
     void invoke<DictationView>("dictation_view").then((next) => apply(next), (error_: unknown) => setStatus(String(error_)));
     void invoke<VoiceModelsView>("voice_models_get").then(setModels, (error_: unknown) => setStatus(String(error_)));
-    void invoke<{ brain_kind: BrainKind }>("brain_settings").then((settings) => setBrainKind(settings.brain_kind), () => setBrainKind("cloud"));
+    void invoke<BrainView>("brain_settings").then((settings) => {
+      setBrain(settings);
+      setListen(settings.listen);
+    }, () => setBrain(null));
   }, []);
+  const saveListen = (next: ListenStyle): void => {
+    if (!brain) return;
+    setListen(next);
+    void invoke("brain_save", {
+      baseUrl: brain.base_url,
+      model: brain.model,
+      key: null,
+      liveKey: null,
+      brainKind: brain.brain_kind,
+      liveModel: brain.live_model,
+      provider: brain.provider,
+      cliModel: brain.cli_model,
+      providerId: brain.provider_id ?? "",
+      listen: next,
+    }).then(
+      () => setStatus("Saved."),
+      (error_: unknown) => setStatus(String(error_)),
+    );
+  };
   const saveModels = (patch: Partial<VoiceModelsView>): void => {
     if (!models) return;
     const next = { ...models, ...patch };
@@ -713,6 +799,16 @@ function Voice() {
   return (
     <>
       <h2>Voice</h2>
+      <div className="group">
+        <Row label="Listening style" hint={LISTEN_STYLES.find((style) => style.id === listen)?.hint}>
+          <Select
+            ariaLabel="Listening style"
+            value={listen}
+            options={LISTEN_STYLES.map((style) => ({ value: style.id, label: style.name }))}
+            onChange={(next) => saveListen(next as ListenStyle)}
+          />
+        </Row>
+      </div>
       {brainKind === "gemini_live" && (
         <div className="group">
           <Row label="Gemini Live voice" hint="Gemini Live hears and speaks with its own native audio. The local speech-to-text and voice models below are used by text brains (and dictation).">
@@ -1072,9 +1168,24 @@ type FrameStats = { considered: number; sent: number; skipped: number; bytes_not
 
 function Diagnostics() {
   const [stats, setStats] = useState<FrameStats | null>(null);
+  const [prefs, setPrefs] = useState<UiPrefs>(DEFAULT_PREFS);
+  const current = useRef<UiPrefs>(DEFAULT_PREFS);
+  const loaded = useRef(false);
   useEffect(() => {
     void invoke<FrameStats>("frames_stats").then(setStats, () => undefined);
+    void invoke<UiPrefs>("ui_prefs").then((saved) => {
+      current.current = saved;
+      setPrefs(saved);
+      loaded.current = true;
+    }, () => undefined);
   }, []);
+  const changePrefs = (patch: Partial<UiPrefs>): void => {
+    if (!loaded.current) return;
+    const next = { ...current.current, ...patch };
+    current.current = next;
+    setPrefs(next);
+    void invoke("ui_prefs_save", { prefs: next }).catch(() => undefined);
+  };
   const share = stats && stats.considered > 0 ? Math.round(stats.skipped_share * 100) : 0;
   return (
     <>
@@ -1082,6 +1193,9 @@ function Diagnostics() {
       <div className="group">
         <Row label="Screen checks" hint="Only counts are saved, never pictures of your screen.">
           <span className="state on">{stats ? `${stats.skipped} of ${stats.considered} skipped (${share}%)` : "No checks yet"}</span>
+        </Row>
+        <Row label="Show what Charlie sees" hint="Draw a box around every screen item with its source and id.">
+          <Toggle label="Show what Charlie sees" on={prefs.debugBoxes} onChange={(debugBoxes) => changePrefs({ debugBoxes })} />
         </Row>
       </div>
     </>

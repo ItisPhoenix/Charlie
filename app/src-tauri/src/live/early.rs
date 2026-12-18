@@ -131,6 +131,10 @@ impl EarlyWatch {
         self.attempted.clear();
     }
 
+    pub(crate) fn transcript(&self) -> &str {
+        &self.transcript
+    }
+
     pub(crate) fn push(&mut self, chunk: &str) {
         append_chunk(&mut self.transcript, chunk);
         self.changed_at = Some(Instant::now());

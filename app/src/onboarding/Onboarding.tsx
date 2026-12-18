@@ -11,7 +11,7 @@ import type { BrainKind } from "../settings/brainUrl";
 import "./onboarding.css";
 
 type Provider = "compatible" | "codex" | "claude";
-type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string };
+type BrainView = { base_url: string; model: string; has_key: boolean; has_live_key: boolean; brain_kind: BrainKind; live_model: string; provider: Provider; cli_model: string; provider_id?: string; listen: "hold" | "wake" | "always"; live_silence_ms: number; live_sensitivity: string; live_screen: string };
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type ScreenCheck = { width: number; height: number; ms: number; image: string };
 type CatalogEntry = { id: string; title: string; installed: boolean };

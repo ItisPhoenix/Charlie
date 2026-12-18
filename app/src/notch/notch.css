@@ -9,8 +9,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 }
 .notch.open { border-radius: 0 0 24px 24px; }
 
-/* Hands-free Realtime controls: pause/resume listening and stop the current reply or action. */
-.notch[data-live="true"] .pill { justify-content: flex-start; padding-right: 104px; }
+/* Hands-free Realtime controls: pause/resume listening, pause screen sharing and stop the current reply or action. */
+.notch[data-live="true"] .pill { justify-content: flex-start; padding-right: 200px; }
 .live-controls {
   position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
   display: flex; align-items: center; gap: 4px; z-index: 4;
@@ -36,6 +36,11 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .pill > span:not(.grow):not(.handback):not(.ticker) { color: var(--c-text-2); overflow: hidden; text-overflow: ellipsis; }
 .pill .ask { color: var(--c-text); font-weight: 550; overflow: hidden; text-overflow: ellipsis; }
 .pill .output { flex: none; color: var(--c-text-2); font-size: 11px; font-weight: 600; }
+.pill .cloud {
+  flex: none; padding: 2px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--c-accent) 16%, transparent);
+  color: var(--c-accent); font-size: 10px; font-weight: 650; letter-spacing: 0.02em;
+}
 .pill[data-kind="status"] .grow { color: var(--c-amber); }
 .pill[data-kind="rewind"] { cursor: pointer; }
 .pill .rw { color: var(--c-accent); font-size: 15px; line-height: 1; }

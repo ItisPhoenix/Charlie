@@ -2,7 +2,7 @@
 
 mod desktop;
 pub(crate) mod input;
-mod stops;
+pub(crate) mod stops;
 
 #[cfg(test)]
 pub(crate) use desktop::item_line;
@@ -358,6 +358,43 @@ fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
     outcome
 }
 
+fn ground_step_with_risk(
+    step: &Step,
+    behavior: &crate::behavior::Behavior,
+) -> (Result<Option<desktop::ResolvedTarget>, String>, Option<crate::brain::judge::Risk>) {
+    if !behavior.judge_enabled {
+        return (desktop::resolve_target(step), None);
+    }
+    let action = step.action.clone();
+    let element = step.name.clone().or_else(|| step.id.and_then(desktop::listed_element_name));
+    let text = step.text.clone();
+    let keys = step.keys.clone();
+    let step_for_ground = step.clone();
+    let (grounded, risk) = crate::brain::judge::run_alongside_grounding(
+        move || desktop::resolve_target(&step_for_ground),
+        move || {
+            let front = stops::read_front(desktop::front_elements());
+            let window = crate::brain::judge::WindowInfo::from_front(&front, text, keys);
+            crate::brain::judge::risky_configured(&action, element.as_deref(), &window)
+        },
+    );
+    (grounded, risk.flatten())
+}
+
+fn raised_confirm_kind(
+    late: Option<crate::brain::judge::Risk>,
+    hard: Option<stops::Stop>,
+    kind: Option<crate::confirm::ConfirmKind>,
+) -> Option<crate::confirm::ConfirmKind> {
+    let late = late?;
+    let rules = crate::brain::judge::risk_from_rules(hard, kind);
+    let combined = crate::brain::judge::decide_risk(rules.clone(), Some(late));
+    if combined.kind == rules.kind {
+        return None;
+    }
+    crate::brain::judge::confirm_kind_for_risk(&combined.kind).filter(|raised| Some(*raised) != kind)
+}
+
 fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Result<String, String> {
     let behavior = crate::behavior::load();
     let mut report = Vec::new();
@@ -377,7 +414,8 @@ fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn
             }
             "learn" => report.push("Lesson noted.".into()),
             "click" | "double_click" | "right_click" => {
-                let target = desktop::resolve_target(step)?;
+                let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
+                let target = target_result?;
                 let aimed = target
                     .as_ref()
                     .map(|target| target.name.clone())
@@ -408,6 +446,15 @@ fn run_background_steps(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn
                     if crate::confirm::needs_confirm(kind, &behavior) {
                         let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
                         if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                            status(Status::Doing("Not confirmed".into()));
+                            return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                        }
+                    }
+                }
+                if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
+                    if crate::confirm::needs_confirm(raised, &behavior) {
+                        let label = confirm_label_for_step(raised, target.as_ref(), &front, &steps[..index], step);
+                        if !crate::confirm::ask(raised, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
                             status(Status::Doing("Not confirmed".into()));
                             return Err(format!("{} needed confirmation and was not done.", describe(step)));
                         }
@@ -468,7 +515,8 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
         }
         if touches_window(step) {
             desktop::focus_item_window(step)?;
-            let target = desktop::resolve_target(step)?;
+            let (target_result, late_risk) = ground_step_with_risk(step, &behavior);
+            let target = target_result?;
             let aimed = target.as_ref().map(|target| target.name.clone());
             let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
             let (front, hard, kind) = match point {
@@ -496,6 +544,15 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
                 if crate::confirm::needs_confirm(kind, &behavior) {
                     let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
                     if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
+                        status(Status::Doing("Not confirmed".into()));
+                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
+                    }
+                }
+            }
+            if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
+                if crate::confirm::needs_confirm(raised, &behavior) {
+                    let label = confirm_label_for_step(raised, target.as_ref(), &front, &steps[..index], step);
+                    if !crate::confirm::ask(raised, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
                         status(Status::Doing("Not confirmed".into()));
                         return Err(format!("{} needed confirmation and was not done.", describe(step)));
                     }

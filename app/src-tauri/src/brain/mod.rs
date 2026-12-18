@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::draw::draw_ops::{self, RawDrawOp};
+use crate::listen::{default_listen, ListenStyle};
 
 pub(crate) mod adapter;
 pub(crate) mod cli;
+pub(crate) mod judge;
 pub mod providers;
 pub use cli::Provider;
 
@@ -49,6 +51,9 @@ impl BrainKind {
 }
 
 const DEFAULT_LIVE_ECHO_TAIL_MS: u32 = 600;
+const DEFAULT_LIVE_SILENCE_MS: u32 = 700;
+const DEFAULT_LIVE_SENSITIVITY: &str = "low";
+const DEFAULT_LIVE_SCREEN: &str = "frames";
 const DEFAULT_AUDIO_OUTPUT: &str = "auto";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -67,9 +72,13 @@ pub struct BrainSettings {
     pub provider_id: String,
     /// Text brain that answers when Gemini Live is not usable: local, cloud or cli.
     pub backup_brain: Option<String>,
+    pub listen: ListenStyle,
     pub live_voice: String,
     pub live_language: String,
     pub live_echo_tail_ms: u32,
+    pub live_silence_ms: u32,
+    pub live_sensitivity: String,
+    pub live_screen: String,
     pub audio_output: String,
     pub delegate_hermes: bool,
     /// Derived from `brain_kind` for the still-legacy Gemini Live supervisor; never serialized.
@@ -89,9 +98,13 @@ impl Default for BrainSettings {
             connected: Vec::new(),
             provider_id: String::new(),
             backup_brain: None,
+            listen: ListenStyle::Hold,
             live_voice: String::new(),
             live_language: String::new(),
             live_echo_tail_ms: DEFAULT_LIVE_ECHO_TAIL_MS,
+            live_silence_ms: DEFAULT_LIVE_SILENCE_MS,
+            live_sensitivity: DEFAULT_LIVE_SENSITIVITY.to_string(),
+            live_screen: DEFAULT_LIVE_SCREEN.to_string(),
             audio_output: DEFAULT_AUDIO_OUTPUT.to_string(),
             delegate_hermes: false,
             mode: Mode::Classic,
@@ -122,11 +135,19 @@ struct StoredSettings {
     #[serde(default)]
     backup_brain: Option<String>,
     #[serde(default)]
+    listen: Option<ListenStyle>,
+    #[serde(default)]
     live_voice: Option<String>,
     #[serde(default)]
     live_language: Option<String>,
     #[serde(default)]
     live_echo_tail_ms: Option<u32>,
+    #[serde(default)]
+    live_silence_ms: Option<u32>,
+    #[serde(default)]
+    live_sensitivity: Option<String>,
+    #[serde(default)]
+    live_screen: Option<String>,
     #[serde(default)]
     audio_output: Option<String>,
     #[serde(default)]
@@ -134,7 +155,7 @@ struct StoredSettings {
 }
 
 impl StoredSettings {
-    fn into_settings(self, hermes_configured: bool) -> BrainSettings {
+    fn into_settings(self, hermes_configured: bool, wake_installed: bool) -> BrainSettings {
         let brain_kind = self.brain_kind.unwrap_or_else(|| migrate_brain_kind(self.mode.unwrap_or_default(), self.provider, &self.provider_id, &self.base_url));
         BrainSettings {
             base_url: self.base_url,
@@ -146,9 +167,13 @@ impl StoredSettings {
             connected: self.connected,
             provider_id: self.provider_id,
             backup_brain: normalize_backup_brain(self.backup_brain.as_deref()).ok().flatten(),
+            listen: self.listen.unwrap_or_else(|| default_listen(brain_kind == BrainKind::GeminiLive, wake_installed)),
             live_voice: self.live_voice.unwrap_or_default(),
             live_language: self.live_language.unwrap_or_default(),
             live_echo_tail_ms: self.live_echo_tail_ms.unwrap_or(DEFAULT_LIVE_ECHO_TAIL_MS),
+            live_silence_ms: normalize_live_silence_ms(self.live_silence_ms.unwrap_or(DEFAULT_LIVE_SILENCE_MS)),
+            live_sensitivity: normalize_live_sensitivity(self.live_sensitivity.as_deref()),
+            live_screen: normalize_live_screen(self.live_screen.as_deref()),
             audio_output: normalize_audio_output(self.audio_output.as_deref()),
             delegate_hermes: self.delegate_hermes.unwrap_or(hermes_configured),
             mode: brain_kind.legacy_mode(),
@@ -158,7 +183,7 @@ impl StoredSettings {
 
 impl<'de> Deserialize<'de> for BrainSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        StoredSettings::deserialize(deserializer).map(|stored| stored.into_settings(false))
+        StoredSettings::deserialize(deserializer).map(|stored| stored.into_settings(false, false))
     }
 }
 
@@ -199,9 +224,31 @@ fn normalize_audio_output(value: Option<&str>) -> String {
     }
 }
 
+fn normalize_live_silence_ms(value: u32) -> u32 {
+    match value {
+        350 | 700 | 1000 => value,
+        _ => DEFAULT_LIVE_SILENCE_MS,
+    }
+}
+
+fn normalize_live_sensitivity(value: Option<&str>) -> String {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("high") => "high".into(),
+        _ => DEFAULT_LIVE_SENSITIVITY.into(),
+    }
+}
+
+fn normalize_live_screen(value: Option<&str>) -> String {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("on_ask") => "on_ask".into(),
+        Some("off") => "off".into(),
+        _ => DEFAULT_LIVE_SCREEN.into(),
+    }
+}
+
 /// The saved brain settings, migrating the legacy `mode` field and Hermes delegation default.
-pub(crate) fn parse_settings(bytes: &[u8], hermes_configured: bool) -> Option<BrainSettings> {
-    serde_json::from_slice::<StoredSettings>(bytes).ok().map(|stored| stored.into_settings(hermes_configured))
+pub(crate) fn parse_settings(bytes: &[u8], hermes_configured: bool, wake_installed: bool) -> Option<BrainSettings> {
+    serde_json::from_slice::<StoredSettings>(bytes).ok().map(|stored| stored.into_settings(hermes_configured, wake_installed))
 }
 
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
@@ -305,13 +352,14 @@ fn reply_schema() -> Value {
     let mark = json!({
         "type": "object",
         "properties": {
-            "kind": { "type": "string", "enum": ["circle", "arrow", "underline", "frame", "label", "path", "target", "connect", "check", "cross", "write", "clear"] },
+            "kind": { "type": "string", "enum": ["circle", "arrow", "underline", "frame", "label", "path", "target", "connect", "check", "cross", "write", "clear", "point"] },
             "id": { "type": "integer" }, "to_id": { "type": "integer" },
             "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
             "text": text, "element": text, "to_element": text, "color": text, "fill": text,
             "closed": { "type": "boolean" },
             "points": { "type": "array", "items": { "type": "array", "items": number } },
             "line_width": number, "delay_ms": { "type": "integer" }, "ttl_ms": { "type": "integer" },
+            "monitor": { "type": "integer" },
         },
         "required": ["kind"],
         "additionalProperties": false,
@@ -338,6 +386,7 @@ fn reply_schema() -> Value {
             "mode": { "type": "string", "enum": ["studio", "davinci"] },
             "x": number, "y": number, "w": number, "h": number, "spin_y": number,
             "title": text, "ttl_ms": { "type": "integer" },
+            "anchor": { "type": "object", "properties": { "id": { "type": "integer" }, "x": number, "y": number, "w": number, "h": number } },
         },
         "required": ["parts"],
         "additionalProperties": false,
@@ -545,11 +594,12 @@ pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn load_settings(app: &AppHandle) -> BrainSettings {
+    let wake_installed = crate::voice::wake::installed();
     data_dir(app)
         .ok()
         .and_then(|dir| std::fs::read(dir.join(SETTINGS_FILE)).ok())
-        .and_then(|bytes| parse_settings(&bytes, crate::hermes::configured()))
-        .unwrap_or_default()
+        .and_then(|bytes| parse_settings(&bytes, crate::hermes::configured(), wake_installed))
+        .unwrap_or_else(|| BrainSettings { listen: default_listen(false, wake_installed), ..Default::default() })
 }
 
 /// Realtime's Gemini key: its own DPAPI-sealed key, or a legacy Google key saved for a Classic Google endpoint.
@@ -905,9 +955,13 @@ pub fn brain_save(
     cli_model: String,
     provider_id: String,
     backup_brain: Option<String>,
+    listen: Option<ListenStyle>,
     live_voice: Option<String>,
     live_language: Option<String>,
     live_echo_tail_ms: Option<u32>,
+    live_silence_ms: Option<u32>,
+    live_sensitivity: Option<String>,
+    live_screen: Option<String>,
     audio_output: Option<String>,
     delegate_hermes: Option<bool>,
 ) -> Result<(), String> {
@@ -931,9 +985,13 @@ pub fn brain_save(
             Some(value) => normalize_backup_brain(Some(&value))?,
             None => previous.backup_brain,
         },
+        listen: listen.unwrap_or(previous.listen),
         live_voice: live_voice.map(|value| value.trim().to_string()).unwrap_or(previous.live_voice),
         live_language: live_language.map(|value| value.trim().to_string()).unwrap_or(previous.live_language),
         live_echo_tail_ms: live_echo_tail_ms.unwrap_or(previous.live_echo_tail_ms),
+        live_silence_ms: live_silence_ms.map(normalize_live_silence_ms).unwrap_or(previous.live_silence_ms),
+        live_sensitivity: live_sensitivity.as_deref().map_or(previous.live_sensitivity, |value| normalize_live_sensitivity(Some(value))),
+        live_screen: live_screen.as_deref().map_or(previous.live_screen, |value| normalize_live_screen(Some(value))),
         audio_output: audio_output.as_deref().map_or(previous.audio_output, |value| normalize_audio_output(Some(value))),
         delegate_hermes: delegate_hermes.unwrap_or(previous.delegate_hermes),
         mode: brain_kind.legacy_mode(),
@@ -1152,27 +1210,28 @@ mod tests {
 
     #[test]
     fn classic_lmstudio_migrates_to_local() {
-        let by_id = parse_settings(br#"{"mode":"classic","provider":"compatible","provider_id":"lmstudio"}"#, false).unwrap();
+        let by_id = parse_settings(br#"{"mode":"classic","provider":"compatible","provider_id":"lmstudio"}"#, false, false).unwrap();
         assert_eq!((by_id.brain_kind, by_id.provider_id.as_str()), (BrainKind::Local, "lmstudio"));
-        let by_url = parse_settings(br#"{"mode":"classic","provider":"compatible","base_url":"http://192.168.1.20:11434/v1"}"#, false).unwrap();
+        let by_url = parse_settings(br#"{"mode":"classic","provider":"compatible","base_url":"http://192.168.1.20:11434/v1"}"#, false, false).unwrap();
         assert_eq!(by_url.brain_kind, BrainKind::Local);
-        let loopback = parse_settings(br#"{"mode":"classic","provider":"compatible","base_url":"http://127.0.0.1:1234/v1"}"#, false).unwrap();
+        let loopback = parse_settings(br#"{"mode":"classic","provider":"compatible","base_url":"http://127.0.0.1:1234/v1"}"#, false, false).unwrap();
         assert_eq!(loopback.brain_kind, BrainKind::Local);
         assert_eq!(migrate_brain_kind(Mode::Classic, Provider::Compatible, "ollama", ""), BrainKind::Local);
     }
 
     #[test]
     fn classic_cloud_migrates_to_cloud() {
-        let settings = parse_settings(br#"{"mode":"classic","provider":"compatible","provider_id":"openai","base_url":"https://api.openai.com/v1"}"#, false).unwrap();
+        let settings = parse_settings(br#"{"mode":"classic","provider":"compatible","provider_id":"openai","base_url":"https://api.openai.com/v1"}"#, false, false).unwrap();
         assert_eq!(settings.brain_kind, BrainKind::Cloud);
         assert_eq!(migrate_brain_kind(Mode::Classic, Provider::Compatible, "gemini", "https://generativelanguage.googleapis.com/v1beta/openai"), BrainKind::Cloud);
     }
 
     #[test]
     fn realtime_migrates_to_gemini_live() {
-        let settings = parse_settings(br#"{"mode":"realtime","provider":"compatible","live_model":"gemini-4-live"}"#, false).unwrap();
+        let settings = parse_settings(br#"{"mode":"realtime","provider":"compatible","live_model":"gemini-4-live"}"#, false, false).unwrap();
         assert_eq!(settings.brain_kind, BrainKind::GeminiLive);
         assert_eq!(settings.mode, Mode::Realtime);
+        assert_eq!(settings.listen, ListenStyle::Always);
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["brain_kind"], "gemini_live");
         assert!(json.get("mode").is_none(), "saving writes brain_kind only");
@@ -1181,25 +1240,65 @@ mod tests {
     #[test]
     fn cli_brain_migrates_to_cli() {
         for provider in [Provider::Codex, Provider::Claude] {
-            let settings = parse_settings(format!(r#"{{"mode":"classic","provider":"{}"}}"#, match provider { Provider::Codex => "codex", _ => "claude" }).as_bytes(), false).unwrap();
+            let settings = parse_settings(format!(r#"{{"mode":"classic","provider":"{}"}}"#, match provider { Provider::Codex => "codex", _ => "claude" }).as_bytes(), false, false).unwrap();
             assert_eq!(settings.brain_kind, BrainKind::Cli);
             assert_eq!(settings.provider, provider);
         }
-        let local_url_cli = parse_settings(br#"{"mode":"classic","provider":"codex","provider_id":"lmstudio","base_url":"http://127.0.0.1:1234/v1"}"#, false).unwrap();
+        let local_url_cli = parse_settings(br#"{"mode":"classic","provider":"codex","provider_id":"lmstudio","base_url":"http://127.0.0.1:1234/v1"}"#, false, false).unwrap();
         assert_eq!(local_url_cli.brain_kind, BrainKind::Cli, "a CLI provider wins over a local endpoint");
     }
 
     #[test]
     fn settings_defaults_and_hermes_migration_preserve_saved_values() {
-        let fresh = parse_settings(br#"{"brain_kind":"cloud"}"#, true).unwrap();
+        let fresh = parse_settings(br#"{"brain_kind":"cloud"}"#, true, false).unwrap();
         assert_eq!((fresh.live_echo_tail_ms, fresh.audio_output.as_str(), fresh.delegate_hermes), (600, "auto", true));
-        let saved = parse_settings(br#"{"brain_kind":"local","backup_brain":"none","live_echo_tail_ms":250,"audio_output":"earphones","delegate_hermes":false}"#, true).unwrap();
+        let saved = parse_settings(br#"{"brain_kind":"local","backup_brain":"none","live_echo_tail_ms":250,"audio_output":"earphones","delegate_hermes":false}"#, true, false).unwrap();
         assert_eq!((saved.backup_brain.clone(), saved.live_echo_tail_ms, saved.audio_output.as_str(), saved.delegate_hermes), (None, 250, "earphones", false));
         assert_eq!(normalize_backup_brain(Some(" local ")).unwrap().as_deref(), Some("local"));
         assert!(normalize_backup_brain(Some("other")).is_err());
         assert_eq!(BrainSettings::default().delegate_hermes, false);
         let wrapped: BrainSettings = serde_json::from_str(r#"{"mode":"classic","provider":"compatible","provider_id":"lmstudio"}"#).unwrap();
         assert_eq!(wrapped.brain_kind, BrainKind::Local);
+    }
+
+    #[test]
+    fn listen_defaults_follow_realtime_and_wake_model() {
+        let classic_installed = parse_settings(br#"{"brain_kind":"cloud"}"#, false, true).unwrap();
+        assert_eq!(classic_installed.listen, ListenStyle::Wake);
+        let classic_missing = parse_settings(br#"{"brain_kind":"cloud"}"#, false, false).unwrap();
+        assert_eq!(classic_missing.listen, ListenStyle::Hold);
+        let legacy_realtime = parse_settings(br#"{"mode":"realtime"}"#, false, false).unwrap();
+        assert_eq!(legacy_realtime.listen, ListenStyle::Always);
+        let realtime_installed = parse_settings(br#"{"mode":"realtime"}"#, false, true).unwrap();
+        assert_eq!(realtime_installed.listen, ListenStyle::Always);
+        let saved_hold = parse_settings(br#"{"brain_kind":"gemini_live","listen":"hold"}"#, false, true).unwrap();
+        assert_eq!(saved_hold.listen, ListenStyle::Hold);
+        let saved_wake = parse_settings(br#"{"brain_kind":"cloud","listen":"wake"}"#, false, false).unwrap();
+        assert_eq!(saved_wake.listen, ListenStyle::Wake);
+    }
+
+    #[test]
+    fn live_listening_defaults_are_normalised() {
+        let fresh = parse_settings(br#"{"brain_kind":"cloud"}"#, false, false).unwrap();
+        assert_eq!((fresh.live_silence_ms, fresh.live_sensitivity.as_str(), fresh.live_screen.as_str()), (700, "low", "frames"));
+        let saved = parse_settings(
+            br#"{"brain_kind":"gemini_live","live_silence_ms":1000,"live_sensitivity":"HIGH","live_screen":"ON_ASK"}"#,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!((saved.live_silence_ms, saved.live_sensitivity.as_str(), saved.live_screen.as_str()), (1000, "high", "on_ask"));
+        assert_eq!(saved.listen, ListenStyle::Always);
+        assert_eq!(normalize_live_silence_ms(350), 350);
+        assert_eq!(normalize_live_silence_ms(999), 700);
+        assert_eq!(normalize_live_sensitivity(Some("sensitive")), "low");
+        assert_eq!(normalize_live_screen(Some("off")), "off");
+        assert_eq!(normalize_live_screen(Some("never")), "frames");
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["listen"], "always");
+        assert_eq!(json["live_silence_ms"], 1000);
+        assert_eq!(json["live_sensitivity"], "high");
+        assert_eq!(json["live_screen"], "on_ask");
     }
 
     #[test]

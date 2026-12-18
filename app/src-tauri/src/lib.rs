@@ -20,6 +20,8 @@ mod icon_detect;
 #[allow(dead_code)] mod jobs;
 mod laya;
 #[allow(dead_code)] mod lessons;
+#[allow(dead_code)] mod listen;
+mod listen_loop;
 mod live;
 mod local_command;
 #[allow(dead_code)] mod memory;
@@ -109,6 +111,7 @@ pub fn run() {
             system::clipboard_history::spawn_watch();
             jobs::start_routines(app.handle().clone());
             live::start_live_supervisor(app.handle().clone());
+            listen_loop::start(app.handle().clone());
             onboarding::maybe_show(app.handle());
             Ok(())
         })
@@ -153,6 +156,7 @@ pub fn run() {
             downloads::downloads_state,
             downloads::downloads_start,
             live::live_set_paused,
+            live::live_set_screen_paused,
             live::live_stop_now,
             dictation::dictation_view,
             dictation::dictation_save,

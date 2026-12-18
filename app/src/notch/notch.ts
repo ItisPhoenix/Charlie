@@ -10,7 +10,7 @@ import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import "../ui/theme.css";
 import "../island/island.css";
-import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, confirmSecondsLeft, handClick, handLifetime, pillWidth, rewindStep, rewindTime, showsLiveControls, tickerMs, windowDuring, withOutputLabel, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { CONFIRM_SIZE, DEFAULT_PREFS, HAND_SIZE, PILL_HEIGHT, REWIND_WIDTH, SETTINGS_SIZE, acceptMessage, cloudAudioTag, confirmSecondsLeft, handClick, handLifetime, listenCaption, pillWidth, rewindStep, rewindTime, screenControl, showsLiveControls, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -38,10 +38,12 @@ export function startNotch(): void {
   const liveControls = Object.assign(document.createElement("div"), { className: "live-controls" });
   liveControls.hidden = true;
   const livePause = Object.assign(document.createElement("button"), { type: "button", className: "live-btn", textContent: "Pause" });
+  const liveScreen = Object.assign(document.createElement("button"), { type: "button", className: "live-btn", textContent: "Screen off" });
   const liveStop = Object.assign(document.createElement("button"), { type: "button", className: "live-btn stop", textContent: "Stop" });
   livePause.setAttribute("aria-label", "Pause listening");
+  liveScreen.setAttribute("aria-label", "Pause screen sharing");
   liveStop.setAttribute("aria-label", "Stop speaking and acting");
-  liveControls.append(livePause, liveStop);
+  liveControls.append(livePause, liveScreen, liveStop);
   const panel = Object.assign(document.createElement("div"), { className: "panel" });
   shape.append(pill, confirm, liveControls, panel);
   document.body.append(shape);
@@ -68,9 +70,10 @@ export function startNotch(): void {
   let handTimer = 0;
   let confirmUntil = 0;
   let confirmTimer = 0;
-  /** The hands-free Realtime session owns the pill until it ends, so its pause/stop controls stay reachable in every live state. */
+  /** The hands-free Realtime session owns the pill until it ends, so its pause/screen/stop controls stay reachable in every live state. */
   let liveSession = false;
   let livePaused = false;
+  let liveScreenPaused = false;
 
   const sizeWindow = (next: Size): void => {
     windowSize = next;
@@ -173,9 +176,16 @@ export function startNotch(): void {
     shape.dataset.live = live ? "true" : "false";
     liveControls.hidden = !live;
     if (live) {
-      if (state.kind === "listen" && typeof state.paused === "boolean") livePaused = state.paused;
+      if (state.kind === "listen") {
+        if (typeof state.paused === "boolean") livePaused = state.paused;
+        if (typeof state.screen_paused === "boolean") liveScreenPaused = state.screen_paused;
+      }
       livePause.textContent = livePaused ? "Resume" : "Pause";
       livePause.setAttribute("aria-label", livePaused ? "Resume listening" : "Pause listening");
+      const screen = screenControl(liveScreenPaused);
+      liveScreen.textContent = screen.label;
+      liveScreen.setAttribute("aria-label", screen.aria);
+      liveScreen.dataset.paused = liveScreenPaused ? "true" : "false";
     }
     if (state.kind === "confirm") {
       clearTimeout(shrinkTimer);
@@ -195,7 +205,9 @@ export function startNotch(): void {
     const handAction = handClick(state);
     const output = "output" in state ? state.output : undefined;
     const baseLabel = rewind ? "Reopen this answer as a chat" : handAction === "resume" ? "Resume paused steps" : handAction === "dismiss" ? "Dismiss" : "Open Charlie settings";
-    pill.setAttribute("aria-label", withOutputLabel(baseLabel, output));
+    const cloudAudio = state.kind === "listen" || state.kind === "status" ? state.cloud_audio : undefined;
+    const listenLabel = state.kind === "listen" ? (state.continuous && livePaused ? "Paused" : listenCaption(state.style)) : baseLabel;
+    pill.setAttribute("aria-label", withOutputLabel(withCloudAudioLabel(listenLabel, cloudAudio), output));
     pill.title = output ? `Output: ${output}` : "";
     if (rewind && state.kind === "idle") {
       const entry = rewind.entries[rewind.index];
@@ -221,11 +233,13 @@ export function startNotch(): void {
       const caption = Object.assign(document.createElement("span"), { className: "grow", textContent: state.caption });
       pill.replaceChildren(caption);
       if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
-      pill.setAttribute("aria-label", withOutputLabel(state.caption, state.output));
+      pill.setAttribute("aria-label", withOutputLabel(withCloudAudioLabel(state.caption, state.cloud_audio), state.output));
       pill.title = state.caption;
     } else if (state.kind === "listen") {
       const paused = Boolean(state.continuous && livePaused);
-      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "grow", textContent: paused ? "Paused" : "Listening" }));
+      pill.replaceChildren(Object.assign(document.createElement("span"), { className: "grow", textContent: paused ? "Paused" : listenCaption(state.style) }));
+      const cloud = cloudAudioTag(state.cloud_audio);
+      if (cloud) pill.append(Object.assign(document.createElement("span"), { className: "cloud", textContent: cloud }));
       if (state.output) pill.append(Object.assign(document.createElement("span"), { className: "output", textContent: state.output }));
       if (!paused) pill.insertAdjacentHTML("beforeend", BARS);
     } else if (state.kind === "think") pill.innerHTML = `<span class="grow">Looking</span><span class="shimmer"></span>`;
@@ -340,6 +354,24 @@ export function startNotch(): void {
       },
     );
   });
+  liveScreen.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const next = !liveScreenPaused;
+    liveScreenPaused = next;
+    if (state.kind === "listen") state = { ...state, screen_paused: next };
+    renderPill();
+    void invoke<boolean>("live_set_screen_paused", { paused: next }).then(
+      (paused) => {
+        liveScreenPaused = paused;
+        if (state.kind === "listen") state = { ...state, screen_paused: paused };
+        renderPill();
+      },
+      () => {
+        liveScreenPaused = !next;
+        renderPill();
+      },
+    );
+  });
   liveStop.addEventListener("click", (event) => {
     event.stopPropagation();
     void invoke("live_stop_now").catch(() => undefined);
@@ -417,9 +449,11 @@ export function startNotch(): void {
       if (rest.kind === "idle") {
         liveSession = false;
         livePaused = false;
+        liveScreenPaused = false;
       } else if (rest.kind === "listen" && rest.continuous) {
         liveSession = true;
         if (typeof rest.paused === "boolean") livePaused = rest.paused;
+        if (typeof rest.screen_paused === "boolean") liveScreenPaused = rest.screen_paused;
       }
     }
     if (rest.kind === "hand") {

@@ -27,6 +27,22 @@ fn default_frame_threshold() -> f32 {
     crate::frame_gate::DEFAULT_THRESHOLD
 }
 
+fn default_judge_click_top() -> f32 {
+    0.85
+}
+
+fn default_judge_click_margin() -> f32 {
+    0.05
+}
+
+fn default_judge_absent() -> f32 {
+    0.5
+}
+
+fn default_judge_done() -> f32 {
+    0.8
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Behavior {
     #[serde(default)]
@@ -42,11 +58,34 @@ pub(crate) struct Behavior {
     /// Screen-change threshold on the 0..255 luma grid.
     #[serde(default = "default_frame_threshold")]
     pub frame_threshold: f32,
+    /// Check before every click: lets the local judge use its optional backends.
+    #[serde(default = "yes")]
+    pub judge_enabled: bool,
+    #[serde(default = "default_judge_click_top")]
+    pub judge_click_top: f32,
+    #[serde(default = "default_judge_click_margin")]
+    pub judge_click_margin: f32,
+    #[serde(default = "default_judge_absent")]
+    pub judge_absent: f32,
+    #[serde(default = "default_judge_done")]
+    pub judge_done: f32,
 }
 
 impl Default for Behavior {
     fn default() -> Self {
-        Self { mode: ControlMode::Drive, confirm_send: true, confirm_delete: true, confirm_pay: true, confirm_shell: true, frame_threshold: default_frame_threshold() }
+        Self {
+            mode: ControlMode::Drive,
+            confirm_send: true,
+            confirm_delete: true,
+            confirm_pay: true,
+            confirm_shell: true,
+            frame_threshold: default_frame_threshold(),
+            judge_enabled: true,
+            judge_click_top: default_judge_click_top(),
+            judge_click_margin: default_judge_click_margin(),
+            judge_absent: default_judge_absent(),
+            judge_done: default_judge_done(),
+        }
     }
 }
 
@@ -54,12 +93,20 @@ fn path() -> PathBuf {
     crate::downloads::app_data_dir().join(FILE)
 }
 
+fn load_from(path: &PathBuf) -> Behavior {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
 pub(crate) fn load() -> Behavior {
-    std::fs::read(path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    load_from(&path())
 }
 
 pub(crate) fn frame_threshold() -> f32 {
     load().frame_threshold
+}
+
+pub(crate) fn judge_thresholds() -> crate::brain::judge::JudgeThresholds {
+    crate::brain::judge::JudgeThresholds::from_behavior(&load())
 }
 
 fn save(behavior: &Behavior) -> Result<(), String> {
@@ -81,7 +128,8 @@ pub fn behavior_get() -> Behavior {
 #[tauri::command]
 pub fn behavior_save(window: tauri::WebviewWindow, mode: ControlMode, confirm_send: bool, confirm_delete: bool, confirm_pay: bool, confirm_shell: bool) -> Result<Behavior, String> {
     crate::require_window(&window, &["island"])?;
-    let behavior = Behavior { mode, confirm_send, confirm_delete, confirm_pay, confirm_shell, frame_threshold: load().frame_threshold };
+    let previous = load();
+    let behavior = Behavior { mode, confirm_send, confirm_delete, confirm_pay, confirm_shell, ..previous };
     save(&behavior)?;
     Ok(behavior)
 }
@@ -96,6 +144,8 @@ mod tests {
         assert_eq!(behavior.mode, ControlMode::Drive);
         assert!(behavior.confirm_send && behavior.confirm_delete && behavior.confirm_pay && behavior.confirm_shell);
         assert_eq!(behavior.frame_threshold, 2.0);
+        assert!(behavior.judge_enabled);
+        assert_eq!((behavior.judge_click_top, behavior.judge_click_margin, behavior.judge_absent, behavior.judge_done), (0.85, 0.05, 0.5, 0.8));
     }
 
     #[test]
@@ -104,11 +154,27 @@ mod tests {
         assert_eq!(parsed.mode, ControlMode::DryRun);
         assert!(parsed.confirm_send && parsed.confirm_shell);
         assert_eq!(parsed.frame_threshold, 2.0);
-        let tuned: Behavior = serde_json::from_str(r#"{"mode":"drive","frame_threshold":7.5}"#).unwrap();
+        assert!(parsed.judge_enabled);
+        assert_eq!(parsed.judge_click_top, 0.85);
+        let tuned: Behavior = serde_json::from_str(r#"{"mode":"drive","frame_threshold":7.5,"judge_enabled":false,"judge_click_top":0.9,"judge_click_margin":0.08,"judge_absent":0.6,"judge_done":0.75}"#).unwrap();
         assert_eq!(tuned.frame_threshold, 7.5);
+        assert!(!tuned.judge_enabled);
+        assert_eq!((tuned.judge_click_top, tuned.judge_click_margin, tuned.judge_absent, tuned.judge_done), (0.9, 0.08, 0.6, 0.75));
         for mode in [ControlMode::DryRun, ControlMode::Background, ControlMode::Drive, ControlMode::Guide] {
             let json = serde_json::to_string(&mode).unwrap();
             assert_eq!(serde_json::from_str::<ControlMode>(&json).unwrap(), mode);
         }
+    }
+
+    #[test]
+    fn thresholds_load_from_behavior_json() {
+        let path = std::env::temp_dir().join(format!("charlie-behavior-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, r#"{"mode":"drive","judge_enabled":false,"judge_click_top":0.91,"judge_click_margin":0.07,"judge_absent":0.55,"judge_done":0.82,"frame_threshold":4.25}"#).unwrap();
+        let behavior = load_from(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(behavior.mode, ControlMode::Drive);
+        assert!(!behavior.judge_enabled);
+        assert_eq!((behavior.judge_click_top, behavior.judge_click_margin, behavior.judge_absent, behavior.judge_done), (0.91, 0.07, 0.55, 0.82));
+        assert_eq!(behavior.frame_threshold, 4.25);
     }
 }

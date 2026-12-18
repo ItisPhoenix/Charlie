@@ -782,3 +782,28 @@ fn stale_id_no_match_is_target_lost() {
     let matched = rematch_element(&old, &[overlapping]).expect("same role+name with IoU >= 0.5");
     assert_eq!(matched.rect, (0, 0, 80, 100));
 }
+
+#[test]
+fn phrase_grounding_uses_judge_and_refuses_when_unsure() {
+    use crate::brain::judge::{HeuristicsJudge, Judge, JudgeThresholds, PickResult};
+    let elements = vec![
+        element("button", "Save", "", (10, 20, 90, 50)),
+        element("button", "Cancel", "", (100, 20, 180, 50)),
+    ];
+    let picked = ground_named_with_judge(&elements, "save changes", None, 0, JudgeThresholds::default(), |_, _| PickResult {
+        id: Some(0),
+        scores: vec![0.97, 0.01],
+        absent: 0.01,
+        confidence: 0.97,
+    })
+    .expect("phrase pick");
+    assert_eq!(picked.name, "Save");
+    let refused = ground_named_with_judge(&elements, "Delete", None, 0, JudgeThresholds::default(), |goal, candidates| {
+        HeuristicsJudge.pick(goal, candidates).unwrap_or_else(|_| PickResult::empty(candidates.len()))
+    })
+    .unwrap_err();
+    assert!(refused.contains("target_not_in_list") && refused.contains("look again"), "{refused}");
+    let duplicates = vec![element("button", "Save", "", (10, 20, 90, 50)), element("button", "Save", "", (100, 20, 180, 50))];
+    let ambiguous = ground_named_with_judge(&duplicates, "Save", None, 2, JudgeThresholds::default(), |_, candidates| PickResult::empty(candidates.len())).unwrap_err();
+    assert!(ambiguous.contains("ambiguous") && ambiguous.contains("look again"), "{ambiguous}");
+}

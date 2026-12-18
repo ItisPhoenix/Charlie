@@ -539,14 +539,37 @@ fn laya_decision_from_probs(
     })
 }
 
-fn laya_decide(query: &str, candidates: &[Candidate]) -> Result<FastLaneDecision, String> {
+pub(crate) struct LayaScores {
+    pub scores: Vec<f32>,
+    pub absent: f32,
+}
+
+fn same_candidate(a: &Candidate, b: &Candidate) -> bool {
+    a.role == b.role && a.name == b.name && a.value == b.value && a.rect == b.rect
+}
+
+/// Scores every candidate against the Laya choice policy using the same
+/// lexical shortlist (max 8, empties filtered) and choice gate path as the
+/// fast lane. The returned scores stay aligned with the caller's candidates.
+pub(crate) fn laya_score_candidates(query: &str, candidates: &[Candidate]) -> Result<LayaScores, String> {
     let shortlist = laya_shortlist(candidates.to_vec(), query);
     if shortlist.is_empty() {
         return Err("no Laya candidates".into());
     }
     let options = laya_choice_options(&shortlist);
     let probs = crate::laya::choose(LAYA_INSTRUCTIONS, &options, query)?;
-    laya_decision_from_probs(&shortlist, &probs)
+    if probs.len() != shortlist.len() + 1 || probs.iter().any(|value| !value.is_finite() || *value < 0.0 || *value > 1.0) {
+        return Err("Laya probabilities invalid".into());
+    }
+    let mut scores = vec![0.0f32; candidates.len()];
+    let mut used = vec![false; candidates.len()];
+    for (index, shortlisted) in shortlist.iter().enumerate() {
+        if let Some(position) = candidates.iter().enumerate().position(|(position, candidate)| !used[position] && same_candidate(candidate, shortlisted)) {
+            used[position] = true;
+            scores[position] = probs[index];
+        }
+    }
+    Ok(LayaScores { scores, absent: probs[shortlist.len()] })
 }
 
 pub(crate) fn uia_candidates() -> Vec<Candidate> {
@@ -720,13 +743,31 @@ fn step_internal(route: &str, query: &str) -> (FastLaneDecision, UiSnapshot) {
     candidates.extend(dedupe_ocr_against_uia(&uia, ocr_candidates()));
     refine_candidates_with_icons(&mut candidates);
     let lexical = decide(route, query, candidates.clone());
-    if lexical.auto_click || !crate::laya::available() {
+    if lexical.auto_click {
         return (lexical, snapshot);
     }
-    match laya_decide(query, &candidates) {
-        Ok(decision) => (decision, snapshot),
-        Err(_) => (lexical, snapshot),
+    let behavior = crate::behavior::load();
+    if !behavior.judge_enabled {
+        return (lexical, snapshot);
     }
+    let thresholds = crate::brain::judge::JudgeThresholds::from_behavior(&behavior);
+    let (pick, backend) = crate::brain::judge::pick_fast_lane(query, &candidates, &behavior);
+    if pick.confident(thresholds) {
+        if let Some(candidate) = pick.id.and_then(|id| candidates.get(id)) {
+            let laya = backend == crate::brain::judge::BACKEND_LAYA;
+            return (
+                FastLaneDecision {
+                    auto_click: true,
+                    candidate: Some(candidate.clone()),
+                    confidence: pick.confidence,
+                    reason: if laya { "laya_matched" } else { "matched" },
+                    scorer: if laya { "laya" } else { "lexical" },
+                },
+                snapshot,
+            );
+        }
+    }
+    (lexical, snapshot)
 }
 
 /// Outcome of one orchestrated fast-lane click. `reason` is one of

@@ -4,10 +4,12 @@ mod playback;
 mod continuous;
 mod early;
 mod guards;
+mod screen;
 mod setup;
 mod tools;
 use setup::{setup, setup_with, SetupOptions};
 pub(crate) use setup::LiveOptions;
+pub(crate) use guards::style_name;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -67,6 +69,13 @@ pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_conti
 pub fn live_set_paused(window: tauri::WebviewWindow, app: AppHandle, paused: bool) -> Result<bool, String> {
     crate::require_window(&window, &["island"])?;
     Ok(continuous::live_set_paused(&app, paused))
+}
+
+/// Island pill control for screen sharing in the hands-free Realtime session.
+#[tauri::command]
+pub fn live_set_screen_paused(window: tauri::WebviewWindow, app: AppHandle, paused: bool) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
+    Ok(continuous::live_set_screen_paused(&app, paused))
 }
 
 #[tauri::command]
@@ -168,7 +177,7 @@ fn stop_speaking(queue: &StdMutex<playback::Queue>, held: &mut Held) {
 }
 
 /// Clears marks/scenes and remembered item-anchored groups on every overlay after an interruption or session end.
-pub(super) fn clear_graphics(app: Option<&AppHandle>) {
+pub(crate) fn clear_graphics(app: Option<&AppHandle>) {
     crate::draw::follow::clear();
     if let Some(app) = app {
         use tauri::Emitter;
@@ -1019,20 +1028,45 @@ mod tests {
 
     #[test]
     fn setup_sends_speech_config() {
-        let both = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Puck", language: "en-US", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let both = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Puck", language: "en-US", delegate_hermes: false, ..SetupOptions::default() });
         let speech = &both["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
         assert_eq!(speech["languageCode"], "en-US");
-        let voice_only = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Kore", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let voice_only = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Kore", ..SetupOptions::default() });
         let speech = &voice_only["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Kore");
         assert!(speech.get("languageCode").is_none(), "empty language stays Gemini's default");
-        let language_only = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "fr-FR", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let language_only = setup_with("gemini-4-live", None, true, &SetupOptions { language: "fr-FR", ..SetupOptions::default() });
         let speech = &language_only["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["languageCode"], "fr-FR");
         assert!(speech.get("voiceConfig").is_none(), "empty voice stays Gemini's default");
-        let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", ..SetupOptions::default() });
         assert!(empty["setup"]["generationConfig"].get("speechConfig").is_none());
+    }
+
+    #[test]
+    fn setup_uses_silence_and_sensitivity() {
+        let low = setup_with("gemini-4-live", None, true, &SetupOptions { silence_ms: 700, sensitivity: "low", ..SetupOptions::default() });
+        let detection = &low["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(detection["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW");
+        assert_eq!(detection["silenceDurationMs"], 700);
+        assert_eq!(detection["disabled"], false);
+        assert_eq!(low["setup"]["realtimeInputConfig"]["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
+        assert!(low["setup"]["inputAudioTranscription"].is_object());
+        let high = setup_with("gemini-4-live", None, true, &SetupOptions { silence_ms: 350, sensitivity: "high", ..SetupOptions::default() });
+        let detection = &high["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(detection["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH");
+        assert_eq!(detection["silenceDurationMs"], 350);
+        let hold = setup_with("gemini-4-live", None, false, &SetupOptions { silence_ms: 350, sensitivity: "high", ..SetupOptions::default() });
+        let detection = &hold["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(detection["disabled"], true);
+        assert!(detection.get("endOfSpeechSensitivity").is_none());
+        assert!(hold["setup"].get("inputAudioTranscription").is_none(), "hold mode does not stream input transcription");
+        let settings = crate::brain::BrainSettings { live_silence_ms: 1000, live_sensitivity: "high".into(), live_screen: "on_ask".into(), ..Default::default() };
+        let options = LiveOptions::from_settings(&settings);
+        assert_eq!(options.silence_ms, 1000);
+        assert_eq!(options.sensitivity, "high");
+        assert_eq!(options.screen, "on_ask");
     }
 
     #[test]
@@ -1044,7 +1078,7 @@ mod tests {
             (ControlMode::Guide, vec!["tells the user what to do"]),
         ];
         for (mode, needles) in cases {
-            let value = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: mode });
+            let value = setup_with("gemini-4-live", None, true, &SetupOptions { control_mode: mode, ..SetupOptions::default() });
             let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
             let act = tools.iter().find(|tool| tool["name"] == "act").unwrap();
             let description = act["description"].as_str().unwrap().to_lowercase();
@@ -1056,11 +1090,11 @@ mod tests {
 
     #[test]
     fn delegate_hidden_unless_advanced_on() {
-        let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: false, control_mode: ControlMode::Drive });
+        let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { delegate_hermes: false, ..SetupOptions::default() });
         let names: Vec<_> = hidden["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.contains(&"act") && names.contains(&"draw") && names.contains(&"draw3d"), "{names:?}");
         assert!(!names.contains(&"delegate"), "delegate must stay hidden unless advanced delegation is on");
-        let shown = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", delegate_hermes: true, control_mode: ControlMode::Drive });
+        let shown = setup_with("gemini-4-live", None, true, &SetupOptions { delegate_hermes: true, ..SetupOptions::default() });
         let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.contains(&"delegate"), "{names:?}");
         assert!(DELEGATE_UNAVAILABLE.to_lowercase().contains("not available"));
