@@ -22,16 +22,30 @@ static OVERLAY_WDA_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static OVERLAY_CAPTURE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn set_overlay_capture_state(wanted: bool, wda_active: bool) {
+pub(crate) fn set_overlay_capture_state_storage(wanted: bool, native_excluded: bool) {
     OVERLAY_EXCLUSION_WANTED.store(wanted, std::sync::atomic::Ordering::Relaxed);
-    OVERLAY_WDA_ACTIVE.store(wanted && wda_active, std::sync::atomic::Ordering::Relaxed);
+    OVERLAY_WDA_ACTIVE.store(wanted && native_excluded, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn overlay_capture_wanted_storage() -> bool {
+    OVERLAY_EXCLUSION_WANTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// True when the companion overlay is currently excluded from captures via
-/// WDA. Internal pixel diffing (scroll-follow) only samples frames while this
-/// holds so it never diffs its own moving ink.
-pub(crate) fn overlay_capture_excluded() -> bool {
+/// native display affinity. Internal pixel diffing (scroll-follow) only
+/// samples frames while this holds so it never diffs its own moving ink.
+pub(crate) fn overlay_capture_excluded_storage() -> bool {
     OVERLAY_WDA_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_overlay_capture_state(wanted: bool, native_excluded: bool) {
+    use crate::platform::traits::{backend, OverlayExclude};
+    OverlayExclude::set_capture_state(backend(), wanted, native_excluded);
+}
+
+pub(crate) fn overlay_capture_excluded() -> bool {
+    use crate::platform::traits::{backend, OverlayExclude};
+    OverlayExclude::capture_excluded(backend())
 }
 
 /// Pure: the overlay window labels among `labels`, in order.
@@ -67,8 +81,13 @@ impl Drop for OverlayHidingGuard {
 /// when that API failed while the owner still wants exclusion, by hiding it
 /// for the capture frame. Opting out never hides the overlay.
 pub(crate) fn with_overlay_protected<T>(capture: impl FnOnce() -> T) -> T {
-    let wanted = OVERLAY_EXCLUSION_WANTED.load(std::sync::atomic::Ordering::Relaxed);
-    let active = OVERLAY_WDA_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+    use crate::platform::traits::{backend, OverlayExclude, OverlayExcludePolicy};
+    let overlay = backend();
+    if OverlayExclude::policy(overlay) == OverlayExcludePolicy::Unsupported {
+        return capture();
+    }
+    let wanted = OverlayExclude::capture_wanted(overlay);
+    let active = OverlayExclude::capture_excluded(overlay);
     if !wanted || active {
         return capture();
     }
@@ -264,7 +283,7 @@ unsafe extern "system" {
 /// rectangle at the window's coordinates and can therefore include any
 /// occluding windows.
 #[cfg(windows)]
-pub(crate) fn capture_window_png(window_id: u64) -> Result<CapturedPhoto, String> {
+pub(crate) fn windows_capture_window_png(window_id: u64) -> Result<CapturedPhoto, String> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -459,9 +478,9 @@ pub(crate) fn bgra_looks_blank(bgra: &[u8], width: u32, height: u32) -> bool {
     counts.len() <= 4 && non_dominant <= epsilon
 }
 
-#[cfg(not(windows))]
-pub(crate) fn capture_window_png(_window_id: u64) -> Result<CapturedPhoto, String> {
-    Err("screen capture is unavailable on this platform".into())
+pub(crate) fn capture_window_png(window_id: u64) -> Result<CapturedPhoto, String> {
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_window_png(backend(), window_id)
 }
 
 pub(crate) fn crop_bgra_frame(
@@ -536,7 +555,7 @@ pub(crate) fn crop_was_clamped(
 /// Fast foreground-window capture via prewarmed DXGI + WIC JPEG. Background
 /// and occluded windows keep using PrintWindow so hidden content still works.
 #[cfg(windows)]
-pub(crate) fn capture_window_fast(window_id: u64) -> Result<CapturedPhoto, String> {
+pub(crate) fn windows_capture_window_fast(window_id: u64) -> Result<CapturedPhoto, String> {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowRect, IsIconic, IsWindow,
@@ -605,13 +624,13 @@ pub(crate) fn capture_window_fast(window_id: u64) -> Result<CapturedPhoto, Strin
                 }
             }
         }
-        capture_window_png(window_id)
+        windows_capture_window_png(window_id)
     })
 }
 
-#[cfg(not(windows))]
 pub(crate) fn capture_window_fast(window_id: u64) -> Result<CapturedPhoto, String> {
-    capture_window_png(window_id)
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_window_fast(backend(), window_id)
 }
 
 /// Intersect two `(x, y, width, height)` regions. Returns the intersection
@@ -650,7 +669,7 @@ pub(crate) fn clamp_region(
 /// fails or blanks: copies the on-screen part of the window rect from
 /// the screen, so occluding windows can appear in the photo.
 #[cfg(windows)]
-pub(crate) fn capture_window_region_png(hwnd: usize) -> Result<CapturedPhoto, String> {
+pub(crate) fn windows_capture_window_region_png(hwnd: usize) -> Result<CapturedPhoto, String> {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -694,13 +713,13 @@ pub(crate) fn capture_window_region_png(hwnd: usize) -> Result<CapturedPhoto, St
         }
         region
     };
-    capture_screen_region_png(region_x, region_y, width, height)
+    windows_capture_screen_region_png(region_x, region_y, width, height)
 }
 
 /// Whole virtual desktop `(x, y, width, height)` in physical pixels
 /// (origin negative when a secondary monitor sits left/above).
 #[cfg(windows)]
-pub(crate) fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+pub(crate) fn windows_virtual_screen_rect() -> (i32, i32, i32, i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
@@ -715,9 +734,9 @@ pub(crate) fn virtual_screen_rect() -> (i32, i32, i32, i32) {
     }
 }
 
-#[cfg(not(windows))]
 pub(crate) fn virtual_screen_rect() -> (i32, i32, i32, i32) {
-    (0, 0, 0, 0)
+    use crate::platform::traits::{backend, Capture};
+    Capture::virtual_screen_rect(backend())
 }
 
 /// Names what a full-desktop photo shows; with several monitors it says where the primary one sits, so the model keeps them apart.
@@ -955,28 +974,38 @@ pub(crate) fn draw_desktop_grid(
 
 /// Capture the entire virtual desktop (all monitors) as a PNG photo.
 #[cfg(windows)]
-pub(crate) fn capture_desktop_png() -> Result<CapturedPhoto, String> {
+pub(crate) fn windows_capture_desktop_png() -> Result<CapturedPhoto, String> {
     with_overlay_protected(|| {
-        let (x, y, width, height) = virtual_screen_rect();
+        let (x, y, width, height) = windows_virtual_screen_rect();
         capture_screen_region_png_with(x, y, width, height, true)
     })
 }
 
-#[cfg(not(windows))]
 pub(crate) fn capture_desktop_png() -> Result<CapturedPhoto, String> {
-    Err("screen capture is unavailable on this platform".into())
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_desktop_png(backend())
 }
 
 /// Capture an explicit virtual-screen region as a PNG photo. Shared body
 /// for the window-region fallback and full-desktop photos.
 #[cfg(windows)]
-pub(crate) fn capture_screen_region_png(
+pub(crate) fn windows_capture_screen_region_png(
     region_x: i32,
     region_y: i32,
     width: i32,
     height: i32,
 ) -> Result<CapturedPhoto, String> {
     capture_screen_region_png_with(region_x, region_y, width, height, false)
+}
+
+pub(crate) fn capture_screen_region_png(
+    region_x: i32,
+    region_y: i32,
+    width: i32,
+    height: i32,
+) -> Result<CapturedPhoto, String> {
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_screen_region_png(backend(), region_x, region_y, width, height)
 }
 
 #[cfg(windows)]
@@ -1163,19 +1192,9 @@ fn capture_screen_region_png_with(
     result
 }
 
-#[cfg(not(windows))]
-pub(crate) fn capture_window_region_png(_hwnd: usize) -> Result<CapturedPhoto, String> {
-    Err("screen capture is unavailable on this platform".into())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn capture_screen_region_png(
-    _region_x: i32,
-    _region_y: i32,
-    _width: i32,
-    _height: i32,
-) -> Result<CapturedPhoto, String> {
-    Err("screen capture is unavailable on this platform".into())
+pub(crate) fn capture_window_region_png(hwnd: usize) -> Result<CapturedPhoto, String> {
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_window_region_png(backend(), hwnd)
 }
 
 /// Raw GDI capture of one screen region as top-down BGRA. No overlay
@@ -1405,13 +1424,13 @@ fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<
 
 /// The screenshot sent with a question, plus the full-size frame it came from (none for the PNG fallback).
 #[cfg(windows)]
-pub(crate) fn capture_question(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
+pub(crate) fn windows_capture_question(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
     with_overlay_protected(|| capture_with_frame(Some(monitor)))
 }
 
-#[cfg(not(windows))]
-pub(crate) fn capture_question(_monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
-    Err("screen capture is unavailable on this platform".into())
+pub(crate) fn capture_question(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str, Option<crate::platform::capture_dxgi::CapturedFrame>), String> {
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_question(backend(), monitor)
 }
 
 #[cfg(windows)]
@@ -1455,13 +1474,13 @@ fn capture_with_frame(monitor: Option<(i32, i32, u32, u32)>) -> Result<(Vec<u8>,
 
 /// One monitor (physical x, y, width, height) as `(bytes, mime)`, the same way as the active one.
 #[cfg(windows)]
-pub(crate) fn capture_monitor_frame(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
+pub(crate) fn windows_capture_monitor_frame(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
     with_overlay_protected(|| capture_monitor_frame_inner(Some(monitor)))
 }
 
-#[cfg(not(windows))]
-pub(crate) fn capture_monitor_frame(_monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
-    Err("screen capture is unavailable on this platform".into())
+pub(crate) fn capture_monitor_frame(monitor: (i32, i32, u32, u32)) -> Result<(Vec<u8>, &'static str), String> {
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_monitor_frame(backend(), monitor)
 }
 
 /// Next smaller frame cap after an oversized encode: 1280x720 -> 960x540 ->

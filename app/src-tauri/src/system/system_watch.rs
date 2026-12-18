@@ -4,10 +4,13 @@
 //! the island as `island://system-change` `{ kind, value }`.
 
 use std::sync::OnceLock;
+#[cfg(windows)]
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Runtime};
+#[cfg(windows)]
+use tauri::Emitter;
+use tauri::{AppHandle, Runtime};
 
 /// Tracks the last value of one watched setting. The first reading is the
 /// baseline, so nothing fires at startup.
@@ -42,9 +45,15 @@ pub(crate) fn emit_change(kind: &str, value: Value) {
     emit_island("island://system-change", json!({ "kind": kind, "value": value }));
 }
 
+#[cfg(windows)]
 fn caps_lock_on() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
     (unsafe { GetKeyState(VK_CAPITAL as i32) } & 1) != 0
+}
+
+#[cfg(not(windows))]
+fn caps_lock_on() -> bool {
+    false
 }
 
 /// Battery state from `GetSystemPowerStatus`; None without a battery or with an unknown reading.
@@ -55,6 +64,7 @@ pub(crate) fn battery_from_status(ac_line: u8, flag: u8, percent: u8) -> Option<
     Some(Battery { percent: u32::from(percent), charging: ac_line == 1 })
 }
 
+#[cfg(windows)]
 fn read_battery() -> Option<Battery> {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
@@ -62,6 +72,11 @@ fn read_battery() -> Option<Battery> {
         return None;
     }
     battery_from_status(status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent)
+}
+
+#[cfg(not(windows))]
+fn read_battery() -> Option<Battery> {
+    None
 }
 
 /// Wi-Fi is connected only on a Wi-Fi profile; the name is kept only while connected.
@@ -73,6 +88,7 @@ pub(crate) fn wifi_state(is_wlan: Option<bool>, name: Option<String>) -> (bool, 
     }
 }
 
+#[cfg(windows)]
 fn read_wifi() -> (bool, Option<String>) {
     use windows::Networking::Connectivity::NetworkInformation;
     let profile = NetworkInformation::GetInternetConnectionProfile().ok();
@@ -83,6 +99,11 @@ fn read_wifi() -> (bool, Option<String>) {
         .map(|name| name.to_string())
         .filter(|name| !name.is_empty());
     wifi_state(is_wlan, name)
+}
+
+#[cfg(not(windows))]
+fn read_wifi() -> (bool, Option<String>) {
+    (false, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +155,7 @@ impl BatteryWatch {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn spawn_watch<R: Runtime>(app: AppHandle<R>) {
     let _ = EMIT.set(Box::new(move |event, payload| {
         let _ = app.emit_to("island", event, payload);
@@ -183,6 +205,9 @@ pub(crate) fn spawn_watch<R: Runtime>(app: AppHandle<R>) {
         })
         .ok();
 }
+
+#[cfg(not(windows))]
+pub(crate) fn spawn_watch<R: Runtime>(_app: AppHandle<R>) {}
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,9 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use crate::frame_gate::ChangedBox;
+use crate::platform::traits::{Snapshot as PlatformSnapshot, SnapshotRequest};
+#[cfg(windows)]
+use crate::platform::traits::SnapshotElement as PlatformSnapshotElement;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -303,14 +306,8 @@ pub(crate) fn window_front_elements(hwnd: isize) -> (isize, String, String, Vec<
     })
 }
 
-#[cfg(windows)]
 fn window_read_elements(hwnd: isize) -> Result<(String, String, Vec<Element>), String> {
-    read_window(hwnd as windows_sys::Win32::Foundation::HWND)
-}
-
-#[cfg(not(windows))]
-fn window_read_elements(_hwnd: isize) -> Result<(String, String, Vec<Element>), String> {
-    Err("desktop control is only implemented on Windows".into())
+    read_window_for_platform(hwnd)
 }
 
 /// Foreground window handle used by the local fast lane to detect app switches.
@@ -1777,13 +1774,16 @@ fn read_root_window_elements(window: isize) -> Result<Vec<Element>, String> {
         return Err("no window handle".into());
     }
     let root = unsafe { GetAncestor(window as _, GA_ROOT) };
-    let hwnd = if root.is_null() { window as _ } else { root };
-    read_window(hwnd).map(|(_, _, elements)| elements)
+    let hwnd = if root.is_null() { window } else { root as isize };
+    read_window_for_platform(hwnd).map(|(_, _, elements)| elements)
 }
 
 #[cfg(not(windows))]
-fn read_root_window_elements(_window: isize) -> Result<Vec<Element>, String> {
-    Err("desktop control is only implemented on Windows".into())
+fn read_root_window_elements(window: isize) -> Result<Vec<Element>, String> {
+    if window == 0 {
+        return Err("no window handle".into());
+    }
+    read_window_for_platform(window).map(|(_, _, elements)| elements)
 }
 
 /// Ground a listed id: fresh snapshots use the listed element; stale ones re-read its root window UI Automation and re-match.
@@ -2305,13 +2305,14 @@ struct FrontItems {
 /// The front window's controls being read on a thread started alongside the screenshot.
 pub(crate) struct ItemsRead(std::thread::JoinHandle<Option<FrontItems>>);
 
-/// Starts the UI Automation read now so it overlaps the capture; only OCR waits for the frame.
+/// Starts the accessibility read now so it overlaps the capture; only OCR waits for the frame.
 pub(crate) fn start_items_read() -> ItemsRead {
     ItemsRead(std::thread::spawn(|| {
-        let hwnd = front_window()?;
-        let (title, process, controls) = read_window(hwnd).ok()?;
-        let cursor_controls = read_cursor_window(hwnd as isize);
-        Some(FrontItems { hwnd: hwnd as isize, title, process, controls, cursor_controls })
+        use crate::platform::traits::{backend, Seeing, SnapshotRequest};
+        let snapshot = Seeing::snapshot(backend(), SnapshotRequest::front()).ok()?;
+        let (hwnd, title, process, controls) = snapshot_parts(snapshot);
+        let cursor_controls = read_cursor_window(hwnd);
+        Some(FrontItems { hwnd, title, process, controls, cursor_controls })
     }))
 }
 
@@ -2320,7 +2321,7 @@ fn read_cursor_window(front: isize) -> Vec<Element> {
     cursor_position()
         .and_then(|(x, y)| window_at_point(x, y))
         .filter(|window| *window != 0 && *window != front)
-        .and_then(|window| read_window(window as windows_sys::Win32::Foundation::HWND).ok())
+        .and_then(|window| read_window_for_platform(window).ok())
         .map(|(_, _, controls)| controls)
         .unwrap_or_default()
 }
@@ -2736,7 +2737,7 @@ pub(crate) fn resolve_item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
         if unsafe { IsWindow(element.window as _) } == 0 {
             return None;
         }
-        let (_, _, fresh) = read_window(element.window as windows_sys::Win32::Foundation::HWND).ok()?;
+        let (_, _, fresh) = read_window_for_platform(element.window).ok()?;
         let (cx, cy) = centre(element.rect);
         fresh
             .into_iter()
@@ -3309,7 +3310,7 @@ impl super::background::Uia for SystemBackgroundUia {
     fn read_root(&self, root: isize) -> Result<Vec<super::background::BgElement>, String> {
         #[cfg(windows)]
         {
-            read_window(root as windows_sys::Win32::Foundation::HWND).map(|(_, _, elements)| elements.into_iter().map(element_to_background).collect())
+            read_window_for_platform(root).map(|(_, _, elements)| elements.into_iter().map(element_to_background).collect())
         }
         #[cfg(not(windows))]
         {
@@ -3651,8 +3652,89 @@ fn runtime_id_of(element: &windows::Win32::UI::Accessibility::IUIAutomationEleme
     }
 }
 
-#[cfg(windows)] fn read_front_window() -> Result<(String, String, Vec<Element>), String> {
-    read_window(front_window().ok_or("no window is in front")?)
+#[cfg(windows)]
+fn snapshot_from_elements(
+    window: isize,
+    title: String,
+    process: String,
+    elements: Vec<Element>,
+) -> PlatformSnapshot {
+    PlatformSnapshot {
+        window,
+        title,
+        process,
+        elements: elements
+            .into_iter()
+            .map(|element| PlatformSnapshotElement {
+                role: element.role,
+                name: element.name,
+                value: element.value,
+                rect: element.rect,
+                window: element.window,
+                window_title: element.window_title,
+                runtime_id: element.runtime_id,
+                password: element.password,
+                enabled: element.enabled,
+                offscreen: element.offscreen,
+            })
+            .collect(),
+    }
+}
+
+fn snapshot_parts(snapshot: PlatformSnapshot) -> (isize, String, String, Vec<Element>) {
+    let elements = snapshot
+        .elements
+        .into_iter()
+        .map(|element| Element {
+            id: 0,
+            role: element.role,
+            name: element.name,
+            value: element.value,
+            rect: element.rect,
+            window: element.window,
+            window_title: element.window_title,
+            source: ItemSource::Uia,
+            runtime_id: element.runtime_id,
+            password: element.password,
+            enabled: element.enabled,
+            offscreen: element.offscreen,
+        })
+        .collect();
+    (snapshot.window, snapshot.title, snapshot.process, elements)
+}
+
+/// The front window snapshot, read through the selected platform backend.
+fn read_front_window() -> Result<(String, String, Vec<Element>), String> {
+    use crate::platform::traits::{backend, Seeing};
+    let snapshot = Seeing::snapshot(backend(), SnapshotRequest::front())?;
+    let (_, title, process, elements) = snapshot_parts(snapshot);
+    Ok((title, process, elements))
+}
+
+/// One window snapshot, read through the selected platform backend.
+fn read_window_for_platform(window: isize) -> Result<(String, String, Vec<Element>), String> {
+    use crate::platform::traits::{backend, Seeing};
+    let snapshot = Seeing::snapshot(backend(), SnapshotRequest::window(window))?;
+    let (_, title, process, elements) = snapshot_parts(snapshot);
+    Ok((title, process, elements))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_snapshot(request: SnapshotRequest) -> Result<PlatformSnapshot, String> {
+    use crate::platform::traits::SnapshotTarget;
+    let (window, title, process, elements) = match request.target {
+        SnapshotTarget::Front => {
+            let hwnd = front_window().ok_or("no window is in front")?;
+            let (title, process, elements) = read_window(hwnd)?;
+            (hwnd as isize, title, process, elements)
+        }
+        SnapshotTarget::Window(window) => {
+            let hwnd: windows_sys::Win32::Foundation::HWND = window as _;
+            let (title, process, elements) = read_window(hwnd)?;
+            (window, title, process, elements)
+        }
+    };
+    Ok(snapshot_from_elements(window, title, process, elements))
 }
 
 #[cfg(windows)] fn read_window(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(String, String, Vec<Element>), String> {
@@ -3745,7 +3827,7 @@ fn runtime_id_of(element: &windows::Win32::UI::Accessibility::IUIAutomationEleme
 }
 
 #[cfg(windows)]
-fn focused_descriptor() -> String {
+pub(crate) fn windows_focused_descriptor() -> String {
     unsafe {
         let Ok(automation) = automation() else { return String::new() };
         let Ok(element) = automation.GetFocusedElement() else { return String::new() };
@@ -3760,9 +3842,9 @@ fn focused_descriptor() -> String {
     }
 }
 
-#[cfg(not(windows))]
 fn focused_descriptor() -> String {
-    String::new()
+    use crate::platform::traits::{backend, Seeing};
+    Seeing::focused_descriptor(backend())
 }
 
 #[cfg(windows)] fn focused_text() -> Option<String> {
@@ -3830,10 +3912,6 @@ fn focused_descriptor() -> String {
 
 #[cfg(not(windows))] pub(crate) fn foreground_center() -> Option<(i32, i32)> {
     None
-}
-
-#[cfg(not(windows))] fn read_front_window() -> Result<(String, String, Vec<Element>), String> {
-    Err("desktop control is only implemented on Windows".into())
 }
 
 #[cfg(not(windows))] fn focused_text() -> Option<String> {

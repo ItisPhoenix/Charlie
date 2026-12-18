@@ -96,7 +96,7 @@ pub(crate) fn step(gesture: Gesture, keys: Keys, now_ms: u64) -> (Gesture, Optio
 }
 
 #[cfg(windows)]
-pub(crate) fn read(text_open: bool) -> Keys {
+pub(crate) fn read_windows(text_open: bool) -> Keys {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
     // AltGr arrives as LCtrl+RAlt; that exact pair is typing, not the chord (ponytail: also drops a deliberate LCtrl+RAlt, check the layout if anyone asks).
@@ -121,9 +121,20 @@ pub(crate) fn read(text_open: bool) -> Keys {
     keys
 }
 
-#[cfg(not(windows))]
 pub(crate) fn read(text_open: bool) -> Keys {
-    Keys { text_open, ..Keys::default() }
+    use crate::platform::traits::{backend, Hotkeys};
+    let state = Hotkeys::read_state(backend(), text_open);
+    Keys {
+        ctrl: state.ctrl,
+        alt: state.alt,
+        shift: state.shift,
+        win: state.win,
+        space: state.space,
+        z: state.z,
+        esc: state.esc,
+        other: state.other,
+        text_open: state.text_open,
+    }
 }
 
 /// Mouse buttons, modifiers, Caps Lock, Space, Z and Esc are part of the gesture, not "other" keys.

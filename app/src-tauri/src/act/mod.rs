@@ -1,6 +1,6 @@
 //! Acting on the PC: the UI Automation step runner and SendInput layer, wrapped in Charlie's rules. Irreversible steps ask with a countdown pill; password, CAPTCHA, card typing and admin windows hand control back.
 
-mod desktop;
+pub(crate) mod desktop;
 pub(crate) mod background;
 pub(crate) mod input;
 pub(crate) mod plan;
@@ -100,13 +100,13 @@ pub(crate) mod take_back {
 
     #[cfg(windows)]
     fn cursor() -> Option<(i32, i32)> {
-        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-        (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+        crate::act::input::windows_cursor_position()
     }
 
     #[cfg(not(windows))]
     fn cursor() -> Option<(i32, i32)> {
-        None
+        use crate::platform::traits::{backend, Clicking};
+        Clicking::cursor_position(backend())
     }
 }
 

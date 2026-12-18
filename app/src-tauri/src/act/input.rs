@@ -20,7 +20,7 @@ fn key_for_scan(scan: i16) -> Option<(u16, bool)> {
 
 /// Type one character at a time, pausing `pace` between them (caller verified the target is foreground: SendInput is global input; Err carries the units inserted before a failure, never retried as if unsent). Characters on the foreground window's keyboard layout go as real key presses (Shift held when needed): the WinUI Notepad drops unicode key packets even when paced. Anything else (emoji, accents off the layout) goes as unicode. Charlie's cursor follows the caret.
 #[cfg(windows)]
-pub(crate) fn send_text_paced(text: &str, pace: std::time::Duration, real_keys: bool, stop: &dyn Fn() -> bool) -> Result<usize, usize> {
+pub(crate) fn send_text_paced_windows(text: &str, pace: std::time::Duration, real_keys: bool, stop: &dyn Fn() -> bool) -> Result<usize, usize> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -90,9 +90,14 @@ pub(crate) fn send_text_paced(text: &str, pace: std::time::Duration, real_keys: 
     Ok(typed)
 }
 
-#[cfg(not(windows))]
-pub(crate) fn send_text_paced(_text: &str, _pace: std::time::Duration, _real_keys: bool, _stop: &dyn Fn() -> bool) -> Result<usize, usize> {
-    Err(0)
+pub(crate) fn send_text_paced(
+    text: &str,
+    pace: std::time::Duration,
+    real_keys: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<usize, usize> {
+    use crate::platform::traits::{backend, Clicking};
+    Clicking::send_text(backend(), text, pace, real_keys, stop)
 }
 
 /// Modifier name to virtual-key code (pure). Names follow the Live
@@ -183,7 +188,7 @@ fn chord_vks(keys: &[String]) -> Option<Vec<u16>> {
 /// `SendInput`. Caller must have verified the target is the foreground
 /// window (SendInput is global input), like `send_text_paced`.
 #[cfg(windows)]
-fn send_chord_native(vks: &[u16]) -> Result<(), String> {
+pub(crate) fn send_chord_native_windows(vks: &[u16]) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     };
@@ -228,11 +233,6 @@ fn send_chord_native(vks: &[u16]) -> Result<(), String> {
         }
         Err("key chord was not fully sent".to_string())
     }
-}
-
-#[cfg(not(windows))]
-fn send_chord_native(_vks: &[u16]) -> Result<(), String> {
-    Err("key chord input unavailable".to_string())
 }
 
 /// Whole virtual desktop in physical pixels (all monitors; origin may be
@@ -296,7 +296,7 @@ pub(crate) enum MouseButton {
 /// partial insert that landed a button-down gets best-effort
 /// compensating button-ups.
 #[cfg(windows)]
-fn send_mouse_native(
+pub(crate) fn send_mouse_native_windows(
     nx: u32,
     ny: u32,
     button: Option<MouseButton>,
@@ -376,35 +376,31 @@ fn send_mouse_native(
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn send_mouse_native(
-    _nx: u32,
-    _ny: u32,
-    _button: Option<MouseButton>,
-    _double: bool,
-) -> Result<(), String> {
-    Err("mouse input unavailable".to_string())
-}
-
 pub(crate) fn mouse_fraction_valid(fx: f64, fy: f64) -> bool {
     fx.is_finite() && fy.is_finite() && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)
 }
 
+fn pointer_button(button: MouseButton) -> crate::platform::traits::PointerButton {
+    use crate::platform::traits::PointerButton;
+    match button {
+        MouseButton::Left => PointerButton::Left,
+        MouseButton::Right => PointerButton::Right,
+        MouseButton::Middle => PointerButton::Middle,
+    }
+}
+
 /// One-syscall cursor read-back after a native mouse send.
 fn cursor_at(px: i32, py: i32) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::POINT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut pt = POINT { x: 0, y: 0 };
-        let sent = unsafe { GetCursorPos(&mut pt) };
-        sent != 0 && (pt.x - px).abs() <= 2 && (pt.y - py).abs() <= 2
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (px, py);
-        true
-    }
+    use crate::platform::traits::{backend, Clicking};
+    Clicking::cursor_position(backend()).is_some_and(|(x, y)| (x - px).abs() <= 2 && (y - py).abs() <= 2)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
 }
 
 /// Every move Charlie makes is recorded, so only the user's own movement reads as taking the mouse back.
@@ -427,7 +423,8 @@ pub(crate) fn mouse_move_screen(fx: f64, fy: f64) -> Result<(), String> {
     let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
     let (px, py) = screen_fraction_to_pixel(fx, fy, vs);
     let (nx, ny) = normalized_absolute(px, py, vs);
-    verified_mouse_send(send_mouse_native(nx, ny, None, false), px, py)
+    use crate::platform::traits::{backend, Clicking};
+    verified_mouse_send(Clicking::send_mouse(backend(), nx, ny, None, false), px, py)
 }
 
 /// Click physical screen pixels with the real cursor, chosen button.
@@ -440,7 +437,12 @@ pub(crate) fn mouse_click_pixels_button(
     let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
     let (nx, ny) = normalized_absolute(px, py, vs);
     super::take_back::check()?;
-    verified_mouse_send(send_mouse_native(nx, ny, Some(button), double), px, py)
+    use crate::platform::traits::{backend, Clicking};
+    verified_mouse_send(
+        Clicking::send_mouse(backend(), nx, ny, Some(pointer_button(button)), double),
+        px,
+        py,
+    )
 }
 
 /// Global shortcut keys to VK codes (pure): distinct modifiers then one key, or a single key (Win alone opens Start).
@@ -477,7 +479,8 @@ pub(crate) fn global_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, String> {
 /// Press a global shortcut into whatever window is in front, exactly like the owner pressing it.
 pub(crate) fn send_global_hotkey(keys: &[String]) -> Result<(), String> {
     super::keys_sent();
-    let sent = send_chord_native(&global_hotkey_vks(keys)?);
+    use crate::platform::traits::{backend, Clicking};
+    let sent = Clicking::send_chord(backend(), keys);
     super::keys_sent();
     sent
 }
@@ -578,11 +581,19 @@ pub(crate) fn release_held_inputs() {
     if controls.is_empty() {
         return;
     }
-    send_control_releases(&controls);
+    use crate::platform::traits::{backend, Clicking};
+    let controls: Vec<crate::platform::traits::HeldControl> = controls
+        .into_iter()
+        .map(|control| match control {
+            HeldControl::Key(key) => crate::platform::traits::HeldControl::Key(key),
+            HeldControl::Mouse(button) => crate::platform::traits::HeldControl::Button(pointer_button(button)),
+        })
+        .collect();
+    Clicking::release_controls(backend(), &controls);
 }
 
 #[cfg(windows)]
-fn send_control_releases(controls: &[HeldControl]) {
+pub(crate) fn send_control_releases_windows(controls: &[HeldControl]) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
@@ -616,9 +627,6 @@ fn send_control_releases(controls: &[HeldControl]) {
     }
 }
 
-#[cfg(not(windows))]
-fn send_control_releases(_controls: &[HeldControl]) {}
-
 /// Drag with the real cursor between two virtual-desktop fractions, checking `stop` in short slices and releasing held keys and buttons immediately.
 pub(crate) fn mouse_drag_screen_checked(
     from: (f64, f64),
@@ -633,7 +641,7 @@ pub(crate) fn mouse_drag_screen_checked(
     if button == MouseButton::Middle {
         return Err("drag uses the left or right button".to_string());
     }
-    let modifiers = drag_modifier_vks(hold).ok_or("hold accepts distinct ctrl, alt or shift")?;
+    drag_modifier_vks(hold).ok_or("hold accepts distinct ctrl, alt or shift")?;
     let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
     let start = screen_fraction_to_pixel(from.0, from.1, vs);
     let end = screen_fraction_to_pixel(to.0, to.1, vs);
@@ -645,11 +653,16 @@ pub(crate) fn mouse_drag_screen_checked(
             normalized_absolute(px, py, vs)
         })
         .collect();
-    verified_mouse_send(send_drag_native(&path, button, &modifiers, stop), end.0, end.1)
+    use crate::platform::traits::{backend, Clicking};
+    verified_mouse_send(
+        Clicking::send_drag(backend(), &path, pointer_button(button), hold, stop),
+        end.0,
+        end.1,
+    )
 }
 
 #[cfg(windows)]
-fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16], stop: &dyn Fn() -> bool) -> Result<(), String> {
+pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16], stop: &dyn Fn() -> bool) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
@@ -814,11 +827,6 @@ fn send_drag_native(path: &[(u32, u32)], button: MouseButton, modifiers: &[u16],
         return Err("drag release was not fully sent".to_string());
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn send_drag_native(_path: &[(u32, u32)], _button: MouseButton, _modifiers: &[u16], _stop: &dyn Fn() -> bool) -> Result<(), String> {
-    Err("mouse input unavailable".to_string())
 }
 
 /// Process-wide executor for `windows_screen_act`, so element numbers resolve against the observed snapshot until its TTL.

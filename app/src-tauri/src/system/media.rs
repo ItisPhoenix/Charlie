@@ -4,18 +4,25 @@
 //! fabricated: when no session exists the state is explicitly unavailable.
 
 use serde::Serialize;
+#[cfg(windows)]
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::RuntimeType;
+#[cfg(windows)]
 use windows::Foundation::{AsyncStatus, IAsyncOperation, TimeSpan};
+#[cfg(windows)]
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
 };
 
 /// The media service can stall for good; no read waits longer than this, so polling never freezes.
+#[cfg(windows)]
 const WAIT: Duration = Duration::from_millis(1500);
 
 /// The finished result of a WinRT call, or None when it fails or is still running after `limit`.
+#[cfg(windows)]
 fn wait<T: RuntimeType + 'static>(operation: &IAsyncOperation<T>, limit: Duration) -> Option<T> {
     let start = Instant::now();
     loop {
@@ -28,13 +35,17 @@ fn wait<T: RuntimeType + 'static>(operation: &IAsyncOperation<T>, limit: Duratio
 }
 
 /// A stalled request for the session manager is replaced by a fresh one after this long.
+#[cfg(windows)]
 const RETRY_STALLED: Duration = Duration::from_secs(10);
 
+#[cfg(windows)]
 type ManagerRequest = (IAsyncOperation<GlobalSystemMediaTransportControlsSessionManager>, Instant);
 
 /// One request for the session manager, kept and reused once it answers; while it stalls it is waited on, not repeated every poll.
+#[cfg(windows)]
 static MANAGER: Mutex<Option<ManagerRequest>> = Mutex::new(None);
 
+#[cfg(windows)]
 fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     let mut request = MANAGER.lock().ok()?;
     let stalled = request.as_ref().is_some_and(|(operation, since)| {
@@ -51,6 +62,7 @@ fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     manager
 }
 
+#[cfg(windows)]
 fn is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
     // 4 = Playing in GlobalSystemMediaTransportControlsSessionPlaybackStatus.
     session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).is_ok_and(|status| status.0 == 4)
@@ -84,6 +96,7 @@ impl MediaState {
 }
 
 /// The session Windows calls current when it is playing, else any playing one (a browser tab behind a paused player), else the current one.
+#[cfg(windows)]
 fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     let manager = manager()?;
     let current = manager.GetCurrentSession().ok();
@@ -94,16 +107,19 @@ fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     sessions.into_iter().find(is_playing).or(current)
 }
 
+#[cfg(windows)]
 fn ticks_to_ms(ticks: TimeSpan) -> i64 {
     ticks.Duration / 10_000
 }
 
+#[cfg(windows)]
 fn session_source(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
     let source = session.SourceAppUserModelId().ok()?.to_string();
     let source = source.trim();
     (!source.is_empty()).then(|| source.to_string())
 }
 
+#[cfg(windows)]
 fn state_from(session: &GlobalSystemMediaTransportControlsSession) -> MediaState {
     let mut out = MediaState::unavailable();
     out.available = true;
@@ -137,6 +153,7 @@ fn state_from(session: &GlobalSystemMediaTransportControlsSession) -> MediaState
 }
 
 /// Image types the island may show as cover art.
+#[cfg(windows)]
 const COVER_TYPES: [&str; 5] = [
     "image/png",
     "image/jpeg",
@@ -144,9 +161,11 @@ const COVER_TYPES: [&str; 5] = [
     "image/gif",
     "image/webp",
 ];
+#[cfg(windows)]
 const COVER_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The playing session's cover (a song's art or a video's thumbnail) as a data URL, when it has one.
+#[cfg(windows)]
 pub fn thumbnail() -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use windows::Storage::Streams::DataReader;
@@ -169,6 +188,12 @@ pub fn thumbnail() -> Option<String> {
     Some(format!("data:{kind};base64,{}", STANDARD.encode(bytes)))
 }
 
+#[cfg(not(windows))]
+pub fn thumbnail() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
 pub fn state() -> MediaState {
     let Some(session) = session() else {
         return MediaState::unavailable();
@@ -176,7 +201,13 @@ pub fn state() -> MediaState {
     state_from(&session)
 }
 
+#[cfg(not(windows))]
+pub fn state() -> MediaState {
+    MediaState::unavailable()
+}
+
 /// Every live SMTC session (current and background/PiP sessions alike).
+#[cfg(windows)]
 fn all_sessions() -> Vec<GlobalSystemMediaTransportControlsSession> {
     let Some(manager) = manager() else {
         return Vec::new();
@@ -243,6 +274,7 @@ pub(crate) fn match_media_source(
 
 /// Play/pause/skip on the session whose source app matches the owner's
 /// named app token — never implicitly the current (possibly PiP) session.
+#[cfg(windows)]
 pub fn control_session(app_token: &str, action: &str) -> Result<MediaState, SessionControlError> {
     let sessions = all_sessions();
     let sources: Vec<String> = sessions
@@ -330,6 +362,12 @@ pub fn control_session(app_token: &str, action: &str) -> Result<MediaState, Sess
     control_on_session(&sessions[index], action)
 }
 
+#[cfg(not(windows))]
+pub fn control_session(_app_token: &str, _action: &str) -> Result<MediaState, SessionControlError> {
+    Err(SessionControlError::Unsupported)
+}
+
+#[cfg(windows)]
 fn control_on_session(
     session: &GlobalSystemMediaTransportControlsSession,
     action: &str,
@@ -437,6 +475,7 @@ pub fn now_playing_text(state: &MediaState) -> String {
 }
 
 /// Jumps the playing session to a place in the track; players that do not allow seeking refuse.
+#[cfg(windows)]
 pub fn seek(position_ms: i64) -> Result<(), String> {
     let session = session().ok_or("no media session")?;
     let moved = session
@@ -450,12 +489,23 @@ pub fn seek(position_ms: i64) -> Result<(), String> {
     }
 }
 
+#[cfg(not(windows))]
+pub fn seek(_position_ms: i64) -> Result<(), String> {
+    Err("media control is not available on this platform".into())
+}
+
+#[cfg(windows)]
 pub fn control(action: &str) -> Result<MediaState, String> {
     let session = session().ok_or("no media session")?;
     control_on_session(&session, action).map_err(|error| match error {
         SessionControlError::Unsupported => "unsupported media action".to_string(),
         _ => "media session refused the command".to_string(),
     })
+}
+
+#[cfg(not(windows))]
+pub fn control(_action: &str) -> Result<MediaState, String> {
+    Err("media control is not available on this platform".into())
 }
 
 #[cfg(test)]

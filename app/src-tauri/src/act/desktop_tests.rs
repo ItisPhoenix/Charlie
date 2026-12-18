@@ -141,9 +141,9 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     let listed = crate::system::app_control::list_windows();
     let window = listed["windows"].as_array().unwrap().iter().find(|w| w.to_string().contains(&wanted)).expect("window").clone();
     println!("{window}");
-    let hwnd = window["window_id"].as_u64().unwrap() as usize as windows_sys::Win32::Foundation::HWND;
+    let hwnd = window["window_id"].as_u64().unwrap() as usize as isize;
     let started = std::time::Instant::now();
-    let (title, process, elements) = read_window(hwnd).unwrap();
+    let (title, process, elements) = read_window_for_platform(hwnd).unwrap();
     println!("{} ms, {} elements\n{}", started.elapsed().as_millis(), elements.len(), render(&title, &process, &elements, &[]));
 }
 

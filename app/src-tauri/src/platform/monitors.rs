@@ -39,6 +39,17 @@ pub fn monitor_id(monitor: &Monitor) -> String {
         })
 }
 
+#[cfg(not(windows))]
+fn work_area(monitor: &Monitor) -> (i32, i32, u32, u32) {
+    (
+        monitor.position().x,
+        monitor.position().y,
+        monitor.size().width,
+        monitor.size().height,
+    )
+}
+
+#[cfg(windows)]
 fn work_area(monitor: &Monitor) -> (i32, i32, u32, u32) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{

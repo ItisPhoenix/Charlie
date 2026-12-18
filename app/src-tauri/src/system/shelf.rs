@@ -1,22 +1,32 @@
 //! Native file actions for the island's shelf: open, reveal, copy path and drag out.
 
-use std::iter::once;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::System::Com::IDataObject;
+#[cfg(windows)]
 use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, BHID_DataObject,
 };
 
+#[cfg(windows)]
 use crate::system::clipboard::{ClipboardBackend, Win32Clipboard};
 
 /// Accepts only an absolute path to a file or folder that still exists.
+#[cfg(any(windows, test))]
 fn existing_path(path: &str) -> Result<PathBuf, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
@@ -28,10 +38,13 @@ fn existing_path(path: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+#[cfg(windows)]
 fn wide(path: &Path) -> Vec<u16> {
+    use std::iter::once;
     path.as_os_str().encode_wide().chain(once(0)).collect()
 }
 
+#[cfg(windows)]
 fn shell_open(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -49,6 +62,7 @@ fn shell_open(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn reveal(path: &Path) -> Result<(), String> {
     crate::platform::foreground::allow_foreground_for_any();
     std::process::Command::new("explorer.exe")
@@ -58,10 +72,12 @@ fn reveal(path: &Path) -> Result<(), String> {
         .map_err(|_| "Windows could not open Explorer".to_owned())
 }
 
+#[cfg(windows)]
 fn copy_path(path: &Path) -> Result<(), String> {
     Win32Clipboard.write_text(&path.to_string_lossy())
 }
 
+#[cfg(windows)]
 async fn file_action(
     window: tauri::WebviewWindow,
     path: String,
@@ -74,22 +90,52 @@ async fn file_action(
         .map_err(|error| error.to_string())?
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn shelf_open(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     file_action(window, path, shell_open).await
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn shelf_reveal(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     file_action(window, path, reveal).await
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn shelf_copy_path(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     file_action(window, path, copy_path).await
 }
 
+#[cfg(not(windows))]
+fn unavailable() -> Result<(), String> {
+    Err("Shelf actions are not available on this platform".into())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn shelf_open(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    let _ = (window, path);
+    unavailable()
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn shelf_reveal(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    let _ = (window, path);
+    unavailable()
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn shelf_copy_path(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    let _ = (window, path);
+    unavailable()
+}
+
 /// Runs the OLE drag on the UI thread, which owns the OLE initialisation.
+#[cfg(windows)]
 fn drag_files(hwnd: isize, paths: &[PathBuf]) -> windows::core::Result<()> {
     let pidls: Vec<*const ITEMIDLIST> = paths
         .iter()
@@ -111,6 +157,7 @@ fn drag_files(hwnd: isize, paths: &[PathBuf]) -> windows::core::Result<()> {
     .map(|_| ())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn shelf_drag_out(window: tauri::WebviewWindow, paths: Vec<String>) -> Result<(), String> {
     crate::require_window(&window, &["island"])?;
@@ -129,6 +176,13 @@ pub async fn shelf_drag_out(window: tauri::WebviewWindow, paths: Vec<String>) ->
             }
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn shelf_drag_out(window: tauri::WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    let _ = (window, paths);
+    unavailable()
 }
 
 #[cfg(test)]

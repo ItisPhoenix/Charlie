@@ -8,12 +8,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyLifecycleError {
     UnsupportedPlatform,
     Dpapi,
     Io,
     Randomness,
+    Backend(String),
 }
 
 impl fmt::Display for KeyLifecycleError {
@@ -23,7 +24,11 @@ impl fmt::Display for KeyLifecycleError {
             Self::Dpapi => "Windows DPAPI protect/unprotect failed",
             Self::Io => "secure store I/O failed",
             Self::Randomness => "operating-system randomness failed",
+            Self::Backend(_) => "",
         };
+        if let Self::Backend(message) = self {
+            return write!(formatter, "secure storage failed: {message}");
+        }
         formatter.write_str(message)
     }
 }
@@ -105,7 +110,7 @@ extern "system" {
 }
 
 #[cfg(windows)]
-pub(crate) fn dpapi_protect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
+pub(crate) fn windows_dpapi_protect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
     let input = DataBlob {
         cb_data: raw.len() as u32,
         pb_data: raw.as_ptr() as *mut u8,
@@ -132,7 +137,7 @@ pub(crate) fn dpapi_protect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
 }
 
 #[cfg(windows)]
-pub(crate) fn dpapi_unprotect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
+pub(crate) fn windows_dpapi_unprotect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
     let input = DataBlob {
         cb_data: raw.len() as u32,
         pb_data: raw.as_ptr() as *mut u8,
@@ -171,14 +176,14 @@ fn take_blob(output: DataBlob) -> Vec<u8> {
     }
 }
 
-#[cfg(not(windows))]
-pub fn dpapi_protect(_raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
-    Err(KeyLifecycleError::UnsupportedPlatform)
+pub(crate) fn dpapi_protect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
+    use super::traits::{backend, Secrets};
+    Secrets::protect(backend(), raw)
 }
 
-#[cfg(not(windows))]
-pub fn dpapi_unprotect(_raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
-    Err(KeyLifecycleError::UnsupportedPlatform)
+pub(crate) fn dpapi_unprotect(raw: &[u8]) -> Result<Vec<u8>, KeyLifecycleError> {
+    use super::traits::{backend, Secrets};
+    Secrets::unprotect(backend(), raw)
 }
 
 /// Generate a canonical lowercase UUID v4 (request ids / nonces source).

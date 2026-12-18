@@ -344,6 +344,7 @@ pub(crate) fn run_bounded(
 // fixed error constants above.
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 pub(crate) fn set_brightness(percent: u32) -> Result<String, String> {
     let command = brightness_command(percent);
     match run_bounded(
@@ -361,6 +362,12 @@ pub(crate) fn set_brightness(percent: u32) -> Result<String, String> {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn set_brightness(_percent: u32) -> Result<String, String> {
+    Err(BRIGHTNESS_UNSUPPORTED_ERROR.into())
+}
+
+#[cfg(windows)]
 pub(crate) fn wifi_action(action: &str, ssid: Option<&str>) -> Result<String, String> {
     let (args, success): (Vec<String>, String) = match action {
         "connect" => (
@@ -389,6 +396,11 @@ pub(crate) fn wifi_action(action: &str, ssid: Option<&str>) -> Result<String, St
         Err(BoundedRunError::Timeout) => Err(WIFI_TIMEOUT_ERROR.into()),
         Err(BoundedRunError::Spawn) => Err(WIFI_UNAVAILABLE_ERROR.into()),
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wifi_action(_action: &str, _ssid: Option<&str>) -> Result<String, String> {
+    Err(WIFI_UNAVAILABLE_ERROR.into())
 }
 
 #[cfg(windows)]
@@ -645,8 +657,17 @@ impl Drop for ComApartment {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) struct ComApartment;
+
+#[cfg(not(windows))]
+impl ComApartment {
+    pub(crate) fn enter() -> Option<Self> {
+        None
+    }
+}
+
 /// What the island's volume and device popups read from the default output.
-#[cfg(windows)]
 pub(crate) struct RenderSnapshot {
     pub percent: u32,
     pub muted: bool,
@@ -672,6 +693,11 @@ pub(crate) fn default_render_snapshot() -> Option<RenderSnapshot> {
         muted,
         device: device_friendly_name(&device)?,
     })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn default_render_snapshot() -> Option<RenderSnapshot> {
+    None
 }
 
 pub(crate) fn set_volume(action: &str, percent: Option<u32>) -> Result<String, String> {

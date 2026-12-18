@@ -185,16 +185,8 @@ pub struct Region {
     pub height: f64,
 }
 
-#[cfg(windows)]
-fn exclude_from_capture(window: &tauri::WebviewWindow) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
-    let Ok(hwnd) = window.hwnd() else { return false };
-    unsafe { SetWindowDisplayAffinity(hwnd.0 as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
-}
-
 /// Creates one overlay per monitor and starts the input thread.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
-    #[cfg(windows)]
     let mut all_excluded = true;
     for (index, monitor) in app.available_monitors()?.iter().enumerate() {
         let label = format!("overlay-{index}");
@@ -211,15 +203,10 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             .build()?;
         window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
         window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
-        #[cfg(windows)]
-        {
-            all_excluded &= exclude_from_capture(&window);
-        }
+        use crate::platform::traits::{backend, OverlayExclude};
+        all_excluded &= OverlayExclude::exclude_window(backend(), &window);
     }
-    #[cfg(windows)]
     crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
-    #[cfg(not(windows))]
-    crate::platform::screen_capture::set_overlay_capture_state(true, false);
     refresh_overlays(app);
     let app = app.clone();
     std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(app))?;

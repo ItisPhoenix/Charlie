@@ -9,7 +9,9 @@
 //! before being returned. Live rotated hardware is not verified here;
 //! the pixel mapping is covered by unit tests.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 const IDLE_TEARDOWN: Duration = Duration::from_secs(20);
 /// Bounded wait for the very first frame when the cache misses.
@@ -624,11 +626,11 @@ fn capture_inner(
 }
 
 #[cfg(windows)]
-pub(crate) fn capture_monitor_bgra(
+pub(crate) fn windows_capture_monitor_bgra(
     monitor: Option<(i32, i32, u32, u32)>,
 ) -> Result<CapturedFrame, String> {
     if OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed) {
-        return capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS);
+        return windows_capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS);
     }
     capture_inner(monitor, None)
 }
@@ -637,40 +639,40 @@ pub(crate) fn capture_monitor_bgra(
 /// returns a frame cached before the call; on timeout it falls back to
 /// a live GDI capture of the same monitor.
 #[cfg(windows)]
-pub(crate) fn capture_monitor_bgra_fresh(
+pub(crate) fn windows_capture_monitor_bgra_fresh(
     monitor: Option<(i32, i32, u32, u32)>,
     timeout_ms: u32,
 ) -> Result<CapturedFrame, String> {
     capture_inner(monitor, Some(timeout_ms))
 }
 
-#[cfg(not(windows))]
 pub(crate) fn capture_monitor_bgra(
-    _monitor: Option<(i32, i32, u32, u32)>,
+    monitor: Option<(i32, i32, u32, u32)>,
 ) -> Result<CapturedFrame, String> {
-    Err("DXGI capture is only available on Windows".into())
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_monitor_bgra(backend(), monitor)
 }
 
-#[cfg(not(windows))]
 pub(crate) fn capture_monitor_bgra_fresh(
-    _monitor: Option<(i32, i32, u32, u32)>,
-    _timeout_ms: u32,
+    monitor: Option<(i32, i32, u32, u32)>,
+    timeout_ms: u32,
 ) -> Result<CapturedFrame, String> {
-    Err("DXGI capture is only available on Windows".into())
+    use crate::platform::traits::{backend, Capture};
+    Capture::capture_monitor_bgra_fresh(backend(), monitor, timeout_ms)
 }
 
 /// Warm the session before a turn so the first capture skips device setup.
 /// The session then idles until the next capture call tears it down after
 /// `IDLE_TEARDOWN`; no thread is spawned.
 #[cfg(windows)]
-pub(crate) fn prewarm_active_monitor() -> Result<(), String> {
+pub(crate) fn windows_prewarm_active_monitor() -> Result<(), String> {
     let monitor = crate::platform::monitors::active_monitor_rect();
-    capture_monitor_bgra(monitor).map(|_| ())
+    windows_capture_monitor_bgra(monitor).map(|_| ())
 }
 
-#[cfg(not(windows))]
 pub(crate) fn prewarm_active_monitor() -> Result<(), String> {
-    Err("DXGI capture is only available on Windows".into())
+    use crate::platform::traits::{backend, Capture};
+    Capture::prewarm(backend())
 }
 
 /// Set WIC JPEG `ImageQuality` to 85 (0.85) on the encoder options bag.
@@ -816,8 +818,8 @@ pub(crate) fn jpeg_encode_bgra(bgra: &[u8], width: u32, height: u32) -> Result<V
 }
 
 #[cfg(not(windows))]
-pub(crate) fn jpeg_encode_bgra(_bgra: &[u8], _width: u32, _height: u32) -> Result<Vec<u8>, String> {
-    Err("WIC JPEG encoding is only available on Windows".into())
+pub(crate) fn jpeg_encode_bgra(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    crate::platform::soft_jpeg::encode_bgra(bgra, width, height)
 }
 
 /// Encode RGBA pixels as a JPEG using Windows Imaging Component.
@@ -860,8 +862,8 @@ pub(crate) fn jpeg_encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<V
 }
 
 #[cfg(not(windows))]
-pub(crate) fn jpeg_encode_rgba(_rgba: &[u8], _width: u32, _height: u32) -> Result<Vec<u8>, String> {
-    Err("WIC JPEG encoding is only available on Windows".into())
+pub(crate) fn jpeg_encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    crate::platform::soft_jpeg::encode_rgba(rgba, width, height)
 }
 
 #[cfg(test)]

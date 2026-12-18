@@ -2,34 +2,49 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
-use base64::Engine;
+#[cfg(windows)]
+use base64::Engine as _;
 use serde::Serialize;
+#[cfg(windows)]
 use serde_json::json;
+#[cfg(windows)]
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::GlobalFree;
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 
+#[cfg(windows)]
 use crate::system::clipboard::{ClipboardBackend, Win32Clipboard};
 
 const CAPACITY: usize = 10;
 const TEXT_PREVIEW_CHARS: usize = 2000;
+#[cfg(windows)]
 const THUMB_PX: u32 = 96;
+#[cfg(windows)]
 const POLL: Duration = Duration::from_millis(400);
+#[cfg(windows)]
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(windows)]
 const CF_DIB: u32 = 8;
+#[cfg(windows)]
 const CF_DIBV5: u32 = 17;
+#[cfg(windows)]
 const PRIVACY_FORMATS: [&str; 2] = [
     "ExcludeClipboardContentFromMonitorProcessing",
     "Clipboard Viewer Ignore",
 ];
+#[cfg(windows)]
 const CAN_INCLUDE_FORMAT: &str = "CanIncludeInClipboardHistory";
+#[cfg(windows)]
 const CHANGE_EVENT: &str = "island://clipboard-change";
 
 #[derive(Clone, PartialEq)]
@@ -137,6 +152,7 @@ fn dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width as u32, h as u32, bgra))
 }
 
+#[cfg(windows)]
 fn image_content(dib: Vec<u8>) -> Option<Content> {
     let (width, height, bgra) = dib_to_bgra(&dib)?;
     let (thumb_w, thumb_h, rgba) =
@@ -149,8 +165,10 @@ fn image_content(dib: Vec<u8>) -> Option<Content> {
     Some(Content::Image { dib, preview })
 }
 
+#[cfg(windows)]
 struct ClipboardGuard;
 
+#[cfg(windows)]
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         unsafe {
@@ -159,6 +177,7 @@ impl Drop for ClipboardGuard {
     }
 }
 
+#[cfg(windows)]
 fn open_clipboard() -> Result<ClipboardGuard, String> {
     for _ in 0..10 {
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
@@ -169,16 +188,19 @@ fn open_clipboard() -> Result<ClipboardGuard, String> {
     Err("clipboard is busy".into())
 }
 
+#[cfg(windows)]
 fn register_format(name: &str) -> u32 {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
 }
 
+#[cfg(windows)]
 fn format_present(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0
 }
 
 /// True when the copy's DWORD `CanIncludeInClipboardHistory` is zero.
+#[cfg(windows)]
 fn can_include_refused() -> bool {
     let format = register_format(CAN_INCLUDE_FORMAT);
     if !format_present(format) {
@@ -200,6 +222,7 @@ fn can_include_refused() -> bool {
 }
 
 /// True when the copy asked to stay out of history; fails closed if the clipboard cannot be inspected.
+#[cfg(windows)]
 fn privacy_refused() -> bool {
     let Ok(_guard) = open_clipboard() else {
         return true;
@@ -210,6 +233,7 @@ fn privacy_refused() -> bool {
         || can_include_refused()
 }
 
+#[cfg(windows)]
 fn read_dib() -> Option<Vec<u8>> {
     let _guard = open_clipboard().ok()?;
     let format = [CF_DIB, CF_DIBV5]
@@ -234,6 +258,7 @@ fn read_dib() -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[cfg(windows)]
 fn write_dib(dib: &[u8]) -> Result<(), String> {
     let _guard = open_clipboard()?;
     if unsafe { EmptyClipboard() } == 0 {
@@ -263,6 +288,7 @@ fn write_dib(dib: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn capture() -> Option<Content> {
     if privacy_refused() {
         return None;
@@ -274,6 +300,7 @@ fn capture() -> Option<Content> {
     }
 }
 
+#[cfg(windows)]
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -281,6 +308,7 @@ fn now_ms() -> u64 {
 }
 
 /// Polls the clipboard sequence number and records each new copy. The sequence is read under the history lock so restores can suppress their own change.
+#[cfg(windows)]
 pub(crate) fn spawn_watch() {
     std::thread::Builder::new()
         .name("charlie-clipboard-history".into())
@@ -291,6 +319,10 @@ pub(crate) fn spawn_watch() {
         .ok();
 }
 
+#[cfg(not(windows))]
+pub(crate) fn spawn_watch() {}
+
+#[cfg(windows)]
 fn poll_once() {
     let mut history = crate::lock_recovering(&HISTORY);
     let sequence = Win32Clipboard.sequence();
@@ -306,6 +338,7 @@ fn poll_once() {
     crate::system::system_watch::emit_island(CHANGE_EVENT, json!({}));
 }
 
+#[cfg(windows)]
 fn restore(id: u64) -> Result<(), String> {
     let mut history = crate::lock_recovering(&HISTORY);
     let index = history
@@ -323,6 +356,11 @@ fn restore(id: u64) -> Result<(), String> {
     drop(history);
     crate::system::system_watch::emit_island(CHANGE_EVENT, json!({}));
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn restore(_id: u64) -> Result<(), String> {
+    Err("Clipboard restore is not available on this platform".into())
 }
 
 #[tauri::command]

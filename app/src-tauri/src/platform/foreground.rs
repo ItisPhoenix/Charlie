@@ -1,6 +1,23 @@
 //! Foreground activation ladder ported from Charlie Buddy: SetForegroundWindow alone loses to the Windows foreground lock, so escalate and verify.
 
+#[cfg(not(windows))]
+pub fn force_foreground(_hwnd: isize) -> bool {
+    false
+}
 
+#[cfg(not(windows))]
+pub fn allow_foreground_for_any() {}
+
+#[cfg(not(windows))]
+pub fn verify_foreground(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_no_activate(_hwnd: isize, _on: bool) {}
+
+#[cfg(windows)]
+mod win {
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::keybd_event;
@@ -136,3 +153,7 @@ pub fn set_no_activate(hwnd: isize, on: bool) {
         unsafe { SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, next) };
     }
 }
+}
+
+#[cfg(windows)]
+pub use win::{allow_foreground_for_any, force_foreground, set_no_activate, verify_foreground};
