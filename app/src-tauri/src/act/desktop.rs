@@ -42,6 +42,9 @@ mod desktop_windows;
     pub direction: Option<String>,
     #[serde(default)]
     pub amount: Option<u32>,
+    /// For wait: "appear" (default) or "disappear" for the text condition.
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub app: Option<String>,
     #[serde(default)]
@@ -271,7 +274,10 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         },
         "drag" if target && (step.to_id.is_some() || (step.to_x.is_some() && step.to_y.is_some())) => Ok(()),
         "drag" => Err("drag needs a start (id or x,y) and an end (to_id or to_x,to_y)".into()),
-        "wait" => Ok(()),
+        "wait" => match step.state.as_deref() {
+            None | Some("appear" | "disappear") => Ok(()),
+            Some(_) => Err("wait state must be appear or disappear".into()),
+        },
         "learn" => match step.text.as_deref() {
             Some(text) if !text.trim().is_empty() && text.chars().count() <= 400 => Ok(()),
             _ => Err("learn needs text: one short lesson, at most 400 characters".into()),
@@ -779,6 +785,12 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         }
         "wait" => {
             let millis = u64::from(step.amount.unwrap_or(1000).min(5000));
+            let condition = step.text.as_deref().map(str::trim).filter(|text| !text.is_empty());
+            if let Some(text) = condition {
+                let timeout = u64::from(step.amount.unwrap_or(5000).min(15000));
+                let absent = step.state.as_deref() == Some("disappear");
+                return wait_for_text(text, absent, timeout, stop);
+            }
             let deadline = Instant::now() + Duration::from_millis(millis);
             loop {
                 if stop() || super::take_back::check().is_err() {
@@ -821,6 +833,29 @@ fn sync_snapshot_to_foreground(before: isize, click_root: Option<isize>) {
             *crate::lock_recovering(&LAST) = None;
         }
     }
+}
+
+/// Unique whole-word phrase match inside a control's label (e.g. "reload page" matches "Reload this page").
+fn phrase_matching_indices(elements: &[Element], name: &str, role: Option<&str>) -> Vec<usize> {
+    let wanted = name.trim().to_ascii_lowercase();
+    if wanted.is_empty() || wanted.chars().count() > 80 {
+        return Vec::new();
+    }
+    elements
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| {
+            role.is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim())) && {
+                let label = element.name.trim().to_ascii_lowercase();
+                label.match_indices(&wanted).any(|(at, _)| {
+                    let before = label[..at].chars().next_back();
+                    let after = label[at + wanted.len()..].chars().next();
+                    before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+                })
+            }
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Named targets match one current UI Automation element exactly (case-insensitive) on the front window.
@@ -1605,11 +1640,14 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
     let thresholds = crate::behavior::judge_thresholds();
     let element = match matches.as_slice() {
         [index] => (*index + 1, elements[*index].clone()),
-        [] => match ground_named_canvas(&snapshot, name) {
-            Some(element) => (element.id, element),
-            None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
-                Ok(element) => (element.id, element),
-                Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+        [] => match phrase_matching_indices(elements, name, role).as_slice() {
+            [index] => (*index + 1, elements[*index].clone()),
+            _ => match ground_named_canvas(&snapshot, name) {
+                Some(element) => (element.id, element),
+                None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
+                    Ok(element) => (element.id, element),
+                    Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+                },
             },
         },
         many => match ground_named_absent(elements, name, role, many.len(), thresholds, judge_pick) {
@@ -1786,6 +1824,43 @@ fn read_root_window_elements(window: isize) -> Result<Vec<Element>, String> {
         return Err("no window handle".into());
     }
     read_window_for_platform(window).map(|(_, _, elements)| elements)
+}
+
+/// True when the latest screen snapshot (OCR text, control name/value or window title) contains the text.
+pub(crate) fn screen_has_text(needle: &str) -> bool {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref().is_some_and(|snapshot| {
+        snapshot.elements.iter().any(|element| {
+            element.name.to_lowercase().contains(&needle)
+                || element.value.to_lowercase().contains(&needle)
+                || element.window_title.to_lowercase().contains(&needle)
+        })
+    })
+}
+
+/// Waits locally until the screen shows or no longer shows a piece of text.
+fn wait_for_text(text: &str, absent: bool, timeout_ms: u64, stop: &dyn Fn() -> bool) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if stop() || super::take_back::check().is_err() {
+            return Err("stopped".into());
+        }
+        if screen_has_text(text) != absent {
+            return Ok(if absent { format!("Gone: \"{text}\".") } else { format!("Seen: \"{text}\".") });
+        }
+        if Instant::now() >= deadline {
+            return Err(if absent {
+                format!("wait timed out: \"{text}\" is still on screen")
+            } else {
+                format!("wait timed out: \"{text}\" did not appear")
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Ground a listed id from the current snapshot directly; no slow window re-read before a click or type.
@@ -2367,7 +2442,6 @@ impl ItemsRead {
     /// Finishes the read: filters and tags controls, OCRs the frame, ranks both against the focus and renders the budgeted list.
     pub(crate) fn finish(self, monitor: (i32, i32, u32, u32), frame: Option<&crate::platform::capture_dxgi::CapturedFrame>, focus: &Focus) -> Items {
         let front = self.0.join().ok().flatten();
-        let words = frame.and_then(|frame| crate::platform::ocr::recognize_frame(frame).ok()).map(crate::platform::ocr::lines).unwrap_or_default();
         let (hwnd, title, process, raw_controls) = match front {
             Some(FrontItems { hwnd, title, process, controls, cursor_controls }) => {
                 let mut combined = controls;
@@ -2381,6 +2455,12 @@ impl ItemsRead {
             None => (0, String::new(), String::new(), Vec::new()),
         };
         let controls = visible_controls(on_monitor(raw_controls, monitor), root_window_at_point);
+        // OCR is expensive; normal windows expose plenty through UI Automation already.
+        let words = if controls.len() < 8 {
+            frame.and_then(|frame| crate::platform::ocr::recognize_frame(frame).ok()).map(crate::platform::ocr::lines).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let text = screen_text_elements(words, |cx, cy| {
             let (window, window_title) = match window_at_point(cx, cy) {
                 Some(window) => (window, if window == hwnd { title.clone() } else { title_of_window(window) }),

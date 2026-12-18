@@ -10,7 +10,7 @@ use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
 
 const SCREEN_EVERY: Duration = Duration::from_millis(100);
 const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(250);
-const UPLOAD_EVERY: Duration = Duration::from_millis(400);
+const UPLOAD_EVERY: Duration = Duration::from_millis(1000);
 
 type Monitor = (i32, i32, u32, u32);
 

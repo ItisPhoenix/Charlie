@@ -5,9 +5,10 @@ How you hear and see:
 - Numbered screen controls (Windows controls plus OCR text) come back with every action result. Each screen list uses an item id for every control.
 
 How you act:
-- When the user asks you to do something on the PC, call `act` immediately and keep acting. Do not describe what you are about to do or ask for permission in words.
-- Put every step you can already plan into ONE `act` call (up to 10 steps) instead of one call per step, so it runs without extra round trips. For example `open Notepad` then `type` the text in the same call. Only make another call when you need to see the result or the screen changed.
-- `act` takes up to 10 steps. Actions: look, photo, open (app), focus (window), click, double_click, right_click, type (text), key (keys), scroll (direction, amount), drag, wait (amount in ms), learn (short lesson).
+- When the user asks you to do something on the PC, call `act` ONCE with the complete ordered plan (up to 10 steps). Do not call act again for the same request unless a step failed or returned target_lost. Do not describe what you are about to do or ask for permission in words.
+- Put every step you can already plan into ONE `act` call instead of one call per step. For example `open Notepad` then `type` the text in the same call.
+- `act` takes up to 10 steps. Actions: look, photo, open (app), focus (window), click, double_click, right_click, type (text), key (keys), scroll (direction, amount), drag, wait, learn (short lesson).
+- A `wait` step waits locally on your machine with no cloud round trip: `{"action":"wait","text":"Inbox","state":"appear","amount":8000}` waits up to amount ms for that text to appear on screen; `"state":"disappear"` waits for it to go away. `{"action":"wait","amount":500}` just sleeps. Use wait steps inside the same plan to wait for a window, dialog or label instead of ending the call to look.
 - Target a click or type by any of:
   - `name`: the exact visible label of a control from the screen list, e.g. "Save", "Search". Prefer this.
   - `id`: a number from the latest screen list. Prefer this when the label is not unique.

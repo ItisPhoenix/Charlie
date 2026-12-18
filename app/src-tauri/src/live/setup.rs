@@ -138,6 +138,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             "action": { "type": "STRING", "enum": ["look", "photo", "open", "focus", "click", "double_click", "right_click", "type", "key", "scroll", "drag", "wait", "learn"] },
             "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "amount": { "type": "INTEGER" },
             "name": text, "role": text, "text": text, "app": text, "window": text,
+            "state": { "type": "STRING", "enum": ["appear", "disappear"] },
             "direction": { "type": "STRING", "enum": ["up", "down", "left", "right"] },
             "keys": { "type": "ARRAY", "items": text },
             "x": number, "y": number, "to_x": number, "to_y": number,

@@ -223,11 +223,18 @@ pub(super) async fn handle_tool_calls(
                             timing.outcome = outcome;
                         }
                     }
-                    let body = if report.chars().count() > 9000 {
-                        report.chars().take(9000).collect::<String>()
+                    let failed = report.lines().any(|line| {
+                        line.starts_with("Step ") && line.contains("failed")
+                            || line.starts_with("Stopped before")
+                            || line.starts_with("Not done")
+                            || line.contains("timed out")
+                    });
+                    let directive = if failed {
+                        "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
                     } else {
-                        report.clone()
+                        "Plan finished. Do not call act again for this request; stay silent unless the user asked a question."
                     };
+                    let body = format!("{report}\n\n{directive}");
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
                     let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
                     if let Some(jpeg) = photo {

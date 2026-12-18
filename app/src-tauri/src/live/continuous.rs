@@ -506,7 +506,8 @@ fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
             (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "right_click", "name": name }))
         } else if let Some(rest) = verb_rest(clause, &lower, "click").or_else(|| verb_rest(clause, &lower, "tap")) {
             let name = clean_label(rest);
-            (!name.is_empty() && name.chars().count() <= 100 && !matches!(name.to_ascii_lowercase().as_str(), "it" | "that" | "this")).then(|| json!({ "action": "click", "name": name }))
+            let generic = matches!(name.to_ascii_lowercase().as_str(), "it" | "that" | "this" | "button" | "link" | "tab" | "field" | "icon" | "item" | "option" | "there" | "here");
+            (!name.is_empty() && name.chars().count() <= 100 && !generic).then(|| json!({ "action": "click", "name": name }))
         } else if let Some(rest) = verb_rest(clause, &lower, "focus") {
             let window = clean_label(rest);
             (!window.is_empty() && window.chars().count() <= 100).then(|| json!({ "action": "focus", "window": window }))
@@ -627,7 +628,7 @@ fn clean_label(raw: &str) -> String {
                 break;
             }
         }
-        for prefix in ["the ", "a ", "an "] {
+        for prefix in ["on the ", "at the ", "to the ", "in the ", "inside the ", "inside ", "on ", "at ", "to ", "in ", "the ", "a ", "an "] {
             if text.to_ascii_lowercase().starts_with(prefix) && text.len() > prefix.len() {
                 text = text[prefix.len()..].trim().to_string();
                 break;

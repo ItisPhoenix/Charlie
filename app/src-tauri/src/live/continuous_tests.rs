@@ -503,6 +503,8 @@ fn spoken_steps_run_clear_commands_quickly() {
         "a complete clause before 'and' runs while the user is still speaking"
     );
     assert!(fast_spoken_steps("click the sa", false).is_empty(), "partial words never click");
+    assert_eq!(fast_spoken_steps("click on the Save button", true), vec![json!({ "action": "click", "name": "Save" })]);
+    assert!(fast_spoken_steps("click on the button", true).is_empty());
     assert_eq!(fast_spoken_steps("click the Save button", true), vec![json!({ "action": "click", "name": "Save" })]);
     assert_eq!(fast_spoken_steps("press ctrl+s", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
     assert_eq!(fast_spoken_steps("scroll up", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);

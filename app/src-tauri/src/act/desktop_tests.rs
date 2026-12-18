@@ -715,6 +715,17 @@ fn snapshot_of(elements: Vec<Element>) -> Snapshot {
 }
 
 #[test]
+fn wait_condition_reads_latest_screen_snapshot() {
+    let snapshot = snapshot_of(vec![element("button", "Done", "", (10, 10, 90, 40))]);
+    *crate::lock_recovering(&LAST) = Some(snapshot);
+    assert!(screen_has_text("done"), "case-insensitive control label");
+    assert!(screen_has_text("DONE"));
+    assert!(!screen_has_text("Save"));
+    *crate::lock_recovering(&LAST) = None;
+    assert!(!screen_has_text("done"));
+}
+
+#[test]
 fn stale_id_rematch_by_runtime_id() {
     let mut stale = element("button", "Send", "", (10, 10, 110, 50));
     stale.runtime_id = Some("7,1".into());
