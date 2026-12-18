@@ -66,7 +66,7 @@ Every quality target below is a **target**, not a measured result, until the own
 
 ## Quality targets
 
-Targets, not measured results. They stay targets until the owner measures them on their PC with `bench/run.ps1`; never run this bench in CI.
+Targets, not measured results. They stay targets until the owner measures them on their PC with `bench/run.ps1`; never run this bench in CI. `bench/run.ps1 -Summary` prints PASS, FAIL or NOT MEASURED for each target from `bench/results.csv` and `%APPDATA%\dev.charlie.app\turns.jsonl`; a target with no data is always NOT MEASURED, never PASS. The accuracy targets are only evaluated when all 20 tasks are recorded.
 
 ### Fast
 

@@ -32,6 +32,7 @@ mod rewind;
 #[allow(dead_code)] mod tts;
 mod tts_text;
 mod tts_kokoro;
+mod turns;
 mod tts_phonemes;
 mod tts_piper;
 mod updater;
