@@ -1123,3 +1123,214 @@ fn settle_wait_uses_events_and_caps() {
     assert!(ham_reads >= 1);
     assert_eq!(capped, ham_reads);
 }
+
+fn ground_frame(width: u32, height: u32) -> GroundFrame {
+    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    for (index, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+        pixel[0] = (index % 251) as u8;
+        pixel[1] = ((index * 3) % 251) as u8;
+        pixel[2] = ((index * 7) % 251) as u8;
+        pixel[3] = 255;
+    }
+    GroundFrame { width, height, bgra }
+}
+
+#[test]
+fn canvas_fallback_only_when_no_items() {
+    let capture_calls = std::cell::Cell::new(0usize);
+    let chooser_calls = std::cell::Cell::new(0usize);
+    let frame = ground_frame(160, 120);
+    let capture = |_rect: (i32, i32, i32, i32)| -> Result<GroundFrame, String> {
+        capture_calls.set(capture_calls.get() + 1);
+        Ok(frame.clone())
+    };
+    let choose = |request: &GridChoiceRequest| -> Result<u32, String> {
+        chooser_calls.set(chooser_calls.get() + 1);
+        assert_eq!((request.columns, request.rows), (8, 6));
+        assert!(!request.jpeg.is_empty());
+        Ok(1)
+    };
+    let run = |elements: Vec<Element>, name: &str| {
+        capture_calls.set(0);
+        chooser_calls.set(0);
+        let mut snapshot = snapshot_with("app.exe".into(), 7, 1, elements);
+        let result = ground_canvas_item_with(&mut snapshot, name, (0, 0, 640, 480), &capture, &choose);
+        (result.is_ok(), capture_calls.get(), chooser_calls.get(), snapshot.elements.len())
+    };
+
+    let crowded = vec![
+        element("button", "One", "", (10, 10, 90, 40)),
+        element("button", "Two", "", (100, 10, 180, 40)),
+        element("button", "Three", "", (190, 10, 270, 40)),
+    ];
+    let (ok, captures, choices, len) = run(crowded, "Play");
+    assert!(!ok, "three usable controls block the fallback");
+    assert_eq!((captures, choices, len), (0, 0, 3));
+
+    let mut text = element("text", "Play", "", (20, 20, 120, 50));
+    text.source = ItemSource::Ocr;
+    let (ok, captures, choices, _) = run(vec![element("button", "Other", "", (10, 10, 90, 40)), text], "Play");
+    assert!(!ok, "a matching screen text item blocks the fallback");
+    assert_eq!((captures, choices), (0, 0));
+
+    let mut icon = element("icon", "Play", "", (10, 10, 90, 40));
+    icon.source = ItemSource::Icon;
+    let (ok, captures, choices, _) = run(vec![element("button", "Other", "", (10, 10, 90, 40)), icon], "Play");
+    assert!(!ok, "a matching icon blocks the fallback");
+    assert_eq!((captures, choices), (0, 0));
+
+    let (ok, captures, choices, _) = run(vec![element("button", "Play", "", (10, 10, 90, 40))], "Play");
+    assert!(!ok, "a matching named control blocks the fallback");
+    assert_eq!((captures, choices), (0, 0));
+
+    let (ok, captures, choices, len) = run(Vec::new(), "Play");
+    assert!(ok, "an empty window falls back to the picture grid");
+    assert_eq!((captures, choices, len), (1, 2, 1));
+
+    let sparse = vec![
+        element("button", "Zoom", "", (10, 10, 90, 40)),
+        element("button", "Share", "", (100, 10, 180, 40)),
+    ];
+    let (ok, captures, choices, len) = run(sparse, "Play");
+    assert!(ok, "fewer than three controls with no matching name falls back");
+    assert_eq!((captures, choices, len), (1, 2, 3));
+}
+
+#[test]
+fn grid_pick_becomes_ground_item() {
+    let window_rect = (100, 200, 900, 800);
+    let mut snapshot = snapshot_with("canvas.exe".into(), 7, 5, Vec::new());
+    let generation = snapshot.generation;
+    let frame = ground_frame(640, 480);
+    let capture = |rect: (i32, i32, i32, i32)| {
+        assert_eq!(rect, window_rect);
+        Ok(frame.clone())
+    };
+    let choices = [11u32, 15u32];
+    let call = std::cell::Cell::new(0usize);
+    let choose = |request: &GridChoiceRequest| -> Result<u32, String> {
+        assert_eq!((request.columns, request.rows), (8, 6));
+        assert_eq!(request.target, "Play");
+        assert!(request.jpeg.len() > 2, "the grid picture is encoded");
+        let index = call.get();
+        call.set(index + 1);
+        Ok(choices[index])
+    };
+    let element = ground_canvas_item_with(&mut snapshot, "Play", window_rect, &capture, &choose).expect("grounded item");
+    assert_eq!(call.get(), 2, "one pick on the window and one refined pick on the cell");
+    assert_eq!(element.id, 1);
+    assert_eq!(element.source, ItemSource::Ground);
+    assert_eq!(element.source.as_str(), "ground");
+    assert_eq!(element.name, "Play");
+    assert_eq!(element.rect, (375, 316, 387, 333));
+    assert_eq!(element.window, 7);
+    assert!(element.value.contains("381") && element.value.contains("324"), "{}", element.value);
+    assert_eq!(snapshot.generation, generation, "the item joins the current snapshot generation");
+    assert!(snapshot.elements.iter().any(|item| item.id == element.id && item.source == ItemSource::Ground));
+    let summary = snapshot.summary();
+    let listed = summary.items.iter().find(|item| item.id == element.id).expect("ground item in summary");
+    assert_eq!((listed.source, listed.name.as_str(), listed.rect), ("ground", "Play", (375, 316, 387, 333)));
+    let line = element_line(&element, element.id, 7);
+    assert!(line.contains("[1] image \"Play\"") && line.contains("grounded at"), "{line}");
+
+    let mut rejected = snapshot_with("canvas.exe".into(), 7, 5, Vec::new());
+    let bad = |_request: &GridChoiceRequest| Ok(999u32);
+    assert!(ground_canvas_item_with(&mut rejected, "Play", window_rect, &capture, &bad).is_err());
+    assert!(rejected.elements.is_empty(), "an out-of-grid pick never becomes an item");
+}
+
+#[test]
+fn ground_item_uses_id_click_path() {
+    let mut snapshot = snapshot_with("canvas.exe".into(), 7, 2, vec![element("button", "Other", "", (0, 0, 50, 50))]);
+    let grounded = append_ground_element(&mut snapshot, (300, 300, 400, 400), "Play");
+    assert_eq!(grounded.id, 2);
+    snapshot.read_at = Instant::now() - Duration::from_secs(10);
+    *crate::lock_recovering(&LAST) = Some(snapshot);
+    assert!(crate::lock_recovering(&LAST).as_ref().is_some_and(|snapshot| snapshot.elements.iter().any(|item| item.id == 2 && item.source == ItemSource::Ground)));
+
+    let click: Step = serde_json::from_value(json!({ "action": "click", "id": 2 })).unwrap();
+    let target = resolve_target(&click).expect("ground id resolves").expect("target");
+    assert_eq!(target.point, (350, 350));
+    assert_eq!(target.name, "Play");
+    assert!(target.ground);
+    let typed: Step = serde_json::from_value(json!({ "action": "type", "id": 2, "text": "hello" })).unwrap();
+    let typed_target = resolve_target(&typed).expect("ground type id resolves").expect("target");
+    assert_eq!(typed_target.point, target.point);
+    assert!(validate(&typed).is_ok());
+    assert!(step_targets_ground(&click));
+    assert!(step_targets_ground(&typed));
+
+    let elements = crate::lock_recovering(&LAST).as_ref().expect("snapshot").elements.clone();
+    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
+    assert_eq!(grounded_item_id(&click, &elements, Some(vs)), Ok(2));
+    assert_eq!(grounded_item_id(&typed, &elements, Some(vs)), Ok(2));
+    *crate::lock_recovering(&LAST) = None;
+}
+
+#[test]
+fn risky_ground_item_always_confirms() {
+    use crate::behavior::{Behavior, ControlMode};
+    use crate::confirm::{classify, ConfirmKind};
+    let relaxed = Behavior {
+        mode: ControlMode::Drive,
+        confirm_send: false,
+        confirm_delete: false,
+        confirm_pay: false,
+        confirm_shell: false,
+        ..Behavior::default()
+    };
+    for kind in [ConfirmKind::Send, ConfirmKind::Delete, ConfirmKind::Pay, ConfirmKind::Shell, ConfirmKind::Credential, ConfirmKind::CloseQuit] {
+        assert!(crate::act::confirm_required(kind, &Behavior::default(), true), "{kind:?}");
+        assert!(crate::act::confirm_required(kind, &relaxed, true), "{kind:?} on a ground item ignores relaxed toggles");
+    }
+    for kind in [ConfirmKind::Send, ConfirmKind::Delete, ConfirmKind::Pay, ConfirmKind::Shell] {
+        assert!(!crate::act::confirm_required(kind, &relaxed, false), "{kind:?} still relaxes for a normal item");
+    }
+    assert!(crate::act::confirm_required(ConfirmKind::Credential, &relaxed, false));
+    assert!(crate::act::confirm_required(ConfirmKind::CloseQuit, &relaxed, false));
+    assert_eq!(classify("click", Some("Send"), None, &[], "Chat", "app.exe"), Some(ConfirmKind::Send));
+    assert_eq!(classify("click", Some("Delete"), None, &[], "Explorer", "explorer.exe"), Some(ConfirmKind::Delete));
+}
+
+#[test]
+fn ground_verify_checks_box() {
+    let step: Step = serde_json::from_value(json!({ "action": "click", "id": 3 })).unwrap();
+    let signals = StepSignals {
+        target_present: true,
+        target_ground: true,
+        target_name: Some("Play".into()),
+        target_rect: Some((100, 100, 200, 200)),
+        target_frame_rect: Some((120, 120, 160, 160)),
+        ..Default::default()
+    };
+    let inside = crate::frame_gate::ChangedBox { left: 130, top: 130, right: 140, bottom: 140 };
+    let changed = verify_step(&step, Some("Play"), &signals, &signals, None, Some(inside), |_, _, _, _, _| {
+        panic!("ground verification is decided by the changed box")
+    });
+    assert_eq!(changed, VerifyOutcome::Changed);
+
+    let overlapping = crate::frame_gate::ChangedBox { left: 150, top: 150, right: 190, bottom: 190 };
+    assert_eq!(
+        verify_step(&step, Some("Play"), &signals, &signals, None, Some(overlapping), |_, _, _, _, _| false),
+        VerifyOutcome::Changed
+    );
+
+    let elsewhere = crate::frame_gate::ChangedBox { left: 300, top: 300, right: 360, bottom: 360 };
+    assert_eq!(
+        verify_step(&step, Some("Play"), &signals, &signals, None, Some(elsewhere), |_, _, _, _, _| true),
+        VerifyOutcome::ChangedElsewhere,
+        "a change only outside the grounded box is not success"
+    );
+
+    assert_eq!(
+        verify_step(&step, Some("Play"), &signals, &signals, None, None, |_, _, _, _, _| true),
+        VerifyOutcome::NoChange,
+        "no frame change cannot verify a grounded target"
+    );
+
+    let lost = StepSignals { target_lost: true, ..signals.clone() };
+    assert_eq!(
+        verify_step(&step, Some("Play"), &lost, &signals, None, Some(inside), |_, _, _, _, _| false),
+        VerifyOutcome::TargetLost
+    );
+}

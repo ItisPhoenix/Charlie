@@ -348,8 +348,18 @@ pub(crate) fn plans_without_acting(behavior: &crate::behavior::Behavior, generat
     plan::plans_without_acting(behavior, generation)
 }
 
+/// Whether a classified risky action must show the confirmation pill; picture-grounded targets never relax it.
+pub(crate) fn confirm_required(
+    kind: crate::confirm::ConfirmKind,
+    behavior: &crate::behavior::Behavior,
+    ground: bool,
+) -> bool {
+    ground || crate::confirm::needs_confirm(kind, behavior)
+}
+
 fn plan_step_risky(step: &Step, behavior: &crate::behavior::Behavior, front: &stops::Front) -> bool {
     let element = step.name.clone().or_else(|| step.id.and_then(desktop::listed_element_name));
+    let ground = desktop::step_targets_ground(step);
     let hard = stops::classify(front, &step.action, element.as_deref());
     let kind = crate::confirm::classify(&step.action, element.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process);
     let rules = crate::brain::judge::risk_from_rules(hard, kind);
@@ -364,7 +374,7 @@ fn plan_step_risky(step: &Step, behavior: &crate::behavior::Behavior, front: &st
     }
     let combined = crate::brain::judge::decide_risk(rules, late);
     combined.kind != "none"
-        && crate::brain::judge::confirm_kind_for_risk(&combined.kind).is_some_and(|kind| crate::confirm::needs_confirm(kind, behavior))
+        && (ground || crate::brain::judge::confirm_kind_for_risk(&combined.kind).is_some_and(|kind| crate::confirm::needs_confirm(kind, behavior)))
 }
 
 /// Same as `call`, handing each completed or failed step line to `on_step` as soon as it finishes.
@@ -759,7 +769,7 @@ fn background_ask(
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
 ) -> Result<(), String> {
-    if !crate::confirm::needs_confirm(kind, behavior) {
+    if !confirm_required(kind, behavior, desktop::step_targets_ground(step)) {
         return Ok(());
     }
     let label = confirm_label_from(kind, target.map(background::ResolvedTarget::describe), front, steps_before, step);
@@ -1059,6 +1069,7 @@ fn run_with_behavior(
                 }
             };
             let aimed = target.as_ref().map(|target| target.name.clone());
+            let ground_target = target.as_ref().is_some_and(|target| target.ground) || desktop::step_targets_ground(step);
             let point = target.as_ref().map(|target| target.point).or_else(desktop::foreground_center);
             let (front, hard, kind) = match point {
                 Some(point) => classify_at_point(
@@ -1082,7 +1093,7 @@ fn run_with_behavior(
                 return Err(stops::refusal(hard));
             }
             if let Some(kind) = kind {
-                if crate::confirm::needs_confirm(kind, &behavior) {
+                if confirm_required(kind, &behavior, ground_target) {
                     let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
                     if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
                         status(Status::Doing("Not confirmed".into()));
@@ -1091,7 +1102,7 @@ fn run_with_behavior(
                 }
             }
             if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
-                if crate::confirm::needs_confirm(raised, &behavior) {
+                if confirm_required(raised, &behavior, ground_target) {
                     let label = confirm_label_for_step(raised, target.as_ref(), &front, &steps[..index], step);
                     if !crate::confirm::ask(raised, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
                         status(Status::Doing("Not confirmed".into()));

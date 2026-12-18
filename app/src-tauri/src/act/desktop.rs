@@ -59,6 +59,7 @@ pub(crate) enum ItemSource {
     Uia,
     Ocr,
     Icon,
+    Ground,
 }
 
 impl ItemSource {
@@ -67,6 +68,7 @@ impl ItemSource {
             Self::Uia => "uia",
             Self::Ocr => "ocr",
             Self::Icon => "icon",
+            Self::Ground => "ground",
         }
     }
 }
@@ -541,7 +543,8 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
         .name
         .clone()
         .or_else(|| listed_target_for(step).map(|item| item.name).filter(|name| !name.trim().is_empty()));
-    let uia_supported = named.as_deref().is_some_and(uia_invoke_supported);
+    let ground_target = before.target_ground || after.target_ground || step_targets_ground(step);
+    let uia_supported = !ground_target && named.as_deref().is_some_and(uia_invoke_supported);
     let decision = super::failure_policy(
         crate::behavior::ControlMode::Drive,
         &step.action,
@@ -848,6 +851,7 @@ pub(crate) struct ResolvedTarget {
     pub(crate) role: String,
     pub(crate) name: String,
     pub(crate) point: (i32, i32),
+    pub(crate) ground: bool,
 }
 
 impl ResolvedTarget {
@@ -856,6 +860,7 @@ impl ResolvedTarget {
             role: element.role.to_string(),
             name: element.name.clone(),
             point: centre(element.rect),
+            ground: element.source == ItemSource::Ground,
         }
     }
 
@@ -898,6 +903,7 @@ impl VerifyOutcome {
 pub(crate) struct StepSignals {
     pub target_lost: bool,
     pub target_present: bool,
+    pub target_ground: bool,
     pub target_name: Option<String>,
     pub target_rect: Option<(i32, i32, i32, i32)>,
     /// Target rectangle converted into the frame gate's pixel coordinates.
@@ -957,6 +963,20 @@ pub(crate) fn verify_step(
 ) -> VerifyOutcome {
     if before.target_lost || after.target_lost {
         return VerifyOutcome::TargetLost;
+    }
+    if before.target_ground || after.target_ground {
+        let Some(changed) = changed_box else {
+            return VerifyOutcome::NoChange;
+        };
+        let target_frame_rect = after
+            .target_frame_rect
+            .or(before.target_frame_rect)
+            .or(after.target_rect)
+            .or(before.target_rect);
+        let overlaps = target_frame_rect.is_some_and(|target| {
+            rects_overlap((changed.left, changed.top, changed.right, changed.bottom), target)
+        });
+        return if overlaps { VerifyOutcome::Changed } else { VerifyOutcome::ChangedElsewhere };
     }
     let target_name = target
         .or(before.target_name.as_deref())
@@ -1242,6 +1262,332 @@ pub(crate) fn recover_absent(
     ))
 }
 
+const CANVAS_GRID_COLUMNS: u32 = 8;
+const CANVAS_GRID_ROWS: u32 = 6;
+const CANVAS_MIN_UIA_ITEMS: usize = 3;
+const GROUND_GRID_MAX_WIDTH: u32 = 1280;
+const GROUND_GRID_MAX_HEIGHT: u32 = 720;
+const GROUND_DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct GroundFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GridChoiceRequest {
+    pub jpeg: Vec<u8>,
+    pub columns: u32,
+    pub rows: u32,
+    pub target: String,
+}
+
+type GroundCapture<'a> = dyn Fn((i32, i32, i32, i32)) -> Result<GroundFrame, String> + 'a;
+type GridChooser<'a> = dyn Fn(&GridChoiceRequest) -> Result<u32, String> + 'a;
+
+fn usable_uia_count(elements: &[Element], window: isize) -> usize {
+    elements
+        .iter()
+        .filter(|element| {
+            element.source == ItemSource::Uia
+                && (window == 0 || element.window == window)
+                && element.enabled
+                && !element.offscreen
+                && has_area(element.rect)
+        })
+        .count()
+}
+
+/// Pure: picture-grid fallback is only for a sparse target window with no item already matching the name.
+fn canvas_fallback_allowed(elements: &[Element], window: isize, name: &str) -> bool {
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return false;
+    }
+    usable_uia_count(elements, window) < CANVAS_MIN_UIA_ITEMS
+        && matching_element_indices(elements, wanted, None).is_empty()
+}
+
+fn blend_ground_pixel(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3], alpha: f32) {
+    if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
+        return;
+    }
+    let index = ((y as u32 * width + x as u32) * 4) as usize;
+    let Some(pixel) = bgra.get_mut(index..index + 3) else { return };
+    for (channel, value) in pixel.iter_mut().enumerate() {
+        let base = f32::from(*value);
+        *value = (base * (1.0 - alpha) + f32::from(color[channel]) * alpha).round() as u8;
+    }
+}
+
+fn draw_grid_label(bgra: &mut [u8], width: u32, height: u32, cell_x: u32, cell_y: u32, cell_w: u32, cell_h: u32, number: u32) {
+    let text = number.to_string();
+    let characters = text.chars().count() as u32;
+    if characters == 0 || cell_w < 4 || cell_h < 4 {
+        return;
+    }
+    let scale = (cell_h / 12)
+        .clamp(1, 3)
+        .min((cell_w.saturating_sub(4) / (characters * 3 + characters.saturating_sub(1))).max(1));
+    let glyph = 3 * scale;
+    let gap = scale;
+    let text_width = characters * glyph + characters.saturating_sub(1) * gap;
+    let box_width = text_width + 4;
+    let box_height = 5 * scale + 4;
+    let origin_x = cell_x + 3;
+    let origin_y = cell_y + 3;
+    for y in origin_y..(origin_y + box_height).min(height) {
+        for x in origin_x..(origin_x + box_width).min(width) {
+            blend_ground_pixel(bgra, width, height, x as i32, y as i32, [0, 0, 0], 0.65);
+        }
+    }
+    for (position, character) in text.chars().enumerate() {
+        let Some(digit) = character.to_digit(10).map(|digit| digit as usize) else { continue };
+        let glyph_x = origin_x + 2 + position as u32 * (glyph + gap);
+        let glyph_y = origin_y + 2;
+        for (row, bits) in GROUND_DIGITS[digit].iter().enumerate() {
+            for column in 0..3u32 {
+                if bits & (1 << (2 - column)) == 0 {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = glyph_x + column * scale + dx;
+                        let py = glyph_y + row as u32 * scale + dy;
+                        blend_ground_pixel(bgra, width, height, px as i32, py as i32, [255, 255, 255], 0.95);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_numbered_grid(bgra: &mut [u8], width: u32, height: u32, columns: u32, rows: u32) {
+    if columns == 0 || rows == 0 || width < 2 || height < 2 {
+        return;
+    }
+    let line = [0, 210, 90];
+    for column in 1..columns {
+        let x = (width * column / columns).min(width - 1);
+        for y in 0..height {
+            blend_ground_pixel(bgra, width, height, x as i32, y as i32, line, 0.55);
+        }
+    }
+    for row in 1..rows {
+        let y = (height * row / rows).min(height - 1);
+        for x in 0..width {
+            blend_ground_pixel(bgra, width, height, x as i32, y as i32, line, 0.55);
+        }
+    }
+    for row in 0..rows {
+        for column in 0..columns {
+            let x0 = width * column / columns;
+            let x1 = width * (column + 1) / columns;
+            let y0 = height * row / rows;
+            let y1 = height * (row + 1) / rows;
+            draw_grid_label(bgra, width, height, x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0), row * columns + column + 1);
+        }
+    }
+}
+
+fn grid_choice_request(frame: &GroundFrame, columns: u32, rows: u32, target: &str) -> Result<GridChoiceRequest, String> {
+    if frame.width == 0 || frame.height == 0 || frame.bgra.len() < (frame.width as usize) * (frame.height as usize) * 4 {
+        return Err("the target window frame has no pixels".into());
+    }
+    let (width, height, mut bgra) = crate::platform::capture_dxgi::downscale_bgra_capped_bgra(
+        frame.width,
+        frame.height,
+        &frame.bgra,
+        GROUND_GRID_MAX_WIDTH,
+        GROUND_GRID_MAX_HEIGHT,
+    );
+    if width == 0 || height == 0 {
+        return Err("the target window frame has no pixels".into());
+    }
+    draw_numbered_grid(&mut bgra, width, height, columns, rows);
+    let jpeg = crate::platform::capture_dxgi::jpeg_encode_bgra(&bgra, width, height)?;
+    Ok(GridChoiceRequest { jpeg, columns, rows, target: target.to_string() })
+}
+
+fn grid_cell_rect(rect: (i32, i32, i32, i32), columns: u32, rows: u32, cell: u32) -> Result<(i32, i32, i32, i32), String> {
+    let cells = columns.checked_mul(rows).filter(|cells| *cells > 0).ok_or_else(|| "the grid has no cells".to_string())?;
+    if cell == 0 || cell > cells {
+        return Err(format!("grid cell {cell} is outside 1..={cells}"));
+    }
+    let width = i64::from(rect.2) - i64::from(rect.0);
+    let height = i64::from(rect.3) - i64::from(rect.1);
+    if width <= 0 || height <= 0 {
+        return Err("the target area has no size".into());
+    }
+    let column = i64::from((cell - 1) % columns);
+    let row = i64::from((cell - 1) / columns);
+    let x0 = i64::from(rect.0) + width * column / i64::from(columns);
+    let x1 = i64::from(rect.0) + width * (column + 1) / i64::from(columns);
+    let y0 = i64::from(rect.1) + height * row / i64::from(rows);
+    let y1 = i64::from(rect.1) + height * (row + 1) / i64::from(rows);
+    if x1 <= x0 || y1 <= y0 {
+        return Err("the grid cell has no area".into());
+    }
+    Ok((x0 as i32, y0 as i32, x1 as i32, y1 as i32))
+}
+
+fn crop_ground_frame(frame: &GroundFrame, rect: (i32, i32, i32, i32)) -> Result<GroundFrame, String> {
+    let x0 = rect.0.clamp(0, frame.width as i32) as u32;
+    let y0 = rect.1.clamp(0, frame.height as i32) as u32;
+    let x1 = rect.2.clamp(0, frame.width as i32) as u32;
+    let y1 = rect.3.clamp(0, frame.height as i32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Err("the grid cell has no pixels".into());
+    }
+    let (width, height) = (x1 - x0, y1 - y0);
+    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in y0..y1 {
+        let start = ((y * frame.width + x0) * 4) as usize;
+        let end = ((y * frame.width + x1) * 4) as usize;
+        let Some(row) = frame.bgra.get(start..end) else {
+            return Err("the target window frame is incomplete".into());
+        };
+        bgra.extend_from_slice(row);
+    }
+    Ok(GroundFrame { width, height, bgra })
+}
+
+fn ground_by_picture(
+    target: &str,
+    window_rect: (i32, i32, i32, i32),
+    columns: u32,
+    rows: u32,
+    capture: &GroundCapture<'_>,
+    choose: &GridChooser<'_>,
+) -> Result<(i32, i32, i32, i32), String> {
+    if !has_area(window_rect) {
+        return Err("the target window has no area".into());
+    }
+    let frame = capture(window_rect)?;
+    let first = grid_choice_request(&frame, columns, rows, target)?;
+    let first_cell = choose(&first)?;
+    let first_rect = grid_cell_rect(window_rect, columns, rows, first_cell)?;
+    let local_rect = grid_cell_rect((0, 0, frame.width as i32, frame.height as i32), columns, rows, first_cell)?;
+    let crop = crop_ground_frame(&frame, local_rect)?;
+    let second = grid_choice_request(&crop, columns, rows, target)?;
+    let second_cell = choose(&second)?;
+    grid_cell_rect(first_rect, columns, rows, second_cell)
+}
+
+fn append_ground_element(snapshot: &mut Snapshot, rect: (i32, i32, i32, i32), label: &str) -> Element {
+    let id = snapshot.elements.len() + 1;
+    let (cx, cy) = centre(rect);
+    let element = Element {
+        id,
+        role: "image",
+        name: clip(label.trim(), 120),
+        value: format!("grounded at x {cx}, y {cy} ({}x{})", rect.2 - rect.0, rect.3 - rect.1),
+        rect,
+        window: snapshot.window,
+        window_title: String::new(),
+        source: ItemSource::Ground,
+        runtime_id: None,
+        password: false,
+        enabled: true,
+        offscreen: false,
+    };
+    snapshot.elements.push(element.clone());
+    element
+}
+
+fn ground_canvas_item_with(
+    snapshot: &mut Snapshot,
+    name: &str,
+    window_rect: (i32, i32, i32, i32),
+    capture: &GroundCapture<'_>,
+    choose: &GridChooser<'_>,
+) -> Result<Element, String> {
+    if !canvas_fallback_allowed(&snapshot.elements, snapshot.window, name) {
+        return Err("the picture grid fallback does not apply to this window and target".into());
+    }
+    let rect = ground_by_picture(name, window_rect, CANVAS_GRID_COLUMNS, CANVAS_GRID_ROWS, capture, choose)?;
+    record_last_target(rect);
+    Ok(append_ground_element(snapshot, rect, name))
+}
+
+fn choose_grid_cell_with_brain(request: &GridChoiceRequest) -> Result<u32, String> {
+    let (target, columns, rows, jpeg) = (request.target.clone(), request.columns, request.rows, request.jpeg.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("charlie-grid-pick".into())
+        .spawn(move || {
+            let result = tauri::async_runtime::block_on(crate::brain::pick_grid_cell(&target, columns, rows, &jpeg));
+            let _ = sender.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|_| "the picture grid picker did not answer".to_string())?
+}
+
+fn capture_window_ground_frame(hwnd: isize, rect: (i32, i32, i32, i32)) -> Result<GroundFrame, String> {
+    let monitor = monitor_rect_for_window(hwnd)
+        .or_else(crate::platform::monitors::front_monitor_rect)
+        .ok_or_else(|| "no monitor holds the target window".to_string())?;
+    let frame = crate::platform::screen_capture::with_overlay_protected(|| {
+        crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor))
+    })?;
+    let (width, height, bgra) = crate::platform::screen_capture::crop_bgra_frame(&frame, rect)
+        .ok_or_else(|| "the target window could not be cropped from the screen".to_string())?;
+    Ok(GroundFrame { width, height, bgra })
+}
+
+fn ground_named_canvas(snapshot: &Snapshot, name: &str) -> Option<Element> {
+    if !canvas_fallback_allowed(&snapshot.elements, snapshot.window, name) {
+        return None;
+    }
+    let window_rect = window_screen_rect(snapshot.window)?;
+    let capture = |rect| capture_window_ground_frame(snapshot.window, rect);
+    let choose = |request: &GridChoiceRequest| choose_grid_cell_with_brain(request);
+    let rect = ground_by_picture(name, window_rect, CANVAS_GRID_COLUMNS, CANVAS_GRID_ROWS, &capture, &choose).ok()?;
+    let mut last = crate::lock_recovering(&LAST);
+    let current = last.as_mut()?;
+    if current.generation != snapshot.generation || current.window != snapshot.window {
+        return None;
+    }
+    let element = append_ground_element(current, rect, name);
+    record_last_target(element.rect);
+    Some(element)
+}
+
+/// Whether a step targets a picture-grounded snapshot item by id or visible label.
+pub(crate) fn step_targets_ground(step: &Step) -> bool {
+    let last = crate::lock_recovering(&LAST);
+    let Some(snapshot) = last.as_ref() else { return false };
+    if let Some(id) = step.id {
+        return snapshot
+            .elements
+            .get(id.checked_sub(1).unwrap_or(usize::MAX))
+            .is_some_and(|element| element.source == ItemSource::Ground);
+    }
+    let name = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    name.is_some_and(|name| {
+        snapshot.elements.iter().any(|element| {
+            element.source == ItemSource::Ground
+                && element.name.trim().eq_ignore_ascii_case(name)
+                && step.role.as_deref().is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
+        })
+    })
+}
+
 fn judge_pick(goal: &str, candidates: &[crate::brain::judge::Candidate]) -> crate::brain::judge::PickResult {
     let generation = current_summary().map(|summary| summary.generation).unwrap_or(0);
     crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
@@ -1260,9 +1606,12 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
     let thresholds = crate::behavior::judge_thresholds();
     let element = match matches.as_slice() {
         [index] => (*index + 1, elements[*index].clone()),
-        [] => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
-            Ok(element) => (element.id, element),
-            Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+        [] => match ground_named_canvas(&snapshot, name) {
+            Some(element) => (element.id, element),
+            None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
+                Ok(element) => (element.id, element),
+                Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+            },
         },
         many => match ground_named_absent(elements, name, role, many.len(), thresholds, judge_pick) {
             Ok(element) => (element.id, element),
@@ -1392,6 +1741,9 @@ fn reacquire_element(
     stale: bool,
     fresh_reader: impl FnOnce(isize) -> Result<Vec<Element>, String>,
 ) -> Result<Element, String> {
+    if element.source == ItemSource::Ground {
+        return Ok(element.clone());
+    }
     if !stale {
         return Ok(element.clone());
     }
@@ -1872,11 +2224,25 @@ fn look_settled_with(settle: bool, request: LookPage, watch: &UiaEventWatch, sto
         crate::lock_recovering(&LAST).as_ref().map(|snapshot| snapshot.page),
     );
     let hwnd = front_window().map_or(0, |w| w as isize);
+    let previous_ground: Vec<Element> = crate::lock_recovering(&LAST)
+        .as_ref()
+        .filter(|snapshot| hwnd != 0 && snapshot.window == hwnd)
+        .map(|snapshot| snapshot.elements.iter().filter(|element| element.source == ItemSource::Ground).cloned().collect())
+        .unwrap_or_default();
+    let mut controls = elements;
+    if usable_uia_count(&controls, hwnd) < CANVAS_MIN_UIA_ITEMS {
+        for mut ground in previous_ground {
+            if matching_element_indices(&controls, &ground.name, None).is_empty() {
+                ground.id = 0;
+                controls.push(ground);
+            }
+        }
+    }
     let rendered = render_items_page(
         &title,
         &process,
         hwnd,
-        &elements,
+        &controls,
         &[],
         &notes,
         &Focus::default(),
@@ -2310,17 +2676,21 @@ pub(crate) fn item_candidates() -> Vec<crate::fast_lane::Candidate> {
             snapshot
                 .elements
                 .iter()
-                .map(|element| crate::fast_lane::Candidate {
-                    source: match element.source {
+                .filter_map(|element| {
+                    let source = match element.source {
                         ItemSource::Uia => crate::fast_lane::CandidateSource::Uia,
                         ItemSource::Ocr => crate::fast_lane::CandidateSource::Ocr,
                         ItemSource::Icon => crate::fast_lane::CandidateSource::Icon,
-                    },
-                    role: element.role.to_string(),
-                    name: element.name.clone(),
-                    value: element.value.clone(),
-                    rect: element.rect,
-                    score: 0.0,
+                        ItemSource::Ground => return None,
+                    };
+                    Some(crate::fast_lane::Candidate {
+                        source,
+                        role: element.role.to_string(),
+                        name: element.name.clone(),
+                        value: element.value.clone(),
+                        rect: element.rect,
+                        score: 0.0,
+                    })
                 })
                 .collect()
         })
@@ -2354,6 +2724,9 @@ pub(crate) fn resolve_item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
         let last = crate::lock_recovering(&LAST);
         last.as_ref()?.elements.get(id.checked_sub(1)?)?.clone()
     };
+    if element.source == ItemSource::Ground {
+        return Some(element.rect);
+    }
     if element.window == 0 {
         return None;
     }
@@ -2783,6 +3156,45 @@ fn title_of_window(hwnd: isize) -> String {
 #[cfg(not(windows))]
 fn title_of_window(_hwnd: isize) -> String {
     String::new()
+}
+
+#[cfg(windows)]
+fn window_screen_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    (unsafe { GetWindowRect(hwnd as _, &mut rect) } != 0).then_some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+#[cfg(not(windows))]
+fn window_screen_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+fn monitor_rect_for_window(hwnd: isize) -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    if hwnd == 0 {
+        return None;
+    }
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST), &mut info) } == 0 {
+        return None;
+    }
+    let rect = info.rcMonitor;
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    (width > 0 && height > 0).then_some((rect.left, rect.top, width as u32, height as u32))
+}
+
+#[cfg(not(windows))]
+fn monitor_rect_for_window(_hwnd: isize) -> Option<(i32, i32, u32, u32)> {
+    None
 }
 
 #[cfg(windows)] fn front_is_command_line() -> bool {
@@ -3909,6 +4321,7 @@ fn observe_signals(step: &Step, after_action: bool) -> StepSignals {
             && step.y.is_some());
     if let Some(item) = listed_target_for(step) {
         signals.target_present = true;
+        signals.target_ground = item.source == "ground";
         signals.target_name = Some(item.name.clone());
         signals.target_rect = Some(item.rect);
         signals.target_value = item.value.clone();

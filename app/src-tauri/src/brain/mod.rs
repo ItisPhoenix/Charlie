@@ -760,6 +760,93 @@ fn chat_capable(model: &str) -> bool {
     !["live", "native-audio", "tts", "embedding", "imagen", "veo", "image-generation", "aqa"].iter().any(|word| id.contains(word))
 }
 
+/// One numbered grid cell from a vision reply; requires exactly one in-range number.
+pub(crate) fn parse_grid_cell(content: &str, cells: u32) -> Result<u32, String> {
+    if cells == 0 || content.contains('-') {
+        return Err("the brain did not answer with one grid cell number".into());
+    }
+    let numbers: Vec<&str> = content
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if numbers.len() != 1 {
+        return Err("the brain did not answer with one grid cell number".into());
+    }
+    let cell: u32 = numbers[0].parse().map_err(|_| "the brain's grid cell number is invalid".to_string())?;
+    if cell == 0 || cell > cells {
+        return Err("the brain's grid cell number is outside the grid".into());
+    }
+    Ok(cell)
+}
+
+/// Asks the configured cloud or local OpenAI-compatible vision brain which numbered grid cell holds the target.
+pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: &[u8]) -> Result<u32, String> {
+    let cells = columns
+        .checked_mul(rows)
+        .filter(|cells| *cells > 0)
+        .ok_or_else(|| "the grid has no cells".to_string())?;
+    if jpeg.is_empty() {
+        return Err("no screenshot is available to pick a grid cell".into());
+    }
+    let app = crate::app_handle().ok_or("the brain is not available")?;
+    let settings = load_settings(app);
+    if settings.provider != Provider::Compatible || !matches!(settings.brain_kind, BrainKind::Cloud | BrainKind::Local) {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let model = settings.model.trim();
+    if model.is_empty() || settings.base_url.trim().is_empty() {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let base = endpoint(&settings.base_url)?;
+    let key = (origin(&settings.base_url) == origin(&base)).then(|| load_key(app)).flatten();
+    let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let prompt = format!(
+        "The image shows a target window with a numbered grid of {columns} columns and {rows} rows. Cells are numbered 1 to {cells}, left to right, top to bottom. Which single numbered cell contains \"{}\"? Reply with only that cell number.",
+        target.trim()
+    );
+    let body = json!({
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Pick exactly one numbered grid cell that contains the named target. Never invent a cell. Reply with only the cell number."
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+                ]
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 8,
+        "stream": false
+    });
+    let request = http()
+        .post(format!("{base}/chat/completions"))
+        .timeout(std::time::Duration::from_secs(15))
+        .json(&body);
+    let request = with_key(request, key, &base);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("could not reach the brain: {}", redact(&error.to_string())))?;
+    if !response.status().is_success() {
+        return Err(refusal(response).await.message);
+    }
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .ok_or_else(|| "the brain did not answer with a grid cell".to_string())?;
+    parse_grid_cell(content, cells)
+}
+
 /// Builds the user message parts after an act round, gated so an unchanged screen sends text only.
 fn round_content(gate: &mut crate::frame_gate::FrameGate, fresh: &crate::act::ActResult, forced: bool, last: bool) -> Vec<Value> {
     let bytes = fresh.photo.as_ref().map_or(0, Vec::len);
