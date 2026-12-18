@@ -760,8 +760,8 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
     let circled = circled_global.and_then(|rect| crate::draw::draw_ops::physical_rect_to_canvas(rect, (overlay.x, overlay.y, overlay.width, overlay.height)));
     // The overlay is one pixel short of its monitor; the screenshot is the whole monitor.
     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
-    let (jpeg, items) = match hold_info {
-        Some(info) => (info.jpeg, info.items),
+    let (jpeg, items, pixel_signature, screen_summary) = match hold_info {
+        Some(info) => (info.jpeg, info.items, info.pixel_signature, info.screen),
         None => {
             let reading = crate::act::start_items_read();
             let shot = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_question(monitor))
@@ -771,20 +771,25 @@ pub async fn companion_ask(app: AppHandle, window: tauri::WebviewWindow, turn: u
                 .ok()
                 .filter(|(_, mime, _)| *mime == "image/jpeg");
             let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+            let pixel_signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
             // The numbered items the model points and clicks by; only OCR waits for the frame, and a slow read is skipped rather than holding the question up.
             let focus = crate::act::Focus { cursor: cursor_position(), region: circled_global };
             let started = std::time::Instant::now();
             let reading = tauri::async_runtime::spawn_blocking(move || reading.finish(monitor, frame.as_ref(), &focus));
-            let items = crate::act::use_items(match tokio::time::timeout(ITEMS_WAIT, reading).await {
+            let (items, screen) = crate::act::use_items_with_summary(match tokio::time::timeout(ITEMS_WAIT, reading).await {
                 Ok(Ok(items)) => Some(items),
                 _ => None,
             });
             eprintln!("charlie items: {} in {} ms", items.as_deref().map_or(0, |t| t.lines().count()), started.elapsed().as_millis());
-            (jpeg, items)
+            (jpeg, items, pixel_signature, screen)
         }
     };
+    let look_mode = if settings.mode == crate::brain::Mode::Realtime { crate::frame_gate::GateMode::Live } else { crate::frame_gate::GateMode::Text };
+    let mut look_gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
+    let look_bytes = jpeg.as_ref().map_or(0, Vec::len);
+    let _ = look_gate.observe(look_mode, pixel_signature.as_ref(), screen_summary.as_ref(), true, look_bytes);
     let asked = text.clone().unwrap_or_else(|| "Spoken question".to_string());
-    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, streamed, read_only: false };
+    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
     let mut said = Vec::new();
     let label = window.label().to_string();
     let mut index = 0;

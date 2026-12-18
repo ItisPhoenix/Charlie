@@ -326,7 +326,7 @@ async fn run_local_brain(app: &tauri::AppHandle, id: &str, task: &str) -> Result
     let capture = tauri::async_runtime::spawn_blocking(move || crate::platform::screen_capture::capture_question(monitor).ok()).await.ok().flatten();
     let (jpeg, frame) = capture.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
     let items = frame.as_ref().map(|frame| crate::act::screen_items(monitor, Some(frame), &crate::act::Focus::default()).text);
-    let input = crate::brain::TurnInput { history: Vec::new(), text: Some(task.to_string()), wav: None, jpeg, circled: None, items, streamed: false, read_only: true };
+    let input = crate::brain::TurnInput { history: Vec::new(), text: Some(task.to_string()), wav: None, jpeg, circled: None, items, pixel_signature: None, screen: None, streamed: false, read_only: true };
     let stop_id = id.to_string();
     let live = move || !cancelled_flag(&stop_id);
     let status = |_status: crate::act::Status| {};

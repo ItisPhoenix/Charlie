@@ -19,7 +19,7 @@ const BRAINS: { id: Provider; name: string }[] = [
   { id: "codex", name: "ChatGPT" },
   { id: "claude", name: "Claude" },
 ];
-type Page = "brain" | "voice" | "control" | "island" | "downloads" | "keys" | "about";
+type Page = "brain" | "voice" | "control" | "island" | "downloads" | "keys" | "diagnostics" | "about";
 
 const DOCK_MAX = 8;
 const DOCK_RESULTS = 8;
@@ -45,6 +45,7 @@ const PAGES: ReadonlyArray<{ page: Page; name: string; icon: ReactNode }> = [
   { page: "island", name: "Island", icon: icon("M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 9h18") },
   { page: "downloads", name: "Downloads", icon: icon("M12 3v12M7 10l5 5 5-5M5 21h14") },
   { page: "keys", name: "Shortcuts", icon: icon("M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h.01M11 14h.01M15 14h.01M7 17h10") },
+  { page: "diagnostics", name: "Diagnostics", icon: icon("M4 19V5M4 19h16M8 15l3-4 3 2 4-6") },
   { page: "about", name: "About", icon: icon("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 8h.01") },
 ];
 
@@ -1037,7 +1038,27 @@ function About() {
   );
 }
 
-const BODY: Record<Page, () => ReactNode> = { brain: Brain, voice: Voice, control: Control, island: Island, downloads: Downloads, keys: Shortcuts, about: About };
+type FrameStats = { considered: number; sent: number; skipped: number; bytes_not_sent: number; skipped_share: number };
+
+function Diagnostics() {
+  const [stats, setStats] = useState<FrameStats | null>(null);
+  useEffect(() => {
+    void invoke<FrameStats>("frames_stats").then(setStats, () => undefined);
+  }, []);
+  const share = stats && stats.considered > 0 ? Math.round(stats.skipped_share * 100) : 0;
+  return (
+    <>
+      <h2>Diagnostics</h2>
+      <div className="group">
+        <Row label="Screen checks" hint="Only counts are saved, never pictures of your screen.">
+          <span className="state on">{stats ? `${stats.skipped} of ${stats.considered} skipped (${share}%)` : "No checks yet"}</span>
+        </Row>
+      </div>
+    </>
+  );
+}
+
+const BODY: Record<Page, () => ReactNode> = { brain: Brain, voice: Voice, control: Control, island: Island, downloads: Downloads, keys: Shortcuts, diagnostics: Diagnostics, about: About };
 
 export function Settings({ onClose }: { onClose: () => void }) {
   const [page, setPage] = useState<Page>("brain");

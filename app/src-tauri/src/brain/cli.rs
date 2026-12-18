@@ -507,7 +507,7 @@ mod tests {
         let (jpeg, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
         let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default()))).unwrap();
         let ask = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Name one thing you see on my screen and circle it.".into());
-        let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items), streamed: false, read_only: false };
+        let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items), pixel_signature: None, screen: None, streamed: false, read_only: false };
         let messages = super::super::messages(&input, "");
         let data = std::env::temp_dir().join("charlie-cli-smoke");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();

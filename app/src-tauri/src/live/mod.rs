@@ -478,6 +478,8 @@ async fn reset_session() {
 pub(crate) struct HoldInfo {
     pub(crate) jpeg: Option<Vec<u8>>,
     pub(crate) items: Option<String>,
+    pub(crate) pixel_signature: Option<crate::frame_gate::PixelSignature>,
+    pub(crate) screen: Option<crate::act::ScreenSummary>,
 }
 
 struct HoldSlot {
@@ -537,9 +539,10 @@ async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::
         .ok()
         .filter(|(_, mime, _)| *mime == "image/jpeg");
     let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+    let pixel_signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
     let started = Instant::now();
     let reading = tauri::async_runtime::spawn_blocking(move || reading.finish(monitor, frame.as_ref(), &focus));
-    let items = crate::act::use_items(match tokio::time::timeout(ITEMS_WAIT, reading).await {
+    let (items, screen) = crate::act::use_items_with_summary(match tokio::time::timeout(ITEMS_WAIT, reading).await {
         Ok(Ok(items)) => Some(items),
         _ => None,
     });
@@ -569,7 +572,7 @@ async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::
     }
     warm.last_used = Instant::now();
     drop(guard);
-    Ok(HoldInfo { jpeg, items })
+    Ok(HoldInfo { jpeg, items, pixel_signature, screen })
 }
 
 /// Asks Live one question: its voice plays on the speaker as it streams, each finished sentence and each set of marks goes to `on_line`, and the call returns once the reply has been heard.
@@ -716,7 +719,7 @@ where
                             }
                         }
                         (Some("act"), Some(hands)) => {
-                            let (report, photo) = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
+                            let crate::act::ActResult { report, photo, .. } = crate::act::call(&call["args"]["steps"], live.clone(), hands).await;
                             if let Some(jpeg) = photo {
                                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                                 send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
@@ -734,7 +737,7 @@ where
                                     Err(error) => format!("Not done: {error}."),
                                 }
                             } else if let (Some(app), Some(hands)) = (app, hands.clone()) {
-                                let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), streamed: false, read_only: false };
+                                let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false };
                                 let mut said = Vec::new();
                                 match crate::brain::turn(app, delegate_input, live.clone(), hands, |line| {
                                     if !line.say.is_empty() {
@@ -907,7 +910,7 @@ mod tests {
             lines.clear();
             if streamed_probe {
                 let pcm = self::pcm(wav.as_deref().unwrap()).expect("wav pcm").0.to_vec();
-                let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), streamed: true, read_only: false };
+                let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: true, read_only: false };
                 runtime.block_on(async {
                     let mut guard = acquire_session(&key, &model).await.unwrap();
                     send_json(&mut guard.as_mut().unwrap().ws, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": items.as_str() }] }], "turnComplete": false } })).await.unwrap();
@@ -927,7 +930,7 @@ mod tests {
                     println!("release to reply {} ms", released.elapsed().as_millis());
                 });
             } else {
-                let input = TurnInput { history: Vec::new(), text: text.clone(), wav: wav.clone(), jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), streamed: false, read_only: false };
+                let input = TurnInput { history: Vec::new(), text: text.clone(), wav: wav.clone(), jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: false, read_only: false };
                 runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
             }
             println!("run {run}: {} ms to reply", started.elapsed().as_millis());
@@ -986,7 +989,7 @@ mod tests {
     #[test]
     fn a_spoken_question_is_one_bracketed_turn_after_its_context() {
         let wav = crate::companion::mic_wav(&[0.1; 72_000], 48_000);
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
         let out = question(&input);
         assert_eq!(out[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
         assert!(out[1]["realtimeInput"]["activityStart"].is_object());
@@ -997,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_typed_question_completes_its_turn() {
-        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
         let out = question(&input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["clientContent"]["turnComplete"], true);

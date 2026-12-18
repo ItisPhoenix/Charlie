@@ -53,7 +53,27 @@ const ROLES: [&str; 17] = [
     "treeitem", "item", "splitbutton", "text", "image", "document", "group",
 ];
 
-#[derive(Debug, Clone, PartialEq)] struct Element {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemSource {
+    Uia,
+    Ocr,
+    Icon,
+}
+
+impl ItemSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Uia => "uia",
+            Self::Ocr => "ocr",
+            Self::Icon => "icon",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Element {
+    /// 1-based id in the rendered list this element belongs to.
+    id: usize,
     role: &'static str,
     name: String,
     value: String,
@@ -61,6 +81,10 @@ const ROLES: [&str; 17] = [
     /// Top-level window the item belongs to (0 when unknown).
     window: isize,
     window_title: String,
+    source: ItemSource,
+    runtime_id: Option<String>,
+    enabled: bool,
+    offscreen: bool,
 }
 
 struct Snapshot {
@@ -69,6 +93,30 @@ struct Snapshot {
     /// The window the list was read from; keyboard and id steps act only while it is in front.
     window: isize,
     elements: Vec<Element>,
+    generation: u64,
+    focused: String,
+    foreground: isize,
+    page: u32,
+}
+
+/// Read-only view of a listed item for the frame gate.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ItemSnapshot {
+    pub id: usize,
+    pub source: &'static str,
+    pub role: &'static str,
+    pub name: String,
+    pub value: String,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Read-only summary of the current screen list.
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenSummary {
+    pub generation: u64,
+    pub items: Vec<ItemSnapshot>,
+    pub focused: String,
+    pub foreground: isize,
 }
 
 static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -76,6 +124,66 @@ static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
 static ITEMS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Last usable non-Charlie foreground window, so push-to-talk focus on Charlie's own window does not pick a random window.
 static LAST_USER_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Monotonic snapshot generation, starting at 1.
+static SNAPSHOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Rectangle of the last target Charlie resolved or acted on, kept strongest in ranking.
+static LAST_TARGET: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+const LAST_TARGET_BOOST: i32 = 1000;
+const TARGET_POINT_RADIUS: i32 = 8;
+const ICON_REFERENCE_NAME_CHARS: usize = 24;
+
+fn next_snapshot_generation() -> u64 {
+    SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel)
+}
+
+fn snapshot_with(key: String, window: isize, page: u32, elements: Vec<Element>) -> Snapshot {
+    Snapshot {
+        key,
+        window,
+        elements,
+        generation: next_snapshot_generation(),
+        focused: focused_descriptor(),
+        foreground: foreground(),
+        page,
+    }
+}
+
+impl Snapshot {
+    fn summary(&self) -> ScreenSummary {
+        ScreenSummary {
+            generation: self.generation,
+            items: self
+                .elements
+                .iter()
+                .map(|element| ItemSnapshot {
+                    id: element.id,
+                    source: element.source.as_str(),
+                    role: element.role,
+                    name: element.name.clone(),
+                    value: element.value.clone(),
+                    rect: element.rect,
+                })
+                .collect(),
+            focused: self.focused.clone(),
+            foreground: self.foreground,
+        }
+    }
+}
+
+fn last_target_rect() -> Option<(i32, i32, i32, i32)> {
+    *crate::lock_recovering(&LAST_TARGET)
+}
+
+fn record_last_target(rect: (i32, i32, i32, i32)) {
+    if has_area(rect) {
+        *crate::lock_recovering(&LAST_TARGET) = Some(rect);
+    }
+}
+
+fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
 
 /// Pure validation of one step; the error names the fix.
 pub(crate) fn validate(step: &Step) -> Result<(), String> {
@@ -212,7 +320,15 @@ pub(crate) fn run(steps: &[Step], stop: &dyn Fn() -> bool, before: &mut dyn FnMu
     // Let the UI settle before reading it back; after something that can load a page, wait until two reads agree.
     std::thread::sleep(Duration::from_millis(300));
     let navigated = steps.iter().any(|s| matches!(s.action.as_str(), "click" | "double_click" | "key" | "open" | "focus"));
-    match look_settled(navigated) {
+    let look_request = steps
+        .iter()
+        .rev()
+        .find(|step| step.action == "look")
+        .map_or(LookPage::First, |step| match step.amount {
+            Some(amount) => LookPage::Page(amount.max(1)),
+            None => LookPage::Next,
+        });
+    match look_settled(navigated, look_request) {
         Ok(elements) => report.push(elements),
         Err(error) => {
             // Steps already ran: report them, and force a photo next time instead of failing the whole call.
@@ -236,7 +352,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             let focused = focus_or_open(app);
             if focused.get("ok").and_then(Value::as_bool) == Some(true) {
                 // A new window: ids from the old list no longer apply, but typing and keys may go to this one.
-                *crate::lock_recovering(&LAST) = Some(Snapshot { key: String::new(), window: foreground(), elements: Vec::new() });
+                *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
                 Ok(format!("{app} is in front."))
             } else {
                 Err(format!("{app} could not be opened or brought to the front"))
@@ -245,7 +361,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         "focus" => {
             let window = step.window.as_deref().unwrap_or_default().trim();
             let line = desktop_windows::focus_matching(window)?;
-            *crate::lock_recovering(&LAST) = Some(Snapshot { key: String::new(), window: foreground(), elements: Vec::new() });
+            *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
             Ok(line)
         }
         "click" | "double_click" | "right_click" => {
@@ -345,7 +461,7 @@ fn sync_snapshot_to_foreground(before: isize, click_root: Option<isize>) {
     match foreground_sync(previous, fg, is_charlie(fg) || !aligned) {
         ForegroundSync::Keep => {}
         ForegroundSync::Adopt(window) => {
-            *crate::lock_recovering(&LAST) = Some(Snapshot { key: String::new(), window, elements: Vec::new() });
+            *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), window, 1, Vec::new()));
         }
         ForegroundSync::Clear => {
             *crate::lock_recovering(&LAST) = None;
@@ -381,7 +497,9 @@ fn named_target_point(step: &Step) -> Result<(i32, i32), String> {
     match matches.as_slice() {
         [] => Err(format!("no {role_label} named \"{name}\" in the front window; look again or use a photo and x,y")),
         [index] => {
-            let (left, top, right, bottom) = elements[*index].rect;
+            let rect = elements[*index].rect;
+            record_last_target(rect);
+            let (left, top, right, bottom) = rect;
             Ok(((left + right) / 2, (top + bottom) / 2))
         }
         many => Err(format!(
@@ -579,19 +697,30 @@ fn foreground_is_notepad() -> bool {
 /// Physical pixel for an element id (its centre) or a 0..1000 desktop position.
 fn point(id: Option<usize>, x: Option<f64>, y: Option<f64>) -> Result<(i32, i32), String> {
     if let Some(id) = id {
-        let last = crate::lock_recovering(&LAST);
-        let element = last
-            .as_ref()
-            .and_then(|s| id.checked_sub(1).and_then(|i| s.elements.get(i)))
-            .ok_or_else(|| format!("element {id} is not in the last list; look again"))?;
-        let (l, t, r, b) = element.rect;
+        let rect = {
+            let last = crate::lock_recovering(&LAST);
+            let element = last
+                .as_ref()
+                .and_then(|s| id.checked_sub(1).and_then(|i| s.elements.get(i)))
+                .ok_or_else(|| format!("element {id} is not in the last list; look again"))?;
+            element.rect
+        };
+        record_last_target(rect);
+        let (l, t, r, b) = rect;
         return Ok(((l + r) / 2, (t + b) / 2));
     }
     let (Some(x), Some(y)) = (x, y) else {
         return Err("no target given".into());
     };
     let vs = super::input::virtual_screen().ok_or("screen metrics unavailable")?;
-    Ok(super::input::screen_fraction_to_pixel(x / 1000.0, y / 1000.0, vs))
+    let target = super::input::screen_fraction_to_pixel(x / 1000.0, y / 1000.0, vs);
+    record_last_target((
+        target.0.saturating_sub(TARGET_POINT_RADIUS),
+        target.1.saturating_sub(TARGET_POINT_RADIUS),
+        target.0.saturating_add(TARGET_POINT_RADIUS),
+        target.1.saturating_add(TARGET_POINT_RADIUS),
+    ));
+    Ok(target)
 }
 
 /// Physical pixel back to the 0..1 desktop fraction the shared mouse helpers take.
@@ -614,9 +743,24 @@ fn same_view(a: &(String, String, Vec<Element>), b: &(String, String, Vec<Elemen
     a.0 == b.0 && a.2.len() == b.2.len() && a.2.iter().zip(&b.2).all(|(x, y)| x.role == y.role && x.name == y.name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookPage {
+    First,
+    Next,
+    Page(u32),
+}
+
+fn look_page_number(request: LookPage, previous: Option<u32>) -> u32 {
+    match request {
+        LookPage::First => 1,
+        LookPage::Page(page) => page.max(1),
+        LookPage::Next => previous.map_or(1, |page| page.saturating_add(1)),
+    }
+}
+
 /// Read the front window's elements (after a page settles when asked), keep them for the next steps, and render them for the model.
-fn look_settled(settle: bool) -> Result<String, String> {
-    let generation = ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire);
+fn look_settled(settle: bool, request: LookPage) -> Result<String, String> {
+    let items_gen = ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire);
     // A page that is still loading makes UI Automation fail for a moment; retry briefly.
     let mut attempt = read_front_window();
     for _ in 0..3 {
@@ -639,19 +783,37 @@ fn look_settled(settle: bool) -> Result<String, String> {
             }
         }
     }
-    let (title, process, mut elements) = view;
+    let (title, process, elements) = view;
     let key = lesson_key(&process, &elements);
     let notes = notes_for(&key);
-    let (mut text, shown) = render_bounded(&title, &process, &elements, &notes, MAX_RENDER_CHARS, MAX_ELEMENTS);
+    let page = look_page_number(
+        request,
+        crate::lock_recovering(&LAST).as_ref().map(|snapshot| snapshot.page),
+    );
+    let hwnd = front_window().map_or(0, |w| w as isize);
+    let rendered = render_items_page(
+        &title,
+        &process,
+        hwnd,
+        &elements,
+        &[],
+        &notes,
+        &Focus::default(),
+        last_target_rect(),
+        ITEMS_RENDER_CHARS,
+        MAX_ITEMS,
+        page,
+    );
+    let mut text = rendered.text;
     let overview = desktop_windows::overview();
     if !overview.is_empty() {
         text.push('\n');
         text.push_str(&overview);
     }
-    elements.truncate(shown);
+    let snapshot = snapshot_with(key, hwnd, rendered.page, rendered.elements);
     let mut last = crate::lock_recovering(&LAST);
-    if ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire) == generation {
-        *last = Some(Snapshot { key, window: front_window().map_or(0, |w| w as isize), elements });
+    if ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire) == items_gen {
+        *last = Some(snapshot);
     }
     Ok(text)
 }
@@ -690,6 +852,7 @@ struct FrontItems {
     title: String,
     process: String,
     controls: Vec<Element>,
+    cursor_controls: Vec<Element>,
 }
 
 /// The front window's controls being read on a thread started alongside the screenshot.
@@ -700,8 +863,37 @@ pub(crate) fn start_items_read() -> ItemsRead {
     ItemsRead(std::thread::spawn(|| {
         let hwnd = front_window()?;
         let (title, process, controls) = read_window(hwnd).ok()?;
-        Some(FrontItems { hwnd: hwnd as isize, title, process, controls })
+        let cursor_controls = read_cursor_window(hwnd as isize);
+        Some(FrontItems { hwnd: hwnd as isize, title, process, controls, cursor_controls })
     }))
+}
+
+#[cfg(windows)]
+fn read_cursor_window(front: isize) -> Vec<Element> {
+    cursor_position()
+        .and_then(|(x, y)| window_at_point(x, y))
+        .filter(|window| *window != 0 && *window != front)
+        .and_then(|window| read_window(window as windows_sys::Win32::Foundation::HWND).ok())
+        .map(|(_, _, controls)| controls)
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn read_cursor_window(_front: isize) -> Vec<Element> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> Option<(i32, i32)> {
+    None
 }
 
 impl ItemsRead {
@@ -710,7 +902,15 @@ impl ItemsRead {
         let front = self.0.join().ok().flatten();
         let words = frame.and_then(|frame| crate::platform::ocr::recognize_frame(frame).ok()).map(crate::platform::ocr::lines).unwrap_or_default();
         let (hwnd, title, process, raw_controls) = match front {
-            Some(front) => (front.hwnd, front.title, front.process, front.controls),
+            Some(FrontItems { hwnd, title, process, controls, cursor_controls }) => {
+                let mut combined = controls;
+                for element in cursor_controls {
+                    if !combined.contains(&element) {
+                        combined.push(element);
+                    }
+                }
+                (hwnd, title, process, combined)
+            }
             None => (0, String::new(), String::new(), Vec::new()),
         };
         let controls = visible_controls(on_monitor(raw_controls, monitor), root_window_at_point);
@@ -735,8 +935,9 @@ impl ItemsRead {
             }
         }
         let key = lesson_key(&process, controls.iter().chain(text.iter()));
-        let (text, elements) = render_items(&title, &process, hwnd, &controls, &text, &notes_for(&key), focus, ITEMS_RENDER_CHARS, MAX_ITEMS);
-        Items { text, snapshot: Snapshot { key, window: hwnd, elements } }
+        let rendered = render_items_page(&title, &process, hwnd, &controls, &text, &notes_for(&key), focus, last_target_rect(), ITEMS_RENDER_CHARS, MAX_ITEMS, 1);
+        let snapshot = snapshot_with(key, hwnd, rendered.page, rendered.elements);
+        Items { text: rendered.text, snapshot }
     }
 }
 
@@ -745,6 +946,21 @@ impl Items {
     pub(crate) fn len(&self) -> usize {
         self.snapshot.elements.len()
     }
+
+    /// Read-only copy of the listed items for the frame gate.
+    pub(crate) fn summary(&self) -> ScreenSummary {
+        self.snapshot.summary()
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.snapshot.generation
+    }
+}
+
+/// Read-only summary of the last list used by steps and questions.
+pub(crate) fn current_summary() -> Option<ScreenSummary> {
+    let last = crate::lock_recovering(&LAST);
+    last.as_ref().map(Snapshot::summary)
 }
 
 /// Synchronous read: starts the UI Automation read and waits for the frame's OCR.
@@ -757,7 +973,7 @@ fn is_interactive(role: &str) -> bool {
 }
 
 /// Pure: relevance of an item for the list, higher first; visibility is enforced by the filters before ranking.
-fn relevance(element: &Element, focus: &Focus) -> i32 {
+fn relevance(element: &Element, focus: &Focus, last_target: Option<(i32, i32, i32, i32)>) -> i32 {
     let mut score = 0;
     if is_interactive(element.role) {
         score += 30;
@@ -765,15 +981,18 @@ fn relevance(element: &Element, focus: &Focus) -> i32 {
     if !element.name.trim().is_empty() || !element.value.trim().is_empty() {
         score += 20;
     }
+    if last_target.is_some_and(|target| rects_overlap(element.rect, target)) {
+        score += LAST_TARGET_BOOST;
+    }
     if let Some(distance) = focus.distance(centre(element.rect)) {
         score += (50.0 - distance / 20.0).clamp(0.0, 50.0) as i32;
     }
     score
 }
 
-fn ranked_indices(elements: &[Element], focus: &Focus) -> Vec<usize> {
+fn ranked_indices(elements: &[Element], focus: &Focus, last_target: Option<(i32, i32, i32, i32)>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(relevance(&elements[index], focus)));
+    order.sort_by_key(|&index| std::cmp::Reverse(relevance(&elements[index], focus, last_target)));
     order
 }
 
@@ -788,6 +1007,60 @@ fn element_line(element: &Element, id: usize, front_window: isize) -> String {
     line
 }
 
+struct RenderedPage {
+    text: String,
+    elements: Vec<Element>,
+    page: u32,
+}
+
+fn icon_label_reserve(id_width: usize) -> usize {
+    let max_label = "right of".len() + 1 + 1 + id_width + 1 + ICON_REFERENCE_NAME_CHARS + 1;
+    max_label.saturating_sub("icon".len())
+}
+
+fn patch_icon_labels(listed: &mut [Element]) {
+    for index in 0..listed.len() {
+        if listed[index].role != "icon" {
+            continue;
+        }
+        let label = {
+            let icon = &listed[index];
+            let (icx, icy) = centre(icon.rect);
+            let reference = listed
+                .iter()
+                .enumerate()
+                .filter(|(other, element)| *other != index && element.role != "icon" && !element.name.trim().is_empty())
+                .min_by_key(|(_, element)| {
+                    let (cx, cy) = centre(element.rect);
+                    let dx = i64::from(icx) - i64::from(cx);
+                    let dy = i64::from(icy) - i64::from(cy);
+                    dx * dx + dy * dy
+                })
+                .map(|(_, element)| element);
+            reference.map(|reference| {
+                let (rcx, rcy) = centre(reference.rect);
+                let dx = i64::from(icx) - i64::from(rcx);
+                let dy = i64::from(icy) - i64::from(rcy);
+                let direction = if dx.abs() >= dy.abs() {
+                    if dx >= 0 {
+                        "right of"
+                    } else {
+                        "left of"
+                    }
+                } else if dy >= 0 {
+                    "below"
+                } else {
+                    "above"
+                };
+                format!("{direction} #{} {}", reference.id, clip(&reference.name, ICON_REFERENCE_NAME_CHARS))
+            })
+        };
+        if let Some(label) = label {
+            listed[index].name = label;
+        }
+    }
+}
+
 /// Picks items by relevance under a character and count budget, keeping at least a third for OCR text; returns the text and the listed items in id order.
 fn render_items(
     title: &str,
@@ -797,9 +1070,27 @@ fn render_items(
     text: &[Element],
     notes: &[String],
     focus: &Focus,
+    last_target: Option<(i32, i32, i32, i32)>,
     max_chars: usize,
     max_items: usize,
 ) -> (String, Vec<Element>) {
+    let rendered = render_items_page(title, process, front_window, controls, text, notes, focus, last_target, max_chars, max_items, 1);
+    (rendered.text, rendered.elements)
+}
+
+fn render_items_page(
+    title: &str,
+    process: &str,
+    front_window: isize,
+    controls: &[Element],
+    text: &[Element],
+    notes: &[String],
+    focus: &Focus,
+    last_target: Option<(i32, i32, i32, i32)>,
+    max_chars: usize,
+    max_items: usize,
+    page: u32,
+) -> RenderedPage {
     let header = format!("Front window: \"{title}\" ({process}). Items (point at or act on by id):");
     let mut lessons = String::new();
     for note in notes {
@@ -809,62 +1100,106 @@ fn render_items(
     let budget = max_chars.saturating_sub(fixed);
     let width = max_items.max(1).to_string().len();
     let placeholder = 10usize.pow(width as u32) - 1;
-    let length = |element: &Element| element_line(element, placeholder, front_window).chars().count();
-    let (control_rank, text_rank) = (ranked_indices(controls, focus), ranked_indices(text, focus));
-    let (mut picked_controls, mut picked_text) = (Vec::new(), Vec::new());
-    let (mut used_chars, mut used_items) = (0usize, 0usize);
-    let reserve_chars = budget.div_ceil(3);
-    let reserve_items = max_items.div_ceil(3);
-    for &index in &text_rank {
-        if used_items >= max_items || (used_chars >= reserve_chars && picked_text.len() >= reserve_items) {
+    let icon_reserve = icon_label_reserve(width);
+    let length = |element: &Element| {
+        element_line(element, placeholder, front_window).chars().count()
+            + if element.role == "icon" { icon_reserve } else { 0 }
+    };
+    let control_rank = ranked_indices(controls, focus, last_target);
+    let text_rank = ranked_indices(text, focus, last_target);
+    let choose = |remaining_controls: &[usize], remaining_text: &[usize]| -> (Vec<usize>, Vec<usize>) {
+        let (mut picked_controls, mut picked_text) = (Vec::new(), Vec::new());
+        let (mut used_chars, mut used_items) = (0usize, 0usize);
+        let reserve_chars = budget.div_ceil(3);
+        let reserve_items = max_items.div_ceil(3);
+        for &index in remaining_text {
+            if used_items >= max_items || (used_chars >= reserve_chars && picked_text.len() >= reserve_items) {
+                break;
+            }
+            let line_chars = length(&text[index]);
+            if used_chars + line_chars > budget {
+                break;
+            }
+            picked_text.push(index);
+            used_chars += line_chars;
+            used_items += 1;
+        }
+        let reserved_text = picked_text.len();
+        for &index in remaining_controls {
+            if used_items >= max_items {
+                break;
+            }
+            let line_chars = length(&controls[index]);
+            if used_chars + line_chars > budget {
+                continue;
+            }
+            picked_controls.push(index);
+            used_chars += line_chars;
+            used_items += 1;
+        }
+        for &index in remaining_text.iter().skip(reserved_text) {
+            if used_items >= max_items {
+                break;
+            }
+            let line_chars = length(&text[index]);
+            if used_chars + line_chars > budget {
+                continue;
+            }
+            picked_text.push(index);
+            used_chars += line_chars;
+            used_items += 1;
+        }
+        (picked_controls, picked_text)
+    };
+    let requested = page.max(1) as usize;
+    let mut remaining_controls = control_rank;
+    let mut remaining_text = text_rank;
+    let mut first_page: Option<(Vec<usize>, Vec<usize>)> = None;
+    let mut chosen: (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut actual_page = 1u32;
+    for page_index in 1..=requested {
+        let picked = choose(&remaining_controls, &remaining_text);
+        if page_index == 1 {
+            first_page = Some(picked.clone());
+        }
+        if page_index == requested {
+            if picked.0.is_empty() && picked.1.is_empty() && page_index > 1 {
+                chosen = first_page.clone().unwrap_or_default();
+                actual_page = 1;
+            } else {
+                chosen = picked;
+                actual_page = page_index as u32;
+            }
             break;
         }
-        let line_chars = length(&text[index]);
-        if used_chars + line_chars > budget {
+        if picked.0.is_empty() && picked.1.is_empty() {
+            chosen = first_page.clone().unwrap_or_default();
+            actual_page = 1;
             break;
         }
-        picked_text.push(index);
-        used_chars += line_chars;
-        used_items += 1;
+        remaining_controls.retain(|index| !picked.0.contains(index));
+        remaining_text.retain(|index| !picked.1.contains(index));
     }
-    let reserved_text = picked_text.len();
-    for &index in &control_rank {
-        if used_items >= max_items {
-            break;
-        }
-        let line_chars = length(&controls[index]);
-        if used_chars + line_chars > budget {
-            continue;
-        }
-        picked_controls.push(index);
-        used_chars += line_chars;
-        used_items += 1;
-    }
-    for &index in text_rank.iter().skip(reserved_text) {
-        if used_items >= max_items {
-            break;
-        }
-        let line_chars = length(&text[index]);
-        if used_chars + line_chars > budget {
-            continue;
-        }
-        picked_text.push(index);
-        used_chars += line_chars;
-        used_items += 1;
-    }
+    let (mut picked_controls, mut picked_text) = chosen;
     picked_controls.sort_unstable();
     picked_text.sort_unstable();
-    let mut body = String::new();
     let mut listed = Vec::with_capacity(picked_controls.len() + picked_text.len());
     for &index in &picked_controls {
         let id = listed.len() + 1;
-        body.push_str(&element_line(&controls[index], id, front_window));
-        listed.push(controls[index].clone());
+        let mut element = controls[index].clone();
+        element.id = id;
+        listed.push(element);
     }
     for &index in &picked_text {
         let id = listed.len() + 1;
-        body.push_str(&element_line(&text[index], id, front_window));
-        listed.push(text[index].clone());
+        let mut element = text[index].clone();
+        element.id = id;
+        listed.push(element);
+    }
+    patch_icon_labels(&mut listed);
+    let mut body = String::new();
+    for element in &listed {
+        body.push_str(&element_line(element, element.id, front_window));
     }
     let total = controls.len() + text.len();
     if total == 0 {
@@ -872,7 +1207,7 @@ fn render_items(
     } else if total > listed.len() {
         body.push_str(&format!("\n({} more elements not listed: scroll, or use a photo step)", total - listed.len()));
     }
-    (format!("{header}{body}{lessons}"), listed)
+    RenderedPage { text: format!("{header}{body}{lessons}"), elements: listed, page: actual_page }
 }
 
 /// Makes these items the list ids resolve against, and returns their text for the model.
@@ -895,10 +1230,10 @@ pub(crate) fn item_candidates() -> Vec<crate::fast_lane::Candidate> {
                 .elements
                 .iter()
                 .map(|element| crate::fast_lane::Candidate {
-                    source: match element.role {
-                        "text" => crate::fast_lane::CandidateSource::Ocr,
-                        "icon" => crate::fast_lane::CandidateSource::Icon,
-                        _ => crate::fast_lane::CandidateSource::Uia,
+                    source: match element.source {
+                        ItemSource::Uia => crate::fast_lane::CandidateSource::Uia,
+                        ItemSource::Ocr => crate::fast_lane::CandidateSource::Ocr,
+                        ItemSource::Icon => crate::fast_lane::CandidateSource::Icon,
                     },
                     role: element.role.to_string(),
                     name: element.name.clone(),
@@ -919,7 +1254,7 @@ pub(crate) fn open_app(name: &str) -> Result<String, String> {
     }
     let focused = focus_or_open(app);
     if focused.get("ok").and_then(Value::as_bool) == Some(true) {
-        *crate::lock_recovering(&LAST) = Some(Snapshot { key: String::new(), window: foreground(), elements: Vec::new() });
+        *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
         Ok(format!("Opened {app}."))
     } else {
         Err(format!("{app} could not be opened or brought to the front"))
@@ -1085,7 +1420,19 @@ fn screen_text_elements(lines: Vec<crate::platform::ocr::OcrWord>, tag: impl Fn(
             }
             let (cx, cy) = centre(line.rect);
             let (window, window_title) = tag(cx, cy).unwrap_or((0, String::new()));
-            Some(Element { role: "text", name: text, value: String::new(), rect: line.rect, window, window_title })
+            Some(Element {
+                id: 0,
+                role: "text",
+                name: text,
+                value: String::new(),
+                rect: line.rect,
+                window,
+                window_title,
+                source: ItemSource::Ocr,
+                runtime_id: None,
+                enabled: true,
+                offscreen: false,
+            })
         })
         .collect()
 }
@@ -1104,7 +1451,19 @@ fn icon_elements(icons: &[crate::icon_detect::IconBox], existing: &[Element], ta
                 return None;
             }
             let (window, window_title) = tag(cx, cy).unwrap_or((0, String::new()));
-            Some(Element { role: "icon", name: "icon".into(), value: String::new(), rect: icon.rect, window, window_title })
+            Some(Element {
+                id: 0,
+                role: "icon",
+                name: "icon".into(),
+                value: String::new(),
+                rect: icon.rect,
+                window,
+                window_title,
+                source: ItemSource::Icon,
+                runtime_id: None,
+                enabled: true,
+                offscreen: false,
+            })
         })
         .collect()
 }
@@ -1443,6 +1802,32 @@ pub(crate) fn uia_invoke(_name: &str) -> Result<String, String> {
     Err("Background mode is available on Windows only.".into())
 }
 
+#[cfg(windows)]
+fn runtime_id_of(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
+    use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+    unsafe {
+        let array = element.GetRuntimeId().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut valid = false;
+        if let (Ok(lower), Ok(upper)) = (SafeArrayGetLBound(array as *const _, 1), SafeArrayGetUBound(array as *const _, 1)) {
+            valid = true;
+            for index in lower..=upper {
+                let mut value = 0i32;
+                if SafeArrayGetElement(array as *const _, &index, &mut value as *mut i32 as *mut core::ffi::c_void).is_err() {
+                    valid = false;
+                    break;
+                }
+                parts.push(value.to_string());
+            }
+        }
+        let _ = SafeArrayDestroy(array as *const _);
+        (valid && !parts.is_empty()).then(|| parts.join(","))
+    }
+}
+
 #[cfg(windows)] fn read_front_window() -> Result<(String, String, Vec<Element>), String> {
     read_window(front_window().ok_or("no window is in front")?)
 }
@@ -1469,7 +1854,15 @@ pub(crate) fn uia_invoke(_name: &str) -> Result<String, String> {
         let control = automation.CreatePropertyCondition(UIA_IsControlElementPropertyId, &VARIANT::from(true)).map_err(to_err)?;
         let condition = automation.CreateAndCondition(&visible, &control).map_err(to_err)?;
         let cache = automation.CreateCacheRequest().map_err(to_err)?;
-        for property in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_ValueValuePropertyId, UIA_IsPasswordPropertyId] {
+        for property in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+        ] {
             cache.AddProperty(property).map_err(to_err)?;
         }
         let found = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).map_err(to_err)?;
@@ -1503,13 +1896,49 @@ pub(crate) fn uia_invoke(_name: &str) -> Result<String, String> {
             if !named && value.is_empty() && role != "edit" {
                 continue;
             }
-            elements.push(Element { role, name: clip(&name, 80), value: clip(&value, 60), rect: (r.left, r.top, r.right, r.bottom), window: hwnd as isize, window_title: title.clone() });
+            let enabled = element.CachedIsEnabled().map(|flag| flag.as_bool()).unwrap_or(true);
+            let offscreen = element.CachedIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(false);
+            let runtime_id = runtime_id_of(&element);
+            elements.push(Element {
+                id: 0,
+                role,
+                name: clip(&name, 80),
+                value: clip(&value, 60),
+                rect: (r.left, r.top, r.right, r.bottom),
+                window: hwnd as isize,
+                window_title: title.clone(),
+                source: ItemSource::Uia,
+                runtime_id,
+                enabled,
+                offscreen,
+            });
         }
         // Reading order; the caller keeps the first MAX_ELEMENTS and says how many it left out.
         elements.sort_by_key(|e| (e.rect.1 / 8, e.rect.0));
         elements.dedup_by(|a, b| a.role == b.role && a.name == b.name && a.rect == b.rect);
         Ok((title, process, elements))
     }
+}
+
+#[cfg(windows)]
+fn focused_descriptor() -> String {
+    unsafe {
+        let Ok(automation) = automation() else { return String::new() };
+        let Ok(element) = automation.GetFocusedElement() else { return String::new() };
+        let name = element.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+        let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
+        let role = role(control_type, !name.trim().is_empty()).or_else(|| role(control_type, true));
+        match role {
+            Some(role) => format!("{role}:{}", clip(&name, 80)),
+            None if !name.trim().is_empty() => format!("element:{}", clip(&name, 80)),
+            None => String::new(),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn focused_descriptor() -> String {
+    String::new()
 }
 
 #[cfg(windows)] fn focused_text() -> Option<String> {

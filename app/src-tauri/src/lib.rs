@@ -35,7 +35,7 @@ mod tts_piper;
 mod updater;
 mod voice;
 mod voice_models;
-mod frame_diff;
+mod frame_gate;
 #[allow(dead_code)] mod system;
 #[allow(dead_code)]
 pub mod platform;
@@ -83,6 +83,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| notch::open_settings(app)))
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
+            eprintln!("charlie dpi: {}", crate::platform::monitors::dpi_awareness_label());
             let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&settings, &quit])?;
@@ -168,6 +169,7 @@ pub fn run() {
             system::media_seek,
             system::volume_level,
             system::dock::dock_get,
+            frame_gate::frames_stats,
             system::dock::dock_set,
             system::dock::dock_apps,
             system::dock::dock_icons,

@@ -7,7 +7,7 @@ mod stops;
 #[cfg(test)]
 pub(crate) use desktop::item_line;
 pub(crate) use desktop::screen_items;
-pub(crate) use desktop::{current_foreground_window, front_elements_for_fast_lane, front_window_text_in_rect, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, Step, MAX_STEPS};
+pub(crate) use desktop::{current_foreground_window, current_summary, front_elements_for_fast_lane, front_window_text_in_rect, item_rect, item_soft, named_rect, open_app, resolve_item_rect, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
 
@@ -168,8 +168,22 @@ pub(crate) fn sent_keys_lately() -> bool {
     sent != 0 && now_ms().saturating_sub(sent) < 300
 }
 
-/// Runs one model request to act off the async threads: the report the model reads next, and a fresh screenshot to check it by.
-pub(crate) async fn call<L, S>(steps: &serde_json::Value, live: L, hands: &Hands<S>) -> (String, Option<Vec<u8>>)
+/// Result of one act round: the report the model reads next, the fresh screenshot and the screen reading it came with.
+pub(crate) struct ActResult {
+    pub report: String,
+    pub photo: Option<Vec<u8>>,
+    pub pixel_signature: Option<crate::frame_gate::PixelSignature>,
+    pub screen: Option<ScreenSummary>,
+}
+
+impl ActResult {
+    fn report_only(report: String) -> Self {
+        Self { report, photo: None, pixel_signature: None, screen: None }
+    }
+}
+
+/// Runs one model request to act off the async threads: the report the model reads next, plus the fresh screen reading for gating.
+pub(crate) async fn call<L, S>(steps: &serde_json::Value, live: L, hands: &Hands<S>) -> ActResult
 where
     L: Fn() -> bool + Send + 'static,
     S: Fn(Status) + Clone + Send + 'static,
@@ -177,8 +191,8 @@ where
     let parsed = steps.as_array().map(|steps| steps.iter().take(MAX_STEPS + 1).map(|s| serde_json::from_value::<Step>(s.clone())).collect::<Result<Vec<_>, _>>());
     let steps = match parsed {
         Some(Ok(steps)) if !steps.is_empty() && steps.len() <= MAX_STEPS => steps,
-        Some(Ok(_)) | None => return (format!("act needs 1 to {MAX_STEPS} steps"), None),
-        Some(Err(error)) => return (format!("a step was malformed: {error}"), None),
+        Some(Ok(_)) | None => return ActResult::report_only(format!("act needs 1 to {MAX_STEPS} steps")),
+        Some(Err(error)) => return ActResult::report_only(format!("a step was malformed: {error}")),
     };
     let steps = on_monitor(steps, hands.monitor);
     let (status, monitor) = (hands.status.clone(), hands.monitor);
@@ -186,15 +200,26 @@ where
     crate::companion::acting(hands.generation);
     let ran = tauri::async_runtime::spawn_blocking(move || {
         let report = run(&steps, &|| !live(), &status);
-        let photo = crate::platform::screen_capture::capture_monitor_frame(monitor).ok().filter(|(_, mime)| *mime == "image/jpeg").map(|(bytes, _)| bytes);
-        (report, photo)
+        let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
+        let (photo, pixel_signature) = shot.map_or((None, None), |(bytes, _, frame)| {
+            let signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
+            (Some(bytes), signature)
+        });
+        let screen = current_summary();
+        (report, photo, pixel_signature, screen)
     })
     .await;
     match ran {
-        Ok((Ok(report), photo)) => (report, photo),
-        Ok((Err(error), photo)) => (format!("Not done: {error}."), photo),
-        Err(error) => (format!("Not done: {error}."), None),
+        Ok((Ok(report), photo, pixel_signature, screen)) => ActResult { report, photo, pixel_signature, screen },
+        Ok((Err(error), photo, pixel_signature, screen)) => ActResult { report: format!("Not done: {error}."), photo, pixel_signature, screen },
+        Err(error) => ActResult::report_only(format!("Not done: {error}.")),
     }
+}
+
+/// Consumes a numbered item read into the model's item text and its read-only summary for the frame gate.
+pub(crate) fn use_items_with_summary(items: Option<desktop::Items>) -> (Option<String>, Option<ScreenSummary>) {
+    let summary = items.as_ref().map(desktop::Items::summary);
+    (use_items(items), summary)
 }
 
 /// Steps that touch the front window, and so pass the hard-stop check first.
@@ -410,6 +435,38 @@ mod tests {
         let vs = input::VirtualScreen { x: -1920, y: 0, width: 3840, height: 1080 };
         assert_eq!(canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
         assert_eq!(canvas_to_desktop((0.0, 0.0), (-1920, 0, 1920, 1080), vs), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mixed_dpi_two_monitor_mapping() {
+        let vs = input::VirtualScreen { x: 0, y: 0, width: 4480, height: 1440 };
+        let primary = (0, 0, 1920, 1080);
+        let scaled = (1920, 0, 2560, 1440);
+        let to_physical = |(x, y): (f64, f64)| (x * 4480.0 / 1000.0, y * 1440.0 / 1000.0);
+        let primary_centre = canvas_to_desktop((640.0, 360.0), primary, vs);
+        let scaled_centre = canvas_to_desktop((640.0, 360.0), scaled, vs);
+        let (px, py) = to_physical(primary_centre);
+        assert!((px - 960.0).abs() < 0.001 && (py - 540.0).abs() < 0.001, "{primary_centre:?}");
+        let (sx, sy) = to_physical(scaled_centre);
+        assert!((sx - 3200.0).abs() < 0.001 && (sy - 720.0).abs() < 0.001, "{scaled_centre:?}");
+        let (px, py) = to_physical(canvas_to_desktop((0.0, 0.0), primary, vs));
+        assert!((px - 0.0).abs() < 0.001 && (py - 0.0).abs() < 0.001);
+        let (sx, sy) = to_physical(canvas_to_desktop((1280.0, 720.0), scaled, vs));
+        assert!((sx - 4480.0).abs() < 0.001 && (sy - 1440.0).abs() < 0.001, "{sx},{sy}");
+    }
+
+    #[test]
+    fn negative_origin_mapping() {
+        let vs = input::VirtualScreen { x: -1920, y: -1080, width: 3840, height: 2160 };
+        let upper_left = (-1920, -1080, 1920, 1080);
+        let lower_right = (0, 0, 1920, 1080);
+        let to_physical = |(x, y): (f64, f64)| (x * 3840.0 / 1000.0 - 1920.0, y * 2160.0 / 1000.0 - 1080.0);
+        let (l, t) = to_physical(canvas_to_desktop((640.0, 360.0), upper_left, vs));
+        assert!((l - (-960.0)).abs() < 0.001 && (t - (-540.0)).abs() < 0.001, "{l},{t}");
+        let (r, b) = to_physical(canvas_to_desktop((640.0, 360.0), lower_right, vs));
+        assert!((r - 960.0).abs() < 0.001 && (b - 540.0).abs() < 0.001, "{r},{b}");
+        assert_eq!(canvas_to_desktop((640.0, 360.0), upper_left, vs), (250.0, 250.0));
+        assert_eq!(canvas_to_desktop((640.0, 360.0), lower_right, vs), (750.0, 750.0));
     }
 
     #[test]

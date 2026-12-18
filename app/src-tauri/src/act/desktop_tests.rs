@@ -5,7 +5,19 @@ fn step(action: &str) -> Step {
 }
 
 fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i32)) -> Element {
-    Element { role, name: name.into(), value: value.into(), rect, window: 7, window_title: "App".into() }
+    Element {
+        id: 0,
+        role,
+        name: name.into(),
+        value: value.into(),
+        rect,
+        window: 7,
+        window_title: "App".into(),
+        source: ItemSource::Uia,
+        runtime_id: Some("7,1".into()),
+        enabled: true,
+        offscreen: false,
+    }
 }
 
 #[test] fn validation_names_the_missing_piece() {
@@ -119,7 +131,7 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
 
 #[test] #[ignore = "reads the live desktop"] fn probe_look_front_window() {
     let started = std::time::Instant::now();
-    let text = look_settled(false).unwrap();
+    let text = look_settled(false, LookPage::First).unwrap();
     println!("{} ms\n{text}", started.elapsed().as_millis());
 }
 
@@ -332,7 +344,7 @@ fn ocr_lines_are_tagged_with_the_window_at_their_centre_and_other_windows_are_sh
     assert_eq!(lines[0].window_title, "Front");
     assert_eq!(lines[1].window, 9);
     assert_eq!(lines[1].window_title, "Behind - Notepad");
-    let (text, listed) = render_items("Front", "app.exe", 7, &[], &lines, &[], &Focus::default(), 2_000, 20);
+    let (text, listed) = render_items("Front", "app.exe", 7, &[], &lines, &[], &Focus::default(), None, 2_000, 20);
     assert!(text.contains("(in \"Behind - Notepad\")"), "{text}");
     assert!(!text.contains("(in \"Front\")"), "{text}");
     assert_eq!(listed[1].window, 9);
@@ -346,18 +358,18 @@ fn relevance_ranks_interactive_named_and_near_items_first() {
         element("edit", "", "", (40, 40, 160, 80)),
         element("button", "Near button", "", (20, 20, 120, 60)),
     ];
-    let order = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: None });
+    let order = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: None }, None);
     assert_eq!(order, vec![3, 2, 1, 0]);
-    let region = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: Some((880, 880, 1020, 960)) });
+    let region = ranked_indices(&elements, &Focus { cursor: Some((80, 50)), region: Some((880, 880, 1020, 960)) }, None);
     assert_eq!(region[0], 1, "the circled area outweighs the cursor");
-    assert!(relevance(&elements[3], &Focus { cursor: Some((80, 50)), region: None }) > relevance(&elements[1], &Focus { cursor: Some((80, 50)), region: None }));
+    assert!(relevance(&elements[3], &Focus { cursor: Some((80, 50)), region: None }, None) > relevance(&elements[1], &Focus { cursor: Some((80, 50)), region: None }, None));
 }
 
 #[test]
 fn ocr_text_keeps_at_least_a_third_of_the_budget() {
     let controls: Vec<Element> = (0..200).map(|i| element("button", &format!("Control number {i} with a long label"), "", (0, 0, 10, 10))).collect();
     let lines: Vec<Element> = (0..200).map(|i| element("text", &format!("Screen text line {i}"), "", (0, 0, 10, 10))).collect();
-    let (text, listed) = render_items("Busy", "msedge.exe", 7, &controls, &lines, &[], &Focus::default(), 4_000, 60);
+    let (text, listed) = render_items("Busy", "msedge.exe", 7, &controls, &lines, &[], &Focus::default(), None, 4_000, 60);
     let text_count = listed.iter().filter(|e| e.role == "text").count();
     assert!(text_count >= 20, "text kept {text_count} of 60 items");
     let fixed = "Front window: \"Busy\" (msedge.exe). Items (point at or act on by id):".chars().count() + OMITTED_NOTE_RESERVE;
@@ -503,4 +515,163 @@ fn live_click_canvas_centre_lands_monitor_centre() {
     assert_eq!(crate::act::canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
     let single = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1920, height: 1080 };
     assert_eq!(crate::act::canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), single), (500.0, 500.0));
+}
+
+#[test]
+fn snapshot_items_have_generation_and_source() {
+    let mut control = element("button", "Save", "", (10, 10, 90, 40));
+    control.enabled = false;
+    control.offscreen = true;
+    control.runtime_id = Some("42,7".into());
+    let mut ocr = element("text", "Hello from screen", "", (200, 200, 320, 230));
+    ocr.source = ItemSource::Ocr;
+    ocr.runtime_id = None;
+    let mut icon = element("icon", "icon", "", (130, 10, 170, 50));
+    icon.source = ItemSource::Icon;
+    icon.runtime_id = None;
+    let rendered = render_items_page(
+        "App",
+        "app.exe",
+        7,
+        &[control],
+        &[ocr, icon],
+        &[],
+        &Focus::default(),
+        None,
+        4_000,
+        20,
+        1,
+    );
+    let snapshot = snapshot_with("app.exe".into(), 7, rendered.page, rendered.elements.clone());
+    assert!(snapshot.generation >= 1);
+    let summary = snapshot.summary();
+    assert_eq!(summary.generation, snapshot.generation);
+    let _ = (&summary.focused, summary.foreground);
+    assert_eq!(
+        summary.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        (1..=summary.items.len()).collect::<Vec<_>>()
+    );
+    let _: &[crate::act::ItemSnapshot] = &summary.items;
+    let _: Option<crate::act::ScreenSummary> = crate::act::current_summary();
+    let sources: Vec<&str> = summary.items.iter().map(|item| item.source).collect();
+    assert!(sources.contains(&"uia") && sources.contains(&"ocr") && sources.contains(&"icon"), "{sources:?}");
+    let uia = snapshot.elements.iter().find(|element| element.source == ItemSource::Uia).expect("uia item");
+    assert_eq!(uia.runtime_id.as_deref(), Some("42,7"));
+    assert!(!uia.enabled);
+    assert!(uia.offscreen);
+    let ocr = snapshot.elements.iter().find(|element| element.source == ItemSource::Ocr).expect("ocr item");
+    assert_eq!(ocr.runtime_id, None);
+    assert!(ocr.enabled && !ocr.offscreen);
+    let icon = snapshot.elements.iter().find(|element| element.source == ItemSource::Icon).expect("icon item");
+    assert_eq!(icon.runtime_id, None);
+    assert!(icon.enabled && !icon.offscreen);
+    let later = snapshot_with("app.exe".into(), 7, 1, Vec::new());
+    assert!(later.generation > snapshot.generation, "{} > {}", later.generation, snapshot.generation);
+    let items = Items { text: rendered.text, snapshot };
+    assert_eq!(items.generation(), items.snapshot.generation);
+    assert_eq!(items.summary().items, summary.items);
+    assert_eq!(ItemSource::Uia.as_str(), "uia");
+    assert_eq!(ItemSource::Ocr.as_str(), "ocr");
+    assert_eq!(ItemSource::Icon.as_str(), "icon");
+}
+
+#[test]
+fn icon_items_get_position_labels() {
+    let search = element("button", "Search", "", (100, 100, 140, 140));
+    let icon = |rect| {
+        let mut element = element("icon", "icon", "", rect);
+        element.source = ItemSource::Icon;
+        element
+    };
+    let icons = vec![
+        icon((160, 100, 200, 140)),
+        icon((40, 100, 80, 140)),
+        icon((100, 160, 140, 200)),
+        icon((100, 40, 140, 80)),
+    ];
+    let (text, listed) = render_items(
+        "App",
+        "app.exe",
+        7,
+        &[search],
+        &icons,
+        &[],
+        &Focus::default(),
+        None,
+        4_000,
+        20,
+    );
+    assert!(text.contains("[2] icon \"right of #1 Search\""), "{text}");
+    assert!(text.contains("[3] icon \"left of #1 Search\""), "{text}");
+    assert!(text.contains("[4] icon \"below #1 Search\""), "{text}");
+    assert!(text.contains("[5] icon \"above #1 Search\""), "{text}");
+    assert!(listed.iter().filter(|element| element.role == "icon").all(|element| element.name.contains("#1 Search")));
+    let lone = icon((10, 10, 50, 50));
+    let (text, listed) = render_items("App", "app.exe", 7, &[], &[lone], &[], &Focus::default(), None, 2_000, 10);
+    assert_eq!(listed[0].name, "icon");
+    assert!(text.contains("[1] icon \"icon\""), "{text}");
+}
+
+#[test]
+fn ranking_keeps_last_target() {
+    let mut controls: Vec<Element> = (0..80)
+        .map(|i| {
+            let x = 10 + (i % 8) * 30;
+            let y = 10 + (i / 8) * 30;
+            element("button", &format!("Button {i}"), "", (x, y, x + 24, y + 20))
+        })
+        .collect();
+    controls.push(element("button", "Far target", "", (3000, 3000, 3060, 3060)));
+    let target_index = controls.len() - 1;
+    let target = controls[target_index].rect;
+    let focus = Focus { cursor: Some((20, 20)), region: None };
+    let ranked = ranked_indices(&controls, &focus, Some(target));
+    assert_eq!(ranked[0], target_index);
+    assert!(relevance(&controls[target_index], &focus, Some(target)) > relevance(&controls[0], &focus, None));
+    let (_, listed) = render_items("App", "app.exe", 7, &controls, &[], &[], &focus, Some(target), 4_000, 5);
+    assert_eq!(listed.len(), 5);
+    assert!(listed.iter().any(|element| element.name == "Far target"));
+    let (_, first_only) = render_items("App", "app.exe", 7, &controls, &[], &[], &focus, Some(target), 4_000, 1);
+    assert_eq!(first_only.len(), 1);
+    assert_eq!(first_only[0].name, "Far target");
+    assert_eq!(first_only[0].id, 1);
+}
+
+#[test]
+fn item_pages_advance_and_wrap_to_first() {
+    let controls: Vec<Element> = (0..7)
+        .map(|i| element("button", &format!("Item {i}"), "", (i * 100, 0, i * 100 + 80, 40)))
+        .collect();
+    let render_page = |page| {
+        render_items_page("App", "app.exe", 7, &controls, &[], &[], &Focus::default(), None, 4_000, 3, page)
+    };
+    let first = render_page(1);
+    assert_eq!(first.page, 1);
+    assert_eq!(first.elements.iter().map(|element| element.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(
+        first.elements.iter().map(|element| element.name.as_str()).collect::<Vec<_>>(),
+        vec!["Item 0", "Item 1", "Item 2"]
+    );
+    let second = render_page(2);
+    assert_eq!(second.page, 2);
+    assert_eq!(second.elements.iter().map(|element| element.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(
+        second.elements.iter().map(|element| element.name.as_str()).collect::<Vec<_>>(),
+        vec!["Item 3", "Item 4", "Item 5"]
+    );
+    let third = render_page(3);
+    assert_eq!(third.page, 3);
+    assert_eq!(third.elements.iter().map(|element| element.id).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(third.elements[0].name, "Item 6");
+    let wrapped = render_page(9);
+    assert_eq!(wrapped.page, 1);
+    assert_eq!(wrapped.text, first.text);
+    assert_eq!(wrapped.elements, first.elements);
+    assert_eq!(look_page_number(LookPage::First, Some(4)), 1);
+    assert_eq!(look_page_number(LookPage::Page(0), Some(4)), 1);
+    assert_eq!(look_page_number(LookPage::Page(3), Some(1)), 3);
+    assert_eq!(look_page_number(LookPage::Next, None), 1);
+    assert_eq!(look_page_number(LookPage::Next, Some(2)), 3);
+    let look_with_amount: Step = serde_json::from_value(json!({ "action": "look", "amount": 2 })).unwrap();
+    assert_eq!(look_with_amount.amount, Some(2));
 }

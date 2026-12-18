@@ -9,7 +9,6 @@ use tauri::Emitter;
 
 const OWNER: &str = "live";
 const SCREEN_EVERY: Duration = Duration::from_millis(500);
-const ITEMS_EVERY: Duration = Duration::from_secs(3);
 
 type Monitor = (i32, i32, u32, u32);
 type Sink = early::Sink;
@@ -291,30 +290,24 @@ struct SessionView {
     monitor: Option<Monitor>,
 }
 
-struct ScreenStep {
+struct LiveCapture {
     jpeg: Option<Vec<u8>>,
     items: Option<String>,
-    signature: Vec<u8>,
-    changed: bool,
+    screen: Option<crate::act::ScreenSummary>,
+    pixels: Option<crate::frame_gate::PixelSignature>,
 }
 
-fn screen_step(monitor: Monitor, focus: crate::act::Focus, last_signature: Vec<u8>, force: bool, items_due: bool) -> ScreenStep {
-    let reading = crate::act::start_items_read();
+fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCapture {
     let started = Instant::now();
+    let reading = crate::act::start_items_read();
     let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
     let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
-    let signature = frame.as_ref().map(|f| crate::frame_diff::frame_signature(&f.bgra, f.width, f.height)).unwrap_or_default();
-    let visual = last_signature.is_empty() || crate::frame_diff::signature_changed(&last_signature, &signature);
-    let changed = force || visual || (items_due && jpeg.is_some());
-    let items = if changed && (force || items_due) {
-        let items = reading.finish(monitor, frame.as_ref(), &focus);
-        eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
-        // Keep the text for delegate/context only: background refreshes must not renumber ids while the model may be acting.
-        Some(items.text)
-    } else {
-        None
-    };
-    ScreenStep { jpeg, items, signature, changed }
+    let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
+    let items = reading.finish(monitor, frame.as_ref(), &focus);
+    eprintln!("charlie live: items {} in {} ms", items.len(), started.elapsed().as_millis());
+    let screen = Some(items.summary());
+    let text = Some(items.text);
+    LiveCapture { jpeg, items: text, screen, pixels }
 }
 
 async fn send_out(sink: &Sink, value: Value) -> Result<(), String> {
@@ -410,17 +403,22 @@ async fn run_session(
         let sink: Sink = Arc::new(Mutex::new(sink));
 
         let initial_monitor = crate::lock_recovering(&owner).screen_monitor().or_else(crate::platform::monitors::active_monitor_rect).unwrap_or((0, 0, 1920, 1080));
-        let initial = tauri::async_runtime::spawn_blocking(move || screen_step(initial_monitor, crate::act::Focus::default(), Vec::new(), true, true)).await;
-        if let Ok(step) = initial {
+        let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
+        let initial = tauri::async_runtime::spawn_blocking(move || capture_live(initial_monitor, crate::act::Focus::default())).await;
+        if let Ok(capture) = initial {
             {
                 let mut latest = crate::lock_recovering(&view);
-                latest.jpeg = step.jpeg.clone();
-                latest.items = step.items.clone();
+                latest.jpeg = capture.jpeg.clone();
+                latest.items = capture.items.clone();
                 latest.monitor = Some(initial_monitor);
             }
-            if let Some(jpeg) = &step.jpeg {
-                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                let _ = send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+            let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
+            let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), true, bytes);
+            if step.send_image {
+                if let Some(jpeg) = &capture.jpeg {
+                    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                    let _ = send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+                }
             }
         }
 
@@ -462,7 +460,7 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone()));
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();
@@ -521,21 +519,26 @@ async fn run_session(
     }
 }
 
-async fn screen_loop(sink: Sink, stop: Arc<AtomicBool>, mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>, view: Arc<StdMutex<SessionView>>, owner: Arc<StdMutex<OwnerState>>) {
-    let mut last_signature: Vec<u8> = Vec::new();
-    let mut last_items_at: Option<Instant> = None;
-    let mut force = true;
+async fn screen_loop(
+    sink: Sink,
+    stop: Arc<AtomicBool>,
+    mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>,
+    view: Arc<StdMutex<SessionView>>,
+    owner: Arc<StdMutex<OwnerState>>,
+    mut gate: crate::frame_gate::FrameGate,
+) {
     loop {
         let mut monitor_override: Option<Monitor> = None;
         let mut focus = crate::act::Focus::default();
+        let mut forced = false;
         match tokio::time::timeout(SCREEN_EVERY, focus_rx.recv()).await {
             Ok(Ok(request)) => {
                 crate::lock_recovering(&owner).pin(request.owner, request.monitor);
                 monitor_override = Some(request.monitor);
                 focus = request.focus;
-                force = true;
+                forced = true;
             }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => force = true,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => forced = true,
             _ => {}
         }
         if stop.load(Ordering::Acquire) {
@@ -546,38 +549,29 @@ async fn screen_loop(sink: Sink, stop: Arc<AtomicBool>, mut focus_rx: tokio::syn
             .or_else(crate::platform::monitors::active_monitor_rect)
             .or_else(|| crate::lock_recovering(&view).monitor)
             .unwrap_or((0, 0, 1920, 1080));
-        let items_due = force || last_items_at.is_none_or(|at| at.elapsed() >= ITEMS_EVERY);
-        let last_signature_clone = last_signature.clone();
-        let forced = force;
-        let step = match tauri::async_runtime::spawn_blocking(move || screen_step(monitor, focus, last_signature_clone, forced, items_due)).await {
-            Ok(step) => step,
+        let capture = match tauri::async_runtime::spawn_blocking(move || capture_live(monitor, focus)).await {
+            Ok(capture) => capture,
             Err(_) => continue,
         };
-        force = false;
-        if !step.changed {
-            continue;
-        }
-        last_signature = step.signature;
-        {
+        let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
+        let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), forced, bytes);
+        if step.forced || step.pixels_changed || step.items_changed {
             let mut latest = crate::lock_recovering(&view);
             latest.monitor = Some(monitor);
-            if let Some(jpeg) = &step.jpeg {
+            if let Some(jpeg) = &capture.jpeg {
                 latest.jpeg = Some(jpeg.clone());
             }
-            if let Some(items) = &step.items {
+            if let Some(items) = &capture.items {
                 latest.items = Some(items.clone());
             }
         }
-        if let Some(jpeg) = &step.jpeg {
-            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-            if send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
-                break;
+        if step.send_image {
+            if let Some(jpeg) = &capture.jpeg {
+                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                if send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
+                    break;
+                }
             }
-        }
-        if step.items.is_some() {
-            // The numbered list lives in the view for delegate and tool context; it is not pushed as a user turn,
-            // because Live would answer every refresh on its own.
-            last_items_at = Some(Instant::now());
         }
     }
 }
@@ -863,7 +857,7 @@ async fn handle_tool_calls(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
-                    let (report, photo) = crate::act::call(&steps, live, &hands).await;
+                    let crate::act::ActResult { report, photo, .. } = crate::act::call(&steps, live, &hands).await;
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
                         return;
                     }
@@ -929,15 +923,16 @@ async fn handle_tool_calls(
                         let fresh = tauri::async_runtime::spawn_blocking(move || {
                             let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
                             let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
-                            let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default())));
-                            (jpeg, items)
+                            let pixel_signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
+                            let (new_items, screen) = crate::act::use_items_with_summary(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default())));
+                            (jpeg, new_items, pixel_signature, screen)
                         })
                         .await;
-                        let (jpeg, items) = match fresh {
-                            Ok((new_jpeg, new_items)) => (new_jpeg.or(jpeg), new_items.or(items)),
-                            Err(_) => (jpeg, items),
+                        let (jpeg, items, pixel_signature, screen) = match fresh {
+                            Ok((new_jpeg, new_items, new_pixels, new_screen)) => (new_jpeg.or(jpeg), new_items.or(items), new_pixels, new_screen),
+                            Err(_) => (jpeg, items, None, None),
                         };
-                        let input = TurnInput { history: Vec::new(), text: Some(task), wav: None, jpeg, circled: None, items, streamed: false, read_only: false };
+                        let input = TurnInput { history: Vec::new(), text: Some(task), wav: None, jpeg, circled: None, items, pixel_signature, screen, streamed: false, read_only: false };
                         let mut said = Vec::new();
                         match crate::brain::turn(&task_app, input, live, hands, |line| {
                             if !line.say.is_empty() {

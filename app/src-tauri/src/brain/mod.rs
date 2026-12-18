@@ -70,6 +70,10 @@ pub(crate) struct TurnInput {
     pub circled: Option<(f64, f64, f64, f64)>,
     /// The numbered screen items, as text for the model.
     pub items: Option<String>,
+    /// Pixel grid of the screenshot the turn opened with, so later act rounds can tell whether the screen changed.
+    pub pixel_signature: Option<crate::frame_gate::PixelSignature>,
+    /// Screen reading the screenshot opened with, so later act rounds can diff the item list.
+    pub screen: Option<crate::act::ScreenSummary>,
     /// Voice audio and context were already streamed to the warm Live session while the chord was held.
     pub streamed: bool,
     /// Background jobs answer without acting on the PC.
@@ -431,6 +435,27 @@ fn chat_capable(model: &str) -> bool {
     !["live", "native-audio", "tts", "embedding", "imagen", "veo", "image-generation", "aqa"].iter().any(|word| id.contains(word))
 }
 
+/// Builds the user message parts after an act round, gated so an unchanged screen sends text only.
+fn round_content(gate: &mut crate::frame_gate::FrameGate, fresh: &crate::act::ActResult, forced: bool, last: bool) -> Vec<Value> {
+    let bytes = fresh.photo.as_ref().map_or(0, Vec::len);
+    let step = gate.observe(crate::frame_gate::GateMode::Text, fresh.pixel_signature.as_ref(), fresh.screen.as_ref(), forced, bytes);
+    let tail = if last { "\nThis is your last reply for this question: do not act again; tell the user where you got to." } else { "" };
+    let mut content = vec![json!({ "type": "text", "text": format!("Result of your act steps:\n{}{tail}", fresh.report) })];
+    if step.full_list {
+        if let Some(screen) = &fresh.screen {
+            content.push(json!({ "type": "text", "text": format!("Screen items now:\n{}", crate::frame_gate::screen_list(&screen.items)) }));
+        }
+    } else if let Some(note) = &step.note {
+        content.push(json!({ "type": "text", "text": note }));
+    }
+    if step.send_image {
+        if let Some(jpeg) = &fresh.photo {
+            content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg)) } }));
+        }
+    }
+    content
+}
+
 /// Streams one turn and calls `on_line` for each complete spoken line as it arrives; act lines run after the reply, and their report goes back for the next round.
 pub(crate) async fn turn<L, S>(app: &AppHandle, mut input: TurnInput, live: L, hands: crate::act::Hands<S>, mut on_line: impl FnMut(Line)) -> Result<(), String>
 where
@@ -463,6 +488,8 @@ where
     let data = if compatible { PathBuf::new() } else { data_dir(app)? };
     let memory = crate::memory::recall_context(input.text.as_deref()).await;
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages(&input, &memory), 0, false);
+    let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
+    gate.seed(input.pixel_signature.as_ref(), input.screen.as_ref());
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
         let mut take = |mut line: Line| {
@@ -500,17 +527,14 @@ where
             break;
         }
         acted = true;
-        let (report, photo) = crate::act::call(&Value::Array(steps), live.clone(), &hands).await;
+        let forced = steps.iter().any(|step| matches!(step["action"].as_str(), Some("look" | "photo")));
+        let result = crate::act::call(&Value::Array(steps), live.clone(), &hands).await;
         if !live() {
             return Ok(());
         }
-        let last = if round + 1 == ACT_ROUNDS { "\nThis is your last reply for this question: do not act again; tell the user where you got to." } else { "" };
-        let mut result = vec![json!({ "type": "text", "text": format!("Result of your act steps:\n{report}{last}") })];
-        if let Some(jpeg) = photo {
-            result.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg)) } }));
-        }
+        let content = round_content(&mut gate, &result, forced, round + 1 == ACT_ROUNDS);
         messages.push(json!({ "role": "assistant", "content": reply }));
-        messages.push(json!({ "role": "user", "content": result }));
+        messages.push(json!({ "role": "user", "content": content }));
     }
     if spoken == 0 && !acted {
         return Err("The brain sent no reply.".into());
@@ -709,7 +733,7 @@ mod tests {
     #[test]
     fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
         let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
-        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None, streamed: false, read_only: false };
+        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
         let messages = request_body("m", &messages(&input, ""))["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
         assert_eq!(messages[1]["content"], "q2");
@@ -720,7 +744,7 @@ mod tests {
 
     #[test]
     fn request_carries_screen_and_circled_area_without_raw_audio() {
-        let input = TurnInput { history: Vec::new(), text: Some("what is this".into()), wav: None, jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: Some("what is this".into()), wav: None, jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
         let body = request_body("m", &messages(&input, ""));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));
@@ -757,5 +781,29 @@ mod tests {
         assert_eq!(live_key_from(Some(""), Some(""), google, Some("classic-key")), Ok("classic-key".into()));
         assert!(live_key_from(None, None, other, Some("other-key")).is_err());
         assert!(live_key_from(Some(""), Some(""), google, Some("")).is_err());
+    }
+
+    #[test]
+    fn text_round_unchanged_sends_text_only() {
+        let path = std::env::temp_dir().join(format!("charlie-brain-frames-{}.jsonl", uuid::Uuid::new_v4()));
+        let (width, height) = (64u32, 36u32);
+        let frame = vec![90u8; (width * height * 4) as usize];
+        let pixels = crate::frame_gate::pixel_signature(&frame, width, height);
+        let screen = crate::act::ScreenSummary {
+            generation: 7,
+            items: vec![crate::act::ItemSnapshot { id: 1, source: "uia", role: "button", name: "Save".into(), value: String::new(), rect: (0, 0, 80, 32) }],
+            focused: String::new(),
+            foreground: 1,
+        };
+        let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
+        gate.seed(Some(&pixels), Some(&screen));
+        let fresh = crate::act::ActResult { report: "Looked.".into(), photo: Some(vec![1, 2, 3]), pixel_signature: Some(pixels), screen: Some(screen) };
+        let content = round_content(&mut gate, &fresh, false, false);
+        assert!(content.iter().all(|part| part["type"] == "text"), "unchanged round must not attach an image: {content:?}");
+        assert!(content.iter().any(|part| part["type"] == "text" && part["text"] == "Screen unchanged since your last look (generation 7)"), "{content:?}");
+        assert_eq!(content[0]["text"], "Result of your act steps:\nLooked.");
+        let stats = crate::frame_gate::read_stats(&path);
+        assert_eq!((stats.considered, stats.sent, stats.skipped), (1, 0, 1));
+        let _ = std::fs::remove_file(path);
     }
 }

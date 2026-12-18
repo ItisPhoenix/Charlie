@@ -226,12 +226,44 @@ fn live_task_panic_clears_handle() {
 
 #[test]
 fn frames_changed_enough_are_noticed_but_still_frames_are_ignored() {
-    let before = vec![100u8; 16 * 9];
-    let same = before.clone();
-    let mut moved = before.clone();
-    for value in moved.iter_mut().take(30) {
-        *value = 190;
+    let (width, height) = (64u32, 36u32);
+    let still = vec![100u8; (width * height * 4) as usize];
+    let baseline = crate::frame_gate::pixel_signature(&still, width, height);
+    let same = crate::frame_gate::pixel_signature(&still, width, height);
+    assert_eq!(crate::frame_gate::pixel_changes(&baseline, &same, 2.0), None);
+    let mut moved = still.clone();
+    for y in 6..8 {
+        for x in 10..12 {
+            let offset = (y * width as usize + x) * 4;
+            moved[offset..offset + 4].fill(190);
+        }
     }
-    assert!(!crate::frame_diff::signature_changed(&before, &same));
-    assert!(crate::frame_diff::signature_changed(&before, &moved));
+    let changed = crate::frame_gate::pixel_signature(&moved, width, height);
+    assert!(crate::frame_gate::pixel_changes(&baseline, &changed, 2.0).is_some());
+}
+
+#[test]
+fn live_has_no_timed_frame() {
+    let source = include_str!("continuous.rs");
+    assert!(!source.contains("ITEMS_EVERY"));
+    assert!(!source.contains("last_items_at"));
+    let path = std::env::temp_dir().join(format!("charlie-live-frames-{}.jsonl", uuid::Uuid::new_v4()));
+    let frame = vec![90u8; 64 * 36 * 4];
+    let pixels = crate::frame_gate::pixel_signature(&frame, 64, 36);
+    let screen = crate::act::ScreenSummary {
+        generation: 1,
+        items: vec![crate::act::ItemSnapshot { id: 1, source: "uia", role: "button", name: "Save".into(), value: String::new(), rect: (0, 0, 80, 32) }],
+        focused: String::new(),
+        foreground: 1,
+    };
+    let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
+    let first = gate.observe(crate::frame_gate::GateMode::Live, Some(&pixels), Some(&screen), true, 900);
+    assert!(first.send_image);
+    std::thread::sleep(Duration::from_millis(550));
+    let second = gate.observe(crate::frame_gate::GateMode::Live, Some(&pixels), Some(&screen), false, 900);
+    assert!(!second.send_image, "a still screen must not be resent just because time passed");
+    let stats = crate::frame_gate::read_stats(&path);
+    assert_eq!((stats.considered, stats.sent, stats.skipped), (2, 1, 1));
+    assert_eq!(stats.bytes_not_sent, 900);
+    let _ = std::fs::remove_file(path);
 }

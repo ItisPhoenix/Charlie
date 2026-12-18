@@ -79,6 +79,28 @@ fn work_area(monitor: &Monitor) -> (i32, i32, u32, u32) {
     }
 }
 
+/// The process's DPI awareness mode, for the startup log and self-test.
+#[cfg(windows)]
+pub(crate) fn dpi_awareness_label() -> &'static str {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetThreadDpiAwarenessContext() -> isize;
+        fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> i32;
+    }
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    let context = unsafe { GetThreadDpiAwarenessContext() };
+    if unsafe { AreDpiAwarenessContextsEqual(context, PER_MONITOR_AWARE_V2) } != 0 {
+        "PER_MONITOR_AWARE_V2"
+    } else {
+        "not PER_MONITOR_AWARE_V2"
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn dpi_awareness_label() -> &'static str {
+    "per-monitor-v2 unavailable on this platform"
+}
+
 pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
     let labels = crate::platform::screen_capture::overlay_labels(app.webview_windows().into_keys());
     let window = match labels.first().and_then(|label| app.get_webview_window(label.as_str())) {
@@ -201,4 +223,17 @@ pub(crate) fn cursor_monitor_rect() -> Option<(i32, i32, u32, u32)> {
 #[cfg(not(windows))]
 pub(crate) fn front_monitor_rect() -> Option<(i32, i32, u32, u32)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpi_awareness_is_per_monitor_aware_v2() {
+        #[cfg(windows)]
+        assert_eq!(dpi_awareness_label(), "PER_MONITOR_AWARE_V2");
+        #[cfg(not(windows))]
+        assert!(!dpi_awareness_label().is_empty());
+    }
 }
