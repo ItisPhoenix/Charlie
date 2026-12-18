@@ -512,10 +512,10 @@ fn probe_local_pipeline() {
 #[test]
 fn live_click_canvas_centre_lands_monitor_centre() {
     let vs = crate::act::input::VirtualScreen { x: -1920, y: 0, width: 3840, height: 1080 };
-    assert_eq!(crate::act::canvas_to_desktop((640.0, 360.0), (-1920, 0, 1920, 1080), vs), (250.0, 500.0));
-    assert_eq!(crate::act::canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
+    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (-1920, 0, 1920, 1080), vs), (250.0, 500.0));
+    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
     let single = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1920, height: 1080 };
-    assert_eq!(crate::act::canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), single), (500.0, 500.0));
+    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), single), (500.0, 500.0));
 }
 
 #[test]

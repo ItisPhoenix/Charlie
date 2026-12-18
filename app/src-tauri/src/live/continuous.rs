@@ -209,9 +209,8 @@ pub(crate) fn live_set_screen_paused(app: &AppHandle, paused: bool) -> bool {
 
 pub(crate) fn live_stop_now(app: &AppHandle) {
     interrupt_continuous();
-    if continuous_active() {
-        let _ = app.emit_to("island", "notch://state", listen_state());
-    }
+    pause_continuous(true);
+    let _ = app.emit_to("island", "notch://state", listen_state());
 }
 
 fn stop_handle() -> bool {
@@ -626,6 +625,50 @@ fn clean_label(raw: &str) -> String {
     }
 }
 
+/// True when the spoken request asks Charlie to do something on the PC; commands stay silent unless the user asked a question.
+fn is_command_like(text: &str) -> bool {
+    let stripped = strip_filler(text.trim());
+    let lower = stripped.to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "open" | "launch"
+            | "start"
+            | "click"
+            | "double"
+            | "right"
+            | "tap"
+            | "press"
+            | "type"
+            | "write"
+            | "scroll"
+            | "focus"
+            | "close"
+            | "minimize"
+            | "maximize"
+            | "drag"
+            | "select"
+            | "copy"
+            | "paste"
+            | "save"
+            | "run"
+            | "send"
+            | "delete"
+            | "switch"
+            | "go"
+            | "turn"
+            | "put"
+            | "make"
+            | "set"
+            | "search"
+            | "play"
+            | "pause"
+            | "stop"
+            | "characters"
+    ) || lower.contains(" and write ")
+        || lower.contains(" and type ")
+}
+
 /// Merges partial transcript chunks so local stop/go-on phrases are spotted while the user is still speaking.
 fn append_partial(partial: &mut String, chunk: &str) {
     early::append_chunk(partial, chunk);
@@ -929,7 +972,8 @@ async fn receive_loop(
     let mut index = 0u32;
     let mut resumption: Option<String> = None;
     let mut handled_command: Option<VoiceCommand> = None;
-    let mut stream_executed: Vec<Value> = Vec::new();
+    let stream_done: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+    let mut allow_speech = false;
     loop {
         if stop.load(Ordering::Acquire) {
             stop_speaking(queue, &mut held);
@@ -944,20 +988,27 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-
-            stream_executed.clear();
+            allow_speech = false;
+            crate::lock_recovering(&stream_done).clear();
         }
-        // Run clear spoken steps instantly instantly while the user keeps talking: no network round trip.
+        // Run clear spoken steps instantly while the user keeps talking: no network round trip.
         if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
             let steps = fast_spoken_steps(&user_text);
-            if steps.len() > stream_executed.len() && steps[..stream_executed.len()] == stream_executed[..] {
-                let new_steps: Vec<Value> = steps[stream_executed.len()..].to_vec();
-                stream_executed.extend(new_steps.iter().cloned());
+            let new_steps = {
+                let mut done = crate::lock_recovering(&stream_done);
+                if steps.len() > done.len() && steps[..done.len()] == done[..] {
+                    let fresh: Vec<Value> = steps[done.len()..].to_vec();
+                    done.extend(fresh.iter().cloned());
+                    Some(fresh)
+                } else {
+                    None
+                }
+            };
+            if let Some(new_steps) = new_steps {
                 let (overlay, monitor) = crate::lock_recovering(&owner).target_for_tool(false);
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay), Some(monitor));
                 let generation = crate::companion::current_generation();
                 let hands = crate::act::Hands { monitor, generation, status };
-                let task_sink = sink.clone();
                 let task_stop = stop.clone();
                 let task_cancel = cancel.clone();
                 let task_epoch = tool_epoch.clone();
@@ -974,16 +1025,7 @@ async fn receive_loop(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
-                    let result = crate::act::call(&Value::Array(new_steps), live, &hands).await;
-                    if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    let report = result.report.trim().to_string();
-                    if !report.is_empty() && !task_stop.load(Ordering::Acquire) {
-                        let short: String = report.chars().take(600).collect();
-                        let note = format!("System note: already done while the user was still speaking: {short}. Do not repeat those steps; continue only with what is still left.");
-                        let _ = send_out(&task_sink, json!({ "realtimeInput": { "text": note } })).await;
-                    }
+                    let _ = crate::act::call(&Value::Array(new_steps), live, &hands).await;
                 });
                 crate::lock_recovering(&tasks).push(handle);
             }
@@ -1016,8 +1058,8 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-
-            stream_executed.clear();
+            allow_speech = false;
+            crate::lock_recovering(&stream_done).clear();
             crate::lock_recovering(&owner).release();
             turn_active.store(false, Ordering::Release);
             let _ = app.emit_to("island", "notch://state", listen_state());
@@ -1044,7 +1086,7 @@ async fn receive_loop(
         }
         if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
             note_response_started(&view);
-            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, options, &activity).await;
+            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, options, &activity, &stream_done).await;
         }
         let content = &frame["serverContent"];
         if content.is_null() {
@@ -1054,7 +1096,7 @@ async fn receive_loop(
             if !text.trim().is_empty() {
                 append_partial(&mut partial, text);
                 early::append_chunk(&mut user_text, text);
-
+                allow_speech = !is_command_like(&user_text) || crate::tts_text::asked_question(&user_text);
             }
             if let Some(command) = crate::listen::parse_voice_command(&partial) {
                 match command {
@@ -1065,8 +1107,8 @@ async fn receive_loop(
                         ticked = false;
                         user_text.clear();
                         partial.clear();
-
-                        stream_executed.clear();
+                        allow_speech = false;
+                        crate::lock_recovering(&stream_done).clear();
                     }
                     VoiceCommand::GoOn if handled_command != Some(VoiceCommand::GoOn) => {
                         handled_command = Some(VoiceCommand::GoOn);
@@ -1087,7 +1129,7 @@ async fn receive_loop(
             }
         }
         let model_activity = content["modelTurn"].is_object() || content["outputTranscription"].is_object();
-        if model_activity {
+        if model_activity && allow_speech {
             note_response_started(&view);
             response_open = true;
             speaking = true;
@@ -1134,16 +1176,18 @@ async fn receive_loop(
             ticked = false;
             user_text.clear();
             partial.clear();
-
-            stream_executed.clear();
+            allow_speech = false;
+            crate::lock_recovering(&stream_done).clear();
         }
         if content["turnComplete"] == true {
             crate::lock_recovering(&output_gate).turn_complete();
             crate::lock_recovering(&wake_gate).end_turn();
             handled_command = None;
             response_open = false;
+            user_text.clear();
             partial.clear();
-
+            allow_speech = false;
+            crate::lock_recovering(&stream_done).clear();
             let rest = transcript.trim().to_string();
             transcript.clear();
             if !rest.is_empty() {

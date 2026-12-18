@@ -86,7 +86,7 @@ impl<'a> SetupOptions<'a> {
 /// Tool text follows the active Control mode instead of always claiming real mouse control.
 fn act_description(mode: ControlMode) -> &'static str {
     match mode {
-        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y on the 1280x720 screenshot canvas.",
+        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y from 0 to 1000 across the screenshot.",
         ControlMode::Background => "Operates the PC with UI Automation controls without moving the user's mouse (clicks only), step by step, and reports what happened with the fresh screen controls afterwards.",
         ControlMode::DryRun => "Reports only what would be done; touches nothing.",
         ControlMode::Guide => "Tells the user what to do, step by step, without touching the mouse or keyboard.",

@@ -153,7 +153,7 @@ pub(super) async fn screen_loop(
     view: Arc<StdMutex<SessionView>>,
     owner: Arc<StdMutex<OwnerState>>,
     mut gate: crate::frame_gate::FrameGate,
-    activity: Arc<Activity>,
+    _activity: Arc<Activity>,
     share: ScreenShare,
 ) {
     let mut forced_pending = false;
@@ -176,8 +176,7 @@ pub(super) async fn screen_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if screen_paused() || activity.paused_for_screen() {
-            // Keep the gate's last observation so the next unpaused frame is compared against what was sent.
+        if screen_paused() {
             continue;
         }
         if SCREEN_REQUESTED.swap(false, Ordering::AcqRel) {
@@ -241,6 +240,23 @@ pub(super) async fn screen_loop(
             if let Some(jpeg) = &capture.jpeg {
                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                 if send_out(&sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
+                    break;
+                }
+            }
+        }
+        if step.items_changed {
+            if let Some(items) = &capture.items {
+                let text = format!(
+                    "Screen controls update only; do not reply to this message, it is not a request. Current on-screen controls:\n{}",
+                    items.chars().take(2500).collect::<String>()
+                );
+                let context = serde_json::json!({
+                    "clientContent": {
+                        "turns": [{ "role": "user", "parts": [{ "text": text }] }],
+                        "turnComplete": false
+                    }
+                });
+                if send_out(&sink, context).await.is_err() {
                     break;
                 }
             }

@@ -1788,13 +1788,16 @@ fn read_root_window_elements(window: isize) -> Result<Vec<Element>, String> {
     read_window_for_platform(window).map(|(_, _, elements)| elements)
 }
 
-/// Ground a listed id: fresh snapshots use the listed element; stale ones re-read its root window UI Automation and re-match.
+/// Ground a listed id from the current snapshot directly; no slow window re-read before a click or type.
 fn ground_id(id: usize) -> Result<Element, String> {
     let snapshot = crate::lock_recovering(&LAST)
         .clone()
         .ok_or_else(|| format!("target_lost: there is no element list yet; look again before acting on item {id}"))?;
-    let stale = snapshot_is_stale(&snapshot);
-    let element = ground_element_with(&snapshot, id, stale, read_root_window_elements)?;
+    let element = id
+        .checked_sub(1)
+        .and_then(|index| snapshot.elements.get(index))
+        .cloned()
+        .ok_or_else(|| format!("target_lost: element {id} is not in the last list; look again before acting"))?;
     record_last_target(element.rect);
     Ok(element)
 }

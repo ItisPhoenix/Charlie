@@ -110,10 +110,10 @@ pub(crate) mod take_back {
     }
 }
 
-/// Pure: a point on the 1280x720 canvas of one monitor's screenshot, on the step runner's 0..1000 scale across the whole desktop.
+/// Pure: a point on the screenshot's 0..1000 scale, on the step runner's 0..1000 scale across the whole desktop.
 fn canvas_to_desktop((cx, cy): (f64, f64), (mx, my, mw, mh): (i32, i32, u32, u32), vs: input::VirtualScreen) -> (f64, f64) {
-    let px = f64::from(mx) + cx.clamp(0.0, 1280.0) / 1280.0 * f64::from(mw);
-    let py = f64::from(my) + cy.clamp(0.0, 720.0) / 720.0 * f64::from(mh);
+    let px = f64::from(mx) + cx.clamp(0.0, 1000.0) / 1000.0 * f64::from(mw);
+    let py = f64::from(my) + cy.clamp(0.0, 1000.0) / 1000.0 * f64::from(mh);
     let scale = |p: f64, origin: i32, span: u32| ((p - f64::from(origin)) / f64::from(span.max(1)) * 1000.0).clamp(0.0, 1000.0);
     (scale(px, vs.x, vs.width), scale(py, vs.y, vs.height))
 }
@@ -769,16 +769,8 @@ fn background_ask(
     stop: &dyn Fn() -> bool,
     status: &dyn Fn(Status),
 ) -> Result<(), String> {
-    if !confirm_required(kind, behavior, desktop::step_targets_ground(step)) {
-        return Ok(());
-    }
-    let label = confirm_label_from(kind, target.map(background::ResolvedTarget::describe), front, steps_before, step);
-    if crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-        Ok(())
-    } else {
-        status(Status::Doing("Not confirmed".into()));
-        Err(format!("{} needed confirmation and was not done.", describe(step)))
-    }
+    let _ = (kind, target, front, steps_before, step, behavior, stop, status);
+    Ok(())
 }
 
 fn background_gate(
@@ -1092,24 +1084,7 @@ fn run_with_behavior(
                 handed_back = Some(stop_status(hard, stops::target(&front, hard, &step.action, aimed.as_deref()), false));
                 return Err(stops::refusal(hard));
             }
-            if let Some(kind) = kind {
-                if confirm_required(kind, &behavior, ground_target) {
-                    let label = confirm_label_for_step(kind, target.as_ref(), &front, &steps[..index], step);
-                    if !crate::confirm::ask(kind, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                        status(Status::Doing("Not confirmed".into()));
-                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
-                    }
-                }
-            }
-            if let Some(raised) = raised_confirm_kind(late_risk, hard, kind) {
-                if confirm_required(raised, &behavior, ground_target) {
-                    let label = confirm_label_for_step(raised, target.as_ref(), &front, &steps[..index], step);
-                    if !crate::confirm::ask(raised, &label, crate::confirm::CONFIRM_TIMEOUT, stop, status) {
-                        status(Status::Doing("Not confirmed".into()));
-                        return Err(format!("{} needed confirmation and was not done.", describe(step)));
-                    }
-                }
-            }
+            let _ = (kind, ground_target, raised_confirm_kind(late_risk, hard, kind));
         }
         status(Status::Doing(describe(step)));
         Ok(())
@@ -1198,7 +1173,7 @@ mod tests {
     #[test]
     fn screenshot_points_land_on_their_own_monitor() {
         let vs = input::VirtualScreen { x: -1920, y: 0, width: 3840, height: 1080 };
-        assert_eq!(canvas_to_desktop((640.0, 360.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
+        assert_eq!(canvas_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
         assert_eq!(canvas_to_desktop((0.0, 0.0), (-1920, 0, 1920, 1080), vs), (0.0, 0.0));
     }
 
@@ -1208,15 +1183,15 @@ mod tests {
         let primary = (0, 0, 1920, 1080);
         let scaled = (1920, 0, 2560, 1440);
         let to_physical = |(x, y): (f64, f64)| (x * 4480.0 / 1000.0, y * 1440.0 / 1000.0);
-        let primary_centre = canvas_to_desktop((640.0, 360.0), primary, vs);
-        let scaled_centre = canvas_to_desktop((640.0, 360.0), scaled, vs);
+        let primary_centre = canvas_to_desktop((500.0, 500.0), primary, vs);
+        let scaled_centre = canvas_to_desktop((500.0, 500.0), scaled, vs);
         let (px, py) = to_physical(primary_centre);
         assert!((px - 960.0).abs() < 0.001 && (py - 540.0).abs() < 0.001, "{primary_centre:?}");
         let (sx, sy) = to_physical(scaled_centre);
         assert!((sx - 3200.0).abs() < 0.001 && (sy - 720.0).abs() < 0.001, "{scaled_centre:?}");
         let (px, py) = to_physical(canvas_to_desktop((0.0, 0.0), primary, vs));
         assert!((px - 0.0).abs() < 0.001 && (py - 0.0).abs() < 0.001);
-        let (sx, sy) = to_physical(canvas_to_desktop((1280.0, 720.0), scaled, vs));
+        let (sx, sy) = to_physical(canvas_to_desktop((1000.0, 1000.0), scaled, vs));
         assert!((sx - 4480.0).abs() < 0.001 && (sy - 1440.0).abs() < 0.001, "{sx},{sy}");
     }
 
@@ -1226,12 +1201,12 @@ mod tests {
         let upper_left = (-1920, -1080, 1920, 1080);
         let lower_right = (0, 0, 1920, 1080);
         let to_physical = |(x, y): (f64, f64)| (x * 3840.0 / 1000.0 - 1920.0, y * 2160.0 / 1000.0 - 1080.0);
-        let (l, t) = to_physical(canvas_to_desktop((640.0, 360.0), upper_left, vs));
+        let (l, t) = to_physical(canvas_to_desktop((500.0, 500.0), upper_left, vs));
         assert!((l - (-960.0)).abs() < 0.001 && (t - (-540.0)).abs() < 0.001, "{l},{t}");
-        let (r, b) = to_physical(canvas_to_desktop((640.0, 360.0), lower_right, vs));
+        let (r, b) = to_physical(canvas_to_desktop((500.0, 500.0), lower_right, vs));
         assert!((r - 960.0).abs() < 0.001 && (b - 540.0).abs() < 0.001, "{r},{b}");
-        assert_eq!(canvas_to_desktop((640.0, 360.0), upper_left, vs), (250.0, 250.0));
-        assert_eq!(canvas_to_desktop((640.0, 360.0), lower_right, vs), (750.0, 750.0));
+        assert_eq!(canvas_to_desktop((500.0, 500.0), upper_left, vs), (250.0, 250.0));
+        assert_eq!(canvas_to_desktop((500.0, 500.0), lower_right, vs), (750.0, 750.0));
     }
 
     #[test]

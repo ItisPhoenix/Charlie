@@ -102,6 +102,7 @@ pub(super) async fn handle_tool_calls(
     turn_active: &Arc<AtomicBool>,
     options: &LiveOptions,
     activity: &Arc<Activity>,
+    stream_done: &Arc<StdMutex<Vec<Value>>>,
 ) {
     let mut responses = Vec::new();
     let epoch = tool_epoch.load(Ordering::Acquire);
@@ -160,7 +161,20 @@ pub(super) async fn handle_tool_calls(
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
                 }
-                let steps = args["steps"].clone();
+                let mut steps = args["steps"].clone();
+                let empty = {
+                    let done = crate::lock_recovering(stream_done);
+                    if let Some(array) = steps.as_array_mut() {
+                        array.retain(|step| !done.contains(step));
+                    }
+                    steps.as_array().is_none_or(|array| array.is_empty())
+                };
+                if empty {
+                    let response = json!({ "id": id, "name": name, "response": { "result": "Those steps were already done while the user was speaking. Stay silent unless the user asked a question." } });
+                    crate::lock_recovering(ledger).remember(&id, response.clone());
+                    responses.push(response);
+                    continue;
+                }
                 if steps_request_screen(&steps) {
                     request_screen();
                 }
