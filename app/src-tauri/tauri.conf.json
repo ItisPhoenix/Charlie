@@ -1,0 +1,98 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Charlie",
+  "version": "0.1.0",
+  "identifier": "dev.charlie.app",
+  "build": {
+    "beforeDevCommand": "pnpm run dev",
+    "devUrl": "http://127.0.0.1:5193",
+    "beforeBuildCommand": "pnpm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "island",
+        "title": "Charlie island",
+        "url": "island.html",
+        "width": 420,
+        "height": 160,
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": false,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "label": "livepill",
+        "title": "Charlie Live",
+        "url": "livepill.html",
+        "width": 300,
+        "height": 52,
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": false,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "label": "onboarding",
+        "title": "Welcome to Charlie",
+        "url": "onboarding.html",
+        "width": 560,
+        "height": 700,
+        "resizable": false,
+        "skipTaskbar": true,
+        "center": true,
+        "visible": false,
+        "focus": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:5193 http://127.0.0.1:5193; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "Charlie",
+    "shortDescription": "Charlie cursor companion",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "headerImage": "../../design/installer/header.bmp",
+        "sidebarImage": "../../design/installer/sidebar.bmp",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

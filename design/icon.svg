@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="1024" height="1024" role="img" aria-label="Charlie app icon: highlighter pointer mark on a graphite tile">
+  <rect width="96" height="96" rx="22" fill="#18181a"/>
+  <svg x="18" y="18" width="60" height="60" viewBox="0 0 24 24" aria-hidden="true">
+    <path fill="#ffd84d" stroke="#1a1a1a" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke" d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z"/>
+  </svg>
+</svg>

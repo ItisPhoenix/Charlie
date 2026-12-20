@@ -1,0 +1,147 @@
+/* Settings sits inside the Ink panel shell; the header, nav and page body follow the approved mockup. */
+.settings {
+  display: grid;
+  grid-template-columns: 206px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  box-sizing: border-box;
+  background: var(--ink-pBg);
+  color: var(--ink-pFg);
+  font-family: var(--ink-font);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: normal;
+  text-align: left;
+  -webkit-font-smoothing: antialiased;
+}
+.settings * { box-sizing: border-box; }
+.settings button:focus-visible, .settings input:focus-visible, .settings textarea:focus-visible {
+  outline: 2px solid var(--ink-focus);
+  outline-offset: 2px;
+}
+.settings .ink-seg button:focus-visible, .settings .ink-toggle:focus-visible, .settings [role="radio"]:focus-visible, .settings [role="switch"]:focus-visible {
+  outline: 2px solid var(--ink-focus);
+  outline-offset: 2px;
+}
+
+.settings-bar {
+  grid-column: 1 / -1;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 12px 12px 18px;
+  border-bottom: 1px solid var(--ink-pLine);
+}
+.settings-mark { flex: none; display: grid; place-items: center; }
+.settings-title { font-size: 15px; font-weight: 600; color: var(--ink-pFg); text-wrap: balance; }
+.settings-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink-ok);
+  animation: cfade .3s ease both;
+}
+.settings-saved svg { width: 14px; height: 14px; }
+.settings-esc {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-pFg2);
+  white-space: nowrap;
+}
+.settings-esc kbd {
+  font-family: var(--ink-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--ink-kbdBg);
+  border: var(--ink-kbdBd);
+  color: var(--ink-kbdFg);
+  box-shadow: var(--ink-kbdSh);
+}
+.shell-btn {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: var(--ink-b2Bd);
+  border-radius: var(--ink-iconR);
+  background: var(--ink-b2Bg);
+  color: var(--ink-pFg);
+  box-shadow: var(--ink-b2Sh);
+  cursor: pointer;
+}
+
+.side {
+  grid-column: 1;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 10px;
+  border-right: 1px solid var(--ink-pLine);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-pLine) transparent;
+  animation: cfade .4s ease var(--ink-fadeDelay) both;
+}
+.side button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--ink-navR);
+  background: transparent;
+  color: var(--ink-navFg0);
+  font: 500 14px/1.2 var(--ink-font);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ink-dur) var(--ink-ease), color var(--ink-dur) var(--ink-ease);
+}
+.side button:hover { filter: brightness(1.18); color: var(--ink-navFg); }
+.side button.on { background: var(--ink-hl-swipe) center / 100% 100% no-repeat; color: var(--brand-highlightInk); font-weight: 600; }
+.side svg { width: 17px; height: 17px; flex: none; }
+.side-version { margin-top: auto; padding: 8px 12px 2px; font-size: 12px; color: var(--ink-pFg2); }
+
+.main {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px 20px 22px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-pLine) transparent;
+  animation: cfade .4s ease var(--ink-fadeDelay) both;
+}
+.ink-page-head { display: flex; flex-direction: column; gap: 2px; padding: 2px 2px 0; }
+.ink-page-head h2 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink-pFg);
+  text-wrap: balance;
+}
+.ink-page-head p { margin: 0; font-size: 13.5px; color: var(--ink-pFg2); text-wrap: pretty; }
+
+@media (prefers-reduced-motion: reduce) {
+  .settings, .settings *, .settings *::before, .settings *::after {
+    animation: none !important;
+    transition-duration: .15s !important;
+  }
+}

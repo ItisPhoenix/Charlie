@@ -1,0 +1,47 @@
+import type { BrainKind } from "./brainUrl";
+
+export interface BrainSettingsView {
+  base_url: string;
+  model: string;
+  has_key: boolean;
+  has_live_key: boolean;
+  brain_kind: BrainKind;
+  live_model: string;
+  provider: "compatible" | "codex" | "claude";
+  cli_model: string;
+  provider_id?: string;
+  backup_brain?: string | null;
+  listen?: "hold" | "wake" | "always";
+  live_voice?: string;
+  live_echo_tail_ms?: number;
+  live_silence_ms: number;
+  live_sensitivity: string;
+  live_screen: string;
+  audio_output?: string;
+  delegate_hermes?: boolean;
+}
+
+/** Full brain_save payload so a page changing one field keeps every other saved brain choice. */
+export function brainSaveArgs(view: BrainSettingsView, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    baseUrl: view.base_url,
+    model: view.model,
+    key: null,
+    liveKey: null,
+    brainKind: view.brain_kind,
+    liveModel: view.live_model,
+    provider: view.provider,
+    cliModel: view.cli_model,
+    providerId: view.provider_id ?? "",
+    backupBrain: view.backup_brain ?? null,
+    listen: view.listen ?? "hold",
+    liveVoice: view.live_voice ?? "",
+    liveEchoTailMs: view.live_echo_tail_ms ?? 600,
+    liveSilenceMs: view.live_silence_ms,
+    liveSensitivity: view.live_sensitivity,
+    liveScreen: view.live_screen,
+    audioOutput: view.audio_output ?? "auto",
+    delegateHermes: Boolean(view.delegate_hermes),
+    ...overrides,
+  };
+}

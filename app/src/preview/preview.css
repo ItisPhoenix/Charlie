@@ -1,0 +1,235 @@
+/* Dev-only preview harness styles. The stage and gallery chrome mirror the approved Ink reference canvas. */
+html, body, #root {
+  margin: 0 !important;
+  padding: 0;
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+  background: #f6f3ec !important;
+}
+.pv-wrap { width: 1180px; margin: 0 auto; padding: 0.5px 18px 0; box-sizing: border-box; }
+.pv-stage {
+  position: relative;
+  border-radius: 22px;
+  overflow: hidden;
+  padding-bottom: 28px;
+  font-family: var(--ink-font);
+  color: var(--ink-pFg);
+}
+.pv-stage.pv-desk { background: #18181a; }
+.pv-stage.pv-light { background: #f6f3ec; }
+.pv-replay { position: absolute; right: 16px; bottom: 16px; z-index: 5; display: flex; gap: 8px; }
+.pv-replay button {
+  min-height: 36px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+  font-family: var(--ink-font);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: normal;
+  cursor: pointer;
+}
+.pv-replay .pv-play { gap: 7px; border: 0; background: var(--ink-bBg); color: var(--ink-bFg); }
+.pv-replay .pv-slow { gap: 8px; border: 1px solid var(--ink-pLine); background: var(--ink-b2Bg); color: var(--ink-b2Fg); }
+.pv-replay .pv-slow i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-pFg2); display: block; }
+
+.pv-panel-hang { position: relative; width: 900px; margin: 0 auto; }
+.pv-settings-shell {
+  position: relative;
+  height: 620px;
+  box-sizing: border-box;
+  background: var(--ink-pBg);
+  border: 1px solid var(--ink-pLine);
+  border-top: 0;
+  border-radius: 0 0 28px 28px;
+  box-shadow: var(--ink-pSh);
+  overflow: hidden;
+}
+.pv-welcome-hang { width: 560px; margin: 40px auto 0; }
+.pv-welcome-shell { height: 700px; border-radius: 28px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, .55); }
+
+.pv-notch-closed { display: flex; flex-direction: column; align-items: center; gap: 180px; }
+.pv-notch-closed p { margin: 0; font-size: 15px; color: var(--ink-deskFg); }
+
+.pv-island-content { display: flex; flex-direction: column; align-items: center; gap: 26px; }
+.pv-idle-section { width: 100%; max-width: 900px; padding: 0 20px; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; }
+.pv-idle-section h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink-deskFg); }
+.pv-idle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.pv-idle-figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 0 0 12px;
+  border-radius: 14px;
+  background: rgba(127, 127, 127, .12);
+  box-shadow: inset 0 0 0 1px rgba(127, 127, 127, .18);
+}
+.pv-idle-figure figcaption { font-size: 12.5px; color: var(--ink-deskFg); text-align: center; }
+.pv-idle-wrap { position: relative; }
+.pv-idle-wrap .island { position: relative; left: auto; transform: none; }
+.pv-island-panel { position: relative !important; left: auto !important; transform: none !important; }
+
+.pv-gallery-popups { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; padding: 18px; }
+.pv-popup-figure {
+  margin: 0;
+  background: #18181a;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 120px;
+  padding: 0 0 14px;
+  overflow: hidden;
+}
+.pv-popup-figure figcaption { font-size: 12.5px; color: var(--ink-deskFg); padding: 0 14px; text-align: center; }
+.pv-popup-wrap { position: relative; }
+.pv-popup-wrap .island { position: relative; left: auto; transform: none; }
+
+.pv-gallery-pills { display: grid; grid-template-columns: repeat(auto-fill, minmax(470px, 1fr)); gap: 14px; padding: 18px; }
+.pv-pill-figure {
+  margin: 0;
+  background: #18181a;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 130px;
+  padding: 0 14px 14px;
+}
+.pv-pill-figure figcaption { font-size: 12.5px; color: var(--ink-deskFg); text-align: center; }
+.pv-pill-wrap { position: relative; }
+.pv-pill-wrap .notch,
+.pv-rewind-wrap .notch { position: relative; left: auto; transform: none; }
+.pv-hand-password {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--ink-pBg);
+  color: var(--ink-pFg);
+  font-size: 13px;
+  box-shadow: 0 0 0 2px #f5a524;
+}
+.pv-hand-password span:first-child { color: var(--ink-pFg2); }
+.pv-hand-password span:last-child { letter-spacing: 3px; }
+
+.pv-chat-scene { display: flex; flex-direction: column; align-items: center; gap: 40px; }
+.pv-rewind-wrap { position: relative; width: 368px; }
+.pv-chat-row { position: relative; display: flex; align-items: flex-start; gap: 14px; padding: 20px; }
+.pv-comet { position: relative; width: 60px; height: 40px; flex: 0 0 auto; }
+.pv-comet-tail {
+  position: absolute;
+  right: 14px;
+  top: 10px;
+  width: 56px;
+  height: 10px;
+  border-radius: 10px;
+  background: var(--brand-highlight);
+  transform: rotate(-24deg);
+  transform-origin: right center;
+}
+.pv-comet svg { position: absolute; right: -4px; top: 0; }
+.pv-chat-card {
+  position: relative;
+  width: 360px;
+  box-sizing: border-box;
+  background: var(--ink-chatBg);
+  color: var(--ink-pFg);
+  border: var(--ink-pBd);
+  border-radius: var(--ink-chatR);
+  box-shadow: var(--ink-pSh);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-family: var(--ink-font);
+}
+.pv-chat-card .me {
+  align-self: flex-end;
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: var(--ink-bubR);
+  background: var(--ink-segBg);
+  color: var(--ink-pFg);
+  font-size: 13.5px;
+  line-height: normal;
+  overflow-wrap: anywhere;
+}
+.pv-chat-card .them { display: flex; gap: 8px; align-items: flex-start; font-size: 13.5px; line-height: 1.45; min-width: 0; }
+.pv-chat-card .them .mark { flex: 0 0 auto; margin-top: 1px; width: 18px; height: 18px; }
+.pv-chat-card .them span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.pv-chat-card .ask { display: flex; align-items: center; gap: 8px; }
+.pv-chat-card .ask input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 38px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: var(--ink-fBd);
+  border-radius: var(--ink-fR);
+  background: var(--ink-fBg);
+  color: var(--ink-pFg);
+  font-family: var(--ink-font);
+  font-size: 13.5px;
+  line-height: normal;
+}
+.pv-chat-card .ask input::placeholder { color: var(--ink-pFg2); }
+.pv-chat-card .ask .send {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border: var(--ink-bBd);
+  border-radius: var(--ink-sendR);
+  background: var(--ink-bBg);
+  color: var(--ink-bFg);
+  box-shadow: var(--ink-bSh);
+}
+.pv-chat-card .chat-hint { font-size: 11.5px; color: var(--ink-pFg2); }
+
+/* Overlay preview: the real cursor-overlay styles, laid out inside the stage. */
+.pv-overlay-scene { display: flex; justify-content: center; padding: 28px 20px; }
+.pv-overlay-col { width: min(360px, 100%); display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+.pv-overlay-scene .bubble, .pv-overlay-scene .chat, .pv-overlay-scene .next { position: relative; }
+.pv-overlay-scene .bubble.show { opacity: 1; transform: none; }
+.pv-overlay-scene .bubble.heard { opacity: .72; }
+.pv-overlay-scene .chat.show { display: flex; }
+.pv-overlay-scene .chat .msgs { max-height: none; }
+.pv-overlay-scene .next.show { display: flex; }
+.pv-uikit-note { padding: 18px 20px 0; color: var(--ink-deskFg); font-size: 14px; font-weight: 600; }
+
+/* Settings preview shell shoulders use the notch's own recipe: body fill cut by a mask. */
+.pv-shoulder { position: absolute; top: 0; width: 20px; height: 20px; pointer-events: none; background: var(--ink-pBg); }
+.pv-shoulder.left { left: -20px; -webkit-mask: radial-gradient(circle at 0 100%, transparent 19.5px, #000 20px); mask: radial-gradient(circle at 0 100%, transparent 19.5px, #000 20px); }
+.pv-shoulder.right { right: -20px; -webkit-mask: radial-gradient(circle at 100% 100%, transparent 19.5px, #000 20px); mask: radial-gradient(circle at 100% 100%, transparent 19.5px, #000 20px); }
+html[data-glass="true"] .pv-chat-card {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-glass="true"] .pv-shoulder {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-glass="true"] .pv-settings-shell {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-glass="true"] .pv-settings-shell .settings { background: transparent; }

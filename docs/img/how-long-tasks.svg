@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 624" width="1200" height="624" role="img" aria-label="Long-task diagram: the brain sends a task to the long-task local executor or a delegate request to a router for Hermes or the backup brain. They feed shared jobs, which show progress and routines on the floating pill, and the result returns to the Live call or session or waits in jobs.json." fill="currentColor">
+        <style>
+      svg { background: #f6f3ec; color: #1a1a1a; }
+      text { fill: #1a1a1a; stroke: none; font-family: "Geist", "Segoe UI", sans-serif; }
+      .s13 { font-size: 13px; font-weight: 600; letter-spacing: -.01em; }
+      .s12 { font-size: 12px; font-weight: 500; }
+      .s12b { font-size: 12px; font-weight: 600; }
+      .s11 { font-size: 11px; font-weight: 500; }
+      .s11b { font-size: 11px; font-weight: 600; }
+      .mid { text-anchor: middle; }
+      .end { text-anchor: end; }
+      .on-flat { color: #1a1a1a; }
+      .surface { fill: #fbf9f3; }
+      .bg { fill: #f1ede4; }
+      .dot { fill: #8a877f; opacity: .28; }
+    </style>
+<defs>
+                <marker id="m5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M1 1.2 Q3.8 4.8 1 8.8 Q6.4 8.8 9.2 5 Q6.4 1.2 1 1.2 Z" fill="currentColor"/></marker>
+                <pattern id="p5" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.3" class="dot"/></pattern>
+              </defs>
+              <rect x="0" y="0" width="1200" height="624" fill="#f6f3ec"/>
+              <rect x="0" y="0" width="1200" height="624" fill="url(#p5)"/>
+
+              <!-- brain -->
+              <g>
+                <rect x="32" y="56" width="208" height="144" rx="22" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <text class="s13" x="48" y="84">Brain</text>
+              <text class="s12b" x="48" y="108">Gemini Live tools:</text>
+              <text class="s11" x="48" y="124">task · delegate</text>
+              <text class="s12b" x="48" y="146">Classic reply fields:</text>
+              <text class="s11" x="48" y="162">task (delegate is Live-only)</text>
+              <text class="s11" x="48" y="182">quick steps still use act</text>
+
+              <!-- local executor -->
+              <g>
+                <rect x="296" y="56" width="456" height="240" rx="24" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <g>
+                <rect x="308" y="64" width="432" height="36" rx="12" fill="#e5dfd0" stroke="currentColor" stroke-width="2"/>
+              </g>
+              <g class="on-flat">
+                <rect x="318" y="74" width="174" height="19" rx="5" fill="#ffd84d" transform="rotate(-1.1 405 83.5)"/>
+                <text class="s13" x="324" y="88">Long tasks (local executor)</text>
+              </g>
+              <text class="s11" x="316" y="124">Goal + optional checklist + needed fields</text>
+              <text class="s11" x="316" y="144">Brain plans up to 8 steps at a time</text>
+              <text class="s11" x="316" y="164">Each step validated through act</text>
+              <text class="s11" x="316" y="184">Separate screen check before a tick</text>
+              <text class="s11" x="316" y="204">Progress n/m and Cancel on the pill</text>
+              <text class="s11" x="316" y="224">Missing data: recall, else ask once</text>
+              <text class="s11" x="316" y="244">Done: verified steps saved as a skill</text>
+              <g>
+                <rect x="560" y="104" width="180" height="172" rx="16" fill="#f1ede4" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <g class="on-flat">
+                <text class="s12b" x="576" y="128">Guards</text>
+                <text class="s11" x="576" y="148">120 s idle limit</text>
+                <text class="s11" x="576" y="166">3 repeats / 3 verify fails</text>
+                <text class="s11" x="576" y="184">→ alternatives + explore</text>
+                <text class="s11" x="576" y="202">→ one re-plan</text>
+                <text class="s11" x="576" y="220">→ still stuck: hand back</text>
+                <text class="s11b" x="576" y="242">verified steps → skill</text>
+              </g>
+
+              <!-- delegate router -->
+              <g>
+                <rect x="808" y="56" width="336" height="100" rx="22" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <text class="s13" x="824" y="82">Delegate router (Gemini Live)</text>
+              <text class="s11" x="824" y="102">needs_screen = true → backup brain</text>
+              <text class="s11" x="824" y="118">needs_screen = false → Hermes if enabled</text>
+              <text class="s11" x="824" y="134">and connected, else backup brain</text>
+
+              <g>
+                <rect x="808" y="208" width="164" height="96" rx="20" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <text class="s13" x="824" y="234">Hermes</text>
+              <text class="s11" x="824" y="254">off-PC long tasks</text>
+              <text class="s11" x="824" y="270">approval / clarify</text>
+              <text class="s11" x="824" y="286">blocked → never approve</text>
+
+              <g>
+                <rect x="984" y="208" width="184" height="96" rx="20" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <text class="s13" x="1000" y="234">Backup brain</text>
+              <text class="s11" x="1000" y="254">configured text brain</text>
+              <text class="s11" x="1000" y="270">brain turn with act</text>
+              <text class="s11" x="1000" y="286">yields between steps</text>
+
+              <!-- shared jobs -->
+              <g>
+                <rect x="32" y="344" width="1136" height="132" rx="24" class="surface" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <text class="s13" x="56" y="372">Shared jobs · jobs.json</text>
+              <text class="s11 end" x="1144" y="372">newest 30 kept</text>
+              <g fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 7" opacity=".4">
+                <path d="M408 388 V456 M784 388 V456"/>
+              </g>
+              <text class="s12b" x="56" y="394">Progress</text>
+              <text class="s11" x="56" y="416">task progress n/m → pill + Live</text>
+              <text class="s11" x="56" y="432">short silent progress notes</text>
+              <text class="s11" x="56" y="448">Cancel: pill or Esc; mouse stops Hands on</text>
+              <text class="s12b" x="432" y="394">Pill job row</text>
+              <text class="s11" x="432" y="416">newest running job: task, runner, elapsed</text>
+              <text class="s11" x="432" y="432">progress n/m · pending question · Cancel</text>
+              <text class="s11" x="432" y="448">finished result stays 8 s</text>
+              <text class="s12b" x="808" y="394">Routines</text>
+              <text class="s11" x="808" y="416">up to 10 saved tasks</text>
+              <text class="s11" x="808" y="432">every 5 min to 7 days</text>
+              <text class="s11" x="808" y="448">scheduler tick every 20 s enqueues</text>
+
+              <!-- result delivery -->
+              <g>
+                <rect x="32" y="504" width="1136" height="92" rx="24" fill="#f1ede4" stroke="currentColor" stroke-width="2.2"/>
+              </g>
+              <g class="on-flat">
+                <text class="s13" x="56" y="532">Result goes back to the user</text>
+                <text class="s12" x="56" y="552">Live call alive → its function response   ·   else current Live session → short context turn</text>
+                <text class="s11" x="56" y="574">no Live session → stays delivered:false in jobs.json; sent once on the next Live start or Classic prompt</text>
+              </g>
+
+              <!-- connectors -->
+              <g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M242 104 Q268 98 294 104" marker-end="url(#m5)"/>
+                <path d="M160 54 L160 28 Q160 24 164 24 L912 24 Q916 24 916 28 L916 52" marker-end="url(#m5)"/>
+                <path d="M524 298 Q530 322 524 340" marker-end="url(#m5)"/>
+                <path d="M890 158 Q896 184 890 204" marker-end="url(#m5)"/>
+                <path d="M1076 158 Q1080 184 1076 204" marker-end="url(#m5)"/>
+                <path d="M890 306 Q894 324 890 340" marker-end="url(#m5)"/>
+                <path d="M1076 306 Q1080 324 1076 340" marker-end="url(#m5)"/>
+                <path d="M600 478 Q604 490 600 500" marker-end="url(#m5)"/>
+              </g>
+              <text class="s11 mid" x="268" y="90">task</text>
+              <text class="s11 mid" x="540" y="18">delegate</text>
+              <text class="s11" x="536" y="324">job</text>
+              <text class="s11" x="902" y="188">off-PC</text>
+              <text class="s11 end" x="1064" y="188">screen / fallback</text>
+              <text class="s11" x="902" y="324">run</text>
+              <text class="s11" x="1088" y="324">run</text>
+              <text class="s11" x="612" y="496">finish</text>
+            </svg>

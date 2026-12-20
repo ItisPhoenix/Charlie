@@ -1,0 +1,114 @@
+@import "./ink-tokens.css";
+
+/* Shared base rules for the notch, island, Settings, onboarding and cursor overlay. */
+:root {
+  color-scheme: dark;
+}
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
+body {
+  margin: 0;
+  font-family: var(--ink-font);
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button {
+  transition: transform .18s ease, filter .18s ease;
+}
+button:not(:disabled):hover { filter: brightness(1.07); }
+button:not(:disabled):active { transform: scale(.96); }
+.cbtn { transition: transform .18s ease, filter .18s ease; }
+.cbtn:hover { filter: brightness(1.07); }
+.cbtn:active { transform: scale(.96); }
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="tab"]:focus-visible,
+[role="radio"]:focus-visible,
+[role="switch"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--ink-focus);
+  outline-offset: 2px;
+}
+
+/* Voice bars and shared Ink motion helpers. */
+.cb {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+  height: 16px;
+}
+.cb i {
+  display: inline-block;
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: currentColor;
+  animation: cbar 1s ease-in-out infinite;
+}
+.cb i:nth-child(2) { animation-delay: .15s; }
+.cb i:nth-child(3) { animation-delay: .3s; }
+.cb i:nth-child(4) { animation-delay: .45s; }
+.cb i:nth-child(5) { animation-delay: .6s; }
+.ctick { animation: ctick 12s linear infinite; }
+.cspin { animation: cspin 1s linear infinite; }
+
+@keyframes ink-reduced-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: opacity .15s ease !important;
+    scroll-behavior: auto !important;
+  }
+  .notch.open .notch-surface,
+  .notch.open .panel,
+  .notch .pill-card,
+  .island,
+  .island .isl-panel,
+  .chat.show,
+  .bubble {
+    animation: ink-reduced-fade .15s ease both !important;
+  }
+}
+
+/* Glass finish: floating surfaces take a translucent graphite or paper fill with a light hairline and faint top sheen. */
+html[data-glass="true"] :is(.bubble, .chat) {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
+  border: 1px solid var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-glass="true"] .ob {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
+  border: 1px solid var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+html[data-glass="true"] .ob-try-pill {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 60%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+}
+html[data-glass="true"] :is(.ink-select-menu, .ink-model-details, .ink-voice-panel) {
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+html[data-glass="true"] .ui-kit-item:not(.ui-kit-object3d) {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 40%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
