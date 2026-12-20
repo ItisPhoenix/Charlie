@@ -688,7 +688,7 @@ html[data-theme="light"] .island {
 .island { --isl-row: #323238; --isl-btn-line: #3c3c42; --isl-btn-bg: #19191b; --isl-btn-hover: #28282c; }
 html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; --isl-btn-bg: #fbf9f3; --isl-btn-hover: #efe9dc; }
 .island[data-surface="glass"] { --isl-btn-bg: transparent; }
-.isl-amb { display: none; }
+
 .isl-header { margin: 0 16px; padding: 14px 0 10px; border-bottom: 1px solid var(--isl-row); }
 .isl-tabs { background: transparent; border: 0; box-shadow: none; padding: 0; border-radius: 0; display: flex !important; gap: 4px; }
 .isl-thumb { display: none; }
@@ -725,3 +725,9 @@ html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; 
 .isl-mic-btn:hover, .isl-screen-btn:hover, .isl-stop-btn:hover { background: var(--isl-btn-hover); }
 .isl-kill-btn { color: var(--brand-pencil); border-color: var(--isl-btn-line); }
 .isl-now-text .hl { margin-right: 2px; }
+/* Hover lands on the element itself, in its own shape, instead of the gliding plate. */
+.isl-hl { display: none; }
+.island [data-hl].hot { background-color: var(--isl-btn-hover) !important; }
+.island .isl-tab[data-hl].hot { background-color: transparent !important; color: var(--ink-pFg); }
+.island .isl-play[data-hl].hot { background-color: var(--ink-pFg) !important; opacity: .88; }
+.island .isl-ask-btn[data-hl].hot { background-color: transparent !important; text-decoration: underline; text-underline-offset: 3px; }
