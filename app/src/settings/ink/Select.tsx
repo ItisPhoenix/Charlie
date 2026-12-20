@@ -24,6 +24,7 @@ export interface InkSelectProps {
 /** Ink select: the same rounded field as the mockup, with a soft listbox for keyboard and pointer use. */
 export function Select({ label, hint, value, options, onChange, placeholder = "Choose one", width = 260, ariaLabel, disabled = false, bare = false }: InkSelectProps) {
   const [open, setOpen] = useState(false);
+  const [up, setUp] = useState(false);
   const [active, setActive] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -37,12 +38,42 @@ export function Select({ label, hint, value, options, onChange, placeholder = "C
       const target = event.target as Node | null;
       if (rootRef.current && target && !rootRef.current.contains(target)) setOpen(false);
     };
+    const onViewportChange = (): void => setOpen(false);
+    const onScroll = (event: Event): void => {
+      const target = event.target;
+      if (rootRef.current && target && rootRef.current.contains(target as Node)) return;
+      setOpen(false);
+    };
     document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
+    window.addEventListener("resize", onViewportChange);
+    document.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      window.removeEventListener("resize", onViewportChange);
+      document.removeEventListener("scroll", onScroll, true);
+    };
   }, [open]);
 
   const openMenu = (): void => {
     if (disabled) return;
+    const button = buttonRef.current;
+    if (button) {
+      const rect = button.getBoundingClientRect();
+      let top = 0;
+      let bottom = window.innerHeight;
+      for (let node = button.parentElement; node; node = node.parentElement) {
+        const overflow = window.getComputedStyle?.(node).overflowY ?? "";
+        if (/(auto|scroll|hidden|clip)/.test(overflow)) {
+          const bounds = node.getBoundingClientRect();
+          top = Math.max(top, bounds.top);
+          bottom = Math.min(bottom, bounds.bottom);
+        }
+      }
+      const menuHeight = Math.min(240, Math.max(1, options.length) * 30 + 10);
+      const below = bottom - rect.bottom;
+      const above = rect.top - top;
+      setUp(below < menuHeight + 8 && above > below);
+    }
     setActive(Math.max(0, options.findIndex((option) => option.value === value)));
     setOpen(true);
   };
@@ -99,7 +130,7 @@ export function Select({ label, hint, value, options, onChange, placeholder = "C
           {CHEVRON_ICON}
         </button>
         {open && (
-          <div className="ink-select-menu" id={listId} role="listbox" aria-label={ariaLabel ?? label}>
+          <div className={`ink-select-menu${up ? " up" : ""}`} id={listId} role="listbox" aria-label={ariaLabel ?? label}>
             {options.length === 0 ? (
               <div className="ink-select-empty">{placeholder}</div>
             ) : (

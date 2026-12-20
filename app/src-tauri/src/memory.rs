@@ -19,6 +19,7 @@ const SEMANTIC_MATCH: f32 = 0.35;
 const MAX_FACTS_RETURNED: usize = 200;
 const MAX_CHATS_KEPT: usize = 200;
 const MAX_UNIQUE_FACTS: usize = 2000;
+const MAX_QUEUE_ITEMS: usize = 500;
 
 pub(crate) fn app_data() -> PathBuf {
     crate::downloads::app_data_dir()
@@ -451,6 +452,9 @@ impl Store {
         if key.is_empty() || key.chars().count() > 80 || value.chars().count() > 2000 {
             return Err("A preference needs a short name and a value of at most 2000 characters.".into());
         }
+        if looks_sensitive(&format!("{key}: {value}")) {
+            return Err("Preference not stored: it appears to contain sensitive material.".into());
+        }
         self.conn
             .execute(
                 "INSERT INTO preferences (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -579,6 +583,12 @@ impl Store {
         self.conn
             .execute("INSERT INTO hindsight_queue (operation, payload, created_at) VALUES (?1, ?2, ?3)", params![operation, payload.to_string(), now_ms() as i64])
             .map_err(|error| error.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM hindsight_queue WHERE id NOT IN (SELECT id FROM hindsight_queue ORDER BY id DESC LIMIT ?1)",
+                [MAX_QUEUE_ITEMS as i64],
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -644,8 +654,23 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, S
 }
 
 /// Local context for prompts, ranked by query when one is given.
+#[cfg(test)]
 pub(super) fn local_context(query: Option<&str>, limit: usize) -> String {
     with_store(|store| store.context_indexed(query, limit)).map(|lines| lines.join("\n")).unwrap_or_default()
+}
+
+/// Runs a store closure on the blocking pool so async callers never run SQLite on the runtime thread.
+async fn with_store_blocking<T: Send + 'static>(f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || with_store(f)).await.map_err(|error| error.to_string())?
+}
+
+/// Local prompt context computed off the async runtime.
+async fn local_context_async(query: Option<&str>, limit: usize) -> String {
+    let query = query.map(str::to_string);
+    with_store_blocking(move |store| store.context_indexed(query.as_deref(), limit))
+        .await
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_default()
 }
 
 fn view_from_store(store: &Store) -> Result<MemoryView, String> {
@@ -755,7 +780,7 @@ pub async fn memory_search(query: String, limit: Option<usize>) -> Result<Vec<Me
             }
         }
     }
-    with_store(|store| store.search(&query, limit))
+    with_store_blocking(move |store| store.search(&query, limit)).await
 }
 
 #[cfg(test)]
@@ -841,9 +866,23 @@ mod tests {
     }
 
     #[test]
+    fn hindsight_queue_caps_oldest_entries() {
+        let store = store();
+        for index in 0..(MAX_QUEUE_ITEMS + 5) {
+            store.queue_add("retain", &json!({ "n": index })).unwrap();
+        }
+        assert_eq!(store.queue_count(), MAX_QUEUE_ITEMS as u64);
+        let entries = store.queue_list().unwrap();
+        assert_eq!(entries.len(), MAX_QUEUE_ITEMS);
+        assert_eq!(entries[0].2, json!({ "n": 5 }).to_string(), "oldest queued writes were dropped");
+        assert_eq!(entries.last().unwrap().2, json!({ "n": MAX_QUEUE_ITEMS + 4 }).to_string());
+    }
+
+    #[test]
     fn obvious_secrets_are_refused_by_memory() {
         let store = store();
         assert!(store.add_fact("My API key is sk-abcdef1234567890abcdef", "user").is_err());
+        assert!(store.set_preference("note", "my password is hunter2").is_err());
         assert!(looks_sensitive("token ghp_1234567890abcdefghij1234567890"));
         assert!(looks_sensitive("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"));
         assert!(!looks_sensitive("The user prefers dark mode and short answers"));

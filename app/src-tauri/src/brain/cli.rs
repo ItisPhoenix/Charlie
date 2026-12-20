@@ -283,11 +283,16 @@ pub(crate) async fn reply(provider: Provider, model: &str, data: &std::path::Pat
     // Codex reads the screenshot from a file, removed when the round ends; Claude gets it on stdin.
     let shot = (provider == Provider::Codex).then(|| image.as_ref().map(|_| dir.join("screen.jpg"))).flatten();
     if let (Some(path), Some(jpeg)) = (&shot, &image) {
-        std::fs::write(path, jpeg).map_err(|e| e.to_string())?;
+        let path = path.clone();
+        let jpeg = jpeg.clone();
+        tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, &jpeg))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
     }
     let outcome = run(provider, exe, model, &dir, shot.as_deref(), prompt, image, live, feed).await;
     if let Some(path) = shot {
-        let _ = std::fs::remove_file(path);
+        let _ = tauri::async_runtime::spawn_blocking(move || std::fs::remove_file(path)).await;
     }
     outcome
 }

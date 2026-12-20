@@ -465,7 +465,7 @@ pub(crate) fn sanitize_note_title(title: &str) -> String {
     let cleaned: String = title
         .trim()
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '_') { ch } else if ch.is_alphanumeric() { ch } else { ' ' })
+        .map(|ch| if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_') { ch } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()

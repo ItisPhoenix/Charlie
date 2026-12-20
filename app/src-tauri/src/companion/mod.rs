@@ -512,7 +512,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
                         crate::live::interrupt_continuous();
                         crate::live::focus_continuous(owner, monitor, focus);
                     } else {
-                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (tx, rx) = tokio::sync::mpsc::channel(crate::companion::mic::MAX_PENDING_CHUNKS);
                         crate::live::start_hold(app.clone(), GENERATION.load(Ordering::Acquire), monitor, focus, rx);
                         stream = Some(tx);
                     }

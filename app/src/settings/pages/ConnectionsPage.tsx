@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { plainError } from "../../ui/plainError";
 import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
 import { Button, Buttons } from "../ink/Buttons";
 import { Field } from "../ink/Field";
@@ -70,7 +71,14 @@ const HINDSIGHT_DEFAULTS: HindsightSettings = {
   timeline_sync: true,
 };
 
-const okNote = (note: string): boolean => note.startsWith("Works ·") || note === "Saved.";
+const okNote = (note: string): boolean => note.startsWith("Works ·") || note === "Saved." || note === "Disconnected.";
+
+function ConnectionNote({ note }: { note: string }) {
+  if (!note) return null;
+  if (okNote(note)) return <Note tone="ok">{note}</Note>;
+  const info = plainError(note, "That didn't work. Check the connection and try again.");
+  return <Note tone="warn" detail={info.detail}>{info.text}</Note>;
+}
 
 export function ConnectionsPage() {
   const markSaved = useSaved();
@@ -314,6 +322,7 @@ export function ConnectionsPage() {
 
   const hindsightLocked = !hindsight?.saved;
   const counts = hindsight?.upload_counts ?? { facts: 0, chats: 0, prefs: 0, skills: 0, timeline: 0 };
+  const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
 
   return (
     <>
@@ -335,10 +344,11 @@ export function ConnectionsPage() {
           <Button onClick={() => void testTinyfish()}>Test</Button>
           {tinyfish?.connected && <Button onClick={() => void disconnectTinyfish()}>Disconnect</Button>}
         </Buttons>
-        {tinyfishNote && <Note tone={okNote(tinyfishNote) ? "ok" : "warn"}>{tinyfishNote}</Note>}
+        <ConnectionNote note={tinyfishNote} />
       </Group>
       <Group title="Hermes">
         <Toggle label="Hand long tasks to Hermes" hint="Off by default. Without it, Charlie stops after a few steps and tells you what is left." checked={delegate} onChange={saveDelegate} />
+        {errorInfo && <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>}
         {delegate && (
           <>
             <Field
@@ -370,7 +380,7 @@ export function ConnectionsPage() {
                 Disconnect
               </Button>
             </Buttons>
-            {hermesNote && <Note tone={okNote(hermesNote) ? "ok" : "warn"}>{hermesNote}</Note>}
+            <ConnectionNote note={hermesNote} />
           </>
         )}
       </Group>
@@ -401,7 +411,7 @@ export function ConnectionsPage() {
             Disconnect
           </Button>
         </Buttons>
-        {hindsightNote && <Note tone={okNote(hindsightNote) ? "ok" : "warn"}>{hindsightNote}</Note>}
+        <ConnectionNote note={hindsightNote} />
       </Group>
       {hindsight?.upload_prompt && (
         <Group title="Upload local memory">
@@ -410,7 +420,7 @@ export function ConnectionsPage() {
           </Row>
           <Buttons label="Upload choice">
             <Button onClick={() => void uploadHindsight("all")}>Upload all</Button>
-            <Button onClick={() => void uploadHindsight("facts_prefs")}>Facts+prefs only</Button>
+            <Button onClick={() => void uploadHindsight("facts_prefs")}>Facts + prefs only</Button>
             <Button primary onClick={() => void uploadHindsight("nothing")}>Nothing</Button>
           </Buttons>
         </Group>
@@ -429,11 +439,6 @@ export function ConnectionsPage() {
         <Field label="Max tokens" value={hindsightMaxTokens} disabled={hindsightLocked} onChange={setHindsightMaxTokens} onBlur={saveHindsightMaxTokens} />
         <Field label="Max items" value={hindsightMaxItems} disabled={hindsightLocked} onChange={setHindsightMaxItems} onBlur={saveHindsightMaxItems} />
       </Group>
-      {error && (
-        <Group>
-          <Note tone="warn">{error}</Note>
-        </Group>
-      )}
     </>
   );
 }

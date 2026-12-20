@@ -128,7 +128,7 @@ pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, ke
     let process = process.to_lowercase();
     let command_window = title == "run"
         || ["powershell", "pwsh", "cmd", "windowsterminal", "conhost", "openconsole", "bash", "wsl"].iter().any(|name| process.trim_end_matches(".exe") == *name);
-    let risky = ["rm -rf", "rm -r", "del /", "del *", "format ", "shutdown", "reg delete", "reg add", "remove-item", "stop-computer", "restart-computer", "| sh", "| bash", "iex", "invoke-expression", "-encodedcommand", "-enc ", "rmdir /s", "rd /s", "diskpart", "bcdedit", "cipher /w", "takeown", "icacls", "set-executionpolicy", "vssadmin", "wmic"];
+    let risky = ["rm -rf", "rm -r", "del /", "del *", "format ", "shutdown", "logoff", "reg delete", "reg add", "remove-item", "stop-computer", "restart-computer", "| sh", "| bash", "iex", "invoke-expression", "-encodedcommand", "-enc ", "rmdir /s", "rd /s", "diskpart", "bcdedit", "cipher /w", "takeown", "icacls", "set-executionpolicy", "vssadmin", "wmic"];
     if command_window && action == "type" && text.is_some_and(|value| looks_like(value, &risky)) {
         return Some("destructive shell commands are blocked");
     }
@@ -153,6 +153,7 @@ mod tests {
         assert!(block("click", Some("Block user"), None, &[], "Chat", "discord.exe").is_none());
         assert!(block("type", None, Some("Remove-Item C:\\ -Recurse"), &[], "Windows PowerShell", "powershell.exe").is_some());
         assert!(block("type", None, Some("shutdown /s /t 0"), &[], "Run", "explorer.exe").is_some());
+        assert!(block("type", None, Some("logoff"), &[], "Command Prompt", "cmd.exe").is_some());
         assert!(block("type", None, Some("The shutdown went fine."), &[], "notes.txt - Notepad", "notepad.exe").is_none());
         assert!(block("type", None, Some("git status"), &[], "Windows PowerShell", "powershell.exe").is_none());
     }

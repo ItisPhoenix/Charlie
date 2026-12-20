@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { plainError } from "../../ui/plainError";
 import { listen } from "@tauri-apps/api/event";
 import type { BrainSettingsView } from "../brainApi";
 import { Button, Buttons } from "../ink/Buttons";
@@ -143,6 +144,7 @@ export function AdvancedPage() {
   };
 
   const localBrain = brain?.brain_kind === "local";
+  const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
   return (
     <>
       <div className="ink-page-head">
@@ -184,9 +186,9 @@ export function AdvancedPage() {
       <Group title="Startup">
         <Toggle label="Start with Windows" hint="Open in the tray when you sign in" checked={autostart} onChange={saveAutostart} />
       </Group>
-      {error && (
+      {errorInfo && (
         <Group>
-          <Note tone="warn">{error}</Note>
+          <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>
         </Group>
       )}
     </>

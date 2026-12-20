@@ -299,13 +299,8 @@ fn now_ms() -> u64 {
 }
 
 pub(crate) fn log_decision_to(path: &Path, entry: &FrameLogEntry) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    crate::log_file::append_line(path, &line)
 }
 
 pub(crate) fn log_decision(entry: &FrameLogEntry) {

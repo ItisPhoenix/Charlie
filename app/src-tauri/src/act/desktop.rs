@@ -479,7 +479,7 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
             _ => Err("snap needs state: left, right, maximize, minimize or restore".into()),
         },
         "open" => match step.app.as_deref().map(str::trim) {
-            Some(app) if is_command_line_app(app) => Err("open cannot start a terminal or the Run box: commands go through shell_run".into()),
+            Some(app) if is_command_line_app(app) => Err("open cannot start a terminal or the Run box: run commands with system op command".into()),
             Some(app) if !app.is_empty() && app.chars().count() <= 120 && !app.contains(['\\', '/', ':']) => Ok(()),
             _ => Err("open needs app: the app's name as the owner said it".into()),
         },
@@ -709,26 +709,6 @@ pub(crate) fn current_foreground_window() -> isize {
 pub(crate) fn front_elements_for_fast_lane() -> Vec<(String, String, String, (i32, i32, i32, i32))> {
     let Ok((_, _, elements)) = read_front_window() else { return Vec::new() };
     elements.into_iter().map(|element| (element.role.to_string(), element.name, element.value, element.rect)).collect()
-}
-
-/// Visible front-window text labels intersecting a physical screen rectangle.
-#[allow(dead_code)]
-pub(crate) fn front_window_text_in_rect(rect: (i32, i32, i32, i32)) -> String {
-    let Ok((_, _, elements)) = read_front_window() else { return String::new() };
-    let mut lines = Vec::new();
-    for element in elements {
-        let overlaps = element.rect.2 > rect.0 && element.rect.0 < rect.2 && element.rect.3 > rect.1 && element.rect.1 < rect.3;
-        if !overlaps {
-            continue;
-        }
-        if !element.name.trim().is_empty() {
-            lines.push(format!("{} \"{}\"", element.role, element.name));
-        }
-        if !element.value.trim().is_empty() {
-            lines.push(format!("value \"{}\"", clip(&element.value, 120)));
-        }
-    }
-    lines.join("; ").chars().take(1200).collect()
 }
 
 /// Timings and final verification outcome collected while the desktop runner works.
@@ -2653,7 +2633,7 @@ fn editor_terminal_focused(exe: &str, class_name: &str, name: &str, automation_i
 }
 
 const COMMAND_LINE_REFUSED: &str =
-    "a terminal or the Run box is in front, so nothing was typed: commands go through shell_run with the owner's exact words";
+    "a terminal or the Run box is in front, so nothing was typed: run commands with system op command";
 
 /// Keystrokes reach the foreground window; refuse when that window runs what is typed.
 fn refuse_command_line() -> Result<(), String> {
@@ -4704,6 +4684,9 @@ fn notes_path() -> Option<std::path::PathBuf> {
 
 /// Save one lesson for an app (or browser site), written to a temp file then renamed so a crash never leaves half a file.
 fn remember(key: &str, text: &str) -> Result<(), String> {
+    if crate::memory::looks_sensitive(text) {
+        return Err("Lesson not saved: it appears to contain sensitive material.".into());
+    }
     let path = notes_path().ok_or("notes folder unavailable")?;
     let file = with_lesson(&std::fs::read_to_string(&path).unwrap_or_default(), key, text);
     let temp = path.with_extension("jsonl.tmp");
@@ -4766,7 +4749,7 @@ fn latest_notes(file: &str, process: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|v| !app.is_empty() && v["app"] == json!(app))
-        .filter_map(|v| v["text"].as_str().map(str::to_owned))
+        .filter_map(|v| v["text"].as_str().filter(|text| !crate::memory::looks_sensitive(text)).map(str::to_owned))
         .collect();
     let skip = notes.len().saturating_sub(NOTES_PER_APP);
     notes.drain(..skip);

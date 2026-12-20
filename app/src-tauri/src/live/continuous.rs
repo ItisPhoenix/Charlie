@@ -98,7 +98,7 @@ impl FailureState {
 }
 
 static HANDLE: OnceLock<StdMutex<Option<Handle>>> = OnceLock::new();
-static LIVE_OUT: StdMutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<Value>)>> = StdMutex::new(None);
+static LIVE_OUT: StdMutex<Option<(u64, tokio::sync::mpsc::Sender<Value>)>> = StdMutex::new(None);
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static TURN_ID: AtomicU32 = AtomicU32::new(1);
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -302,11 +302,12 @@ pub(super) fn mic_paused() -> bool {
     USER_PAUSED.load(Ordering::Acquire)
 }
 
+/// Most outbound Live frames waiting for a slow socket; further updates are dropped instead of queued forever.
+const MAX_LIVE_OUT_QUEUE: usize = 256;
+
 pub(super) fn send_live_event(session: u64, value: Value) -> bool {
     let out = crate::lock_recovering(&LIVE_OUT);
-    out.as_ref()
-        .filter(|(current, tx)| *current == session && !tx.is_closed())
-        .is_some_and(|(_, tx)| tx.send(value).is_ok())
+    out.as_ref().filter(|(current, _)| *current == session).is_some_and(|(_, tx)| tx.try_send(value).is_ok())
 }
 
 pub(super) fn send_live_data(session: u64, text: String) -> bool {
@@ -323,10 +324,10 @@ pub(crate) fn note_silent(text: &str) -> bool {
     let Some((_, tx)) = out.as_ref().filter(|(_, tx)| !tx.is_closed()) else {
         return false;
     };
-    tx.send(context_note(text)).is_ok()
+    tx.try_send(context_note(text)).is_ok()
 }
 
-fn set_live_out(session: u64, tx: tokio::sync::mpsc::UnboundedSender<Value>) {
+fn set_live_out(session: u64, tx: tokio::sync::mpsc::Sender<Value>) {
     *crate::lock_recovering(&LIVE_OUT) = Some((session, tx));
 }
 
@@ -589,6 +590,13 @@ fn abort_tasks(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>) {
     for handle in handles {
         handle.abort();
     }
+}
+
+/// Stores a task handle for session-end abort, pruning finished handles so a long session never grows the list forever.
+pub(super) fn push_task(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>, handle: tokio::task::JoinHandle<()>) {
+    let mut handles = crate::lock_recovering(tasks);
+    handles.retain(|task| !task.is_finished());
+    handles.push(handle);
 }
 
 #[derive(Default)]
@@ -1113,11 +1121,11 @@ async fn run_session(
         };
         let Warm { ws, speaker, non_blocking, status_block, .. } = warm;
         let queue = speaker.queue.clone();
-        let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(crate::companion::mic::MAX_PENDING_CHUNKS);
         let mic = crate::companion::mic::start_continuous(mic_tx, paused.clone())?;
         let (sink, mut stream) = ws.split();
         let sink: Sink = Arc::new(early::SinkState::new(sink));
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(MAX_LIVE_OUT_QUEUE);
         set_live_out(session, out_tx);
         let out_sink = sink.clone();
         let out_stop = stop.clone();
@@ -1469,7 +1477,7 @@ async fn receive_loop(
                         forget_steps(&mut crate::lock_recovering(&task_done), &new_steps);
                     }
                 });
-                crate::lock_recovering(&tasks).push(handle);
+                super::continuous::push_task(&tasks, handle);
             }
         }
         let played = crate::lock_recovering(queue).played;

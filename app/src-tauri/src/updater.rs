@@ -155,27 +155,53 @@ async fn download_verified(info: &UpdateInfo, manifest_url: &str) -> Result<Path
     let dir = std::env::temp_dir();
     let dest = dir.join(format!("Charlie-update-{}.exe", info.version.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-")));
     let temp = dest.with_extension("exe.part");
-    let mut output = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
+    let temp_for_open = temp.clone();
+    let mut output = tauri::async_runtime::spawn_blocking(move || std::fs::File::create(&temp_for_open))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
+    let mut pending: Vec<u8> = Vec::with_capacity(crate::downloads::DOWNLOAD_BUFFER_BYTES);
     let mut received = 0u64;
-    use std::io::Write;
     while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
         received += chunk.len() as u64;
         if received > MAX_INSTALLER_BYTES {
+            drop(output);
             let _ = std::fs::remove_file(&temp);
             return Err("Update installer is too large.".into());
         }
-        output.write_all(&chunk).map_err(|error| error.to_string())?;
-        hasher.update(&chunk);
+        pending.extend_from_slice(&chunk);
+        if pending.len() >= crate::downloads::DOWNLOAD_BUFFER_BYTES {
+            let batch = std::mem::take(&mut pending);
+            let (next_output, next_hasher) = crate::downloads::write_and_hash(output, hasher, batch).await.map_err(|error| error.to_string())?;
+            output = next_output;
+            hasher = next_hasher;
+        }
     }
-    output.flush().map_err(|error| error.to_string())?;
-    drop(output);
+    if !pending.is_empty() {
+        let (next_output, next_hasher) = crate::downloads::write_and_hash(output, hasher, pending).await.map_err(|error| error.to_string())?;
+        output = next_output;
+        hasher = next_hasher;
+    }
+    let hasher = tauri::async_runtime::spawn_blocking(move || -> Result<Sha256, String> {
+        use std::io::Write;
+        output.flush().map_err(|error| error.to_string())?;
+        drop(output);
+        Ok(hasher)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     if actual != info.sha256 {
         let _ = std::fs::remove_file(&temp);
         return Err("The downloaded update failed its SHA-256 check and was removed.".into());
     }
-    std::fs::rename(&temp, &dest).map_err(|error| error.to_string())?;
+    let temp_for_rename = temp.clone();
+    let dest_for_rename = dest.clone();
+    tauri::async_runtime::spawn_blocking(move || std::fs::rename(&temp_for_rename, &dest_for_rename))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     Ok(dest)
 }
 
@@ -189,7 +215,11 @@ pub async fn update_install(window: tauri::WebviewWindow, app: tauri::AppHandle)
         return Err("Charlie is already up to date.".into());
     }
     let installer = download_verified(&info, &config.manifest_url).await?;
-    std::process::Command::new(&installer).arg("/S").spawn().map_err(|error| format!("The installer could not start: {error}"))?;
+    let installer_path = installer.clone();
+    tauri::async_runtime::spawn_blocking(move || std::process::Command::new(&installer_path).arg("/S").spawn().map(|_| ()))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("The installer could not start: {error}"))?;
     app.exit(0);
     Ok(info.version)
 }

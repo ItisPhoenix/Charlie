@@ -8,6 +8,7 @@ import {
   resolvedProviderId,
   type ModelProvider,
 } from "../../modelProviders";
+import { plainError } from "../../ui/plainError";
 import { endpointUrlToSave, normalizedEndpointUrl, type BrainKind } from "../brainUrl";
 import {
   BACKUP_BRAIN_OPTIONS,
@@ -574,6 +575,13 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   );
 
   const appName = cliAppName(cliProvider);
+  const errorNote = error ? plainError(error, "Couldn't save that. Try again.") : null;
+  const backupNote = backupResult
+    ? backupResult.ok
+      ? { tone: "ok" as const, text: backupResult.text, detail: undefined }
+      : { tone: "warn" as const, ...plainError(backupResult.text, "The backup test failed. Check the settings and try again.") }
+    : null;
+  const cliNoteInfo = cliNote ? plainError(cliNote, "Couldn't connect that app. Try again.") : null;
   return (
     <>
       <Group>
@@ -595,7 +603,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           <Button onClick={() => void test()} disabled={busy !== null}>Test</Button>
         </Buttons>
         {tested && <Note tone="ok">{`Works · ${formatLatency(testMs)}`}</Note>}
-        {error && <Note tone="warn">{error}</Note>}
+        {errorNote && <Note tone="warn" detail={errorNote.detail}>{errorNote.text}</Note>}
       </Group>
       {variant === "settings" && displayKind === "gemini_live" && (
         <Group title="Gemini Live only">
@@ -634,7 +642,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
                   Test
                 </Button>
               </Buttons>
-              {backupResult && <Note tone={backupResult.ok ? "ok" : "warn"}>{backupResult.text}</Note>}
+              {backupNote && <Note tone={backupNote.tone} detail={backupNote.detail}>{backupNote.text}</Note>}
             </>
           )}
         </Group>
@@ -647,7 +655,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               {account?.connected ? "Disconnect" : "Connect"}
             </Button>
           </Row>
-          {cliNote && <Note tone="warn">{cliNote}</Note>}
+          {cliNoteInfo && <Note tone="warn" detail={cliNoteInfo.detail}>{cliNoteInfo.text}</Note>}
         </Group>
       )}
     </>

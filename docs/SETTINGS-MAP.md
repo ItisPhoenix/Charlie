@@ -142,12 +142,14 @@ Files: `routines.json`, `jobs.json`, `behavior.json`, `startup.json`. Start with
 | Copy logs / Open folder | No key | Diagnostics Logs rows: Copy logs copies a bounded plain-text tail of `.jsonl`/`.log` files from `%APPDATA%\dev.charlie.app` (never keys, `.dpapi`, `memory.db` or model files); Open folder opens that folder. Both commands are gated to the island window. |
 | Show what Charlie sees | `ui.json` → `debugBoxes` (default `false`) | Draws every snapshot item box on the overlay coloured by source (uia, ocr, icon) with its id. While on, a background diagnostic read refreshes the active monitor every 500 ms without replacing the snapshot actions use. |
 
-Diagnostic logs written to `%APPDATA%\dev.charlie.app` (no image data, typed text, goals or spoken text):
+Diagnostic logs written to `%APPDATA%\dev.charlie.app` (no image data, typed text, goals or spoken text). Every `.jsonl` log is capped at 4 MB; when a log exceeds the cap its oldest half is trimmed, so logs never grow without bound:
 
 - `frames.jsonl` — gate decisions: Live lines are written only after the upload succeeds and carry the real JPEG bytes sent; Text-brain lines cover each round's decision with considered/sent/skipped, bytes sent and not sent, generation, reason, pixel/item change booleans, mode, time.
 - `judge.jsonl` — one line per judge decision: question kind (`pick`, `absent`, `risky`, `done`, `stale`, `addressed`), backend, scores, confidence, ok, milliseconds; no goals, typed text or screenshots.
 - `live.jsonl` — Live guard events such as `turn_muted`, `sentence_dropped`, `wake_unavailable`, `wake_failed` with a reason and time; no frames or text.
+- `act.jsonl` — one line per act call: steps with typed text, content and sensitive values replaced by their character count or a placeholder, the report clipped to 1500 characters, `act_ms` and time; nothing leaves the device.
 - `turns.jsonl` — one JSON line per turn with stage timings: `brain` (`gemini_live`, `cloud`, `local`, `cli`), `listen` (`hold`, `wake`, `always`), `fast_lane`, `first_action_ms`, `snapshot_ms`, `brain_ms`, `judge_ms`, `act_ms`, `verify_ms`, `stop_ms`. `bench/run.ps1 -Summary` reads this file for speed targets.
+- `computer-notes.jsonl` — per-app lessons saved by `learn` steps (newest 3 per app, at most 300 lines).
 
 ## About
 

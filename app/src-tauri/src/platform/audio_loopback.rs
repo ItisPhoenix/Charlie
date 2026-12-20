@@ -108,27 +108,6 @@ impl BeatDetector {
     }
 }
 
-#[cfg(windows)]
-struct ComInitGuard(bool);
-
-#[cfg(windows)]
-impl ComInitGuard {
-    fn new() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 /// Read-only WASAPI loopback of the default playback endpoint (never the microphone).
 #[cfg(windows)]
 pub(crate) struct LoopbackStream {
@@ -139,7 +118,7 @@ pub(crate) struct LoopbackStream {
     block_align: usize,
     bytes_per_sample: usize,
     float_samples: bool,
-    com: ComInitGuard,
+    _com: crate::platform::com::ApartmentGuard,
 }
 
 #[cfg(windows)]
@@ -150,7 +129,7 @@ impl LoopbackStream {
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         };
         use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-        let com = ComInitGuard::new();
+        let _com = crate::platform::com::ApartmentGuard::enter_mta();
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|error| format!("audio loopback unavailable: {error}"))?;
@@ -198,7 +177,7 @@ impl LoopbackStream {
             block_align,
             bytes_per_sample,
             float_samples,
-            com,
+            _com,
         })
     }
 

@@ -1,12 +1,12 @@
 //! Windows system-control primitives: master and per-app volume, audio
 //! output switching, brightness, media keys, display lock and screen off,
-//! wallpaper, appearance, Wi-Fi, and the shared COM apartment guard.
+//! wallpaper, appearance and Wi-Fi.
 //!
 //! Live and Classic reach these controls through `system_tool.rs`; the
 //! island's `volume_level` command calls `set_volume` and
-//! `default_render_snapshot`; `system_watch` reads the snapshot and shares
-//! the COM guard with app control, dock and shelf; `act::desktop` calls
-//! `tokenize`. Failures return the fixed `*_ERROR` strings below (an
+//! `default_render_snapshot`; `system_watch` reads the snapshot; `act::desktop`
+//! calls `tokenize`. COM work runs through `platform::com::on_com_thread`.
+//! Failures return the fixed `*_ERROR` strings below (an
 //! unmatched app volume adds a bounded list of session names); raw OS
 //! errors and stderr never leave this module.
 
@@ -255,8 +255,7 @@ pub(crate) fn audio_output_matches(friendly_name: &str, target: &str) -> bool {
 
 // ---------------------------------------------------------------------------
 // Bounded process runner (brightness PowerShell, netsh). Direct spawn, no
-// shell; stdout/stderr read by bounded helper threads like the shell_run
-// path; the child is killed at the deadline.
+// shell; stdout/stderr read by bounded helper threads like the `local_command::run_terminal` path; the child is killed at the deadline.
 // ---------------------------------------------------------------------------
 
 pub(crate) enum BoundedRunError {

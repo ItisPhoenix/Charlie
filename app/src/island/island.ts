@@ -1,6 +1,7 @@
 import type { ClipEntry, ForegroundState, IslandBridge, MediaWidgetState, SystemChange, TaskSnapshot } from "./bridge";
-import { MIN_HIT_HEIGHT, SHOULDER, TASK_POLL_MS, addSample, addToShelf, emptyHistory, emptyPerfScale, nextPerfScale, pickMode, popupFor, shoulderFor, sizeFor, type IdleStyle, type Mode, type Popup, type PopupKind, type Size, type Tab } from "./model";
-import { idleView, liveView, meetingLine, openView, popupView, type VolumeState } from "./views";
+import { MIN_HIT_HEIGHT, SHOULDER, TASK_POLL_MS, addSample, addToShelf, emptyHistory, emptyPerfScale, fitOpenHeight, nextPerfScale, pickMode, popupFor, shoulderFor, sizeFor, type IdleStyle, type Mode, type Popup, type PopupKind, type Size, type Tab } from "./model";
+import { ambienceLayers, idleView, liveView, meetingLine, openView, popupView, type VolumeState } from "./views";
+import { openContentHeight } from "./layout";
 
 /** An assistant scene (captions, a decision, a timer…) the island hosts when one owns it. */
 export interface IslandScene {
@@ -42,6 +43,15 @@ const MEETING_POLL_MS = 5 * 60_000;
 const RISE = ".isl-idle b, .isl-header, .isl-tab, .isl-track b, .isl-file, .isl-ask";
 const WHEEL_VOLUME_STEP = 2;
 const COVER_RETRY_MS = [700, 1500, 3000, 6000];
+const AMBIENCE_HOLD_MS = 2000;
+
+/** Height the open island may grow to before its body scrolls. */
+function openRoomHeight(): number {
+  const screenHeight = typeof screen !== "undefined" && Number.isFinite(screen.availHeight) && screen.availHeight > 0 ? screen.availHeight : 0;
+  const inner = typeof window !== "undefined" && Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 0;
+  const height = screenHeight || inner;
+  return height > 0 ? Math.max(160, height - 40) : Number.POSITIVE_INFINITY;
+}
 const canAnimate = typeof Element !== "undefined" && typeof Element.prototype.animate === "function";
 const prefersReducedMotion = (): boolean => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -62,8 +72,15 @@ type Timer = ReturnType<typeof setTimeout>;
 /** The Ink island at the top of the screen: closed forms, popups, tabs and their data. */
 export class Island {
   private readonly el: HTMLElement;
+  private readonly amb: HTMLElement;
+  private readonly ambSlots: [HTMLElement[], HTMLElement[]];
   private readonly hl: HTMLElement;
   private readonly box: HTMLElement;
+  private ambSlot = 0;
+  private ambCover: string | null = null;
+  private ambReset: Timer | null = null;
+  private fitKey = "";
+  private fitHeight = 0;
   private shownTab: Tab | null = null;
   private hlTarget: Element | null = null;
   private input: IslandInput | null = null;
@@ -102,9 +119,16 @@ export class Island {
   constructor(parent: HTMLElement, private readonly host: IslandHost) {
     this.el = document.createElement("div");
     this.el.className = "island";
+    this.amb = Object.assign(document.createElement("div"), { className: "isl-amb" });
+    this.amb.setAttribute("aria-hidden", "true");
+    this.amb.innerHTML = ambienceLayers(null, null);
+    this.ambSlots = [
+      Array.from(this.amb.querySelectorAll<HTMLElement>('[data-art="0"]')),
+      Array.from(this.amb.querySelectorAll<HTMLElement>('[data-art="1"]')),
+    ];
     this.hl = Object.assign(document.createElement("div"), { className: "isl-hl" });
     this.box = Object.assign(document.createElement("div"), { className: "isl-content" });
-    this.el.append(this.hl, this.box);
+    this.el.append(this.amb, this.hl, this.box);
     parent.append(this.el);
     this.stopClips = host.bridge.onClipboardChange(() => void this.loadClips());
     void this.loadMeeting();
@@ -330,6 +354,7 @@ export class Island {
     if (this.popupTimer) clearTimeout(this.popupTimer);
     if (this.taskPoll) clearTimeout(this.taskPoll);
     if (this.meetingPoll) clearInterval(this.meetingPoll);
+    if (this.ambReset) clearTimeout(this.ambReset);
     this.stopClips?.();
     this.el.remove();
   }
@@ -386,7 +411,23 @@ export class Island {
     const previous = this.cover;
     this.cover = null;
     this.lastKey = "";
-    if (key) void this.fetchCover(key, previous, 0);
+    if (this.ambReset) {
+      clearTimeout(this.ambReset);
+      this.ambReset = null;
+    }
+    if (!key) {
+      this.clearAmbience();
+      return;
+    }
+    const nextKey = key;
+    this.ambReset = setTimeout(() => {
+      this.ambReset = null;
+      if (this.coverFor === nextKey && !this.cover) {
+        this.clearAmbience();
+        this.host.onChange();
+      }
+    }, AMBIENCE_HOLD_MS);
+    void this.fetchCover(key, previous, 0);
   }
 
   private async fetchCover(key: string, previous: string | null, attempt: number): Promise<void> {
@@ -394,6 +435,10 @@ export class Island {
     if (this.coverFor !== key) return;
     if (cover?.startsWith("data:image/") && cover !== previous) {
       this.cover = cover;
+      if (this.ambReset) {
+        clearTimeout(this.ambReset);
+        this.ambReset = null;
+      }
       this.lastKey = "";
       this.host.onChange();
       return;
@@ -530,21 +575,67 @@ export class Island {
     }
   }
 
+  private renderAmbience(input: IslandInput): void {
+    const surface = this.mode === "open" || this.mode === "live";
+    const playing = Boolean(input.media.available && input.media.title && input.media.playing);
+    if (!surface || !playing) {
+      this.amb.classList.remove("on");
+      this.el.dataset.ambient = "off";
+      return;
+    }
+    const cover = this.cover;
+    if (cover && cover !== this.ambCover) this.swapAmbience(cover);
+    const on = Boolean(this.ambCover);
+    this.amb.classList.toggle("on", on);
+    this.el.dataset.ambient = on ? "on" : "off";
+  }
+
+  private swapAmbience(cover: string): void {
+    const visible = this.amb.classList.contains("on");
+    const next = visible ? 1 - this.ambSlot : this.ambSlot;
+    const image = `url("${cover.replaceAll("\\", String.raw`\\`).replaceAll('"', String.raw`\"`)}")`;
+    for (const art of this.ambSlots[next]) art.style.backgroundImage = image;
+    for (const art of this.ambSlots[1 - next]) art.classList.remove("on");
+    for (const art of this.ambSlots[next]) art.classList.add("on");
+    this.ambSlot = next;
+    this.ambCover = cover;
+  }
+
+  private clearAmbience(): void {
+    for (const slots of this.ambSlots) for (const art of slots) art.classList.remove("on");
+    this.amb.classList.remove("on");
+    this.ambCover = null;
+    this.el.dataset.ambient = "off";
+  }
+
   private render(): void {
     const input = this.input;
     if (!input) return;
     const expanded = this.mode === "open" && this.expandsPlayer(input);
     const roomWidth = Math.max(160, Math.max(input.viewportWidth, screen.width) - SHOULDER * 2);
     const size = sizeFor(this.mode, { tab: this.tab, viewportWidth: roomWidth, scene: input.scene, idle: input.idle, level: this.popup !== null && this.popup.progress !== null, expanded });
-    this.lastSize = size;
     this.el.dataset.mode = this.mode;
     this.el.dataset.idle = input.idle;
     this.el.dataset.surface = input.surface;
     this.el.dataset.shape = "hanging";
     this.el.dataset.expanded = String(expanded);
     this.el.style.width = `${size.width}px`;
-    this.el.style.height = `${size.height}px`;
+    this.renderAmbience(input);
     const { key, html } = this.content(input, new Date());
+    let height = size.height;
+    if (this.mode === "open") {
+      const fitKey = `${key}\u0000${size.width}`;
+      if (fitKey !== this.fitKey || this.fitHeight <= 0) {
+        this.fitKey = fitKey;
+        this.fitHeight = fitOpenHeight(openContentHeight(html, size.width), size.height, openRoomHeight());
+      }
+      height = this.fitHeight;
+    } else {
+      this.fitKey = "";
+      this.fitHeight = 0;
+    }
+    this.lastSize = { width: size.width, height };
+    this.el.style.height = `${height}px`;
     if (key === this.lastKey) return;
     this.lastKey = key;
     const modeChanged = this.shownMode !== this.mode;

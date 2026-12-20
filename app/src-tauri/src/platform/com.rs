@@ -30,14 +30,7 @@ where
         let handle = std::thread::Builder::new()
             .name("charlie-com".into())
             .spawn_scoped(scope, move || {
-                #[cfg(windows)]
-                let _guard = ComInitGuard::enter(if sta {
-                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED
-                } else {
-                    windows::Win32::System::Com::COINIT_MULTITHREADED
-                });
-                #[cfg(not(windows))]
-                let _ = sta;
+                let _guard = ApartmentGuard::enter(sta);
                 f()
             })
             .expect("spawn COM thread");
@@ -48,22 +41,38 @@ where
     })
 }
 
-#[cfg(windows)]
-struct ComInitGuard(bool);
+/// Holds a COM apartment open on the current thread for as long as the guard lives.
+pub(crate) struct ApartmentGuard {
+    #[cfg(windows)]
+    initialized: bool,
+}
 
-#[cfg(windows)]
-impl ComInitGuard {
-    fn enter(mode: windows::Win32::System::Com::COINIT) -> Self {
-        use windows::Win32::System::Com::CoInitializeEx;
-        let hr = unsafe { CoInitializeEx(None, mode) };
-        Self(hr.is_ok())
+impl ApartmentGuard {
+    /// MTA guard for worker threads doing COM/audio work.
+    pub(crate) fn enter_mta() -> Self {
+        Self::enter(false)
+    }
+
+    fn enter(sta: bool) -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
+            let mode = if sta { COINIT_APARTMENTTHREADED } else { COINIT_MULTITHREADED };
+            let hr = unsafe { CoInitializeEx(None, mode) };
+            Self { initialized: hr.is_ok() }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sta;
+            Self {}
+        }
     }
 }
 
-#[cfg(windows)]
-impl Drop for ComInitGuard {
+impl Drop for ApartmentGuard {
     fn drop(&mut self) {
-        if self.0 {
+        #[cfg(windows)]
+        if self.initialized {
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }

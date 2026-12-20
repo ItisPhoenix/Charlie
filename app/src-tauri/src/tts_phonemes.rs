@@ -24,15 +24,6 @@ impl Phonemizer {
         Ok(Self { dict })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn word(&self, raw: &str) -> String {
-        let word = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_ascii_lowercase();
-        if word.is_empty() {
-            return String::new();
-        }
-        word_ipa(&word, &self.dict)
-    }
-
     /// IPA for one unit: words separated by single spaces, punctuation kept with its word.
     pub(crate) fn phonemize(&self, text: &str) -> String {
         let mut out = String::new();
@@ -131,7 +122,6 @@ fn fallback_ipa(word: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let rest: String = chars[i..].iter().collect();
-        let pair = if i + 1 < chars.len() { format!("{}{}", chars[i], chars[i + 1]) } else { String::new() };
         let triple = if i + 2 < chars.len() { format!("{}{}{}", chars[i], chars[i + 1], chars[i + 2]) } else { String::new() };
         if rest.starts_with("tion") {
             out.push_str("ʃən");
@@ -193,9 +183,9 @@ fn fallback_ipa(word: &str) -> String {
         } else if rest.starts_with("or") {
             out.push_str("ɔːɹ");
             i += 2;
-        } else if pair.len() == 2 && pair.chars().next() == Some(chars[i]) && i + 1 < chars.len() && chars[i] == chars[i + 1] && !"aeiou".contains(chars[i]) {
+        } else if i + 1 < chars.len() && chars[i] == chars[i + 1] && !"aeiou".contains(chars[i]) {
             out.push_str(letters.get(&chars[i]).copied().unwrap_or(""));
-            i += 1;
+            i += 2;
         } else {
             out.push_str(letters.get(&chars[i]).copied().unwrap_or(""));
             i += 1;
@@ -263,6 +253,7 @@ mod tests {
     fn fallback_keeps_unknown_names_pronounceable() {
         let ipa = fallback_ipa("zarvox");
         assert!(!ipa.is_empty() && ipa.chars().all(|c| c != ' '));
+        assert_eq!(fallback_ipa("hello"), "hɛlɒ", "a doubled consonant is one sound");
     }
 
     #[test]

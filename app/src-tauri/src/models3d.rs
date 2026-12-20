@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -661,37 +660,36 @@ async fn download_and_cache(client: &reqwest::Client, candidate: &ModelCandidate
     if response.content_length().is_some_and(|length| length > MAX_MODEL_BYTES) {
         return Err("Model is larger than 30 MB.".to_string());
     }
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|error| format!("Could not create model cache: {error}"))?;
-    let temp = dir.join(format!("download-{}-{}.part", std::process::id(), now_ms()));
-    let mut output = std::fs::File::create(&temp).map_err(|error| format!("Could not write model: {error}"))?;
-    let mut hasher = Sha256::new();
-    let mut received = 0u64;
+    let mut bytes: Vec<u8> = Vec::with_capacity(response.content_length().unwrap_or(0).min(MAX_MODEL_BYTES) as usize);
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|error| format!("Download broke off: {}", crate::brain::redact(&error.to_string())))?
     {
-        received += chunk.len() as u64;
-        if received > MAX_MODEL_BYTES {
-            drop(output);
-            let _ = std::fs::remove_file(&temp);
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_MODEL_BYTES {
             return Err("Model is larger than 30 MB.".to_string());
         }
-        output.write_all(&chunk).map_err(|error| format!("Could not write model: {error}"))?;
-        hasher.update(&chunk);
+        bytes.extend_from_slice(&chunk);
     }
-    output.flush().map_err(|error| format!("Could not write model: {error}"))?;
-    drop(output);
-    let digest = hasher.finalize();
-    let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let bytes = std::fs::read(&temp).map_err(|error| format!("Could not verify model: {error}"))?;
-    if let Err(error) = validate_model_bytes(&bytes, candidate.format) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    let dest = dir.join(format!("{sha256}.{}", candidate.format));
-    std::fs::rename(&temp, &dest).map_err(|error| format!("Could not save model: {error}"))?;
+    let dir = cache_dir();
+    let temp = dir.join(format!("download-{}-{}.part", std::process::id(), now_ms()));
+    let write_dir = dir.clone();
+    let write_temp = temp.clone();
+    let write_format = candidate.format;
+    let (sha256, received) = tauri::async_runtime::spawn_blocking(move || -> Result<(String, u64), String> {
+        std::fs::create_dir_all(&write_dir).map_err(|error| format!("Could not create model cache: {error}"))?;
+        std::fs::write(&write_temp, &bytes).map_err(|error| format!("Could not write model: {error}"))?;
+        let sha256 = sha256_hex(&bytes);
+        if let Err(error) = validate_model_bytes(&bytes, write_format) {
+            let _ = std::fs::remove_file(&write_temp);
+            return Err(error);
+        }
+        let dest = write_dir.join(format!("{sha256}.{write_format}"));
+        std::fs::rename(&write_temp, &dest).map_err(|error| format!("Could not save model: {error}"))?;
+        Ok((sha256, bytes.len() as u64))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     let meta = ModelMeta {
         sha256: sha256.clone(),
         name: candidate.name.trim().chars().take(80).collect(),
@@ -707,7 +705,10 @@ async fn download_and_cache(client: &reqwest::Client, candidate: &ModelCandidate
     let record = CacheRecord { meta: meta.clone(), query: query.to_string(), cached_at_ms: now_ms() };
     let record_bytes = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
     let record_path = dir.join(format!("{sha256}.json"));
-    crate::platform::keystore::atomic_write(&record_path, &record_bytes).map_err(|error| format!("{error:?}"))?;
+    tauri::async_runtime::spawn_blocking(move || crate::platform::keystore::atomic_write(&record_path, &record_bytes))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:?}"))?;
     Ok(meta)
 }
 

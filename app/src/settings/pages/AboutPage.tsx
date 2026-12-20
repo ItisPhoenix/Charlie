@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { plainError } from "../../ui/plainError";
 import { Button, Buttons } from "../ink/Buttons";
 import { Group } from "../ink/Group";
 import { Note } from "../ink/Note";
@@ -11,7 +12,7 @@ type UpdateInfo = { available: boolean; current_version: string; version: string
 export function AboutPage() {
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
-  const [note, setNote] = useState("");
+  const [note, setNote] = useState<{ text: string; tone: "info" | "ok" } | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -36,11 +37,11 @@ export function AboutPage() {
 
   const check = (): void => {
     setError("");
-    setNote("");
+    setNote(null);
     void invoke<UpdateInfo>("update_check").then(
       (info) => {
         setUpdate(info);
-        setNote(info.available ? `Version ${info.version} is available.` : "Charlie is up to date.");
+        setNote(info.available ? { text: `Version ${info.version} is available.`, tone: "info" } : { text: "Charlie is up to date.", tone: "ok" });
       },
       (error_: unknown) => setError(String(error_)),
     );
@@ -48,9 +49,9 @@ export function AboutPage() {
 
   const install = (): void => {
     setError("");
-    setNote("Downloading and verifying the update…");
+    setNote({ text: "Downloading and verifying the update…", tone: "info" });
     void invoke<string>("update_install").then(
-      (installed) => setNote(`Installing ${installed}…`),
+      (installed) => setNote({ text: `Installing ${installed}…`, tone: "info" }),
       (error_: unknown) => setError(String(error_)),
     );
   };
@@ -59,6 +60,7 @@ export function AboutPage() {
     void invoke("onboarding_open").catch((error_: unknown) => setError(String(error_)));
   };
 
+  const errorInfo = error ? plainError(error, "That didn't work. Try again.") : null;
   return (
     <>
       <div className="ink-page-head">
@@ -78,8 +80,8 @@ export function AboutPage() {
             <Button primary onClick={install}>Install</Button>
           </Buttons>
         )}
-        {note && <Note tone="ok">{note}</Note>}
-        {error && <Note tone="warn">{error}</Note>}
+        {note && <Note tone={note.tone}>{note.text}</Note>}
+        {errorInfo && <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>}
       </Group>
     </>
   );

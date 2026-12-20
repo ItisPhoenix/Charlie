@@ -252,6 +252,10 @@ struct Sse {
     buf: String,
 }
 
+const MAX_SSE_BYTES: usize = 1024 * 1024;
+/// A Hermes stream that sends nothing (not even a keepalive comment) for this long is treated as dead.
+const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 impl Sse {
     fn push(&mut self, chunk: &str) -> Vec<Value> {
         self.buf.push_str(&chunk.replace("\r\n", "\n"));
@@ -262,6 +266,9 @@ impl Sse {
             if let Ok(value) = serde_json::from_str::<Value>(&data.join("\n")) {
                 out.push(value);
             }
+        }
+        if self.buf.len() > MAX_SSE_BYTES {
+            self.buf.clear();
         }
         out
     }
@@ -430,6 +437,7 @@ async fn wait_for_run<P: FnMut(String)>(
     job_id: Option<&str>,
     session: Option<u64>,
     on_progress: &mut P,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, String> {
     let mut response = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}/events"))?
         .header("accept", "text/event-stream")
@@ -441,7 +449,21 @@ async fn wait_for_run<P: FnMut(String)>(
     }
     let mut sse = Sse::default();
     let mut tail = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| reach_error(&error))? {
+    let mut last_chunk = Instant::now();
+    loop {
+        if cancel() {
+            return Err("Cancelled.".into());
+        }
+        if last_chunk.elapsed() >= SSE_IDLE_TIMEOUT {
+            return Err("Hermes stopped sending events.".into());
+        }
+        let chunk = match tokio::time::timeout(Duration::from_millis(250), response.chunk()).await {
+            Err(_) => continue,
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(reach_error(&error)),
+        };
+        last_chunk = Instant::now();
         tail.extend_from_slice(&chunk);
         let valid = match std::str::from_utf8(&tail) {
             Ok(text) => text.len(),
@@ -478,20 +500,29 @@ async fn wait_for_run<P: FnMut(String)>(
 
 /// Runs one long task in Hermes and returns its completed output.
 pub(crate) async fn run_task(task: &str) -> Result<String, String> {
-    run_task_with(task, None, None, |_| {}).await
+    run_task_with_cancel(task, None, None, |_| {}, || false).await
 }
 
-/// Same as `run_task`, relaying approval/clarify questions into a Live session for `job_id` and reporting progress lines.
-pub(crate) async fn run_task_with<P: FnMut(String) + Send>(
+/// Runs one Hermes task with a cancellation check; cancelling stops the remote run and reports Cancelled.
+pub(crate) async fn run_task_with_cancel<P, C>(
     task: &str,
     job_id: Option<&str>,
     session: Option<u64>,
     mut on_progress: P,
-) -> Result<String, String> {
+    cancel: C,
+) -> Result<String, String>
+where
+    P: FnMut(String) + Send,
+    C: Fn() -> bool + Send + Sync,
+{
     let config = require()?;
     let nonce = uuid::Uuid::new_v4().to_string();
     let run_id = start_run(&config, task, &nonce).await?;
-    wait_for_run(&config, &run_id, job_id, session, &mut on_progress).await
+    let result = wait_for_run(&config, &run_id, job_id, session, &mut on_progress, &cancel).await;
+    if result.is_err() && cancel() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), stop_run(&config, &run_id)).await;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -506,6 +537,13 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(parse_event(&out[0]), Some(RunEvent::Delta("Hi".into())));
         assert_eq!(parse_event(&out[1]), Some(RunEvent::Completed("Done".into())));
+    }
+
+    #[test]
+    fn sse_drops_an_unterminated_frame_that_exceeds_the_cap() {
+        let mut sse = Sse::default();
+        assert!(sse.push(&"x".repeat(MAX_SSE_BYTES + 10)).is_empty());
+        assert!(sse.buf.is_empty(), "an endless unterminated frame cannot grow the buffer");
     }
 
     #[test]

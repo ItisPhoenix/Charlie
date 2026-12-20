@@ -105,6 +105,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   padding: 0 12px;
   background: transparent;
   border: 0;
+  appearance: none;
   color: var(--ink-pFg);
   font-family: var(--ink-font);
   font-size: 13px;
@@ -188,7 +189,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   flex: none;
   border: 0;
   border-radius: 999px;
-  background: #e5484d;
+  background: #dc2626;
   color: #fff;
   font-size: 12px;
   font-weight: 600;
@@ -222,7 +223,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: #e5484d;
+  background: #dc2626;
   color: #fff;
   cursor: pointer;
 }
@@ -272,6 +273,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   cursor: pointer;
 }
 .rw-btn svg { width: 14px; height: 14px; }
+.rw-btn:disabled { opacity: .35; cursor: default; }
 .rw-answer {
   width: 100%;
   padding: 0 6px 0 0;

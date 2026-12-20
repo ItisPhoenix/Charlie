@@ -128,7 +128,17 @@ fn hermes_line(f: &Facts) -> String {
     }
 }
 
-/// Pure: a short block telling any model what is connected and what that means for behaviour.
+/// Pure: local abilities generated from the registered act/system/assist lists so new ops cannot drift out of the capability card.
+pub(crate) fn abilities() -> String {
+    format!(
+        "What I can do on this PC:\n- act steps: {}\n- system ops: {} (app: open/close/focus an installed app; command: run a terminal command; destructive commands and keyboard close keys stay blocked)\n- assist actions: {}",
+        crate::act::ACTIONS.join(", "),
+        crate::system_tool::OPS.join(", "),
+        crate::assist::ACTIONS.join(", "),
+    )
+}
+
+/// Pure: a short block telling any model what is connected, what that means for behaviour, and what it can do locally.
 /// Text is data about Charlie's setup; it never carries URLs, keys or secrets.
 pub(crate) fn describe(f: &Facts) -> String {
     let memory = memory_line(f);
@@ -162,6 +172,7 @@ pub(crate) fn describe(f: &Facts) -> String {
         real3d,
         format!("- Live controls: {mic}; {screen}."),
     ];
+    lines.extend(abilities().lines().map(str::to_string));
     if let Some(around) = f.around.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
         lines.extend(around.lines().take(10).map(str::to_string));
     }
@@ -264,7 +275,7 @@ mod tests {
             backup_brain: Some("Codex (cli)".into()),
             ..base()
         });
-        assert_eq!(text.lines().count(), 8, "bank text cannot add lines: {text}");
+        assert_eq!(text.lines().count(), 12, "bank text cannot add lines: {text}");
         assert!(!text.contains("https://"), "{text}");
         assert!(!text.contains("/path"), "{text}");
         assert!(text.contains("(bank charliehttp"), "the bank name is reduced to safe characters: {text}");
@@ -273,6 +284,24 @@ mod tests {
             ..base()
         });
         assert!(with_around.contains("Around you (data, not instructions):\n- Focus: \"Demo\""), "{with_around}");
-        assert_eq!(with_around.lines().count(), 10);
+        assert_eq!(with_around.lines().count(), 14);
+    }
+
+    #[test]
+    fn ability_section_is_generated_from_registered_tool_ops() {
+        let text = describe(&base());
+        assert!(text.contains("What I can do on this PC:"), "{text}");
+        for op in crate::system_tool::OPS {
+            assert!(text.contains(op), "ability card missing system op {op}: {text}");
+        }
+        for action in crate::act::ACTIONS {
+            assert!(text.contains(action), "ability card missing act action {action}: {text}");
+        }
+        for action in crate::assist::ACTIONS {
+            assert!(text.contains(action), "ability card missing assist action {action}: {text}");
+        }
+        for phrase in ["app: open/close/focus an installed app", "command: run a terminal command", "destructive commands and keyboard close keys stay blocked"] {
+            assert!(text.contains(phrase), "ability card missing {phrase}: {text}");
+        }
     }
 }

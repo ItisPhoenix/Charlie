@@ -63,7 +63,7 @@ export const OPEN_WIDTH = 480;
 export const OPEN_WIDTH_EXPANDED = 560;
 /** Open island heights per tab, from the Ink layout tokens. */
 export const OPEN_HEIGHT: Record<Tab, number> = { now: 240, dock: 248, shelf: 308, clip: 308, tasks: 416 };
-const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 332, dock: 332, shelf: 392, clip: 392, tasks: 488 };
+export const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 332, dock: 332, shelf: 392, clip: 392, tasks: 488 };
 
 /** How long a shelf drop keeps the island open. */
 export const TASK_POLL_MS = 2000;
@@ -101,6 +101,13 @@ export interface SizeInput {
   level: boolean;
   /** The open panel is expanded to a little wider, roomier view (showing the player larger when media plays). */
   expanded?: boolean;
+}
+
+/** The open island's height from its measured content, rounded up and capped to the room; the tab height stays as a fallback when no layout is available (pure). */
+export function fitOpenHeight(measured: number, fallback: number, max = Number.POSITIVE_INFINITY): number {
+  if (!Number.isFinite(measured) || measured <= 0) return fallback;
+  const ceiling = Number.isFinite(max) && max > 0 ? Math.max(1, Math.floor(max)) : Number.POSITIVE_INFINITY;
+  return Math.min(Math.max(1, Math.ceil(measured)), ceiling);
 }
 
 /** Width and height of the island in a mode (pure). */

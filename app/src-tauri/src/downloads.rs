@@ -351,11 +351,6 @@ const CATALOG: &[ModelEntry] = &[
     },
 ];
 
-#[allow(dead_code)]
-pub(crate) fn catalog() -> &'static [ModelEntry] {
-    CATALOG
-}
-
 /// Pure visibility rule: an entry is hidden while its loader is unavailable.
 pub(crate) fn visible_in_catalog(entry: &ModelEntry, loader_available: bool) -> bool {
     entry.id != WHISPER_TURBO_ID || loader_available
@@ -667,6 +662,22 @@ fn install_local_wake(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), 
     Ok(())
 }
 
+/// Buffered download writes are flushed to disk and hashed on the blocking pool, never on the async runtime.
+pub(crate) const DOWNLOAD_BUFFER_BYTES: usize = 1024 * 1024;
+
+pub(crate) async fn write_and_hash(output: std::fs::File, hasher: Sha256, buffer: Vec<u8>) -> Result<(std::fs::File, Sha256), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        let mut output = output;
+        let mut hasher = hasher;
+        output.write_all(&buffer).map_err(|error| error.to_string())?;
+        hasher.update(&buffer);
+        Ok((output, hasher))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<(), String> {
     if entry.repository == "local/charlie-wake" {
         return install_local_wake(app, entry);
@@ -681,14 +692,16 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
         }
         let dest = file_path(entry, file);
         if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|meta| meta.len() == file.size) {
-            if hash_file(&dest)? == file.sha256 {
+            let hash_dest = dest.clone();
+            let expected = file.sha256.to_string();
+            let unchanged = tauri::async_runtime::spawn_blocking(move || hash_file(&hash_dest).map(|actual| actual == expected))
+                .await
+                .map_err(|error| error.to_string())??;
+            if unchanged {
                 done += file.size;
                 set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
                 continue;
             }
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
         }
         let (repository, revision) = file.source.unwrap_or((entry.repository, entry.revision));
         let url = format!("https://huggingface.co/{}/resolve/{}/{}", repository, revision, file.remote);
@@ -697,36 +710,73 @@ async fn download_entry(app: &tauri::AppHandle, entry: &ModelEntry) -> Result<()
             return Err(format!("Download failed with status {} for {}.", response.status(), file.relative));
         }
         let temp = part_path(&dest);
-        let mut output = std::fs::File::create(&temp).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+        let parent = dest.parent().map(Path::to_path_buf);
+        let temp_for_open = temp.clone();
+        let mut output = tauri::async_runtime::spawn_blocking(move || -> Result<std::fs::File, String> {
+            if let Some(parent) = parent {
+                std::fs::create_dir_all(&parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+            }
+            std::fs::File::create(&temp_for_open).map_err(|e| format!("Could not write {}: {e}", temp_for_open.display()))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         let mut hasher = Sha256::new();
+        let mut pending: Vec<u8> = Vec::with_capacity(DOWNLOAD_BUFFER_BYTES);
         let mut received = 0u64;
-        use std::io::Write;
         while let Some(chunk) = response.chunk().await.map_err(|e| format!("Download broke off: {}", crate::brain::redact(&e.to_string())))? {
             if is_cancelled(entry.id) {
                 drop(output);
                 let _ = std::fs::remove_file(&temp);
                 return Err("Stopped.".into());
             }
-            output.write_all(&chunk).map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
-            hasher.update(&chunk);
+            pending.extend_from_slice(&chunk);
             received += chunk.len() as u64;
+            if pending.len() >= DOWNLOAD_BUFFER_BYTES {
+                let batch = std::mem::take(&mut pending);
+                let (next_output, next_hasher) = write_and_hash(output, hasher, batch)
+                    .await
+                    .map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+                output = next_output;
+                hasher = next_hasher;
+            }
             if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
                 last_emit = std::time::Instant::now();
                 set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done + received, total, error: None });
             }
         }
-        output.flush().map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
-        drop(output);
         if is_cancelled(entry.id) {
+            drop(output);
             let _ = std::fs::remove_file(&temp);
             return Err("Stopped.".into());
         }
+        if !pending.is_empty() {
+            let batch = std::mem::take(&mut pending);
+            let (next_output, next_hasher) = write_and_hash(output, hasher, batch)
+                .await
+                .map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
+            output = next_output;
+            hasher = next_hasher;
+        }
+        let hasher = tauri::async_runtime::spawn_blocking(move || -> Result<Sha256, String> {
+            use std::io::Write;
+            output.flush().map_err(|e| e.to_string())?;
+            drop(output);
+            Ok(hasher)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|e| format!("Could not write {}: {e}", temp.display()))?;
         let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         if actual != file.sha256 || received != file.size {
             let _ = std::fs::remove_file(&temp);
             return Err(format!("SHA-256 check failed for {}: refused to install.", file.remote));
         }
-        std::fs::rename(&temp, &dest).map_err(|e| format!("Could not install {}: {e}", dest.display()))?;
+        let temp_for_rename = temp.clone();
+        let dest_for_rename = dest.clone();
+        tauri::async_runtime::spawn_blocking(move || std::fs::rename(&temp_for_rename, &dest_for_rename))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|e| format!("Could not install {}: {e}", dest.display()))?;
         done += file.size;
         set_state(app, DownloadState { id: entry.id.into(), state: "downloading".into(), downloaded: done, total, error: None });
     }

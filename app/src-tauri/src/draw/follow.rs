@@ -61,7 +61,14 @@ pub(crate) fn remember(group_id: &str, raw: &[RawDrawOp], monitor: (i32, i32, u3
         }
     }
     crate::platform::input_watch::spawn();
-    crate::lock_recovering(groups()).insert(group_id.to_string(), StoredGroup { monitor, raw: raw.to_vec(), last: payload.clone(), known, soft, created: std::time::Instant::now() });
+    let mut stored = crate::lock_recovering(groups());
+    if !stored.contains_key(group_id) && stored.len() >= 64 {
+        if let Some(oldest) = stored.iter().min_by_key(|(_, group)| group.created).map(|(key, _)| key.clone()) {
+            stored.remove(&oldest);
+        }
+    }
+    stored.insert(group_id.to_string(), StoredGroup { monitor, raw: raw.to_vec(), last: payload.clone(), known, soft, created: std::time::Instant::now() });
+    drop(stored);
     crate::platform::input_watch::wake();
 }
 

@@ -300,7 +300,7 @@ describe("Ink settings pages", () => {
     expect(connectionsPage).toContain('hindsightStatusLine(hindsight?.connected, hindsight?.bank, hindsight?.pending)');
     expect(connectionsPage).toContain("Facts ${counts.facts}");
     expect(connectionsPage).toContain("Upload all");
-    expect(connectionsPage).toContain("Facts+prefs only");
+    expect(connectionsPage).toContain("Facts + prefs only");
     expect(connectionsPage).toContain("Nothing");
     for (const label of ["Memory mode", "Auto retain", "Auto recall", "Sync recall", "Timeline sync", "Retain tags", "Recall tags", "Exclude tags", "Types", "Budget", "Max tokens", "Max items"]) {
       expect(connectionsPage).toContain(`label="${label}"`);

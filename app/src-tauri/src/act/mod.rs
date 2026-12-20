@@ -389,16 +389,6 @@ pub(crate) fn gate_success_speech(say: &str, outcome: Option<VerifyOutcome>) -> 
     }
 }
 
-/// Runs one model request to act off the async threads: the report the model reads next, plus the fresh screen reading for gating.
-#[allow(dead_code)]
-pub(crate) async fn call<L, S>(steps: &serde_json::Value, live: L, hands: &Hands<S>) -> ActResult
-where
-    L: Fn() -> bool + Send + 'static,
-    S: Fn(Status) + Clone + Send + 'static,
-{
-    call_with_progress(steps, "", live, hands, |_| {}).await
-}
-
 /// Runs one model request with the user's goal attached, so verified success/failure updates the learned skill.
 pub(crate) async fn call_with_goal<L, S>(steps: &serde_json::Value, goal: &str, live: L, hands: &Hands<S>) -> ActResult
 where

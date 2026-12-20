@@ -1,7 +1,8 @@
 //! Local "system" tool shared by Gemini Live and Classic: volume, per-app volume,
 //! audio output, media transport and now playing, brightness, Wi-Fi, appearance,
-//! wallpaper, clipboard and home-folder file access. Reuses the existing
-//! `system_control`, `media` and `clipboard` implementations.
+//! wallpaper, clipboard, home-folder file access, installed-app open/close/focus
+//! and bounded terminal commands. Reuses `system_control`, `media`, `clipboard`,
+//! `app_control` and `local_command`.
 
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
@@ -9,22 +10,55 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::system::{clipboard, media, system_control};
 
-/// Every op accepted by the `system` tool; also feeds the Live function schema.
-pub(crate) const OPS: &[&str] = &[
-    "volume",
-    "app_volume",
-    "audio_output",
-    "media",
-    "brightness",
-    "wifi",
-    "appearance",
-    "wallpaper",
-    "clipboard_read",
-    "clipboard_write",
-    "files",
-    "file_read",
-    "file_write",
-];
+macro_rules! system_ops {
+    ($(($name:literal, $help:literal)),+ $(,)?) => {
+        /// Every op accepted by the `system` tool; also feeds the Live function schema.
+        pub(crate) const OPS: &[&str] = &[$($name),+];
+        /// One help phrase per op; the description and capability card stay in step with OPS.
+        const OP_HELP: &[(&str, &str)] = &[$(($name, $help)),+];
+    };
+}
+
+system_ops!(
+    ("volume", "volume: state set/up/down/mute/unmute with optional percent"),
+    ("app_volume", "app_volume: app with percent or state mute/unmute"),
+    ("audio_output", "audio_output: target speakers, headphones or headset"),
+    ("media", "media: state play, pause, toggle, next, previous, stop or now"),
+    ("brightness", "brightness: percent 0 to 100"),
+    ("wifi", "wifi: state off, or on/connect with the saved network ssid"),
+    ("appearance", "appearance: state dark or light"),
+    ("wallpaper", "wallpaper: path to a jpg, jpeg, png or bmp image"),
+    ("clipboard_read", "clipboard_read: read the clipboard"),
+    ("clipboard_write", "clipboard_write: text to copy"),
+    ("files", "files: path of a home-folder directory to list"),
+    ("file_read", "file_read: path of a home-folder text file to read"),
+    ("file_write", "file_write: path, content and optional mode create, append or overwrite"),
+    ("app", "app: action open, close or focus and app label for an installed app"),
+    ("command", "command: text of a PowerShell command; destructive commands are blocked"),
+);
+
+fn unknown_op() -> String {
+    let mut names: Vec<&str> = OPS.to_vec();
+    let last = names.pop().unwrap_or_default();
+    let list = if names.is_empty() {
+        last.to_string()
+    } else {
+        format!("{} or {last}", names.join(", "))
+    };
+    format!("Unknown system op. Use {list}.")
+}
+
+/// Tool description generated from OPS and OP_HELP so every op is named with when to use it.
+pub(crate) fn description() -> String {
+    let ops = OPS
+        .iter()
+        .map(|op| OP_HELP.iter().find(|(name, _)| name == op).map_or(*op, |(_, help)| *help))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "Local PC controls, instant and local with no clicking: {ops}. Use for opening, closing or focusing apps by name, running terminal commands, volume and sound, media, brightness, Wi-Fi, dark/light mode, wallpaper, clipboard and files in the user's folders instead of clicking through Settings, pressing Alt+F4 or saying you cannot."
+    )
+}
 
 const MAX_CLIPBOARD_READ_CHARS: usize = 4000;
 const MAX_CLIPBOARD_WRITE_CHARS: usize = 20_000;
@@ -63,7 +97,9 @@ fn dispatch(args: &Value) -> Result<String, String> {
         "files" => op_files(object),
         "file_read" => op_file_read(object),
         "file_write" => op_file_write(object),
-        _ => Err("Unknown system op. Use volume, app_volume, audio_output, media, brightness, wifi, appearance, wallpaper, clipboard_read, clipboard_write, files, file_read or file_write.".into()),
+        "app" => op_app(object),
+        "command" => op_command(object),
+        _ => Err(unknown_op()),
     }
 }
 
@@ -506,6 +542,23 @@ fn op_file_write(args: &Map<String, Value>) -> Result<String, String> {
     write_text_file(&path, content, mode)
 }
 
+fn op_app(args: &Map<String, Value>) -> Result<String, String> {
+    let action = required_string(args, "action")?;
+    let app = bounded_label(required_string(args, "app")?, "app", 120)?;
+    let result = match action.as_str() {
+        "open" => crate::system::app_control::launch(&app),
+        "close" => crate::system::app_control::close(&app),
+        "focus" => crate::system::app_control::focus(&app),
+        _ => return Err("app action must be open, close or focus.".into()),
+    };
+    Ok(result.to_string())
+}
+
+fn op_command(args: &Map<String, Value>) -> Result<String, String> {
+    let text = required_string(args, "text")?;
+    crate::local_command::run_terminal(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,7 +701,49 @@ mod tests {
             assert!(!reply.is_empty(), "{args}");
             assert!(!reply.contains("panicked"), "{args}: {reply}");
         }
-        assert_eq!(run(&json!({"op": "nope"})), "Unknown system op. Use volume, app_volume, audio_output, media, brightness, wifi, appearance, wallpaper, clipboard_read, clipboard_write, files, file_read or file_write.");
+        assert_eq!(run(&json!({"op": "nope"})), unknown_op());
+    }
+
+    #[test]
+    fn every_system_op_is_dispatched_and_described() {
+        assert_eq!(OP_HELP.len(), OPS.len(), "every op needs one help phrase");
+        for (index, op) in OPS.iter().enumerate() {
+            assert_eq!(OP_HELP[index].0, *op, "help table order must match OPS");
+            assert!(!OP_HELP[index].1.trim().is_empty(), "empty help for {op}");
+            assert!(description().contains(op), "tool description missing {op}");
+            let reply = run(&json!({ "op": op }));
+            assert!(!reply.is_empty(), "empty reply for {op}");
+            assert!(!reply.contains("Unknown system op"), "op not dispatched: {op}: {reply}");
+        }
+    }
+
+    #[test]
+    fn app_open_close_focus_route_to_app_control_and_reject_bad_input() {
+        for action in ["open", "close", "focus"] {
+            let reply = run(&json!({ "op": "app", "action": action, "app": "charlie-route-probe-no-such-app-zzz" }));
+            let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|error| panic!("{action}: {error}: {reply}"));
+            assert_eq!(parsed["ok"], false, "{action}: {reply}");
+            let expected = if cfg!(windows) { "not_found" } else { "unavailable" };
+            assert_eq!(parsed["state"], expected, "{action}: {reply}");
+        }
+        assert!(run(&json!({ "op": "app", "action": "delete", "app": "Notepad" })).contains("open, close or focus"));
+        assert!(run(&json!({ "op": "app", "action": "open" })).contains("app is required"));
+        assert!(run(&json!({ "op": "app", "action": "open", "app": "bad\nname" })).contains("app"));
+    }
+
+    #[test]
+    fn command_routes_to_local_command_and_keeps_destructive_commands_blocked() {
+        for blocked in ["Remove-Item C:\\ -Recurse", "shutdown /s /t 0", "rm -rf /", "format C: /q", "logoff"] {
+            let reply = run(&json!({ "op": "command", "text": blocked }));
+            assert!(reply.contains("blocked"), "{blocked}: {reply}");
+        }
+        assert!(run(&json!({ "op": "command" })).contains("text is required"));
+        assert!(run(&json!({ "op": "command", "text": "echo one\necho two" })).contains("one line"));
+        #[cfg(windows)]
+        {
+            let reply = run(&json!({ "op": "command", "text": "Write-Output charlie-command-route" }));
+            assert!(reply.contains("code 0") && reply.contains("charlie-command-route"), "{reply}");
+        }
     }
 
     #[test]

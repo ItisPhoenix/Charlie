@@ -141,13 +141,20 @@ pub(crate) fn valid_skill_steps(steps: &[Value]) -> Option<Vec<Value>> {
     crate::act::validate_step_values(steps).ok()
 }
 
+fn skill_is_sensitive(skill: &SkillView) -> bool {
+    if crate::memory::looks_sensitive(&skill.goal) || crate::memory::looks_sensitive(&skill.notes) {
+        return true;
+    }
+    skill.steps.iter().any(|step| serde_json::to_string(step).is_ok_and(|text| crate::memory::looks_sensitive(&text)))
+}
+
 pub(crate) fn rank_skills(scope: &str, goal: Option<&str>, skills: Vec<SkillView>, limit: usize) -> Vec<SkillView> {
     let scope = normalize_scope(scope);
     let limit = limit.max(1);
     let query = goal.map(normalize_goal).unwrap_or_default();
     let mut scored: Vec<(f32, SkillView)> = skills
         .into_iter()
-        .filter(|skill| normalize_scope(&skill.scope) == scope && !skill.stale && !skill.steps.is_empty())
+        .filter(|skill| normalize_scope(&skill.scope) == scope && !skill.stale && !skill.steps.is_empty() && !skill_is_sensitive(skill))
         .filter_map(|skill| {
             let steps = valid_skill_steps(&skill.steps)?;
             if steps.is_empty() {
@@ -176,6 +183,9 @@ pub(crate) fn render_skills(scope: &str, skills: &[SkillView]) -> String {
     skills
         .iter()
         .filter_map(|skill| {
+            if skill_is_sensitive(skill) {
+                return None;
+            }
             let steps = valid_skill_steps(&skill.steps)?;
             if steps.is_empty() {
                 return None;
@@ -221,15 +231,33 @@ fn effective_steps(steps: &[Value]) -> Result<Option<Vec<Value>>, String> {
 
 /// Records success/failure of one act plan for the current scope and goal; only verified Changed plans become skills.
 pub(crate) fn record_act_result(scope: &str, goal: &str, steps: &[Value], outcome: Option<crate::act::VerifyOutcome>, failed: bool, report: &str) {
+    record_act_result_with(scope, goal, steps, outcome, failed, report, |scope, goal, steps_json| {
+        crate::memory::agent::skill_record_success(scope, goal, steps_json, now_ms()).is_ok()
+    });
+}
+
+/// Same as `record_act_result` with an injectable success save, so tests can verify saving and recall in memory.
+pub(crate) fn record_act_result_with(
+    scope: &str,
+    goal: &str,
+    steps: &[Value],
+    outcome: Option<crate::act::VerifyOutcome>,
+    failed: bool,
+    report: &str,
+    save: impl FnOnce(&str, &str, &str) -> bool,
+) {
     let goal = normalize_goal(goal);
-    if goal.is_empty() {
+    if goal.is_empty() || crate::memory::looks_sensitive(&goal) {
         return;
     }
     let scope = normalize_scope(scope);
     if !failed && outcome == Some(crate::act::VerifyOutcome::Changed) {
         let Ok(Some(valid)) = effective_steps(steps) else { return };
         let Ok(json) = serde_json::to_string(&valid) else { return };
-        if crate::memory::agent::skill_record_success(&scope, &goal, &json, now_ms()).is_ok() {
+        if crate::memory::looks_sensitive(&json) {
+            return;
+        }
+        if save(&scope, &goal, &json) {
             if let Some(app) = crate::app_handle() {
                 crate::capabilities::changed(app);
             }
@@ -238,7 +266,14 @@ pub(crate) fn record_act_result(scope: &str, goal: &str, steps: &[Value], outcom
     }
     if failed {
         let lesson = lesson_for(outcome, report);
-        let attempted = effective_steps(steps).ok().flatten().and_then(|valid| serde_json::to_string(&valid).ok());
+        if crate::memory::looks_sensitive(&lesson) {
+            return;
+        }
+        let attempted = effective_steps(steps)
+            .ok()
+            .flatten()
+            .and_then(|valid| serde_json::to_string(&valid).ok())
+            .filter(|json| !crate::memory::looks_sensitive(json));
         let _ = crate::memory::agent::skill_record_failure(&scope, &goal, attempted.as_deref(), &lesson, now_ms());
     }
 }
@@ -271,8 +306,12 @@ pub(crate) fn assist_skills() -> String {
     if skills.is_empty() {
         return format!("No learned skills in {scope} yet.");
     }
-    skills
-        .iter()
+    let visible: Vec<&SkillView> = skills.iter().filter(|skill| !skill_is_sensitive(skill)).collect();
+    if visible.is_empty() {
+        return format!("No learned skills in {scope} yet.");
+    }
+    visible
+        .into_iter()
         .map(|skill| {
             let status = if skill.stale { "stale" } else { "active" };
             let notes = compact_lesson(&skill.notes);
@@ -304,6 +343,9 @@ pub fn skills_list(scope: Option<String>) -> Result<Vec<SkillView>, String> {
 
 #[tauri::command]
 pub fn skills_update(id: i64, goal: Option<String>, steps: Option<Value>, notes: Option<String>) -> Result<SkillView, String> {
+    if goal.as_deref().is_some_and(crate::memory::looks_sensitive) || notes.as_deref().is_some_and(crate::memory::looks_sensitive) {
+        return Err("Skill not stored: it appears to contain sensitive material.".into());
+    }
     let normalized_goal = match goal {
         Some(goal) => {
             let normalized = normalize_goal(&goal);
@@ -318,7 +360,11 @@ pub fn skills_update(id: i64, goal: Option<String>, steps: Option<Value>, notes:
         Some(value) => {
             let array = value.as_array().ok_or("Skill steps must be a JSON array of act steps.")?;
             let validated = crate::act::validate_step_values(array)?;
-            Some(serde_json::to_string(&validated).map_err(|error| error.to_string())?)
+            let json = serde_json::to_string(&validated).map_err(|error| error.to_string())?;
+            if crate::memory::looks_sensitive(&json) {
+                return Err("Skill not stored: it appears to contain sensitive material.".into());
+            }
+            Some(json)
         }
         None => None,
     };
@@ -390,5 +436,13 @@ mod tests {
         assert!(rank_skills("x.test", Some("do it"), vec![bad], 3).is_empty());
         assert_eq!(goal_similarity("Open the menu", "open the menu."), 1.0);
         assert!(goal_similarity("erase board", "draw circle") < 0.18);
+    }
+
+    #[test]
+    fn sensitive_skills_are_never_rendered_into_prompts() {
+        let mut secret = skill(1, "x.test", "save it", 1);
+        secret.steps = vec![json!({"action": "type", "text": "my password is hunter2"})];
+        assert!(render_skills("x.test", std::slice::from_ref(&secret)).is_empty());
+        assert!(rank_skills("x.test", Some("save it"), vec![secret], 3).is_empty());
     }
 }

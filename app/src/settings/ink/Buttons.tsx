@@ -8,6 +8,7 @@ export function Button({
   disabled = false,
   ariaLabel,
   title,
+  autoFocus = false,
 }: {
   children: ReactNode;
   onClick?: () => void;
@@ -15,6 +16,7 @@ export function Button({
   disabled?: boolean;
   ariaLabel?: string;
   title?: string;
+  autoFocus?: boolean;
 }) {
   return (
     <button
@@ -24,6 +26,7 @@ export function Button({
       disabled={disabled}
       aria-label={ariaLabel}
       title={title}
+      autoFocus={autoFocus}
     >
       {children}
     </button>

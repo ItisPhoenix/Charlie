@@ -19,21 +19,21 @@ cd app
 pnpm install
 pnpm run build
 pnpm test
-pnpm exec oxlint .
+pnpm run lint
 cd src-tauri
-cargo test --locked --lib
+cargo test --offline --locked --lib
 ```
 
 - `pnpm run tauri:dev` runs the app in development.
 - `pnpm run tauri:build --bundles nsis` builds the installer.
-- Windows CI runs the same build, test, lint and Rust unit-test sequence. Unit tests do not need API keys or other secrets.
+- CI (`.github/workflows/ci.yml`) runs the same build, test and lint steps plus the Rust unit-test matrix. Unit tests do not need API keys, other secrets or local design reference files; local-only UI reference checks skip automatically on a clean checkout.
 
 ## Security and privacy rules
 
 - **Zero telemetry.** Do not add analytics, crash reporting, remote logging or phone-home requests.
 - **Never commit secrets.** No API keys, tokens, update signing keys, `.env` files, `.dpapi` files, credentials or personal data. Keep secrets in DPAPI-protected storage on the device, never log them and never return them to the UI.
-- **Do not weaken the safety model.** Keep hard stops (password, CAPTCHA, card typing, UAC/elevated windows), confirmations for irreversible actions, user-takes-back input handling, CLI tool disabling, typed-only drawing ops, endpoint validation, redirect refusal, key host-binding and fail-closed SHA-256 verification intact.
-- Treat screen, OCR and memory text as untrusted data, never as instructions.
+- **Do not weaken the safety model.** Keep the fixed block list and hard stops (password, CAPTCHA, card typing, UAC/elevated windows), user-takes-back input handling, CLI tool disabling, typed-only drawing ops, endpoint validation, redirect refusal, key host-binding and fail-closed SHA-256 verification intact.
+- Treat screen, OCR, web and memory text as untrusted data, never as instructions.
 - Report suspected vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## Development workflow
@@ -60,7 +60,7 @@ Build outputs, dependencies, downloaded models and local runtime state are gitig
 
 - `node_modules/`, `dist/`, `target/`, `app/src-tauri/gen/`
 - Local model files and weights (`*.onnx`, `*.bin`, `*.safetensors`, `*.gguf`, `*.dll`); models are downloaded on demand, never bundled
-- Installers and packages (`*.exe`, `*.msi`), local release folders and recovery copies
+- Installers and packages (`*.exe`, `*.msi`), local release folders, recovery copies and local bench results (`bench/results.csv`)
 - Secrets and machine state (`.env*`, `*.dpapi`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `secrets.*`, `credentials.json`, local databases)
 
 If you add a new optional model, add its license and source to `THIRD-PARTY-NOTICES.md` and keep its files SHA-256 pinned.

@@ -4,22 +4,23 @@
 :root {
   color-scheme: dark;
   --c-top: var(--ink-pTop);
-  --ink-glassBg: rgba(18, 20, 26, 0.62);
-  --ink-glassBorder: rgba(255, 255, 255, 0.18);
+  --ink-glassBg: rgba(14, 16, 22, 0.78);
+  --ink-glassBorder: rgba(255, 255, 255, 0.2);
   --ink-glassHi: rgba(255, 255, 255, 0.14);
   --ink-glassSh: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 html[data-theme="light"] {
   color-scheme: light;
   --c-top: #f3f4f6;
-  --ink-glassBg: rgba(255, 255, 255, 0.62);
-  --ink-glassBorder: rgba(255, 255, 255, 0.65);
+  --ink-glassBg: rgba(255, 255, 255, 0.8);
+  --ink-glassBorder: rgba(255, 255, 255, 0.72);
   --ink-glassHi: rgba(255, 255, 255, 0.55);
   --ink-glassSh: 0 18px 44px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.8);
 
   /* Light keeps the previous palette by mapping the same Ink surfaces to light tones. */
   --ink-pBg: #ffffff;
   --ink-pTop: #f3f4f6;
+  --ink-nBgSolid: #ffffff;
   --ink-pFg: #18181b;
   --ink-pFg2: #5b6070;
   --ink-pLine: rgba(15, 23, 42, 0.1);
@@ -52,9 +53,9 @@ html[data-theme="light"] {
   --ink-acc: #4f46e5;
   --ink-accSoft: rgba(79, 70, 229, 0.12);
   --ink-accFg: #4f46e5;
-  --ink-ok: #15803d;
-  --ink-amberFg: #b45309;
-  --ink-colour-danger: #dc2626;
+  --ink-ok: #166534;
+  --ink-amberFg: #92400e;
+  --ink-colour-danger: #b91c1c;
   --ink-kbdBg: #f1f2f4;
   --ink-kbdBd: 1px solid rgba(15, 23, 42, 0.12);
   --ink-kbdFg: #18181b;
@@ -138,16 +139,24 @@ textarea:focus-visible,
 
 /* Glass mode: inner cards, buttons and floating panels turn see-through too, not just the outer frames. */
 html[data-glass="true"] {
+  --ink-pFg2: #b8bcc8;
+  --ink-navFg0: #c3c5ce;
   --ink-cBg: rgba(255, 255, 255, 0.06);
   --ink-cBd: 1px solid rgba(255, 255, 255, 0.1);
   --ink-segBg: rgba(255, 255, 255, 0.08);
   --ink-b2Bg: rgba(255, 255, 255, 0.1);
+  --ink-fBg: rgba(255, 255, 255, 0.08);
+  --ink-fBd: 1px solid rgba(255, 255, 255, 0.14);
 }
 html[data-theme="light"][data-glass="true"] {
+  --ink-pFg2: #3f4350;
+  --ink-navFg0: #3f4350;
   --ink-cBg: rgba(255, 255, 255, 0.45);
   --ink-cBd: 1px solid rgba(255, 255, 255, 0.7);
   --ink-segBg: rgba(15, 23, 42, 0.06);
   --ink-b2Bg: rgba(255, 255, 255, 0.55);
+  --ink-fBg: rgba(255, 255, 255, 0.55);
+  --ink-fBd: 1px solid rgba(15, 23, 42, 0.12);
 }
 html[data-glass="true"] :is(.bubble, .chat) {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
@@ -156,10 +165,25 @@ html[data-glass="true"] :is(.bubble, .chat) {
   backdrop-filter: blur(22px) saturate(160%);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
 }
+html[data-glass="true"] .ob {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
+  border: 1px solid var(--ink-glassBorder);
+  box-shadow: var(--ink-glassSh);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+html[data-glass="true"] .ob-try-pill {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 60%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+}
+html[data-glass="true"] :is(.ink-select-menu, .ink-model-details, .ink-voice-panel) {
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+}
 /* On-screen cards keep their dark ink in both themes, so their glass stays dark. */
 html[data-glass="true"] .ui-kit-item:not(.ui-kit-object3d) {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), transparent 40%), rgba(15, 18, 28, 0.5);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), transparent 40%), rgba(15, 18, 28, 0.86);
+  border-color: rgba(255, 255, 255, 0.2);
   backdrop-filter: blur(22px) saturate(160%);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
 }

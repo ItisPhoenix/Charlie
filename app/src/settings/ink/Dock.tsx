@@ -16,8 +16,8 @@ export function Dock({ items, onRemove }: { items: readonly DockItem[]; onRemove
           <span className="ink-dock-glyph" style={{ background: item.color ?? APP_COLOURS[item.name] ?? "#555" }} aria-hidden="true">
             {item.initial ?? appInitial(item.name)}
           </span>
-          {item.name}
-          <button type="button" className="ink-dock-x" aria-label={`Remove ${item.name} from the dock`} onClick={() => onRemove(item.name)}>
+          <span className="ink-dock-name" title={item.name}>{item.name}</span>
+          <button type="button" className="ink-dock-x" aria-label={`Remove ${item.name} from the dock`} title={`Remove ${item.name}`} onClick={() => onRemove(item.name)}>
             {CLOSE_ICON}
           </button>
         </span>

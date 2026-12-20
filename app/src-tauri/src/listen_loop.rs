@@ -309,7 +309,7 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(crate::companion::mic::MAX_PENDING_CHUNKS);
     let mic = match crate::companion::mic::start_continuous(tx, pause_flag()) {
         Ok(mic) => mic,
         Err(error) => {

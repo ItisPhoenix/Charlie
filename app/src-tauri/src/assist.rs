@@ -341,6 +341,31 @@ fn next_id(prefix: &str, state: &AssistState) -> String {
     format!("{prefix}{}", highest.saturating_add(1))
 }
 
+/// Every action accepted by the `assist` tool; also feeds the Live function schema, capability card and error text.
+pub(crate) const ACTIONS: &[&str] = &[
+    "now",
+    "timer",
+    "alarm",
+    "remind",
+    "stopwatch",
+    "list",
+    "cancel",
+    "note",
+    "search",
+    "recall",
+    "remember",
+    "forget",
+    "edit_memory",
+    "undo_memory",
+    "reflect",
+    "list_documents",
+    "skills",
+    "forget_skill",
+    "timeline",
+    "fetch",
+    "explore",
+];
+
 fn action_arg(args: &Value) -> Result<String, String> {
     let Some(raw) = args.get("action").and_then(Value::as_str) else {
         return Err("action is required.".into());
@@ -349,12 +374,8 @@ fn action_arg(args: &Value) -> Result<String, String> {
     if action.is_empty() {
         return Err("action is required.".into());
     }
-    if !matches!(
-        action.as_str(),
-        "now" | "timer" | "alarm" | "remind" | "stopwatch" | "list" | "cancel" | "note" | "search" | "recall" | "remember"
-            | "forget" | "edit_memory" | "undo_memory" | "reflect" | "list_documents" | "skills" | "forget_skill" | "timeline" | "fetch" | "explore"
-    ) {
-        return Err("Unknown action. Use now, timer, alarm, remind, stopwatch, list, cancel, note, search, recall, remember, forget, edit_memory, undo_memory, reflect, list_documents, skills, forget_skill, timeline, fetch or explore.".into());
+    if !ACTIONS.contains(&action.as_str()) {
+        return Err(format!("Unknown action. Use {}.", ACTIONS.join(", ")));
     }
     Ok(action)
 }

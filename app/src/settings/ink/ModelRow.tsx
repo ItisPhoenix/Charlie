@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button } from "./Buttons";
-import { CHEVRON_ICON, CLOSE_ICON, DOWNLOAD_ICON, PLAY_ICON, TRASH_ICON } from "./icons";
+import { CHECK_ICON, CHEVRON_ICON, CLOSE_ICON, DOWNLOAD_ICON, PLAY_ICON, TRASH_ICON } from "./icons";
 import { modelRowView, removeQuestion, type ModelView } from "./models";
 
 export interface ModelRowProps {
@@ -25,9 +25,7 @@ export function ModelRow({ model, onDownload, onStop, onUse, onRemove, onPlaySam
             {row.name}
             {row.inUse && (
               <span className="ink-badge-inuse">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M5 12l4 4 10-10" />
-                </svg>
+                {CHECK_ICON}
                 In use
               </span>
             )}
@@ -80,9 +78,19 @@ export function ModelRow({ model, onDownload, onStop, onUse, onRemove, onPlaySam
         </div>
       </div>
       {confirming && (
-        <div className="ink-model-confirm" role="alertdialog" aria-label={`Remove ${row.name}`}>
+        <div
+          className="ink-model-confirm"
+          role="alertdialog"
+          aria-label={`Remove ${row.name}`}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setConfirming(false);
+            }
+          }}
+        >
           <p>{removeQuestion(row.name)}</p>
-          <Button onClick={() => setConfirming(false)}>Cancel</Button>
+          <Button autoFocus onClick={() => setConfirming(false)}>Cancel</Button>
           <Button
             primary
             onClick={() => {

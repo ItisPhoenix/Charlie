@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -1248,12 +1247,8 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 pub(crate) fn log_decision_to(path: &Path, entry: &JudgeLogEntry) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    crate::log_file::append_line(path, &line)
 }
 
 pub(crate) struct Judges {
@@ -1671,6 +1666,7 @@ pub(crate) fn addressed(sentence: &str, last_exchange: &str) -> AddressedResult 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;

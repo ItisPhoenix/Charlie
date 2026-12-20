@@ -716,6 +716,19 @@ fn act_log_keeps_typed_text_out() {
     let line = entry.to_string();
     assert!(!line.contains("secret"), "{line}");
     assert!(line.contains("<14 chars>") && line.contains("Save") && line.contains("\"act_ms\":42"), "{line}");
+    let nested = super::guards::act_log_entry(
+        &json!([
+            { "action": "assist", "args": { "action": "remember", "text": "my password is hunter2" } },
+            { "action": "system", "args": { "op": "file_write", "content": "sk-abcdef1234567890abcdef", "path": "~/notes.txt" } },
+            { "action": "wait", "until": { "text": "Sign in" } }
+        ]),
+        "my password is hunter2",
+        7,
+    );
+    let line = nested.to_string();
+    assert!(!line.contains("hunter2") && !line.contains("sk-abcdef"), "{line}");
+    assert!(line.contains("<22 chars>") && line.contains("<sensitive report>"), "{line}");
+    assert!(line.contains("~/notes.txt"), "non-secret metadata stays for tracing: {line}");
 }
 
 

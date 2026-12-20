@@ -336,7 +336,7 @@ pub(super) async fn handle_tool_calls(
                         crate::notch::emit_state(&task_app, listen_state());
                     }
                 });
-                crate::lock_recovering(tasks).push(handle);
+                super::continuous::push_task(tasks, handle);
             }
             "check" | "assist" | "system" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
@@ -370,7 +370,7 @@ pub(super) async fn handle_tool_calls(
                     crate::lock_recovering(&task_ledger).remember(&task_id, response.clone());
                     let _ = super::continuous::send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
                 });
-                crate::lock_recovering(tasks).push(handle);
+                super::continuous::push_task(tasks, handle);
             }
             "delegate" if !options.delegate => {
                 let response = json!({ "id": id, "name": name, "response": { "result": DELEGATE_UNAVAILABLE } });
@@ -461,12 +461,21 @@ pub(super) async fn handle_tool_calls(
                                     "Long tasks need a main model: choose one in Settings, Brain, Long tasks and backup.".to_string()
                                 }
                             }
-                            Some(crate::jobs::DelegateRoute::Hermes) => match crate::hermes::run_task(&task).await {
-                                Ok(_) if stopped() => return,
-                                Ok(output) => delegate_result(&[output.trim().to_string()], Ok(())),
-                                Err(_) if stopped() => return,
-                                Err(error) => delegate_result(&[], Err(error)),
-                            },
+                            Some(crate::jobs::DelegateRoute::Hermes) => {
+                                let cancel_stop = task_stop.clone();
+                                let cancel_flag = task_cancel.clone();
+                                let cancel_epoch = task_epoch.clone();
+                                match crate::hermes::run_task_with_cancel(&task, None, None, |_| {}, move || {
+                                    cancel_stop.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) || cancel_epoch.load(Ordering::Acquire) != epoch
+                                })
+                                .await
+                                {
+                                    Ok(_) if stopped() => return,
+                                    Ok(output) => delegate_result(&[output.trim().to_string()], Ok(())),
+                                    Err(_) if stopped() => return,
+                                    Err(error) => delegate_result(&[], Err(error)),
+                                }
+                            }
                             Some(crate::jobs::DelegateRoute::Backup) => {
                                 // Take one fresh list and screenshot for this task, and make exactly that snapshot the one ids resolve against.
                                 let fresh = tauri::async_runtime::spawn_blocking(move || {
@@ -501,7 +510,7 @@ pub(super) async fn handle_tool_calls(
                         crate::lock_recovering(&task_ledger).remember(&task_id, response.clone());
                         let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
                     });
-                    crate::lock_recovering(tasks).push(handle);
+                    super::continuous::push_task(tasks, handle);
                 }
             }
             _ => {

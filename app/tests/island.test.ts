@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
-import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, type SizeInput } from "../src/island/model";
-import { idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
+import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, fitOpenHeight, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, type SizeInput } from "../src/island/model";
+import { ambienceLayers, idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
+import { islandWindowSize } from "../src/notch/model";
 
 const quiet = { foreground: "normal", decisionPending: false, scene: false, popup: false, hover: false, visible: true, live: false } as const;
 const noMedia = { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null };
@@ -61,6 +62,13 @@ describe("island size", () => {
 
   it("takes a scene's own size", () => {
     expect(sizeFor("scene", { ...at, scene: { width: 480, height: 54 } })).toEqual({ width: 480, height: 54 });
+  });
+
+  it("fits the open island to its measured content, capped to the room, with the tab height as fallback", () => {
+    expect(fitOpenHeight(241.2, 240)).toBe(242);
+    expect(fitOpenHeight(0, 240)).toBe(240);
+    expect(fitOpenHeight(Number.NaN, 332)).toBe(332);
+    expect(fitOpenHeight(900, 240, 700)).toBe(700);
   });
 });
 
@@ -235,6 +243,22 @@ describe("island views", () => {
   it("escapes text from outside", () => {
     expect(openView({ ...base, tab: "dock", dock: ["<img onerror=x>"] })).not.toContain("<img");
     expect(popupView({ label: "<b>", value: "1", progress: 0.5 })).not.toContain("<b>&");
+  });
+
+  it("tints the island body and both shoulders with the cover, without a glow inside the media card", () => {
+    const cover = "data:image/png;base64,QQ==";
+    const layers = ambienceLayers(cover);
+    expect(layers).toContain("isl-amb-body");
+    expect(layers.match(/class="isl-amb-sh isl-amb-l"/g)).toHaveLength(1);
+    expect(layers.match(/class="isl-amb-sh isl-amb-r"/g)).toHaveLength(1);
+    expect(layers.match(/class="isl-amb-scrim"/g)).toHaveLength(3);
+    expect(layers.match(/class="isl-amb-art on"/g)).toHaveLength(3);
+    expect(layers).toContain(cover);
+    const playing = { ...noMedia, available: true, title: "Song", artist: "Band", playing: true, positionMs: 1000, durationMs: 60_000 };
+    const html = openView({ ...base, media: playing, cover });
+    expect(html).toContain("isl-cover has-cover");
+    expect(html).not.toContain("isl-glow");
+    expect(html).toContain('class="isl-ask-btn cbtn"');
   });
 
   it("lights the active tab and offers all four", () => {
@@ -612,5 +636,55 @@ describe("Island", () => {
     island.update(input());
     await vi.advanceTimersByTimeAsync(4100);
     expect(bridge.taskSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("sizes the open island rect from its measured content height", () => {
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const height = this.classList.contains("isl-panel") ? 197.2 : 0;
+      return { x: 0, y: 0, width: 0, height, top: 0, right: 0, bottom: height, left: 0, toJSON: () => ({}) };
+    });
+    try {
+      const { island, el } = make();
+      island.click(960, 10);
+      island.update(input());
+      expect(el.dataset.mode).toBe("open");
+      expect(island.rect()?.height).toBe(198);
+      expect(islandWindowSize(island.rect()!)).toEqual({ width: 520, height: 198 });
+      expect(el.style.height).toBe("198px");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("tints the island with the cover and cross-fades when the track changes", async () => {
+    const { island, bridge, el } = make();
+    const covers = ["data:image/png;base64,QQ==", "data:image/png;base64,Qg=="];
+    bridge.mediaThumbnail.mockImplementation(() => Promise.resolve(covers.shift() ?? null));
+    const playing = { ...noMedia, available: true, title: "Song", artist: "Band", playing: true, positionMs: 0, durationMs: 1000, fetchedAtMs: 1 };
+    island.update(input({ media: playing }));
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input({ media: playing }));
+    expect(el.dataset.mode).toBe("live");
+    expect(el.dataset.ambient).toBe("on");
+    const amb = el.querySelector<HTMLElement>(".isl-amb")!;
+    expect(amb.classList.contains("on")).toBe(true);
+    const art = (slot: string) => Array.from(el.querySelectorAll<HTMLElement>(`.isl-amb-art[data-art="${slot}"]`));
+    expect(art("0")).toHaveLength(3);
+    expect(art("0").every((item) => item.classList.contains("on"))).toBe(true);
+    expect(art("0")[0]?.style.backgroundImage).toContain("QQ==");
+    island.click(960, 10);
+    island.update(input({ media: playing }));
+    expect(el.dataset.mode).toBe("open");
+    const next = { ...playing, title: "Next", fetchedAtMs: 2 };
+    island.update(input({ media: next }));
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input({ media: next }));
+    expect(art("0").some((item) => item.classList.contains("on"))).toBe(false);
+    expect(art("1").every((item) => item.classList.contains("on"))).toBe(true);
+    expect(art("1")[0]?.style.backgroundImage).toContain("Qg==");
+    expect(art("0")[0]?.style.backgroundImage).toContain("QQ==");
+    island.update(input({ media: { ...next, playing: false, fetchedAtMs: 3 } }));
+    expect(el.dataset.ambient).toBe("off");
+    expect(amb.classList.contains("on")).toBe(false);
   });
 });

@@ -374,7 +374,7 @@ fn synthesize_with(spec: crate::voice_models::ActiveModelSpec, voice: &str, text
         }
         *guard = Some((key, loaded));
     }
-    let (_, loaded) = guard.as_mut().expect("engine loaded");
+    let (_, loaded) = guard.as_mut().ok_or("The voice engine could not be loaded.")?;
     let rate = loaded.sample_rate();
     let units = loaded.synthesize_units(text, lang)?;
     Ok(SynthesizedSpeech { rate, units })

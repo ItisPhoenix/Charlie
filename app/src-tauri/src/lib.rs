@@ -32,6 +32,7 @@ mod listen_loop;
 mod live;
 mod livepill;
 mod local_command;
+mod log_file;
 mod memory;
 mod models3d;
 mod notch;

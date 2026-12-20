@@ -54,7 +54,7 @@ export function jobRowView(job: Job, nowMs: number): string {
     `<div class="pill-job" role="status" aria-label="${attr(aria)}">` +
     spinnerIcon +
     `<span class="pill-job-task" title="${attr(job.task)}">${esc(job.task)}</span>` +
-    `<span class="pill-job-runner">${esc(runner)}</span>` +
+    `<span class="pill-job-runner" title="${attr(runner)}">${esc(runner)}</span>` +
     `<span class="pill-job-elapsed">${esc(elapsed)}</span>` +
     `<button type="button" class="pill-job-cancel cbtn" data-action="job-cancel" data-job-id="${attr(job.id)}" aria-label="Cancel task" title="Cancel task">${cancelIcon}</button>` +
     `</div>`

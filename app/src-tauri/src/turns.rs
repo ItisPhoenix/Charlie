@@ -1,6 +1,5 @@
 //! Per-turn stage timing log. One JSON line per turn; timings and enum names only, never screen data or text.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -73,17 +72,8 @@ pub(crate) fn path() -> PathBuf {
 }
 
 pub(crate) fn log_turn_to(file: &Path, entry: &TurnTiming) -> Result<(), String> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let mut line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
-    line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .map_err(|error| error.to_string())?;
-    file.write_all(line.as_bytes()).map_err(|error| error.to_string())
+    let line = serde_json::to_string(entry).map_err(|error| error.to_string())?;
+    crate::log_file::append_line(file, &line)
 }
 
 pub(crate) fn log_turn(entry: &TurnTiming) {

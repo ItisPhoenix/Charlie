@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import type { UiPrefs } from "../notch/model";
-import { applyTheme } from "../ui/themeMode";
+import { applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "./ink/ink.css";
 import "./settings.css";
@@ -74,11 +74,16 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
     let alive = true;
     void invoke<UiPrefs>("ui_prefs").then(
       (prefs) => {
-        if (alive) applyTheme(prefs.theme);
+        if (!alive) return;
+        applyTheme(prefs.theme);
+        applyGlass(prefs.glassNotch);
       },
       () => undefined,
     );
-    const stop = listen<UiPrefs>("ui://prefs", ({ payload }) => applyTheme(payload.theme));
+    const stop = listen<UiPrefs>("ui://prefs", ({ payload }) => {
+      applyTheme(payload.theme);
+      applyGlass(payload.glassNotch);
+    });
     return () => {
       alive = false;
       void stop.then((unlisten) => unlisten());
@@ -120,7 +125,7 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
             </svg>
           </button>
           <button type="button" className="shell-btn cbtn" data-shell="close" aria-label="Close Settings" title="Close Settings" onClick={onClose}>
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18" />
             </svg>
           </button>
@@ -136,7 +141,7 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
           ))}
           <span className="side-version">Charlie {version}</span>
         </nav>
-        <main className="main">
+        <main className="main" key={page}>
           <Body />
         </main>
       </div>

@@ -116,7 +116,7 @@ export function installMock(params: URLSearchParams): void {
     model: "LFM3 Omni 2B",
     has_key: false,
     has_live_key: false,
-    brain_kind: params.get("brain") === "cloud" ? "cloud" : "local",
+    brain_kind: params.get("brain") === "cloud" ? "cloud" : params.get("brain") === "gemini_live" ? "gemini_live" : "local",
     live_model: "Gemini 2.5 Flash Live",
     provider: "compatible",
     cli_model: "",
@@ -268,6 +268,7 @@ export function installMock(params: URLSearchParams): void {
           return models;
         },
         voice_preview: () => null,
+        audio_output_state: () => ({ kind: "earphones", name: "Headphones (Bluetooth)", bluetooth: true }),
         models_choose_file: () => null,
         models_add_user: () => models[0] ?? null,
         dictation_view: () => dictation,

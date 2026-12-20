@@ -13,6 +13,7 @@ import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d, UiPayload } from "../
 import { UiKit } from "../annotate/uiKit";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
+import { plainError } from "../ui/plainError";
 import "../ui/theme.css";
 import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 import { debugBoxesEnabled, drawDebugBoxes, type DebugItem, type DebugItemsPayload } from "./debugBoxes";
@@ -36,17 +37,17 @@ const DONE_MS = 900;
 
 const CHAT_MARK = `<svg class="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>`;
 
-const STYLE = `
+export const OVERLAY_STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
 canvas { position: fixed; inset: 0; }
 button, input { font: inherit; }
 button { transition: transform .18s ease, filter .18s ease; }
 button:not(:disabled):hover { filter: brightness(1.07); }
 button:not(:disabled):active { transform: scale(.96); }
-.bubble { position: fixed; max-width: 300px; box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; }
+.bubble { position: fixed; max-width: min(300px, calc(100vw - 16px)); box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .bubble.show { opacity: 1; transform: none; }
 .bubble.heard { opacity: .72; font-style: italic; }
-.chat { position: fixed; width: ${CHAT_WIDTH}px; box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
+.chat { position: fixed; width: min(${CHAT_WIDTH}px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
 .chat.show { display: flex; }
 .chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
 .chat .msgs:empty { display: none; }
@@ -67,8 +68,8 @@ button:not(:disabled):active { transform: scale(.96); }
 .chat-hint { font-size: 11.5px; color: var(--ink-pFg2); }
 .next { position: fixed; display: none; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 420px; pointer-events: auto; }
 .next.show { display: flex; }
-.next::before { content: "Next"; margin-right: 1px; color: var(--ink-pFg2); font: 600 10px/1 var(--ink-font); letter-spacing: .08em; text-transform: uppercase; }
-.next button { border: var(--ink-b2Bd); border-radius: var(--ink-bR); padding: 7px 12px; background: var(--ink-b2Bg); color: var(--ink-b2Fg); font: 500 12px/1.2 var(--ink-font); cursor: pointer; box-shadow: var(--ink-b2Sh); transition: transform .18s ease, filter .18s ease; }
+.next::before { content: "Next"; margin-right: 1px; color: var(--ink-pFg2); font: 600 11px/1 var(--ink-font); }
+.next button { border: var(--ink-b2Bd); border-radius: var(--ink-bR); padding: 7px 12px; background: var(--ink-b2Bg); color: var(--ink-b2Fg); font: 500 12px/1.2 var(--ink-font); cursor: pointer; box-shadow: var(--ink-b2Sh); transition: transform .18s ease, filter .18s ease; max-width: 100%; overflow-wrap: anywhere; }
 .next button:hover { filter: brightness(1.07); }
 .next button:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
@@ -108,7 +109,7 @@ export class FollowScheduler {
 
 export function startOverlay(): void {
   const style = document.createElement("style");
-  style.textContent = STYLE;
+  style.textContent = OVERLAY_STYLE;
   const canvas = document.createElement("canvas");
   const bubble = Object.assign(document.createElement("div"), { className: "bubble" });
   const card = Object.assign(document.createElement("div"), { className: "chat" });
@@ -275,9 +276,10 @@ export function startOverlay(): void {
   resize();
   addEventListener("resize", resize);
 
-  const say = (text: string, ms = CAPTION_MS, heard = false): void => {
+  const say = (text: string, ms = CAPTION_MS, heard = false, detail = ""): void => {
     bubble.classList.toggle("heard", heard);
     bubble.textContent = text;
+    bubble.title = detail;
     bubble.classList.toggle("show", Boolean(text));
     clearTimeout(messageTimer);
     if (text && ms) messageTimer = window.setTimeout(() => say(""), ms);
@@ -382,7 +384,9 @@ export function startOverlay(): void {
         const waiting = !exchange.reply && index === chat.length - 1;
         const them = Object.assign(document.createElement("div"), { className: waiting ? "them wait" : "them" });
         them.innerHTML = CHAT_MARK;
-        them.append(Object.assign(document.createElement("span"), { className: "text", textContent: exchange.reply || "…" }));
+        const label = Object.assign(document.createElement("span"), { className: "text", textContent: exchange.reply || "…" });
+        if (exchange.detail) label.title = exchange.detail;
+        them.append(label);
         return [me, them];
       }),
     );
@@ -433,11 +437,13 @@ export function startOverlay(): void {
       if (id !== turn) return;
       comet.setState(handsFree ? "listen" : "idle", performance.now());
       notch({ kind: handsFree ? "listen" : "idle" });
+      const info = plainError(error, "Something went wrong. Try again.");
       const last = chat.at(-1);
       if (chatOpen() && last) {
-        last.reply = last.reply ? `${last.reply} (${String(error)})` : String(error);
+        last.reply = last.reply ? `${last.reply} (${info.text})` : info.text;
+        last.detail = info.detail;
         renderChat();
-      } else say(String(error), ERROR_MS);
+      } else say(info.text, ERROR_MS, false, info.detail);
     }
   };
 
@@ -458,7 +464,8 @@ export function startOverlay(): void {
     try {
       program = parseScript(lesson.script);
     } catch (error) {
-      say(String(error), ERROR_MS);
+      const info = plainError(error, "Could not start the lesson. Try again.");
+      say(info.text, ERROR_MS, false, info.detail);
       return;
     }
     const groups = groupSteps(program.events);
@@ -529,7 +536,8 @@ export function startOverlay(): void {
       } catch (error) {
         if (run !== scriptRun) return;
         await invoke("lessons_progress", { id: lesson.id, completedStep: null, log: String(error) }).catch(() => undefined);
-        say(String(error), ERROR_MS);
+        const info = plainError(error, "Could not finish the lesson. Check what is on screen and try again.");
+        say(info.text, ERROR_MS, false, info.detail);
         return;
       }
     }
@@ -763,8 +771,8 @@ export function startOverlay(): void {
     comet.draw(g, now);
     actor.draw(g, now);
     if (bubble.classList.contains("show")) {
-      bubble.style.left = `${Math.min(comet.x + 14, innerWidth - 300)}px`;
-      bubble.style.top = `${comet.y + 22}px`;
+      bubble.style.left = `${Math.max(8, Math.min(comet.x + 14, innerWidth - bubble.offsetWidth - 8))}px`;
+      bubble.style.top = `${Math.max(8, Math.min(comet.y + 22, innerHeight - bubble.offsetHeight - 8))}px`;
     }
     frameTimes.push(performance.now() - start);
     if (now - lastPerf >= PERF_EVERY_MS) {

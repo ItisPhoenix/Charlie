@@ -976,24 +976,25 @@ mod imp {
         let focused = crate::platform::foreground::force_foreground(hwnd as usize as isize)
             && crate::platform::foreground::verify_foreground(hwnd as usize as isize);
         let mut value = window_identity(hwnd);
-        let object = value.as_object_mut().expect("identity object");
-        object.insert("ok".into(), json!(focused));
-        object.insert("name".into(), json!(label));
-        object.insert(
-            "state".into(),
-            json!(if focused {
-                "focused"
-            } else {
-                "launched_not_focused"
-            }),
-        );
-        object.insert("focus_verified".into(), json!(focused));
-        object.insert("source".into(), json!(source));
-        if !focused {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ok".into(), json!(focused));
+            object.insert("name".into(), json!(label));
             object.insert(
-                "error".into(),
-                json!("Application opened but Windows did not confirm foreground focus"),
+                "state".into(),
+                json!(if focused {
+                    "focused"
+                } else {
+                    "launched_not_focused"
+                }),
             );
+            object.insert("focus_verified".into(), json!(focused));
+            object.insert("source".into(), json!(source));
+            if !focused {
+                object.insert(
+                    "error".into(),
+                    json!("Application opened but Windows did not confirm foreground focus"),
+                );
+            }
         }
         value
     }
@@ -1207,10 +1208,11 @@ mod imp {
             });
         }
         let mut value = window_identity(windows[0]);
-        let object = value.as_object_mut().expect("identity object");
-        object.insert("ok".into(), json!(true));
-        object.insert("name".into(), json!(candidate.label));
-        object.insert("state".into(), json!("running"));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ok".into(), json!(true));
+            object.insert("name".into(), json!(candidate.label));
+            object.insert("state".into(), json!("running"));
+        }
         value
     }
 

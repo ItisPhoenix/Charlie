@@ -26,6 +26,20 @@ const MIC_ON = '<path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 
 const MIC_OFF = '<path d="M4 4l16 16M9 9v3a3 3 0 0 0 5 2.2M15 9.3V6a3 3 0 0 0-5.8-1M5 11a7 7 0 0 0 11.6 5.3M19 11a7 7 0 0 1-.5 2.6M12 18v3"></path>';
 const SCREEN = '<path d="M3 5h18v12H3zM8 21h8M10 9v4M14 9v4"></path>';
 
+const ambienceArt = (slot: 0 | 1, cover: string | null, on: boolean): string =>
+  `<span class="isl-amb-art${on ? " on" : ""}" data-art="${slot}"${cover ? ` style="background-image:url('${attr(cover)}')"` : ""}></span>`;
+
+/** The ambient cover copies at island level: body plus both shoulders, sharing one full-frame coordinate space so the blurred art and scrim meet without a seam. */
+export function ambienceLayers(cover: string | null, previous: string | null = null): string {
+  const art = ambienceArt(0, cover, Boolean(cover)) + ambienceArt(1, previous, Boolean(previous));
+  const scrim = `<span class="isl-amb-scrim"></span>`;
+  return (
+    `<div class="isl-amb-body"><div class="isl-amb-frame">${art}${scrim}</div></div>` +
+    `<div class="isl-amb-sh isl-amb-l">${art}${scrim}</div>` +
+    `<div class="isl-amb-sh isl-amb-r">${art}${scrim}</div>`
+  );
+}
+
 /** What the closed island carries beside the time: a running timer, the next meeting, and a mute button while the mic listens. */
 export interface IdleExtra {
   timer?: string | null;
@@ -53,7 +67,9 @@ export function liveView(media: MediaWidgetState, cover: string | null, _now: Da
   const artHtml = cover
     ? `<span class="isl-live-art has-cover" style="background-image:url('${attr(cover)}')"></span>`
     : `<span class="isl-live-art" aria-hidden="true"></span>`;
-  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${media.title ?? ""}`)}">${artHtml}<b>${esc(media.title ?? "")}</b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
+  const title = media.title ?? "";
+  const label = media.artist ? `${title} · ${media.artist}` : title;
+  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b>${esc(title)}</b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
 }
 
 const POPUP_ICONS: Record<string, string> = {
@@ -89,7 +105,7 @@ export function popupView(popup: Popup): string {
         : "var(--ink-pFg)";
   const icon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:0 0 auto;color:${colour}">${POPUP_ICONS[kind]}</svg>`;
   const level = popup.progress !== null ? " has-level" : " info";
-  return `<div class="isl-popup${level}" role="status" aria-label="${attr(`${popup.label} ${popup.value}`)}">${icon}<span class="isl-pop-label">${esc(popup.label)}</span>${bar}<span class="isl-pop-value">${esc(popup.value)}</span></div>`;
+  return `<div class="isl-popup${level}" role="status" aria-label="${attr(`${popup.label} ${popup.value}`)}">${icon}<span class="isl-pop-label" title="${attr(popup.label)}">${esc(popup.label)}</span>${bar}<span class="isl-pop-value">${esc(popup.value)}</span></div>`;
 }
 
 function tabStrip(active: Tab, shown: readonly Tab[]): string {
@@ -114,7 +130,7 @@ function audioChip(output?: string): string {
   const icon = earphones
     ? '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3M4 15h3v5H4zM17 15h3v5h-3z"></path></svg>'
     : '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6"></path></svg>';
-  return `<span class="isl-audio-chip">${icon}${esc(output)}</span>`;
+  return `<span class="isl-audio-chip" title="${attr(output)}">${icon}<span class="isl-audio-text">${esc(output)}</span></span>`;
 }
 
 function listeningLine(style?: ListenStyle, output?: string): string {
@@ -164,9 +180,8 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volu
   return (
     top +
     `<div class="isl-media-card">` +
-    (cover ? `<span class="isl-glow" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>` : "") +
     `<span class="isl-cover${cover ? " has-cover" : ""}" ${coverStyle} aria-hidden="true"></span>` +
-    `<span class="isl-track"><b>${esc(media.title ?? "")}</b><span class="isl-artist">${esc(media.artist ?? "")}</span>${times}</span>` +
+    `<span class="isl-track"><b title="${attr(media.title ?? "")}">${esc(media.title ?? "")}</b><span class="isl-artist" title="${attr(media.artist ?? "")}">${esc(media.artist ?? "")}</span>${times}</span>` +
     `<span class="isl-controls">` +
     `<button type="button" class="cbtn" data-hl data-act="media-previous" aria-label="Previous track">${MEDIA_ICONS.previous}</button>` +
     toggle +
@@ -182,7 +197,7 @@ function appColour(name: string): string {
   if (APP_COLOURS[name]) return APP_COLOURS[name];
   let h = 0;
   for (const c of name) h = (h * 31 + (c.codePointAt(0) ?? 0)) % 360;
-  return `hsl(${h} 58% 46%)`;
+  return `hsl(${h} 58% 32%)`;
 }
 
 /** Pinned apps as Ink dock tiles with each app's own icon. */
@@ -240,7 +255,7 @@ function clipBody(clips: readonly ClipEntry[], now: Date): string {
   const rows = clips
     .map((clip) => {
       const text = (clip.text ?? "").replaceAll(/\s+/g, " ").slice(0, 160);
-      const body = clip.kind === "image" && clip.preview ? `<img src="${attr(clip.preview)}" alt="">` : `<span class="${/^(https?:|cargo |npm |pnpm |git )/.test(text) ? "mono" : ""}">${esc(text)}</span>`;
+      const body = clip.kind === "image" && clip.preview ? `<img src="${attr(clip.preview)}" alt="">` : `<span class="${/^(https?:|cargo |npm |pnpm |git )/.test(text) ? "mono" : ""}" title="${attr(text)}">${esc(text)}</span>`;
       return `<div class="isl-clip${clip.kind === "image" ? " image" : ""}"><span class="isl-clip-main">${body}<small>${ago(clip.atMs, now.getTime())}</small></span><button type="button" class="isl-clip-copy cbtn" data-hl data-act="clip:${clip.id}" aria-label="Copy again" title="Copy again">${svg(COPY, 14, 1.9)}</button></div>`;
     })
     .join("");
@@ -266,7 +281,7 @@ export function topAppsRows(apps: readonly TopApp[]): string {
   return apps
     .map((app) => {
       const ram = app.ramMb >= 1024 ? `${(app.ramMb / 1024).toFixed(1)} GB` : `${Math.round(app.ramMb)} MB`;
-      return `<li><span class="isl-top-name"><em>${esc(app.name)}</em><small>${ram}</small></span><b>${Math.round(app.cpu)}%</b></li>`;
+      return `<li><span class="isl-top-name"><em title="${attr(app.name)}">${esc(app.name)}</em><small>${ram}</small></span><b>${Math.round(app.cpu)}%</b></li>`;
     })
     .join("");
 }

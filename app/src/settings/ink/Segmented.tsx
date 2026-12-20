@@ -39,7 +39,7 @@ export function Segmented({ label, hint, value, options, onChange, wide = false,
       <div
         role="radiogroup"
         aria-label={ariaLabel ?? label}
-        className={`ink-seg${wide ? " wide" : ""}`}
+        className={`ink-seg${wide ? " wide" : ""}${disabled ? " disabled" : ""}`}
         style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
         onKeyDown={onKeyDown}
       >

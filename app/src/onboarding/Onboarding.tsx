@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen as listenEvent } from "@tauri-apps/api/event";
 import type { ListenStyle, UiPrefs } from "../notch/model";
 import { DEFAULT_PREFS } from "../notch/model";
-import { applyTheme } from "../ui/themeMode";
+import { applyGlass, applyTheme } from "../ui/themeMode";
+import { plainError } from "../ui/plainError";
 import "../ui/theme.css";
 import { brainSaveArgs, type BrainSettingsView } from "../settings/brainApi";
 import { BrainForm } from "../settings/ink/BrainForm";
@@ -80,6 +81,7 @@ function MicScreenStep({ listen, onListen }: { listen: ListenStyle; onListen: (n
 
   const percent = Math.min(100, Math.round(level * 160));
   const micStatus = percent > 55 ? "Loud and clear" : percent > 8 ? "Hearing you" : "Try speaking";
+  const screenErrorInfo = screenError ? plainError(screenError, "The screen check did not finish. Try again.") : null;
   return (
     <>
       <div className="ob-check-card">
@@ -87,7 +89,7 @@ function MicScreenStep({ listen, onListen }: { listen: ListenStyle; onListen: (n
           <span className="ob-check-icon" aria-hidden="true">{MIC_ICON}</span>
           <span className="ob-check-copy">
             <b>Microphone</b>
-            <span>{micName}</span>
+            <span title={micName}>{micName}</span>
           </span>
           <span className="cb ob-check-bars" aria-hidden="true">
             <i /><i /><i /><i /><i />
@@ -99,7 +101,9 @@ function MicScreenStep({ listen, onListen }: { listen: ListenStyle; onListen: (n
           <span className="ob-check-icon" aria-hidden="true">{SCREEN_ICON}</span>
           <span className="ob-check-copy">
             <b>Screen check</b>
-            <span>{screen ? `${screen.width} × ${screen.height} captured in ${screen.ms} ms` : screenError || "Checking…"}</span>
+            <span title={screen ? `Ready in ${screen.ms} ms` : screenErrorInfo?.detail || undefined}>
+              {screen ? `${screen.width} × ${screen.height}` : screenErrorInfo ? screenErrorInfo.text : "Checking…"}
+            </span>
           </span>
           {screen && (
             <span className="ob-check-works" role="status">
@@ -137,11 +141,14 @@ function TryStep({ listen }: { listen: ListenStyle }) {
 const ICON_MODEL_ID = "icons";
 
 function ExtrasStep({ prefs, onPrefs }: { prefs: UiPrefs; onPrefs: (next: UiPrefs) => void }) {
-  const { models, download, stop, activateModel, remove } = useModels();
+  const { models, loaded, error, download, stop, activateModel, remove } = useModels();
   const icons = models.find((model) => model.id === ICON_MODEL_ID);
+  const errorInfo = error ? plainError(error, "Couldn't load the models. Try again.") : null;
   return (
     <Group>
-      {icons && <ModelRow model={icons} onDownload={(id) => void download(id)} onStop={(id) => void stop(id)} onUse={(id) => void activateModel(id)} onRemove={(id) => void remove(id)} />}
+      {!loaded && <Note>Loading models…</Note>}
+      {loaded && icons && <ModelRow model={icons} onDownload={(id) => void download(id)} onStop={(id) => void stop(id)} onUse={(id) => void activateModel(id)} onRemove={(id) => void remove(id)} />}
+      {errorInfo && <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>}
       <Toggle label="Keep answers for Rewind" hint="Ctrl+Alt+Z steps back through the last 50" checked={prefs.rewind} onChange={(rewind) => onPrefs({ ...prefs, rewind })} />
       <Segmented label="Theme" value={prefs.theme} options={THEME_OPTIONS} onChange={(next) => onPrefs({ ...prefs, theme: next as UiPrefs["theme"] })} />
       <Note>Hold Ctrl+Win anywhere to dictate.</Note>
@@ -165,6 +172,7 @@ export function Onboarding({ initialStep = 0 }: { initialStep?: number }) {
         const next = { ...DEFAULT_PREFS, ...saved };
         setPrefs(next);
         applyTheme(next.theme);
+        applyGlass(next.glassNotch);
       },
       () => undefined,
     );
@@ -191,19 +199,25 @@ export function Onboarding({ initialStep = 0 }: { initialStep?: number }) {
   const updatePrefs = (next: UiPrefs): void => {
     setPrefs(next);
     applyTheme(next.theme);
+    applyGlass(next.glassNotch);
     void invoke("ui_prefs_save", { prefs: next }).catch(() => undefined);
   };
 
   const updateListen = (next: ListenStyle): void => {
     setListen(next);
     if (!brain) return;
+    setError("");
     void invoke("brain_save", brainSaveArgs(brain, { listen: next })).then(
-      () => setBrain({ ...brain, listen: next }),
+      () => {
+        setBrain({ ...brain, listen: next });
+        setError("");
+      },
       (error_: unknown) => setError(String(error_)),
     );
   };
 
   const finish = async (): Promise<void> => {
+    setError("");
     try {
       await invoke("ui_prefs_save", { prefs });
       await invoke("onboarding_finish");
@@ -213,18 +227,14 @@ export function Onboarding({ initialStep = 0 }: { initialStep?: number }) {
   };
 
   const current = WELCOME_STEPS[step] ?? WELCOME_STEPS[0];
+  const errorInfo = error ? plainError(error, "Something went wrong. Try again.") : null;
   return (
     <main className="ob" data-window="onboarding">
       <header className="ob-head">
         <span className="ob-mark" aria-hidden="true">{MARK}</span>
         <span className="ob-title">Welcome to Charlie</span>
         <span className="ob-head-acts">
-          <span className="ob-min" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-              <path d="M6 12h12" />
-            </svg>
-          </span>
-          <button type="button" className="ob-close" aria-label="Close the welcome window" onClick={() => void finish()}>
+          <button type="button" className="ob-close" aria-label="Close the welcome window" title="Close" onClick={() => void finish()}>
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18" />
             </svg>
@@ -248,7 +258,7 @@ export function Onboarding({ initialStep = 0 }: { initialStep?: number }) {
         {step === 1 && <MicScreenStep listen={listen} onListen={updateListen} />}
         {step === 2 && <TryStep listen={listen} />}
         {step === 3 && <ExtrasStep prefs={prefs} onPrefs={updatePrefs} />}
-        {error && <p className="ob-error" role="alert">{error}</p>}
+        {errorInfo && <p className="ob-error" role="alert" title={errorInfo.detail}>{errorInfo.text}</p>}
       </div>
       <footer className="ob-foot">
         <span className="ob-count">Step {step + 1} of 4</span>

@@ -620,6 +620,9 @@ fn text_only_model(model: &str) -> bool {
 fn remember_text_only(model: &str) {
     let mut known = crate::lock_recovering(&TEXT_ONLY);
     if !known.iter().any(|m| m == model) {
+        if known.len() >= 64 {
+            known.remove(0);
+        }
         known.push(model.to_string());
     }
 }
@@ -655,6 +658,9 @@ fn remember_schema_refused(base: &str, model: &str) {
     let key = schema_key(base, model);
     let mut known = crate::lock_recovering(&SCHEMA_REFUSED);
     if !known.iter().any(|entry| *entry == key) {
+        if known.len() >= 256 {
+            known.remove(0);
+        }
         known.push(key);
     }
 }
@@ -1888,6 +1894,17 @@ mod tests {
             assert!(prompt.contains("never claim you lack access to something it lists as connected"));
             assert!(prompt.contains("use assist recall before saying you don't remember"));
             assert!(prompt.contains("assist remember"));
+            let system_rule = "Use `system` (local, instant) for app open/close/focus, terminal commands, volume, media, settings, clipboard and files — never click through Settings, close apps with Alt+F4, or claim you cannot; on a blocked result, say so once.";
+            assert!(prompt.contains(system_rule), "prompt missing system rule: {prompt}");
+            for phrase in [
+                "Never say \"I can't\" or \"I don't have access\" for anything a tool, act, explore, learned skill or delegate can do",
+                "check the \"What I can do on this PC\" lines before claiming a limit",
+                "When unsure how: look at the screen, recall learned how-tos, explore, try, verify with `check` when available, and learn the working steps (a verified plan is saved as a skill), then do it",
+                "retry another way (different op, act or delegate) up to twice before reporting",
+                "Only the fixed block list and hard stops (password, CAPTCHA, card, UAC) stop you; then say so in one short line and hand over",
+            ] {
+                assert!(prompt.contains(phrase), "prompt missing get-it-done rule: {phrase}");
+            }
         }
         assert!(PROMPT.starts_with(include_str!("prompt_core.md").trim()));
         assert!(crate::live::PROMPT.contains("click that exact point"));
@@ -1943,11 +1960,12 @@ mod tests {
             "keep calling `act` round after round",
             "{\"action\":\"assist\",\"args\":{\"action\":\"timer\",\"seconds\":600,\"label\":\"tea\"}}",
             "{\"action\":\"system\",\"args\":{\"op\":\"volume\",\"state\":\"set\",\"percent\":30}}",
+            "Apps, commands, PC settings, sound, media, clipboard and files: use `system`",
         ] {
             assert!(PROMPT.contains(bullet), "brain prompt missing {bullet}");
         }
         assert!(crate::live::PROMPT.contains(
-            "- PC settings, sound, media, clipboard and files: use `system` (instant, local), never click through Settings for these."
+            "- Use `system` (local, instant) for app open/close/focus, terminal commands, volume, media, settings, clipboard and files — never click through Settings, close apps with Alt+F4, or claim you cannot; on a blocked result, say so once."
         ));
     }
 

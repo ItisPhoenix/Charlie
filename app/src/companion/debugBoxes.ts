@@ -45,7 +45,7 @@ export function drawDebugBoxes(
     g.lineWidth = 1.5;
     g.strokeRect(x, y, width, height);
     const label = `#${item.id} ${item.source}`;
-    g.font = '600 10px "Segoe UI", system-ui, sans-serif';
+    g.font = '600 10px "Geist", system-ui, sans-serif';
     const labelWidth = Math.min(Math.max(24, g.measureText(label).width + 8), Math.max(24, viewWidth - 4));
     const labelHeight = 14;
     const labelX = Math.max(2, Math.min(x + 2, viewWidth - labelWidth - 2));

@@ -302,6 +302,9 @@ fn rejected_model(model: &str) -> bool {
 fn remember_rejected(model: &str) {
     let mut models = crate::lock_recovering(REJECTED_MODELS.get_or_init(|| StdMutex::new(Vec::new())));
     if !models.iter().any(|item| item == model) {
+        if models.len() >= 64 {
+            models.remove(0);
+        }
         models.push(model.to_string());
     }
 }
@@ -553,7 +556,7 @@ fn hold_slot() -> &'static StdMutex<Option<HoldSlot>> {
 }
 
 /// Starts capturing the screen and streaming held-to-talk PCM into the warm Live session while the chord is held.
-pub(crate) fn start_hold(app: AppHandle, generation: u64, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, rx: mpsc::UnboundedReceiver<Vec<i16>>) {
+pub(crate) fn start_hold(app: AppHandle, generation: u64, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, rx: mpsc::Receiver<Vec<i16>>) {
     let (done_tx, done) = oneshot::channel();
     *crate::lock_recovering(hold_slot()) = Some(HoldSlot { generation, done });
     tauri::async_runtime::spawn(async move {
@@ -583,7 +586,7 @@ pub(crate) fn cancel_hold() {
     }
 }
 
-async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, mut rx: mpsc::UnboundedReceiver<Vec<i16>>) -> Result<HoldInfo, String> {
+async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::act::Focus, mut rx: mpsc::Receiver<Vec<i16>>) -> Result<HoldInfo, String> {
     let settings = crate::brain::load_settings(app);
     let options = LiveOptions::from_settings(&settings);
     let key = crate::brain::google_key(app).ok_or("Realtime needs the Gemini provider and its key in Settings → Brain.")?;
@@ -1171,15 +1174,16 @@ mod tests {
             assert_eq!(step["properties"]["until"]["type"], "OBJECT");
             assert_eq!(step["properties"]["steps"]["type"], "ARRAY");
             let system = tools.iter().find(|tool| tool["name"] == "system").unwrap();
-            assert_eq!(
-                system["description"],
-                "Local PC controls: volume, per-app volume, speakers/headphones, media play/pause/next and now playing, brightness, Wi-Fi, dark/light mode, wallpaper, clipboard read/write, and files in the user's folders."
-            );
+            let description = crate::system_tool::description();
+            assert_eq!(system["description"], description);
+            for op in crate::system_tool::OPS {
+                assert!(description.contains(op), "system tool description missing {op}: {description}");
+            }
             let params = &system["parameters"];
             assert_eq!(params["type"], "OBJECT");
             assert_eq!(params["required"], json!(["op"]));
             assert_eq!(params["properties"]["op"]["enum"], json!(crate::system_tool::OPS));
-            for field in ["state", "percent", "app", "target", "ssid", "path", "content", "mode", "text"] {
+            for field in ["action", "state", "percent", "app", "target", "ssid", "path", "content", "mode", "text"] {
                 assert!(params["properties"][field].is_object(), "system parameter missing {field}");
             }
             assert_eq!(params["properties"]["percent"]["type"], "NUMBER");
@@ -1235,6 +1239,7 @@ mod tests {
         assert_eq!(params["type"], "OBJECT");
         assert_eq!(params["required"], json!(["action"]));
         let actions = params["properties"]["action"]["enum"].as_array().unwrap();
+        assert_eq!(json!(crate::assist::ACTIONS), json!(actions), "assist schema enum must be the registered actions");
         for action in [
             "now", "timer", "alarm", "remind", "stopwatch", "list", "cancel", "note", "search", "recall", "remember", "forget", "edit_memory",
             "undo_memory", "reflect", "list_documents", "skills", "forget_skill", "timeline", "fetch", "explore",

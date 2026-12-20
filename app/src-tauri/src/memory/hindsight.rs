@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{local_context, looks_sensitive, with_store, MemoryHit};
+use super::{local_context_async, looks_sensitive, with_store, with_store_blocking, MemoryHit};
 
 mod config;
 mod openapi;
@@ -103,9 +103,20 @@ fn skip_sensitive() {
     eprintln!("charlie memory: retain skipped: sensitive");
 }
 
+fn body_has_sensitive(body: &Value) -> bool {
+    body.get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.get("content").and_then(Value::as_str).is_some_and(looks_sensitive)))
+}
+
 async fn post_retain_or_queue(config: &HindsightConfig, body: &Value) {
+    if body_has_sensitive(body) {
+        skip_sensitive();
+        return;
+    }
     if hindsight_request(config, reqwest::Method::POST, "memories", Some(body), RETAIN_TIMEOUT).await.is_err() {
-        let _ = with_store(|store| store.queue_add("retain", body));
+        let body = body.clone();
+        let _ = with_store_blocking(move |store| store.queue_add("retain", &body)).await;
     }
 }
 
@@ -197,7 +208,9 @@ async fn upload_sync_set(config: &HindsightConfig, choice: &str) -> Result<(), S
     if choice == "nothing" {
         return Ok(());
     }
-    let items = with_store(|store| sync_items(store, choice, config.timeline_sync))?;
+    let timeline_sync = config.timeline_sync;
+    let choice_owned = choice.to_string();
+    let items = with_store_blocking(move |store| sync_items(store, &choice_owned, timeline_sync)).await?;
     let bodies = upload_bodies(config, items);
     for chunk in bodies.chunks(20) {
         let body = retain_body(chunk.to_vec());
@@ -398,6 +411,9 @@ fn format_hits(hits: &[MemoryHit]) -> String {
 }
 
 pub(super) async fn recall_hindsight(config: &HindsightConfig, query: &str, limit: usize) -> Result<Vec<MemoryHit>, String> {
+    if looks_sensitive(query) {
+        return Err("Query appears sensitive; not sent.".into());
+    }
     let body = recall_request_body(config, query);
     let value = hindsight_request(config, reqwest::Method::POST, "memories/recall", Some(&body), REQUEST_TIMEOUT).await?;
     Ok(parse_recall_results(&value, config, limit))
@@ -413,18 +429,18 @@ async fn prefetch_lines(config: &HindsightConfig, query: &str) -> Vec<String> {
 /// Auto-recall for prompts: hybrid/context modes inject Hindsight results (synchronous or prefetched for the next turn), then local memory.
 pub(crate) async fn recall_context_with(config: Option<&HindsightConfig>, query: Option<&str>) -> String {
     let query = query.map(str::trim).filter(|query| !query.is_empty());
-    let Some(config) = config else { return local_context(query, 8) };
+    let Some(config) = config else { return local_context_async(query, 8).await };
     if config.memory_mode == "tools" || !config.auto_recall {
-        return local_context(query, 8);
+        return local_context_async(query, 8).await;
     }
-    let Some(query) = query else { return local_context(None, 8) };
+    let Some(query) = query else { return local_context_async(None, 8).await };
     if config.recall_sync {
         if let Ok(hits) = recall_hindsight(config, query, config.recall_max_items).await {
             if !hits.is_empty() {
                 return format_hits(&hits);
             }
         }
-        return local_context(Some(query), 8);
+        return local_context_async(Some(query), 8).await;
     }
     let cached = crate::lock_recovering(&PREFETCH).take();
     let config = config.clone();
@@ -438,7 +454,7 @@ pub(crate) async fn recall_context_with(config: Option<&HindsightConfig>, query:
     if let Some(lines) = cached.filter(|lines| !lines.is_empty()) {
         return lines.join("\n");
     }
-    local_context(Some(query), 8)
+    local_context_async(Some(query), 8).await
 }
 
 /// Auto-recall for Classic prompts and Live's delegate Brain fallback.
@@ -460,7 +476,7 @@ pub(crate) async fn recall_tool(query: &str) -> String {
             }
         }
     }
-    local_context(Some(query), local_limit)
+    local_context_async(Some(query), local_limit).await
 }
 
 fn percent_encode(value: &str) -> String {
@@ -495,7 +511,8 @@ pub(super) async fn delete_hindsight_document(config: &HindsightConfig, document
 
 async fn queue_delete_document(config: &HindsightConfig, document_id: String) {
     if delete_hindsight_document(config, &document_id, RETAIN_TIMEOUT).await.is_err() {
-        let _ = with_store(|store| store.queue_add("delete_document", &json!({ "document_id": document_id })));
+        let payload = json!({ "document_id": document_id });
+        let _ = with_store_blocking(move |store| store.queue_add("delete_document", &payload)).await;
     }
 }
 
@@ -552,7 +569,7 @@ pub(super) async fn fetch_hindsight_document(config: &HindsightConfig, document_
 
 pub(super) async fn find_hindsight_document(config: &HindsightConfig, needle: &str) -> Result<Option<(String, FetchedDocument)>, String> {
     let needle = needle.trim();
-    if needle.is_empty() {
+    if needle.is_empty() || looks_sensitive(needle) {
         return Ok(None);
     }
     let value = match hindsight_request(config, reqwest::Method::GET, &format!("documents?q={}&limit=5", percent_encode(needle)), None, REQUEST_TIMEOUT).await {
@@ -587,6 +604,9 @@ pub(super) async fn find_hindsight_document(config: &HindsightConfig, needle: &s
 }
 
 async fn reflect_with(config: &HindsightConfig, query: &str) -> Result<String, String> {
+    if looks_sensitive(query) {
+        return Err("Query appears sensitive; not sent.".into());
+    }
     let body = json!({
         "query": query.chars().take(1000).collect::<String>(),
         "budget": config.recall_budget,
@@ -608,6 +628,9 @@ pub(crate) async fn assist_reflect(query: &str) -> Result<String, String> {
 }
 
 async fn list_documents_with(config: &HindsightConfig, tags: &[String], offset: u64, limit: usize) -> Result<String, String> {
+    if tags.iter().any(|tag| looks_sensitive(tag)) {
+        return Err("Tag appears sensitive; not sent.".into());
+    }
     let limit = limit.clamp(1, 50);
     let mut tail = format!("documents?limit={limit}&offset={offset}");
     for tag in tags.iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()) {
@@ -643,7 +666,7 @@ pub(crate) async fn assist_list_documents(tags: &[String], offset: u64, limit: u
 }
 
 async fn flush_queue(config: &HindsightConfig) -> Result<u64, String> {
-    let entries = with_store(|store| store.queue_list())?;
+    let entries = with_store_blocking(|store| store.queue_list()).await?;
     let mut sent = 0u64;
     for (id, operation, payload) in entries {
         let result = match operation.as_str() {
@@ -654,19 +677,19 @@ async fn flush_queue(config: &HindsightConfig) -> Result<u64, String> {
             "delete_document" => {
                 let body: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
                 let Some(document_id) = body.get("document_id").and_then(Value::as_str) else {
-                    with_store(|store| store.queue_remove(id))?;
+                    with_store_blocking(move |store| store.queue_remove(id)).await?;
                     continue;
                 };
                 delete_hindsight_document(config, document_id, TEST_TIMEOUT).await.map(|_| Value::Null)
             }
             _ => {
-                with_store(|store| store.queue_remove(id))?;
+                with_store_blocking(move |store| store.queue_remove(id)).await?;
                 continue;
             }
         };
         match result {
             Ok(_) => {
-                with_store(|store| store.queue_remove(id))?;
+                with_store_blocking(move |store| store.queue_remove(id)).await?;
                 sent += 1;
             }
             Err(error) => return Err(format!("Queued write still pending: {error}")),
@@ -685,7 +708,7 @@ enum FlushOutcome {
 
 async fn flush_hindsight_once(config: Option<HindsightConfig>) -> FlushOutcome {
     let Some(config) = config else { return FlushOutcome::NotConfigured };
-    let pending = match with_store(|store| Ok::<u64, String>(store.queue_count())) {
+    let pending = match with_store_blocking(|store| Ok::<u64, String>(store.queue_count())).await {
         Ok(pending) => pending,
         Err(error) => return FlushOutcome::Failed(error),
     };
@@ -750,6 +773,11 @@ fn status_with(config: Option<HindsightConfig>, saved: bool, ms: Option<u64>) ->
     build_status(config, saved, pending, counts, ms)
 }
 
+async fn status_with_async(config: Option<HindsightConfig>, saved: bool, ms: Option<u64>) -> HindsightStatus {
+    let (pending, counts) = with_store_blocking(|store| Ok((store.queue_count(), store.upload_counts()?))).await.unwrap_or_default();
+    build_status(config, saved, pending, counts, ms)
+}
+
 #[tauri::command]
 pub fn hindsight_status() -> HindsightStatus {
     let (config, saved) = config_snapshot();
@@ -773,7 +801,7 @@ pub async fn hindsight_connect(app: tauri::AppHandle, endpoint: String, bank: St
     save_hindsight(&config)?;
     let _ = flush_queue(&config).await;
     crate::capabilities::changed(&app);
-    Ok(status_with(Some(config), true, None))
+    Ok(status_with_async(Some(config), true, None).await)
 }
 
 #[tauri::command]
@@ -796,7 +824,7 @@ pub async fn hindsight_test(app: tauri::AppHandle) -> Result<HindsightStatus, St
     crate::capabilities::changed(&app);
     tested?;
     let (current, saved) = config_snapshot();
-    Ok(status_with(current, saved, Some(started.elapsed().as_millis() as u64)))
+    Ok(status_with_async(current, saved, Some(started.elapsed().as_millis() as u64)).await)
 }
 
 #[tauri::command]
@@ -842,7 +870,7 @@ pub async fn hindsight_upload(app: tauri::AppHandle, choice: String) -> Result<H
     config.upload_on_connect = choice.to_string();
     save_hindsight(&config)?;
     crate::capabilities::changed(&app);
-    Ok(status_with(Some(config), true, None))
+    Ok(status_with_async(Some(config), true, None).await)
 }
 
 #[cfg(test)]

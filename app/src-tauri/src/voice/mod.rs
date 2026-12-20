@@ -408,7 +408,6 @@ fn open_ort_session(
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn ort_session(env: &ort::environment::Environment, path: &Path, label: &str) -> Result<ort::session::Session, String> {
     open_ort_session(env, path, label, false)
 }
@@ -631,7 +630,7 @@ pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
         }
         *guard = Some((key, engine));
     }
-    let text = guard.as_mut().expect("engine loaded").1.transcribe(samples)?;
+    let text = guard.as_mut().ok_or("The speech engine could not be loaded.")?.1.transcribe(samples)?;
     // Only the "stt" model has a cleaning variant; for every other model "Tidy my words" tidies the text itself.
     let tidy = !spec.clean && crate::voice_models::load().stt_clean;
     Ok(if tidy { tidy_words(&text) } else { text })

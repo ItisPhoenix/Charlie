@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Object3D } from "three";
+import { errorDetail, plainError } from "../ui/plainError";
 import type { Draw3dPayload, Part3d, Scene3d, UiComponent, UiOp, UiPayload } from "./types";
 import { modelCreditLine, realModelQuery, type RealModelFindResult, type RealModelMeta } from "./real3dMeta";
 
@@ -420,47 +421,57 @@ interface KitItem {
 }
 
 const STYLE = `
-.ui-kit-layer { position: fixed; inset: 0; z-index: 20; pointer-events: none; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; color: #eef2ff; }
-.ui-kit-item { position: fixed; box-sizing: border-box; pointer-events: auto; border-radius: 14px; border: 1px solid rgba(148,163,184,.28); background: rgba(15,18,28,.82); box-shadow: 0 12px 34px rgba(0,0,0,.38); backdrop-filter: blur(14px) saturate(1.2); overflow: visible; user-select: none; touch-action: none; }
+.ui-kit-layer { position: fixed; inset: 0; z-index: 20; pointer-events: none; font: 13px/1.4 var(--ink-font, "Geist", system-ui, sans-serif); color: #eef2ff; }
+.ui-kit-item { position: fixed; box-sizing: border-box; pointer-events: auto; border-radius: 18px; border: 1px solid rgba(148,163,184,.28); background: rgba(15,18,28,.82); box-shadow: 0 12px 34px rgba(0,0,0,.38); backdrop-filter: blur(14px) saturate(1.2); overflow: visible; user-select: none; touch-action: none; }
 .ui-kit-item.ui-kit-note { background: linear-gradient(150deg, rgba(30,41,59,.74), rgba(15,23,42,.62)); border-color: rgba(125,211,252,.35); }
 .ui-kit-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px 6px 12px; cursor: grab; }
 .ui-kit-head:active { cursor: grabbing; }
 .ui-kit-title { flex: 1 1 auto; min-width: 0; font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ui-kit-btn { border: 1px solid rgba(148,163,184,.28); background: rgba(30,41,59,.65); color: #cbd5e1; border-radius: 8px; padding: 2px 7px; font: inherit; font-size: 11px; cursor: pointer; }
+.ui-kit-btn { border: 1px solid rgba(148,163,184,.28); background: rgba(30,41,59,.65); color: #cbd5e1; border-radius: 10px; padding: 2px 7px; font: inherit; font-size: 11px; line-height: 1.4; cursor: pointer; }
 .ui-kit-btn:hover { color: #fff; border-color: rgba(125,211,252,.55); }
+.ui-kit-btn:focus-visible { outline: 2px solid var(--ink-acc, #5ee6f5); outline-offset: 2px; }
 .ui-kit-btn.on { color: #7dd3fc; border-color: rgba(125,211,252,.7); background: rgba(14,116,144,.35); }
 .ui-kit-body { position: relative; padding: 4px 12px 12px; overflow: hidden; height: calc(100% - 34px); box-sizing: border-box; }
+.ui-kit-note .ui-kit-body, .ui-kit-card .ui-kit-body { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(148,163,184,.35) transparent; }
 .ui-kit-text { white-space: pre-wrap; overflow-wrap: anywhere; color: #e2e8f0; }
 .ui-kit-bullets { margin: 6px 0 0; padding-left: 18px; }
-.ui-kit-bullets li { margin: 2px 0; }
+.ui-kit-bullets li { margin: 2px 0; overflow-wrap: anywhere; }
 .ui-kit-checks { list-style: none; margin: 6px 0 0; padding: 0; }
-.ui-kit-checks li { display: flex; gap: 7px; align-items: flex-start; margin: 3px 0; }
+.ui-kit-checks li { display: flex; gap: 7px; align-items: flex-start; margin: 3px 0; overflow-wrap: anywhere; }
 .ui-kit-checks .box { width: 13px; height: 13px; margin-top: 2px; border-radius: 4px; border: 1px solid rgba(148,163,184,.6); display: inline-grid; place-items: center; font-size: 10px; color: #0f172a; flex: none; }
 .ui-kit-checks .box.done { background: #22d3ee; border-color: #22d3ee; }
 .ui-kit-rows { display: grid; grid-template-columns: minmax(48px, max-content) 1fr; gap: 4px 12px; margin: 8px 0 0; }
-.ui-kit-rows dt { color: #94a3b8; }
+.ui-kit-rows dt { color: #94a3b8; overflow-wrap: anywhere; }
 .ui-kit-rows dd { margin: 0; color: #f8fafc; overflow-wrap: anywhere; }
 .ui-kit-sources { margin-top: 8px; font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
-.ui-kit-image { display: block; max-width: 100%; max-height: 120px; margin-top: 8px; border-radius: 8px; border: 1px solid rgba(148,163,184,.25); object-fit: cover; }
+.ui-kit-image { display: block; max-width: 100%; max-height: 120px; margin-top: 8px; border-radius: 12px; border: 1px solid rgba(148,163,184,.25); object-fit: cover; }
 .ui-kit-chart { display: block; width: 100%; height: 100%; }
 .ui-kit-steps { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin-top: 4px; }
-.ui-kit-step { flex: 1 1 100px; min-width: 84px; padding: 7px 8px; border-radius: 10px; border: 1px solid rgba(125,211,252,.35); background: rgba(30,41,59,.55); opacity: 0; transform: translateY(5px); transition: opacity .25s ease, transform .25s ease; }
+.ui-kit-step { flex: 1 1 100px; min-width: 84px; padding: 7px 8px; border-radius: 12px; border: 1px solid rgba(125,211,252,.35); background: rgba(30,41,59,.55); opacity: 0; transform: translateY(5px); transition: opacity .25s ease, transform .25s ease; overflow-wrap: anywhere; }
 .ui-kit-step.shown { opacity: 1; transform: none; }
 .ui-kit-step b { display: block; font-size: 10px; color: #7dd3fc; margin-bottom: 2px; }
 .ui-kit-step small { display: block; color: #94a3b8; margin-top: 2px; }
 .ui-kit-arrow { align-self: center; color: #7dd3fc; opacity: 0; transition: opacity .2s ease; }
 .ui-kit-arrow.shown { opacity: 1; }
 .ui-kit-foot { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 10.5px; color: #94a3b8; }
+.ui-kit-save { min-width: 0; overflow-wrap: anywhere; }
+.ui-kit-save.error { color: #ff7b7b; }
 .ui-kit-resize { position: absolute; right: 1px; bottom: 1px; width: 16px; height: 16px; cursor: nwse-resize; opacity: .55; }
 .ui-kit-resize::after { content: ""; position: absolute; right: 4px; bottom: 4px; width: 7px; height: 7px; border-right: 1.5px solid #cbd5e1; border-bottom: 1.5px solid #cbd5e1; }
 .ui-kit-object3d { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; }
 .ui-kit-object3d.focused { border-color: rgba(125,211,252,.35); }
-.ui-kit-object3d .ui-kit-head { background: rgba(15,18,28,.55); border-radius: 12px 12px 0 0; border-bottom: 1px solid rgba(148,163,184,.18); }
+.ui-kit-object3d .ui-kit-head { background: rgba(15,18,28,.86); border-radius: 16px 16px 0 0; border-bottom: 1px solid rgba(148,163,184,.18); }
 .ui-kit-object3d .ui-kit-body { padding: 0; cursor: grab; }
 .ui-kit-object3d .ui-kit-body:active { cursor: grabbing; }
 .ui-kit-credit { position: absolute; left: 8px; right: 8px; bottom: 5px; font-size: 10px; line-height: 1.3; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.55); }
 .ui-kit-focus { outline: 2px solid rgba(125,211,252,.85); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .ui-kit-step, .ui-kit-arrow { transition: none !important; }
+}
 `;
+
+const reduceMotion = (): boolean =>
+  typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export class UiKit {
   private layer: HTMLDivElement;
@@ -487,6 +498,7 @@ export class UiKit {
   }
 
   animating(now = performance.now()): boolean {
+    if (reduceMotion()) return false;
     for (const item of this.items.values()) {
       if (item.component === "chart" && now - item.animStartedAt < 900) return true;
       if (item.component === "steps") {
@@ -611,14 +623,23 @@ export class UiKit {
         if (seq !== item.saveSeq) return;
         item.savedPath = path;
         const foot = item.element.querySelector<HTMLElement>(".ui-kit-save");
-        if (foot) foot.textContent = "Saved";
+        if (foot) {
+          foot.classList.remove("error");
+          foot.removeAttribute("title");
+          foot.textContent = "Saved";
+        }
       })
       .catch((error: unknown) => {
         if (seq !== item.saveSeq) return;
         item.savedPath = "";
-        item.saveError = String(error instanceof Error ? error.message : error);
+        item.saveError = errorDetail(error) || "Save failed";
         const foot = item.element.querySelector<HTMLElement>(".ui-kit-save");
-        if (foot) foot.textContent = item.saveError;
+        if (foot) {
+          const info = plainError(item.saveError, "Couldn't save the note. Try again.");
+          foot.classList.add("error");
+          foot.title = info.detail;
+          foot.textContent = info.text;
+        }
       });
   }
 
@@ -697,17 +718,20 @@ export class UiKit {
     const title = document.createElement("span");
     title.className = "ui-kit-title";
     title.textContent = item.title || defaultTitle(item.component);
+    title.title = title.textContent;
     head.append(title);
     if (item.component === "note") {
       const pin = document.createElement("button");
       pin.type = "button";
       pin.className = `ui-kit-btn${item.pinned ? " on" : ""}`;
       pin.textContent = item.pinned ? "Pinned" : "Pin";
+      pin.setAttribute("aria-pressed", String(item.pinned));
       pin.addEventListener("click", (event) => {
         event.stopPropagation();
         item.pinned = !item.pinned;
         item.data.pinned = item.pinned;
         pin.textContent = item.pinned ? "Pinned" : "Pin";
+        pin.setAttribute("aria-pressed", String(item.pinned));
         pin.classList.toggle("on", item.pinned);
         this.saveNote(item);
       });
@@ -727,7 +751,8 @@ export class UiKit {
     close.type = "button";
     close.className = "ui-kit-btn";
     close.setAttribute("aria-label", "Close");
-    close.textContent = "X";
+    close.title = "Close";
+    close.textContent = "×";
     close.addEventListener("click", (event) => {
       event.stopPropagation();
       this.remove(item.id);
@@ -891,8 +916,14 @@ export class UiKit {
     const foot = document.createElement("div");
     foot.className = "ui-kit-foot";
     const saved = document.createElement("span");
-    saved.className = "ui-kit-save";
-    saved.textContent = item.saveError || (item.savedPath ? "Saved" : "Saving…");
+    saved.className = `ui-kit-save${item.saveError ? " error" : ""}`;
+    if (item.saveError) {
+      const info = plainError(item.saveError, "Couldn't save the note. Try again.");
+      saved.textContent = info.text;
+      saved.title = info.detail;
+    } else {
+      saved.textContent = item.savedPath ? "Saved" : "Saving…";
+    }
     foot.append(saved);
     body.append(foot);
   }
@@ -1194,13 +1225,14 @@ function renderSteps(item: KitItem, body: HTMLElement): void {
 
 function revealSteps(item: KitItem, now: number): void {
   const elapsed = now - item.animStartedAt;
+  const reduced = reduceMotion();
   for (const element of item.element.querySelectorAll<HTMLElement>(".ui-kit-step")) {
     const index = Number(element.dataset.step ?? 0);
-    element.classList.toggle("shown", elapsed >= index * 190);
+    element.classList.toggle("shown", reduced || elapsed >= index * 190);
   }
   for (const arrow of item.element.querySelectorAll<HTMLElement>(".ui-kit-arrow")) {
     const index = Number(arrow.dataset.arrow ?? 0);
-    arrow.classList.toggle("shown", elapsed >= index * 190 - 60);
+    arrow.classList.toggle("shown", reduced || elapsed >= index * 190 - 60);
   }
 }
 
@@ -1236,11 +1268,11 @@ function drawChart(item: KitItem, now: number): void {
   const labels = values.map((_, index) => String(rawLabels[index] ?? index + 1));
   const kind = String(item.data.kind ?? "bar");
   const units = typeof item.data.units === "string" ? item.data.units : "";
-  const progress = elapsed01(now, item.animStartedAt, 820);
+  const progress = reduceMotion() ? 1 : elapsed01(now, item.animStartedAt, 820);
   const max = Math.max(...values, 0);
   const min = Math.min(...values, 0);
   const range = max - min || 1;
-  const font = '11px "Segoe UI", system-ui, sans-serif';
+  const font = '11px "Geist", system-ui, sans-serif';
   ctx.font = font;
   ctx.fillStyle = "#cbd5e1";
   if (kind === "pie" || kind === "donut") {

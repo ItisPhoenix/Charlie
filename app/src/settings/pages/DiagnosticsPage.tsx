@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { plainError } from "../../ui/plainError";
 import type { UiPrefs } from "../../notch/model";
 import { DEFAULT_PREFS } from "../../notch/model";
 import { Button, Buttons } from "../ink/Buttons";
@@ -14,6 +15,7 @@ type FrameStats = { considered: number; sent: number; skipped: number; bytes_not
 export function DiagnosticsPage() {
   const markSaved = useSaved();
   const [stats, setStats] = useState<FrameStats | null>(null);
+  const [statsLoaded, setStatsLoaded] = useState(false);
   const [prefs, setPrefs] = useState<UiPrefs>(DEFAULT_PREFS);
   const current = useRef<UiPrefs>(DEFAULT_PREFS);
   const loaded = useRef(false);
@@ -24,9 +26,13 @@ export function DiagnosticsPage() {
     let alive = true;
     void invoke<FrameStats>("frames_stats").then(
       (saved) => {
-        if (alive) setStats(saved);
+        if (!alive) return;
+        setStats(saved);
+        setStatsLoaded(true);
       },
-      () => undefined,
+      () => {
+        if (alive) setStatsLoaded(true);
+      },
     );
     void invoke<UiPrefs>("ui_prefs").then(
       (saved) => {
@@ -70,6 +76,7 @@ export function DiagnosticsPage() {
   };
 
   const percent = stats && stats.considered > 0 ? stats.skipped_share * 100 : 0;
+  const errorInfo = error ? plainError(error, "That didn't work. Try again.") : null;
   return (
     <>
       <div className="ink-page-head">
@@ -80,7 +87,7 @@ export function DiagnosticsPage() {
         <Meter
           label="Skipped today"
           hint="Charlie skips screens that have not changed, to save time"
-          value={stats ? `${stats.skipped} of ${stats.considered}` : "No checks yet"}
+          value={stats ? `${stats.skipped} of ${stats.considered}` : statsLoaded ? "No checks yet" : "Loading…"}
           percent={percent}
         />
         <Note>Only counts are saved, never pictures of your screen.</Note>
@@ -92,9 +99,9 @@ export function DiagnosticsPage() {
         </Buttons>
         <Toggle label="Show what Charlie sees" hint="Draws a box around every item Charlie can click" checked={prefs.debugBoxes} onChange={changeDebug} />
       </Group>
-      {(note || error) && (
+      {(note || errorInfo) && (
         <Group>
-          <Note tone={error ? "warn" : "ok"}>{error || note}</Note>
+          <Note tone={errorInfo ? "warn" : "ok"} detail={errorInfo?.detail}>{errorInfo ? errorInfo.text : note}</Note>
         </Group>
       )}
     </>

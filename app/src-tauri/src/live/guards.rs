@@ -506,36 +506,46 @@ impl Drop for ActingGuard {
 
 /// Appends one JSON line describing a live guard event; never carries frames or user text.
 pub(super) fn log_live_to(path: &Path, kind: &str, reason: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let entry = json!({ "kind": kind, "reason": reason, "at_ms": now_ms() });
     let line = serde_json::to_string(&entry).map_err(|error| error.to_string())?;
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    crate::log_file::append_line(path, &line)
 }
 
-/// Pure: an `act` call as it goes to the local log. Typed text is kept only as its length, never its words.
-pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64) -> Value {
-    let mut steps = steps.clone();
-    if let Some(list) = steps.as_array_mut() {
-        for step in list {
-            if let Some(text) = step.get("text").and_then(Value::as_str).map(|text| text.chars().count()) {
-                step["text"] = json!(format!("<{text} chars>"));
-            }
-        }
+/// Replaces typed text, file content and obvious credentials anywhere in a logged value.
+fn redact_log_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), redact_log_field(key, item))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(redact_log_value).collect()),
+        other => other.clone(),
     }
-    json!({ "steps": steps, "report": report.chars().take(1500).collect::<String>(), "act_ms": act_ms, "at_ms": now_ms() })
+}
+
+fn redact_log_field(key: &str, value: &Value) -> Value {
+    match value {
+        Value::String(text) if matches!(key, "text" | "content" | "answer" | "value" | "query" | "password" | "secret" | "token") => {
+            json!(format!("<{} chars>", text.chars().count()))
+        }
+        Value::String(text) if crate::memory::looks_sensitive(text) => json!("<sensitive>"),
+        Value::Object(_) | Value::Array(_) => redact_log_value(value),
+        other => other.clone(),
+    }
+}
+
+/// Pure: an `act` call as it goes to the local log. Typed text and content are kept only as their lengths, never their words.
+pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64) -> Value {
+    let steps = redact_log_value(steps);
+    let report = if crate::memory::looks_sensitive(report) {
+        "<sensitive report>".to_string()
+    } else {
+        report.chars().take(1500).collect::<String>()
+    };
+    json!({ "steps": steps, "report": report, "act_ms": act_ms, "at_ms": now_ms() })
 }
 
 /// Appends one `act` call to `act.jsonl` on this PC, so missed clicks can be traced. Nothing leaves the device.
 pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64) {
-    use std::io::Write;
     let path = crate::downloads::app_data_dir().join("act.jsonl");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{}", act_log_entry(steps, report, act_ms));
-    }
+    let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms).to_string());
 }
 
 pub(super) fn log_live(kind: &str, reason: &str) {

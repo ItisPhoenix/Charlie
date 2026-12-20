@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { plainError } from "../../ui/plainError";
 import { invoke } from "@tauri-apps/api/core";
 import { Group } from "../ink/Group";
 import { Note } from "../ink/Note";
@@ -56,6 +57,7 @@ export function ControlPage() {
     );
   };
 
+  const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
   return (
     <>
       <div className="ink-page-head">
@@ -69,9 +71,9 @@ export function ControlPage() {
       <Group title="Never allowed">
         <Note>Charlie never closes apps by keyboard (Alt+F4, Ctrl+Q), locks or signs you out, shuts down, or runs destructive terminal commands. It stops at password, card and CAPTCHA fields and hands them to you.</Note>
       </Group>
-      {error && (
+      {errorInfo && (
         <Group>
-          <Note tone="warn">{error}</Note>
+          <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>
         </Group>
       )}
     </>

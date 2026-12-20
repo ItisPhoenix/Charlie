@@ -242,7 +242,7 @@ fn provider_off_sends_nothing() {
     assert_eq!(flush_delay(100), FLUSH_RETRY_MAX);
 
     let query = "provider off check";
-    let local = local_context(Some(query), 8);
+    let local = super::super::local_context(Some(query), 8);
     assert_eq!(tauri::async_runtime::block_on(recall_context_with(None, Some(query))), local);
     let mut config = hindsight_config("http://127.0.0.1:9");
     config.auto_recall = false;
@@ -250,6 +250,23 @@ fn provider_off_sends_nothing() {
     config.auto_recall = true;
     config.memory_mode = "tools".into();
     assert_eq!(tauri::async_runtime::block_on(recall_context_with(Some(&config), Some(query))), local);
+}
+
+#[test]
+fn sensitive_retain_bodies_are_refused_before_network_or_queue() {
+    assert!(body_has_sensitive(&json!({ "items": [{ "content": "my password is hunter2" }] })));
+    assert!(body_has_sensitive(&json!({ "items": [{ "content": "token ghp_1234567890abcdefghij1234567890" }] })));
+    assert!(!body_has_sensitive(&json!({ "items": [{ "content": "Likes tea" }] })));
+    assert!(!body_has_sensitive(&json!({ "document_id": "charlie-fact-1" })));
+}
+
+#[test]
+fn sensitive_queries_are_not_sent_to_hindsight() {
+    let config = hindsight_config("http://127.0.0.1:9");
+    assert!(tauri::async_runtime::block_on(recall_hindsight(&config, "my password is hunter2", 8)).is_err());
+    assert!(tauri::async_runtime::block_on(reflect_with(&config, "my password is hunter2")).is_err());
+    assert_eq!(tauri::async_runtime::block_on(find_hindsight_document(&config, "my password is hunter2")).unwrap(), None);
+    assert!(tauri::async_runtime::block_on(list_documents_with(&config, &["my password is hunter2".into()], 0, 20)).is_err());
 }
 
 #[test]
@@ -579,7 +596,7 @@ fn sync_and_prefetch_recall_use_writer_labels_and_local_fallback() {
     let mut failing_sync = failing.clone();
     failing_sync.recall_sync = true;
     assert!(tauri::async_runtime::block_on(recall_hindsight(&failing_sync, "q", 8)).is_err(), "closed local port must fail");
-    let local = local_context(Some("fallback query"), 8);
+    let local = super::super::local_context(Some("fallback query"), 8);
     assert_eq!(tauri::async_runtime::block_on(recall_context_with(Some(&failing_sync), Some("fallback query"))), local);
 
     let mut background = config;

@@ -1,16 +1,18 @@
-import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "../ui/theme.css";
 import "../island/island.css";
 import "../notch/notch.css";
 import "../livepill/livepill.css";
 import "../preview/preview.css";
-import { emptyHistory, OPEN_HEIGHT, TABS, type Tab } from "../island/model";
-import { idleView, liveView, openView, popupView, type OpenInput } from "../island/views";
+import { emptyHistory, fitOpenHeight, OPEN_HEIGHT, OPEN_HEIGHT_EXPANDED, OPEN_WIDTH, OPEN_WIDTH_EXPANDED, TABS, type Tab } from "../island/model";
+import { ambienceLayers, idleView, liveView, openView, popupView, type OpenInput } from "../island/views";
+import { openContentHeight } from "../island/layout";
 import { rewindCardView, pillView, type PillRender } from "../notch/pills";
 import type { NotchState, RewindEntry } from "../notch/model";
-import { livePillHtml, type Job, type LiveListenState } from "../livepill/model";
+import { livePillHtml, type Job, type LiveListenState, type LivePillStatus } from "../livepill/model";
 import { Onboarding } from "../onboarding/Onboarding";
+import { OVERLAY_STYLE } from "../companion/overlay";
 import { Settings } from "../settings/Settings";
 import type { PageId } from "../settings/settingsModel";
 import { applyTheme } from "../ui/themeMode";
@@ -29,6 +31,40 @@ const page = (params.get("page") ?? "brain") as PageId;
 const step = Number(params.get("step") ?? 0);
 const itab = (params.get("itab") ?? "now") as Tab;
 const open = params.get("open") !== "false";
+const SAMPLE_COVER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#12204f"/>
+      <stop offset=".45" stop-color="#5b2a83"/>
+      <stop offset=".72" stop-color="#d94f5c"/>
+      <stop offset="1" stop-color="#f6b352"/>
+    </linearGradient>
+    <radialGradient id="lamp" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ffd58a" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#ffd58a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="desk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b1838"/>
+      <stop offset="1" stop-color="#090b1a"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" fill="url(#sky)"/>
+  <circle cx="196" cy="68" r="46" fill="#ffe2a8"/>
+  <circle cx="196" cy="68" r="46" fill="url(#lamp)" opacity=".65"/>
+  <path d="M0 156 L48 115 L94 144 L144 102 L200 148 L256 122 L256 256 L0 256Z" fill="#2a1c5e" opacity=".8"/>
+  <path d="M0 178 L64 148 L120 168 L184 136 L256 170 L256 256 L0 256Z" fill="url(#desk)"/>
+  <rect x="36" y="164" width="92" height="54" rx="5" fill="#f0c27a"/>
+  <path d="M82 164v54" stroke="#b78a4b" stroke-width="3"/>
+  <path d="M48 178h24M48 190h24M48 202h18M94 178h24M94 190h24M94 202h18" stroke="#7b5a36" stroke-width="3" stroke-linecap="round"/>
+  <rect x="176" y="154" width="48" height="62" rx="8" fill="#2c2a66"/>
+  <rect x="182" y="160" width="36" height="50" rx="4" fill="#6b5cff" opacity=".55"/>
+  <circle cx="58" cy="70" r="2" fill="#fff" opacity=".8"/>
+  <circle cx="84" cy="44" r="1.6" fill="#fff" opacity=".7"/>
+  <circle cx="122" cy="76" r="1.8" fill="#fff" opacity=".7"/>
+  <circle cx="150" cy="38" r="1.4" fill="#fff" opacity=".6"/>
+</svg>`;
+const SAMPLE_COVER = `data:image/svg+xml,${encodeURIComponent(SAMPLE_COVER_SVG)}`;
+const previewCover = (): string | null => (params.get("cover") === "none" ? null : SAMPLE_COVER);
 
 function ReplayChrome() {
   return (
@@ -102,10 +138,17 @@ const ISLAND_TABS: readonly Tab[] = TABS.map((item) => item.name);
 
 function islandInputs(): OpenInput {
   const now = new Date();
-  const media = { available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 72_000, durationMs: 188_000 };
+  const long = params.get("long") === "true";
+  const stopped = params.get("stopped") === "true";
+  const expanded = params.get("expanded") === "true";
+  const cover = previewCover();
+  const configuredListen = (params.get("listen") ?? "always") as "hold" | "wake" | "always";
+  const media = long
+    ? { available: true, title: "A Very Long Song Title That Keeps Going Until It Finally Stops", artist: "The Extremely Long Artist Name Featuring Several Collaborators, Spotify", playing: true, positionMs: 72_000, durationMs: 188_000 }
+    : { available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 72_000, durationMs: 188_000 };
   const clips = [
     { id: 7, kind: "text" as const, text: "cargo build --release", preview: null, atMs: now.getTime() - 10_000 },
-    { id: 8, kind: "text" as const, text: "https://github.com/ItisPhoenix", preview: null, atMs: now.getTime() - 4 * 60_000 },
+    { id: 8, kind: "text" as const, text: "https://example.com/charlie-notes", preview: null, atMs: now.getTime() - 4 * 60_000 },
     { id: 9, kind: "text" as const, text: "Meeting moved to 4 PM", preview: null, atMs: now.getTime() - 60 * 60_000 },
   ];
   const tasks = {
@@ -121,25 +164,29 @@ function islandInputs(): OpenInput {
     gpuEngine: "3D",
     diskPercent: 30,
     netPercent: 18,
-    top: [{ name: "Brave", cpu: 9, ramMb: 1840 }, { name: "Code", cpu: 6, ramMb: 1210 }, { name: "Charlie", cpu: 3, ramMb: 410 }] as never,
+    top: (long
+      ? [{ name: "Windows Security Health Service", cpu: 9, ramMb: 1840 }, { name: "Microsoft Visual Studio Code", cpu: 6, ramMb: 1210 }, { name: "Charlie Cursor Companion", cpu: 3, ramMb: 410 }]
+      : [{ name: "Brave", cpu: 9, ramMb: 1840 }, { name: "Code", cpu: 6, ramMb: 1210 }, { name: "Charlie", cpu: 3, ramMb: 410 }]) as never,
   };
   return {
     tab: itab,
     tabs: ISLAND_TABS,
     media,
-    cover: null,
-    dock: ["Chrome", "Discord", "File Explorer", "Terminal"],
+    cover,
+    dock: long ? ["Windows Security Health Service", "Microsoft Edge", "File Explorer", "Terminal"] : ["Chrome", "Discord", "File Explorer", "Terminal"],
     icons: {},
-    shelf: ["Downloads/Resume_Abhishek.pdf", "Desktop/notch-ideas.png"],
+    shelf: long ? ["Downloads/Resume_Example_2026_Final_Approved_Version.pdf", "Desktop/notch-ideas-with-a-very-long-file-name.png"] : ["Downloads/Resume_Example.pdf", "Desktop/notch-ideas.png"],
     clips,
     tasks,
     history: Array.from({ length: 40 }, (_, i) => i).reduce((h, i) => ({ cpu: [...h.cpu, 20 + 12 * Math.sin(i / 3)], gpu: [...h.gpu, 8 + 6 * Math.sin(i / 5)], ram: [...h.ram, 58 + 3 * Math.sin(i / 7)], disk: [...h.disk, 600_000 + 500_000 * Math.sin(i / 2)], net: [...h.net, 300_000 + 200_000 * Math.cos(i / 4)] }), emptyHistory()),
     volume: null,
     seek: null,
     now,
-    expanded: false,
+    expanded,
     listeningStyle: "wake",
-    audioOutput: "Earphones",
+    configuredListen,
+    listeningStopped: stopped,
+    audioOutput: long ? "Headphones (WH-1000XM4 Bluetooth)" : "Earphones",
     micPaused: false,
     screenPaused: false,
   };
@@ -149,7 +196,9 @@ const MB = 1024 * 1024;
 
 function IdleForms() {
   const date = new Date(2026, 11, 18, 10, 24);
+  const cover = previewCover();
   const media = { available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 0, durationMs: 0 };
+  const ambient = Boolean(media.playing && cover);
   const islandStyle = (width: number, height: number): CSSProperties => ({ position: "relative", left: "auto", transform: "none", width, height });
   return (
     <div className="pv-idle-section">
@@ -171,8 +220,9 @@ function IdleForms() {
         </figure>
         <figure className="pv-idle-figure">
           <div className="pv-idle-wrap" style={{ width: 300 }}>
-            <div className="island" data-mode="live" data-surface={surface} style={islandStyle(300, 36)}>
-              <div className="isl-content" dangerouslySetInnerHTML={{ __html: liveView(media, null, date) }} />
+            <div className="island" data-mode="live" data-surface={surface} data-ambient={ambient ? "on" : "off"} style={islandStyle(300, 36)}>
+              <div className={`isl-amb${ambient ? " on" : ""}`} aria-hidden="true" dangerouslySetInnerHTML={{ __html: ambienceLayers(cover, null) }} />
+              <div className="isl-content" dangerouslySetInnerHTML={{ __html: liveView(media, cover, date) }} />
             </div>
           </div>
           <figcaption>Music playing</figcaption>
@@ -184,12 +234,35 @@ function IdleForms() {
 
 function IslandScene() {
   const input = islandInputs();
-  const height = OPEN_HEIGHT[itab] ?? 272;
+  const expanded = Boolean(input.expanded);
+  const width = expanded ? OPEN_WIDTH_EXPANDED : OPEN_WIDTH;
+  const fallback = expanded ? (OPEN_HEIGHT_EXPANDED[itab] ?? 332) : (OPEN_HEIGHT[itab] ?? 272);
+  const html = openView({ ...input, tab: itab });
+  const cover = input.cover;
+  const ambient = Boolean(input.media.playing && cover);
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    let alive = true;
+    const fit = () => {
+      if (!ref.current) return;
+      const measured = openContentHeight(html, width);
+      const max = window.innerHeight > 40 ? window.innerHeight - 40 : Number.POSITIVE_INFINITY;
+      ref.current.style.height = `${fitOpenHeight(measured, fallback, max)}px`;
+    };
+    fit();
+    void document.fonts.ready.then(() => {
+      if (alive) fit();
+    });
+    return () => {
+      alive = false;
+    };
+  }, [html, width, fallback]);
   return (
     <Stage minHeight={760}>
       <div className="pv-island-content">
-        <div className="island pv-island-panel" data-mode="open" data-surface={surface} style={{ width: 480, height }}>
-          <div className="isl-content" dangerouslySetInnerHTML={{ __html: openView({ ...input, tab: itab }) }} />
+        <div ref={ref} className="island pv-island-panel" data-mode="open" data-surface={surface} data-expanded={String(expanded)} data-ambient={ambient ? "on" : "off"} style={{ width, height: fallback }}>
+          <div className={`isl-amb${ambient ? " on" : ""}`} aria-hidden="true" dangerouslySetInnerHTML={{ __html: ambienceLayers(cover, null) }} />
+          <div className="isl-content" dangerouslySetInnerHTML={{ __html: html }} />
         </div>
         <IdleForms />
       </div>
@@ -332,10 +405,10 @@ function ChatScene() {
           <div className="pv-chat-card">
             <div className="me">How much free space is on D drive?</div>
             <div className="them">
-              <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" style={{ flex: "0 0 auto", marginTop: 1 }}>
-                <rect x="2" y="3" width="12" height="10" rx="3" fill="#5ee6f5" />
-                <rect x="5" y="6" width="2" height="3" fill="#06202a" />
-                <rect x="9" y="6" width="2" height="3" fill="#06202a" />
+              <svg className="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)" />
+                <rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)" />
+                <rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)" />
               </svg>
               <span>About 212 GB free out of 931 GB. The Charlie models folder uses 2.4 GB of it.</span>
             </div>
@@ -359,23 +432,36 @@ function LivepillScene() {
   const listen: LiveListenState = { kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" };
   const now = new Date(2026, 11, 18, 14, 5).getTime();
   const job: Job = { id: "job-1", task: "Summarize the open browser tabs and draft a reply to the design thread", status: "running", created_at: now - 95_000, runner: "brain" };
-  const rows: Array<{ cap: string; listen: LiveListenState | null; job: Job | null; height: number }> = [
+  const rows: Array<{ cap: string; listen: LiveListenState | null; job: Job | null; height: number; width?: number; status?: LivePillStatus | null; expanded?: boolean }> = [
     { cap: "Listening controls", listen, job: null, height: 52 },
     { cap: "Listening controls and a running task", listen, job, height: 88 },
     { cap: "Running task only (Live off)", listen: null, job, height: 46 },
   ];
+  if (params.get("status") === "true") {
+    const reconnecting: LivePillStatus = { kind: "status", caption: "Gemini Live: reconnecting in 3 s", retry_in_s: 3, style: "always", cloud_audio: true, output: "Earphones", from: "live" } as LivePillStatus;
+    const failed: LivePillStatus = { kind: "status", caption: "Gemini Live: Gemini Live refused (1008): Requested entity was not found.", error: true, from: "live" } as LivePillStatus;
+    const localMic: LivePillStatus = { kind: "status", caption: "Listening unavailable: The microphone is unavailable: no device", error: true, from: "listen" } as LivePillStatus;
+    rows.push(
+      { cap: "Reconnecting status row", listen, job: null, height: 36, width: 380, status: reconnecting },
+      { cap: "Failed status row", listen, job: null, height: 36, width: 380, status: failed },
+      { cap: "Failed status with the reason open", listen, job: null, height: 96, width: 380, status: failed, expanded: true },
+      { cap: "Local microphone failure with Pause and Stop", listen: { ...listen, cloud_audio: false }, job: null, height: 36, width: 380, status: localMic },
+      { cap: "Paused listening controls", listen: { ...listen, paused: true, screen_paused: true }, job: null, height: 36 },
+      { cap: "Status row and a running task", listen, job, height: 72, width: 380, status: reconnecting },
+    );
+  }
   return (
     <Stage minHeight={520} light>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 24, padding: 24, justifyContent: "center", alignItems: "flex-start" }}>
         {rows.map((row) => (
           <figure key={row.cap} style={{ margin: 0, display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
-            <div style={{ width: 300, height: row.height }}>
+            <div style={{ width: row.width ?? 300, height: row.height }}>
               <div
                 className="livepill"
                 data-surface={surface}
                 data-tauri-drag-region="deep"
-                style={{ width: 300, height: row.height }}
-                dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now) }}
+                style={{ width: row.width ?? 300, height: row.height }}
+                dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now, row.status ?? null, row.expanded ?? false) }}
               />
             </div>
             <figcaption style={{ fontSize: 12.5, color: "#22303f" }}>{row.cap}</figcaption>
@@ -443,6 +529,110 @@ function Scene3dScene() {
   );
 }
 
+function OverlayScene() {
+  const mark = (
+    <svg className="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
+      <rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)" />
+      <rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)" />
+      <rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)" />
+    </svg>
+  );
+  return (
+    <Stage minHeight={700}>
+      <style>{OVERLAY_STYLE}</style>
+      <div className="pv-overlay-scene">
+        <div className="pv-overlay-col">
+          <div className="bubble show">The Charlie models folder uses 2.4 GB of D drive.</div>
+          <div className="bubble show heard">What is on my screen?</div>
+          <div className="chat show">
+            <div className="msgs">
+              <div className="me">How much free space is on D drive?</div>
+              <div className="them">
+                {mark}
+                <span className="text">About 212 GB free out of 931 GB. The Charlie models folder uses 2.4 GB of it.</span>
+              </div>
+              <div className="them wait">
+                {mark}
+                <span className="text">…</span>
+              </div>
+            </div>
+            <div className="ask">
+              <input type="text" placeholder="Ask about your screen" aria-label="Ask Charlie" />
+              <button type="button" className="send cbtn" aria-label="Send">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 19V5M6 11l6-6 6 6" />
+                </svg>
+              </button>
+            </div>
+            <span className="chat-hint">Ctrl+Alt+Space opens this. Esc closes it.</span>
+          </div>
+          <div className="next show">
+            <button type="button">Open the folder</button>
+            <button type="button">Copy the path for this very long suggestion that wraps onto two lines</button>
+          </div>
+        </div>
+      </div>
+    </Stage>
+  );
+}
+
+function UiKitScene() {
+  useEffect(() => {
+    let timer = 0;
+    void import("../annotate/uiKit").then((module) => {
+      const kit = new module.UiKit({
+        ensureScene3d: () => Promise.resolve(null),
+        getScene3d: () => null,
+        removeScene3d: () => undefined,
+        saveNote: () => Promise.resolve("preview-note.md"),
+        captureImage: () => Promise.resolve(""),
+        realModelsEnabled: () => false,
+        onRegionsChanged: () => undefined,
+        viewport: () => ({ width: 1180, height: 760 }),
+        cursor: () => ({ x: 180, y: 140 }),
+      });
+      kit.applyOps(
+        [{ op: "create", id: "note", component: "note", data: { title: "Plan for tonight", text: "Check the installer, sign the build, then upload the release notes.", bullets: ["Run the full test suite", "Update the changelog"], checklist: [{ text: "Polish pass", done: true }, { text: "Visual check", done: false }] } }],
+        { x: 180, y: 140 },
+        null,
+        performance.now(),
+      );
+      kit.applyOps(
+        [{ op: "create", id: "card", component: "card", data: { title: "Disk space on this PC", text: "The Charlie folder is small; the model cache takes the rest.", rows: [{ label: "Free", value: "212 GB" }, { label: "Used", value: "2.4 GB" }, { label: "Folder", value: String.raw`C:\Users\you\.charlie\models` }], sources: ["This PC"] } }],
+        { x: 620, y: 130 },
+        null,
+        performance.now(),
+      );
+      kit.applyOps(
+        [{ op: "create", id: "chart", component: "chart", data: { title: "Monthly usage", kind: "bar", labels: ["Jan", "Feb", "Mar", "Apr"], values: [3, 5, 2, 7], units: "GB" } }],
+        { x: 170, y: 500 },
+        null,
+        performance.now(),
+      );
+      kit.applyOps(
+        [{ op: "create", id: "steps", component: "steps", data: { title: "Order steps", steps: [{ text: "Choose a plan", detail: "Monthly" }, { text: "Check out", detail: "Card" }, { text: "Finish", detail: "Ready" }] } }],
+        { x: 680, y: 500 },
+        null,
+        performance.now(),
+      );
+      kit.render(performance.now());
+      timer = window.setTimeout(() => kit.render(performance.now() + 2000), 50);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      document.querySelector(".ui-kit-layer")?.remove();
+      document.querySelectorAll("style").forEach((node) => {
+        if (node.textContent?.includes(".ui-kit-layer")) node.remove();
+      });
+    };
+  }, []);
+  return (
+    <Stage minHeight={760}>
+      <div className="pv-uikit-note">On-screen cards</div>
+    </Stage>
+  );
+}
+
 function Scene() {
   if (scr === "settings") return <SettingsScene />;
   if (scr === "welcome") return <WelcomeScene />;
@@ -450,6 +640,8 @@ function Scene() {
   if (scr === "pop") return <PopupsScene />;
   if (scr === "pill") return <PillsScene />;
   if (scr === "livepill") return <LivepillScene />;
+  if (scr === "overlay") return <OverlayScene />;
+  if (scr === "uikit") return <UiKitScene />;
   if (scr === "scene3d") return <Scene3dScene />;
   return <ChatScene />;
 }

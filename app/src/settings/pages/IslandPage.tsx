@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { plainError } from "../../ui/plainError";
 import type { UiPrefs } from "../../notch/model";
 import { DEFAULT_PREFS } from "../../notch/model";
-import { applyTheme } from "../../ui/themeMode";
+import { applyGlass, applyTheme } from "../../ui/themeMode";
 import { Button } from "../ink/Buttons";
 import { Dock } from "../ink/Dock";
 import { Field } from "../ink/Field";
@@ -36,6 +37,7 @@ export function IslandPage() {
         current.current = next;
         setPrefs(next);
         applyTheme(next.theme);
+        applyGlass(next.glassNotch);
         loaded.current = true;
       },
       (error_: unknown) => {
@@ -65,6 +67,7 @@ export function IslandPage() {
     current.current = next;
     setPrefs(next);
     applyTheme(next.theme);
+    applyGlass(next.glassNotch);
     setError("");
     void invoke("ui_prefs_save", { prefs: next }).then(
       () => markSaved(),
@@ -92,6 +95,7 @@ export function IslandPage() {
   }, [installed, pinned, query]);
 
   const full = pinned.length >= DOCK_MAX;
+  const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
   return (
     <>
       <div className="ink-page-head">
@@ -130,9 +134,9 @@ export function IslandPage() {
           {full && matches.length > 0 && <span className="ink-row-hint">The dock is full</span>}
         </Row>
       </Group>
-      {error && (
+      {errorInfo && (
         <Group>
-          <Note tone="warn">{error}</Note>
+          <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>
         </Group>
       )}
     </>

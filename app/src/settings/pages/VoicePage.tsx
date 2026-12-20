@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen as listenEvent } from "@tauri-apps/api/event";
+import { plainError } from "../../ui/plainError";
 import type { ListenStyle } from "../../notch/model";
 import { AudioOutputControl } from "../AudioOutputControl";
 import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
@@ -46,7 +47,7 @@ function parseDictionary(text: string): [string, string][] {
 
 export function VoicePage() {
   const markSaved = useSaved();
-  const { models, error: modelError, download, stop, activateModel, remove, playSample, chooseFile, setError } = useModels();
+  const { models, loaded, error: modelError, download, stop, activateModel, remove, playSample, chooseFile, setError } = useModels();
   const [voice, setVoice] = useState<VoiceModelsView | null>(null);
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
   const [dictation, setDictation] = useState<DictationView | null>(null);
@@ -244,7 +245,8 @@ export function VoicePage() {
   const activeTtsName = activeTts ? modelName(activeTts.id, activeTts.title.split(" — ")[0] ?? activeTts.title) : "";
   const activeUserStt = models.find((model) => model.id === voice?.stt_model && model.source === "user");
   const activeUserTts = models.find((model) => model.id === voice?.tts_model && model.source === "user");
-  const audioOutput = audioOutputSetting(brain?.audio_output);
+  const audioOutputSettingValue = audioOutputSetting(brain?.audio_output);
+  const modelErrorInfo = modelError ? plainError(modelError, "Couldn't load the models. Try again.") : null;
 
   return (
     <>
@@ -252,6 +254,11 @@ export function VoicePage() {
         <h2>Voice</h2>
         <p>How Charlie hears you and how it sounds. Models run on this PC.</p>
       </div>
+      {modelErrorInfo && (
+        <Group>
+          <Note tone="warn" detail={modelErrorInfo.detail}>{modelErrorInfo.text}</Note>
+        </Group>
+      )}
       <Group title="Listening">
         <Segmented label="Listening style" value={listen} options={LISTEN_OPTIONS} onChange={(next) => void saveListen(next as ListenStyle)} wide />
         <Note>Holding Ctrl+Alt talks in all three.</Note>
@@ -260,6 +267,8 @@ export function VoicePage() {
       <Group title="Speech to text" dim={live} note={live ? "Gemini Live uses its own voice" : undefined}>
         <Segmented label="Source" hint={voiceSourceHint(sttSource)} value={sttSource} options={VOICE_SOURCE_OPTIONS} onChange={(next) => void changeSource("stt", next as "builtin" | "user")} />
         {sttSource === "builtin" && <Toggle label="Tidy my words" hint="Removes um, uh and repeated words" checked={Boolean(voice?.stt_clean)} onChange={(checked) => void saveVoiceModels({ stt_clean: checked })} />}
+        {sttSource === "builtin" && !loaded && <Note>Loading models…</Note>}
+        {sttSource === "builtin" && loaded && sttRows.length === 0 && <Note>No models found.</Note>}
         {sttSource === "builtin" &&
           sttRows.map((model) => (
             <ModelRow
@@ -290,6 +299,8 @@ export function VoicePage() {
             onChange={(voiceId) => void saveVoiceModels({ tts_voice: voiceId })}
           />
         )}
+        {ttsSource === "builtin" && !loaded && <Note>Loading models…</Note>}
+        {ttsSource === "builtin" && loaded && ttsRows.length === 0 && <Note>No models found.</Note>}
         {ttsSource === "builtin" &&
           ttsRows.map((model) => (
             <ModelRow
@@ -312,7 +323,7 @@ export function VoicePage() {
         )}
       </Group>
       <Group title="Audio output">
-        <AudioOutputControl value={audioOutput} detected={detectedOutput} onChange={(next) => void saveOutput(next)} />
+        <AudioOutputControl value={audioOutputSettingValue} detected={detectedOutput} onChange={(next) => void saveOutput(next)} />
       </Group>
       <Group title="Dictation">
         <Select
@@ -326,11 +337,11 @@ export function VoicePage() {
           <Button onClick={() => setEditingDict((current) => !current)}>{editingDict ? "Done" : "Edit"}</Button>
         </Buttons>
         {editingDict && (
-          <Row label="Word list" hint="One replacement per line: heard = written">
+          <Row label="Word list" hint="One replacement per line: heard = written" wide start>
             <textarea
               className="ink-input"
               aria-label="Word fixes"
-              style={{ width: "100%", height: 84, padding: "8px 12px", lineHeight: 1.45 }}
+              style={{ width: "100%", height: 84, padding: "8px 12px", lineHeight: 1.45, resize: "vertical" }}
               value={dictText}
               onChange={(event) => setDictText(event.target.value)}
               onBlur={() => void saveDictation(dictation?.language ?? "auto", dictText)}
@@ -341,11 +352,6 @@ export function VoicePage() {
           <Button disabled={!dictation || dictation.learned.length === 0} onClick={() => void clearLearned()}>Clear</Button>
         </Buttons>
       </Group>
-      {modelError && (
-        <Group>
-          <Note tone="warn">{modelError}</Note>
-        </Group>
-      )}
     </>
   );
 }

@@ -7,6 +7,7 @@ use rusqlite::{params, Connection};
 use super::FactView;
 
 const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_TIMELINE_ROWS: usize = 5000;
 const NOTES_MAX_CHARS: usize = 600;
 const NOTES_MAX_LINES: usize = 4;
 
@@ -241,7 +242,7 @@ impl super::Store {
         let app = sanitize_line(app, 80);
         let title = sanitize_line(title, 160);
         let kind = sanitize_line(kind, 24);
-        if app.is_empty() || title.is_empty() {
+        if app.is_empty() || title.is_empty() || super::looks_sensitive(&format!("{app} {title}")) {
             return Ok(None);
         }
         let mut statement = self
@@ -263,6 +264,12 @@ impl super::Store {
         }
         self.conn
             .execute("INSERT INTO timeline (at_ms, app, title, kind) VALUES (?1, ?2, ?3, ?4)", params![at_ms as i64, app, title, kind])
+            .map_err(|error| error.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM timeline WHERE rowid NOT IN (SELECT rowid FROM timeline ORDER BY at_ms DESC, rowid DESC LIMIT ?1)",
+                [MAX_TIMELINE_ROWS as i64],
+            )
             .map_err(|error| error.to_string())?;
         Ok(Some(TimelineEntry { at_ms, app, title, kind }))
     }
@@ -586,8 +593,9 @@ pub(crate) async fn assist_edit_memory(id: &str, text: &str) -> Result<String, S
         return Err("Fact not stored: it appears to contain sensitive material.".into());
     }
     if let Some(fact_id) = parse_fact_id(id) {
-        let before = super::with_store(|store| store.fact(fact_id))?.ok_or("That memory no longer exists.")?;
-        super::with_store(|store| store.update_fact(fact_id, text))?;
+        let before = super::with_store_blocking(move |store| store.fact(fact_id)).await?.ok_or("That memory no longer exists.")?;
+        let update_text = text.to_string();
+        super::with_store_blocking(move |store| store.update_fact(fact_id, &update_text)).await?;
         if let Some(config) = super::hindsight::load_hindsight() {
             let extra = vec!["kind:fact".to_string()];
             super::hindsight::retain_document(&config, &format!("charlie-fact-{fact_id}"), text, &extra).await;
@@ -595,7 +603,10 @@ pub(crate) async fn assist_edit_memory(id: &str, text: &str) -> Result<String, S
         return Ok(format!("Edited memory #{fact_id} from \"{}\" to \"{}\".", one_line(&before.text), one_line(text)));
     }
     let (config, document_id, old) = fetch_remote_document(id).await?;
-    super::with_store(|store| record_remote_history(store, "edit", &old, Some(text), &document_id))?;
+    let old_for_history = old.clone();
+    let text_for_history = text.to_string();
+    let document_for_history = document_id.clone();
+    super::with_store_blocking(move |store| record_remote_history(store, "edit", &old_for_history, Some(&text_for_history), &document_for_history)).await?;
     super::hindsight::retain_document_exact(&config, &document_id, text, &old.tags, old.metadata.as_ref()).await;
     Ok(format!("Edited memory \"{}\" to \"{}\".", one_line(&old.text), one_line(text)))
 }
@@ -603,27 +614,32 @@ pub(crate) async fn assist_edit_memory(id: &str, text: &str) -> Result<String, S
 pub(crate) async fn assist_forget_memory(id: Option<&str>, text: Option<&str>) -> Result<String, String> {
     if let Some(id) = id {
         if let Some(fact_id) = parse_fact_id(id) {
-            let fact = super::with_store(|store| store.fact(fact_id))?.ok_or("That memory no longer exists.")?;
-            super::with_store(|store| store.delete_fact(fact_id))?;
+            let fact = super::with_store_blocking(move |store| store.fact(fact_id)).await?.ok_or("That memory no longer exists.")?;
+            super::with_store_blocking(move |store| store.delete_fact(fact_id)).await?;
             super::hindsight::mirror_delete_now(&format!("charlie-fact-{fact_id}")).await;
             return Ok(format!("Forgot memory #{fact_id}: \"{}\".", one_line(&fact.text)));
         }
         let (config, document_id, old) = fetch_remote_document(id).await?;
-        super::with_store(|store| record_remote_history(store, "delete", &old, None, &document_id))?;
+        let old_for_history = old.clone();
+        let document_for_history = document_id.clone();
+        super::with_store_blocking(move |store| record_remote_history(store, "delete", &old_for_history, None, &document_for_history)).await?;
         super::hindsight::delete_document_now(&config, &document_id).await;
         return Ok(format!("Forgot memory: \"{}\".", one_line(&old.text)));
     }
     let Some(needle) = text.map(str::trim).filter(|value| !value.is_empty()) else {
         return Err("forget needs an id or text to match.".into());
     };
-    if let Some(fact) = super::with_store(|store| store.find_fact(needle))? {
-        super::with_store(|store| store.delete_fact(fact.id))?;
+    let needle_owned = needle.to_string();
+    if let Some(fact) = super::with_store_blocking(move |store| store.find_fact(&needle_owned)).await? {
+        super::with_store_blocking(move |store| store.delete_fact(fact.id)).await?;
         super::hindsight::mirror_delete_now(&format!("charlie-fact-{}", fact.id)).await;
         return Ok(format!("Forgot memory #{}: \"{}\".", fact.id, one_line(&fact.text)));
     }
     if let Some(config) = super::hindsight::load_hindsight() {
         if let Some((document_id, old)) = super::hindsight::find_hindsight_document(&config, needle).await? {
-            super::with_store(|store| record_remote_history(store, "delete", &old, None, &document_id))?;
+            let old_for_history = old.clone();
+            let document_for_history = document_id.clone();
+            super::with_store_blocking(move |store| record_remote_history(store, "delete", &old_for_history, None, &document_for_history)).await?;
             super::hindsight::delete_document_now(&config, &document_id).await;
             return Ok(format!("Forgot memory: \"{}\".", one_line(&old.text)));
         }
@@ -647,10 +663,12 @@ async fn restore_history_document(entry: &MemoryHistoryEntry, document_id: &str,
 }
 
 pub(crate) async fn assist_undo_memory() -> Result<String, String> {
-    let Some(entry) = memory_history_take_latest(super::now_ms())? else {
+    let now = super::now_ms();
+    let Some(entry) = super::with_store_blocking(move |store| store.history_take_latest(now)).await? else {
         return Ok("Nothing to undo.".into());
     };
-    let outcome = memory_history_apply(&entry)?;
+    let entry_for_apply = entry.clone();
+    let outcome = super::with_store_blocking(move |store| store.apply_history(&entry_for_apply)).await?;
     let document_id = entry.document_id.clone().or_else(|| entry.fact_id.map(|id| format!("charlie-fact-{id}")));
     match entry.kind.as_str() {
         "add" => {
@@ -729,14 +747,6 @@ pub(crate) fn skill_delete(id: i64) -> Result<bool, String> {
     Ok(deleted)
 }
 
-pub(crate) fn memory_history_take_latest(now_ms: u64) -> Result<Option<MemoryHistoryEntry>, String> {
-    super::with_store(|store| store.history_take_latest(now_ms))
-}
-
-pub(crate) fn memory_history_apply(entry: &MemoryHistoryEntry) -> Result<UndoOutcome, String> {
-    super::with_store(|store| store.apply_history(entry))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,12 +791,43 @@ mod tests {
     }
 
     #[test]
+    fn verified_act_plan_on_new_site_saves_skill_and_next_similar_request_recalls_it() {
+        let store = store();
+        let scope = crate::learning::derive_scope("charlie-demo.exe", "Demo Board", Some("https://board.demo.test/whiteboard/1"));
+        assert_eq!(scope, "board.demo.test", "scope derives from the runtime address");
+        let steps = vec![
+            json!({"action": "click", "name": "New board"}),
+            json!({"action": "type", "name": "Title", "text": "Sprint plan"}),
+            json!({"action": "key", "keys": ["ctrl", "s"]}),
+        ];
+        let goal = "Create a board called Sprint plan";
+        crate::learning::record_act_result_with(
+            &scope,
+            goal,
+            &steps,
+            Some(crate::act::VerifyOutcome::Changed),
+            false,
+            "Step 1 clicked New board.",
+            |scope, goal, steps_json| store.skill_record_success(scope, goal, steps_json, 100).is_ok(),
+        );
+        let saved = store.skills_all(Some(&scope)).unwrap();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!((saved[0].goal.as_str(), saved[0].successes), ("create a board called sprint plan", 1));
+        let recalled = crate::learning::rank_skills(&scope, Some("create a board called sprint plan again"), saved, 3);
+        assert_eq!(recalled.len(), 1, "{recalled:?}");
+        let prompt = crate::learning::render_skills(&scope, &recalled);
+        assert!(prompt.starts_with("Learned in board.demo.test: create a board called sprint plan -> "), "{prompt}");
+        assert!(prompt.contains("\"action\":\"click\"") && prompt.contains("\"action\":\"type\"") && prompt.contains("Sprint plan"), "{prompt}");
+    }
+
+    #[test]
     fn timeline_dedupes_consecutive_focus_and_purges_older_than_seven_days() {
         let store = store();
         let day = 86_400_000u64;
         let start = 1_800_000_000_000u64;
         assert!(store.timeline_insert(start, "editor", "notes.txt", "focus").unwrap().is_some());
         assert!(store.timeline_insert(start + 10, "editor", "notes.txt", "focus").unwrap().is_none(), "consecutive duplicate skipped");
+        assert!(store.timeline_insert(start + 15, "editor", "my password is hunter2", "focus").unwrap().is_none(), "sensitive titles never enter memory");
         assert!(store.timeline_insert(start + 20, "browser", "docs", "focus").unwrap().is_some());
         assert!(store.timeline_insert(start + 30, "browser", "docs", "focus").unwrap().is_none());
         assert_eq!(store.timeline_entries().unwrap().len(), 2);
@@ -797,6 +838,20 @@ mod tests {
         assert_eq!(remaining[0].at_ms, entry.at_ms);
         store.timeline_clear().unwrap();
         assert!(store.timeline_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeline_keeps_only_the_newest_capped_rows() {
+        let store = store();
+        let start = 1_800_000_000_000u64;
+        for index in 0..(MAX_TIMELINE_ROWS + 5) {
+            let title = format!("page-{index}");
+            store.timeline_insert(start + index as u64, "browser", &title, "focus").unwrap();
+        }
+        let entries = store.timeline_entries().unwrap();
+        assert_eq!(entries.len(), MAX_TIMELINE_ROWS);
+        assert_eq!(entries[0].title, format!("page-{}", MAX_TIMELINE_ROWS + 4));
+        assert!(entries.iter().all(|entry| entry.title != "page-0"), "oldest rows were trimmed");
     }
 
     #[test]

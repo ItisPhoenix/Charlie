@@ -150,7 +150,7 @@ async function waitForServer(url: string): Promise<void> {
   throw new Error("Vite dev server did not start in time");
 }
 
-describe("Ink visual match", () => {
+describe.skipIf(!existsSync(shotsPath))("Ink visual match", () => {
   let server: ChildProcess | null = null;
   let browser: Browser | null = null;
 

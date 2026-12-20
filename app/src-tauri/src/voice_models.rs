@@ -193,15 +193,6 @@ pub(crate) fn active_stt_id() -> Option<String> {
     active_stt_spec().map(|spec| spec.id)
 }
 
-#[allow(dead_code)]
-pub(crate) fn active_stt() -> (String, bool) {
-    if let Some(spec) = active_stt_spec() {
-        return (spec.id, spec.clean);
-    }
-    let clean = env_flag("CHARLIE_STT_CLEAN", load().stt_clean);
-    (default_stt_selection(&[]).id, clean)
-}
-
 pub(crate) fn active_tts_spec() -> Option<ActiveModelSpec> {
     let prefs = load();
     let mut candidates = Vec::new();
@@ -266,14 +257,6 @@ pub(crate) fn voice_for_spec(spec: &ActiveModelSpec) -> String {
 pub(crate) fn active_voice_for_spec(spec: &ActiveModelSpec) -> String {
     let raw = env_value("CHARLIE_TTS_VOICE").unwrap_or_else(|| voice_for_spec(spec));
     normalize_voice(&spec.id, &raw)
-}
-
-/// Active text-to-speech model and its remembered voice.
-#[allow(dead_code)]
-pub(crate) fn active_tts() -> Option<(String, String)> {
-    let spec = active_tts_spec()?;
-    let voice = active_voice_for_spec(&spec);
-    Some((spec.id, voice))
 }
 
 fn legacy_voice_ids(id: &str) -> &'static [&'static str] {

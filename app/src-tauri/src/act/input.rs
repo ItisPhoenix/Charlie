@@ -47,8 +47,6 @@ pub(crate) fn send_text_paced_windows(text: &str, pace: std::time::Duration, rea
         if stop() {
             return Err(typed);
         }
-        if index % 15 == 0 {
-        }
         let planned = match character {
             _ if !real_keys => None,
             '\n' => Some((0x0D, false)),
@@ -484,7 +482,7 @@ pub(crate) fn global_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, String> {
     let is_win = |name: &String| name == "win";
     let has = |name: &str| names.iter().any(|n| n == name);
     if has("win") && (has("r") || has("x")) {
-        return Err("Win+R and Win+X are blocked: run commands through shell_run".to_owned());
+        return Err("Win+R and Win+X are blocked: run commands with system op command".to_owned());
     }
     if names.len() == 1 {
         return if is_win(&names[0]) {

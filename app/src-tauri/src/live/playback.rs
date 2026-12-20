@@ -9,6 +9,8 @@ pub(crate) const RATE: u32 = 24_000;
 /// Audio gathered before speaking again after the queue runs dry (100 ms), so late network chunks do not chop words.
 /// Audio buffered before playback (re)starts: 300 ms rides out the network jitter at the start of a reply.
 const REFILL: usize = RATE as usize * 3 / 10;
+/// Most queued voice samples kept (two minutes) so a stalled speaker cannot grow memory without bound.
+const MAX_QUEUE_SAMPLES: usize = RATE as usize * 120;
 
 /// Converts between the device rate and 24 kHz with a phase accumulator, so long replies never drift.
 #[derive(Default)]
@@ -37,9 +39,11 @@ pub(crate) struct Queue {
 
 impl Queue {
     pub(crate) fn push_pcm(&mut self, bytes: &[u8]) {
-        let before = self.samples.len();
-        self.samples.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
-        self.pushed += (self.samples.len() - before) as u64;
+        let room = MAX_QUEUE_SAMPLES.saturating_sub(self.samples.len());
+        let incoming = bytes.as_chunks::<2>().0;
+        let take = incoming.len().min(room);
+        self.samples.extend(incoming[..take].iter().map(|b| i16::from_le_bytes(*b)));
+        self.pushed += take as u64;
     }
 
     /// Drops what is queued; everything waiting on it counts as played.
@@ -182,6 +186,14 @@ mod tests {
         assert_eq!((queue.pushed, queue.played), (REFILL as u64, 2));
         queue.clear();
         assert_eq!(queue.played, queue.pushed, "cleared audio counts as heard");
+    }
+
+    #[test]
+    fn playback_queue_caps_buffered_audio() {
+        let mut queue = Queue::default();
+        queue.push_pcm(&vec![0u8; (MAX_QUEUE_SAMPLES + 100) * 2]);
+        assert_eq!(queue.len(), MAX_QUEUE_SAMPLES);
+        assert_eq!(queue.pushed, MAX_QUEUE_SAMPLES as u64, "dropped samples do not shift caption timing");
     }
 
     #[test]

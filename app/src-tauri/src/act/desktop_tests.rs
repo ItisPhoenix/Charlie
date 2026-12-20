@@ -280,6 +280,8 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     assert_eq!(latest_notes(&file, "notepad.exe"), vec!["n4", "n5", "n3"]);
     assert_eq!(file.lines().count(), 4, "{file}");
     assert_eq!(latest_notes(&file, "msedge.exe youtube.com"), vec!["search is at the top"]);
+    let with_secret = with_lesson(&file, "notepad.exe", "my password is hunter2");
+    assert!(latest_notes(&with_secret, "notepad.exe").iter().all(|note| !note.contains("hunter2")));
 }
 
 #[test] fn browser_lessons_key_on_the_site() {
@@ -293,7 +295,7 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
 #[test] fn open_refuses_terminals_and_the_step_runner_honors_stop() {
     let mut open = step("open");
     open.app = Some("PowerShell".into());
-    assert!(validate(&open).unwrap_err().contains("shell_run"));
+    assert!(validate(&open).unwrap_err().contains("system op command"));
     open.app = Some("Notepad".into());
     assert!(validate(&open).is_ok());
     assert_eq!(

@@ -4,7 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::Sender;
+
+/// Most queued 40 ms microphone chunks kept while the consumer is busy; older audio is dropped instead of growing forever.
+pub(crate) const MAX_PENDING_CHUNKS: usize = 50;
+
+fn push_chunk(tx: &Sender<Vec<i16>>, pcm: Vec<i16>) -> bool {
+    match tx.try_send(pcm) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
 
 type Samples = Result<(Vec<f32>, u32), String>;
 /// Chunk size (ms) sent to the live audio stream while the chord is held.
@@ -141,7 +152,7 @@ pub(crate) fn run_on_fresh_mic_thread<T: Send>(name: &'static str, mut work: imp
 }
 
 /// Starts recording; when `stream` is given, 16 kHz PCM chunks are also pushed while the chord is held.
-pub(crate) fn start_with_stream(stream: Option<UnboundedSender<Vec<i16>>>) {
+pub(crate) fn start_with_stream(stream: Option<Sender<Vec<i16>>>) {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let (send, receive) = sync_channel(1);
@@ -209,7 +220,7 @@ fn mono_push(samples: Arc<Mutex<Vec<f32>>>) -> Arc<dyn Fn(&[f32], usize) + Send 
     })
 }
 
-fn record(stop: &AtomicBool, stream_tx: Option<UnboundedSender<Vec<i16>>>) -> Samples {
+fn record(stop: &AtomicBool, stream_tx: Option<Sender<Vec<i16>>>) -> Samples {
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
     let (stream, rate) = open_input(mono_push(samples.clone()))?;
     let started = std::time::Instant::now();
@@ -229,7 +240,7 @@ fn record(stop: &AtomicBool, stream_tx: Option<UnboundedSender<Vec<i16>>>) -> Sa
             let pcm = resampler.push(&fresh);
             if !pcm.is_empty() {
                 if let Some(tx) = &stream_tx {
-                    let _ = tx.send(pcm);
+                    let _ = push_chunk(tx, pcm);
                 }
             }
             last_chunk = std::time::Instant::now();
@@ -240,7 +251,7 @@ fn record(stop: &AtomicBool, stream_tx: Option<UnboundedSender<Vec<i16>>>) -> Sa
         let fresh = take_new(&mut sent);
         let pcm = resampler.push(&fresh);
         if !pcm.is_empty() {
-            let _ = tx.send(pcm);
+            let _ = push_chunk(tx, pcm);
         }
     }
     let samples = std::mem::take(&mut *crate::lock_recovering(&samples));
@@ -272,7 +283,7 @@ impl Drop for ContinuousMic {
 }
 
 /// Starts a continuous 16 kHz PCM stream for hands-free Realtime; `paused` drops audio while keeping the device open.
-pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<AtomicBool>) -> Result<ContinuousMic, String> {
+pub(crate) fn start_continuous(tx: Sender<Vec<i16>>, paused: Arc<AtomicBool>) -> Result<ContinuousMic, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let (ready_tx, ready) = sync_channel::<Result<(), String>>(1);
@@ -302,7 +313,7 @@ pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<Atomic
     }
 }
 
-fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: &UnboundedSender<Vec<i16>>, ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
+fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: &Sender<Vec<i16>>, ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
     let (stream, rate, mut echo) = match open_input(mono_push(samples.clone())) {
         Ok((opened, rate)) => {
@@ -330,7 +341,7 @@ fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: &UnboundedSende
             }
             // Paused: drop captured audio and send 100 ms of zeros every 10 s so Live does not close the session as inactive.
             if keepalive.due(now) {
-                if tx.send(SparseKeepalive::zeros()).is_err() {
+                if !push_chunk(tx, SparseKeepalive::zeros()) {
                     break;
                 }
                 keepalive.sent(now);
@@ -339,7 +350,7 @@ fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: &UnboundedSende
             was_paused = false;
             let raw = resampler.push(&fresh);
             let pcm = if raw.is_empty() { raw } else { echo.process(&raw) };
-            if !pcm.is_empty() && tx.send(pcm).is_err() {
+            if !pcm.is_empty() && !push_chunk(tx, pcm) {
                 break;
             }
         }
@@ -404,6 +415,19 @@ mod tests {
         assert!(!keep.due(t0 + Duration::from_secs(19)));
         assert!(keep.due(t0 + Duration::from_secs(20)));
         assert_eq!(SparseKeepalive::zeros(), vec![0i16; 1_600], "100 ms at 16 kHz mono");
+    }
+
+    #[test]
+    fn audio_queue_caps_pending_chunks_while_consumer_is_busy() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(MAX_PENDING_CHUNKS);
+        for _ in 0..(MAX_PENDING_CHUNKS + 20) {
+            assert!(push_chunk(&tx, vec![1, 2, 3]));
+        }
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, MAX_PENDING_CHUNKS, "excess chunks are dropped instead of queued");
     }
 
     #[test]

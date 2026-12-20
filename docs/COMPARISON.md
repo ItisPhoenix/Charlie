@@ -22,7 +22,7 @@ Charlie is a Windows desktop cursor companion, not a coding agent, a provider ro
 | Output | Validated 2D marks (including element-anchored marks that follow scroll/window movement) and Three.js 3D figures; sandboxed lesson scripts; arbitrary model-written code never runs. |
 | Local data and privacy | Local SQLite memory (keyword + deterministic embeddings), Rewind (last 50 answers; 2D marks, not 3D scenes), zero telemetry, DPAPI-protected secrets; optional Hindsight and Hermes connections. |
 | Optional local models | One-click downloads for STT (Fluid Speech Pro, Parakeet TDT v2), TTS (Supertonic 3/2, Kokoro 82M, Piper Amy) and screen helpers. Every file is SHA-256 pinned and fails closed; license shown before download; nothing heavy bundled. |
-| Maturity and process | Version 0.1.0. **Current working tree (not a 0.1.0 release guarantee): 693 Rust tests (20 ignored live/heavy probes) and 210 frontend tests.** A Windows CI workflow is included in the repository; no public CI run history yet; software is unsigned; no signed update manifest is published or verified end-to-end yet. |
+| Maturity and process | Version 0.1.0. **Current working tree (not a 0.1.0 release guarantee): 806 Rust tests (20 ignored live/heavy probes) and 233 frontend tests.** A Windows CI workflow is included in the repository; no public CI run history yet; software is unsigned; no signed update manifest is published or verified end-to-end yet. |
 
 ## 1. Voice and desktop-control peers (external, re-verify)
 
@@ -67,12 +67,12 @@ Charlie's Classic provider layer is a curated picker, not a provider platform. T
 - **On-screen explanation:** typed, validated 2D marks and Three.js 3D figures paced with speech; saved lessons run through a sandboxed helper interpreter rather than arbitrary generated code.
 - **Local privacy and speech:** optional local STT/TTS downloads with SHA-256 pinning and fail-closed loads, local SQLite memory, zero telemetry, DPAPI-protected secrets, and optional Hindsight/Hermes connections.
 - **Classic provider choice:** 26 OpenAI-compatible endpoints (cloud and local) plus ChatGPT via Codex CLI and Claude via Claude Code, with Classic and Realtime settings stored separately.
-- **Tests (current working tree):** 693 Rust tests (20 ignored live/heavy probes) and 210 frontend tests — a working-tree count, not a 0.1.0 release guarantee.
+- **Tests (current working tree):** 806 Rust tests (20 ignored live/heavy probes) and 233 frontend tests — a working-tree count, not a 0.1.0 release guarantee.
 
 ## Charlie gaps and limitations (0.1.0)
 
 - **Platform:** Windows 10/11 x64 only. macOS and Linux are not implemented yet; OS calls sit behind `platform/` for later ports. Wake word and additional UI languages are deferred.
-- **Realtime is not raw full duplex:** Gemini Live is server-VAD turn-based, and microphone upload pauses during Charlie's playback (plus 250 ms) to avoid speaker echo. It is not OpenAI Skydive's raw-audio full-duplex stream, and Realtime does not use local STT/TTS.
+- **Realtime is not raw full duplex:** Gemini Live is server-VAD turn-based. On speakers an echo gate holds the microphone while Charlie speaks, with WebRTC AEC3 on the continuous microphone; earphones allow voice barge-in. It is not OpenAI Skydive's raw-audio full-duplex stream, and Realtime does not use local STT/TTS.
 - **Big-model dependency:** general planning and acting still wait for Gemini Live or the Classic Brain. The fast lane only handles explicit `click` / `tap` / `press` / `open` in Drive mode; everything else escalates.
 - **Background mode is click-only:** it invokes controls through UI Automation with Charlie's overlay cursor, but has no typing, key presses, scrolling or dragging. Those require Drive mode.
 - **Verification is incomplete in live conditions:** live room-microphone use, human listening review of local voices, two-monitor hardware/mixed DPI (unit-tested only), live Hindsight/Hermes servers, end-to-end update from a published signed manifest, and Background's overlay cursor against a live third-party window are not fully verified. Measurements so far are from one monitor.

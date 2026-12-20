@@ -15,6 +15,7 @@ Thumbs.db
 /app/voice/models/
 /backups/
 /release/
+/bench/results.csv
 *.backup-*
 *.bak
 *.pre-*

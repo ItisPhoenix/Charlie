@@ -114,17 +114,11 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
       `<div class="pill-row">${monitorFace(false)}<span class="pill-label">${esc('Say "Hey Charlie"')}</span><span class="pill-tag">This PC</span></div></div>`
     );
   }
-  if (state.style === "hold" || state.style === "always" || state.style === undefined) {
-    const kbd = state.style === "hold" ? `<kbd class="pill-kbd">Ctrl+Alt</kbd>` : "";
-    const label = state.style === "always" ? "Listening" : state.style === "hold" ? "Listening" : "Listening";
-    const output = outputLabel(state);
-    return (
-      `<div class="pill-card pill-hold" role="status" aria-label="${attr(`Listening${output ? ` · Output: ${output}` : ""}`)}">` +
-      `<div class="pill-row">${bars(4)}<span class="pill-label">${label}</span>${kbd}</div></div>`
-    );
-  }
+  const kbd = state.style === "hold" ? `<kbd class="pill-kbd">Ctrl+Alt</kbd>` : "";
+  const output = outputLabel(state);
   return (
-    `<div class="pill-card pill-hold" role="status"><div class="pill-row">${bars(4)}<span class="pill-label">Listening</span></div></div>`
+    `<div class="pill-card pill-hold" role="status" aria-label="${attr(`Listening${output ? ` · Output: ${output}` : ""}`)}">` +
+    `<div class="pill-row">${bars(4)}<span class="pill-label">Listening</span>${kbd}</div></div>`
   );
 }
 
@@ -146,7 +140,7 @@ function reconnectingHtml(state: Extract<NotchState, { kind: "status" | "reconne
   const caption = state.kind === "reconnecting" ? state.caption ?? reconnectCaption(seconds) : state.kind === "status" && state.retry_in_s !== undefined && !state.caption ? reconnectCaption(seconds) : state.kind === "status" ? state.caption : reconnectCaption(seconds);
   return (
     `<div class="pill-card pill-reconnecting" role="status" aria-label="${attr(caption)}">` +
-    `<div class="pill-row pill-amber">${spin()}<span class="pill-label">${esc(caption)}</span></div></div>`
+    `<div class="pill-row pill-amber">${spin()}<span class="pill-label" title="${attr(caption)}">${esc(caption)}</span></div></div>`
   );
 }
 
@@ -173,7 +167,7 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
       height,
       html:
         `<div class="pill-card pill-act" role="status" aria-label="${attr(`${state.caption}${sub ? `, ${sub}` : ""}`)}">` +
-        `<div class="pill-row"><span class="pill-act-icon" aria-hidden="true">${pointerIcon}</span><span class="pill-label">${esc(state.caption)}</span>` +
+        `<div class="pill-row"><span class="pill-act-icon" aria-hidden="true">${pointerIcon}</span><span class="pill-label" title="${attr(state.caption)}">${esc(state.caption)}</span>` +
         `${sub ? `<span class="pill-sub">${esc(sub)}</span>` : ""}` +
         `<button type="button" class="pill-stop cbtn" data-action="act-stop" aria-label="Stop acting">Stop</button></div></div>`,
     };
@@ -184,9 +178,9 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
       width,
       height,
       html:
-        `<div class="pill-card pill-hand" role="button" tabindex="0" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}">` +
+        `<button type="button" class="pill-card pill-hand" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}" title="${attr(state.caption)}">` +
         `<span class="hand-badge" aria-hidden="true">${lockIcon}</span>` +
-        `<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></div>`,
+        `<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></button>`,
     };
   }
   if (state.kind === "paused") {
@@ -194,7 +188,7 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
     return {
       width,
       height,
-      html: `<div class="pill-card pill-paused" role="status" aria-label="${attr(caption)}"><div class="pill-row pill-amber">${pauseIcon}<span class="pill-label">${esc(caption)}</span></div></div>`,
+      html: `<div class="pill-card pill-paused" role="status" aria-label="${attr(caption)}"><div class="pill-row pill-amber">${pauseIcon}<span class="pill-label" title="${attr(caption)}">${esc(caption)}</span></div></div>`,
     };
   }
   if (state.kind === "reconnecting") return { width, height, html: reconnectingHtml(state) };
@@ -206,7 +200,7 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
     height,
     html:
       `<div class="pill-card pill-status" role="status" aria-label="${attr(caption)}">` +
-      `<div class="pill-row"><span class="pill-label">${esc(caption)}</span>${output ? `<span class="pill-sub">${esc(output)}</span>` : ""}</div></div>`,
+      `<div class="pill-row"><span class="pill-label" title="${attr(caption)}">${esc(caption)}</span>${output ? `<span class="pill-sub">${esc(output)}</span>` : ""}</div></div>`,
   };
 }
 
@@ -223,10 +217,10 @@ export function rewindCardView(entry: RewindEntry | undefined, index: number, to
       `<div class="rw-head">` +
       `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"></path></svg>` +
       `<b>Rewind</b><span class="rw-time">${esc(time)}</span><span class="rw-pos">${esc(position)}</span>` +
-      `<button type="button" class="rw-btn cbtn" data-action="rewind-prev" aria-label="Older answer"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg></button>` +
-      `<button type="button" class="rw-btn cbtn" data-action="rewind-next" aria-label="Newer answer"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg></button>` +
+      `<button type="button" class="rw-btn cbtn" data-action="rewind-prev" aria-label="Older answer"${index <= 0 ? " disabled" : ""}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg></button>` +
+      `<button type="button" class="rw-btn cbtn" data-action="rewind-next" aria-label="Newer answer"${index >= total - 1 ? " disabled" : ""}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg></button>` +
       `</div>` +
-      `<button type="button" class="rw-answer" data-action="rewind-open" aria-label="Reopen this answer as a chat">${esc(answer)}</button>` +
+      `<button type="button" class="rw-answer" data-action="rewind-open" aria-label="Reopen this answer as a chat" title="${attr(answer)}">${esc(answer)}</button>` +
       `</div>`,
   };
 }

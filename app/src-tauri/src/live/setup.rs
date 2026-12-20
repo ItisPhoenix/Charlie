@@ -339,7 +339,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "action": { "type": "STRING", "enum": ["now", "timer", "alarm", "remind", "stopwatch", "list", "cancel", "note", "search", "recall", "remember", "forget", "edit_memory", "undo_memory", "reflect", "list_documents", "skills", "forget_skill", "timeline", "fetch", "explore"] },
+                    "action": { "type": "STRING", "enum": crate::assist::ACTIONS },
                     "seconds": number,
                     "at": { "type": "STRING", "description": "HH:MM" },
                     "label": text,
@@ -356,11 +356,12 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }),
         json!({
             "name": "system",
-            "description": "Local PC controls: volume, per-app volume, speakers/headphones, media play/pause/next and now playing, brightness, Wi-Fi, dark/light mode, wallpaper, clipboard read/write, and files in the user's folders.",
+            "description": crate::system_tool::description(),
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "op": { "type": "STRING", "enum": crate::system_tool::OPS },
+                    "action": text,
                     "state": text,
                     "percent": number,
                     "app": text,

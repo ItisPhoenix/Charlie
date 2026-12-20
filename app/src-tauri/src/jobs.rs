@@ -180,11 +180,21 @@ fn cancelled_flag(id: &str) -> bool {
 }
 
 fn mark_cancelled(id: &str) {
-    crate::lock_recovering(&CANCELLED).get_or_insert_with(HashSet::new).insert(id.to_string());
+    let mut slot = crate::lock_recovering(&CANCELLED);
+    let set = slot.get_or_insert_with(HashSet::new);
+    if set.len() >= 256 {
+        set.clear();
+    }
+    set.insert(id.to_string());
 }
 
 fn claim_memory_save(id: &str) -> bool {
-    crate::lock_recovering(&REMEMBERED).get_or_insert_with(HashSet::new).insert(id.to_string())
+    let mut slot = crate::lock_recovering(&REMEMBERED);
+    let set = slot.get_or_insert_with(HashSet::new);
+    if set.len() >= 256 {
+        set.clear();
+    }
+    set.insert(id.to_string())
 }
 
 /// Pure: the memory ask/reply for a delegated job reaching a terminal state; None for local jobs and sensitive text.
@@ -485,11 +495,18 @@ async fn run_job(app: tauri::AppHandle, id: String) {
     let result = if job.runner == "hermes" {
         let session = link.as_ref().map(|link| link.session);
         let progress_link = link.clone();
-        crate::hermes::run_task_with(&job.task, Some(&id), session, move |line| {
-            if let Some(link) = &progress_link {
-                notify_live_progress(link, &line);
-            }
-        })
+        let cancel_id = id.clone();
+        crate::hermes::run_task_with_cancel(
+            &job.task,
+            Some(&id),
+            session,
+            move |line| {
+                if let Some(link) = &progress_link {
+                    notify_live_progress(link, &line);
+                }
+            },
+            move || cancelled_flag(&cancel_id),
+        )
         .await
     } else if job.acts {
         let progress_link = link.clone();

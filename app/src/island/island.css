@@ -3,6 +3,9 @@
 .island {
   --sh: 20px;
   --island-fill: var(--ink-pBg);
+  --isl-amb-opacity: .48;
+  --isl-amb-scrim: rgba(0, 0, 0, .66);
+  --isl-amb-card: rgba(18, 19, 23, .58);
   position: absolute;
   top: 0;
   left: 50%;
@@ -26,6 +29,11 @@
     border-radius var(--ink-dur) var(--ink-ease),
     opacity 160ms ease;
 }
+html[data-theme="light"] .island {
+  --isl-amb-opacity: .48;
+  --isl-amb-scrim: rgba(255, 255, 255, .74);
+  --isl-amb-card: rgba(255, 255, 255, .58);
+}
 /* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
    own fill through --island-fill and are cut by one mask, so solid, glass, light and dark always match. */
 .island::before,
@@ -37,6 +45,7 @@
   height: var(--sh);
   pointer-events: none;
   background: var(--island-fill);
+  z-index: 0;
 }
 .island::before {
   left: calc(-1 * var(--sh));
@@ -74,12 +83,13 @@
   -webkit-backdrop-filter: blur(22px) saturate(160%);
 }
 
-.isl-content, .isl-out { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
-.isl-out { pointer-events: none; }
+.isl-content, .isl-out { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; z-index: 3; }
+.isl-out { pointer-events: none; z-index: 4; }
 .isl-hl {
   position: absolute;
   left: 0;
   top: 0;
+  z-index: 2;
   background: var(--ink-navBg);
   opacity: 0;
   pointer-events: none;
@@ -136,7 +146,7 @@
   font-size: 13px;
   color: var(--ink-pFg);
 }
-.isl-pop-label { flex: none; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.isl-pop-label { flex: 0 1 auto; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .isl-pop-gap { flex: 1 1 auto; }
 .isl-pop-value { flex: none; font-size: 13px; font-weight: 400; color: var(--ink-pFg2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .isl-level { flex: 1 1 auto; height: 5px; border-radius: 5px; background: var(--ink-segBg); overflow: hidden; display: block; }
@@ -229,6 +239,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 45%;
+  min-width: 0;
   padding: 3px 8px;
   border-radius: 999px;
   background: var(--ink-accSoft);
@@ -237,9 +249,55 @@
   font-size: inherit;
   white-space: nowrap;
 }
-/* Ambience: the cover art, blurred, tints the card behind the player. */
-.isl-glow { position: absolute; inset: -40px; background: center / cover no-repeat; filter: blur(34px) saturate(1.4); opacity: .32; pointer-events: none; z-index: 0; }
-.isl-media-card > :not(.isl-glow) { position: relative; z-index: 1; }
+.isl-audio-chip svg { flex: none; }
+.isl-audio-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Full-surface ambience: a heavily blurred, scaled cover copy tints the island and both shoulders, with a scrim keeping text readable. */
+.isl-amb {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 460ms ease;
+}
+.isl-amb.on { opacity: 1; }
+.isl-amb-body { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
+.isl-amb-frame { position: absolute; left: calc(-1 * var(--sh)); top: 0; width: calc(100% + 2 * var(--sh)); height: 100%; }
+.isl-amb-sh { position: absolute; left: calc(-1 * var(--sh)); top: 0; width: calc(100% + 2 * var(--sh)); height: 100%; }
+.isl-amb-l {
+  -webkit-mask-image: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  mask-image: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  -webkit-mask-position: left top;
+  mask-position: left top;
+  -webkit-mask-size: var(--sh) var(--sh);
+  mask-size: var(--sh) var(--sh);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+.isl-amb-r {
+  -webkit-mask-image: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  mask-image: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  -webkit-mask-position: right top;
+  mask-position: right top;
+  -webkit-mask-size: var(--sh) var(--sh);
+  mask-size: var(--sh) var(--sh);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+.isl-amb-art {
+  position: absolute;
+  inset: -120px;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: blur(70px) saturate(1.3);
+  transform: scale(1.12);
+  opacity: 0;
+  transition: opacity 680ms ease;
+}
+.isl-amb-art.on { opacity: var(--isl-amb-opacity); }
+.isl-amb-scrim { position: absolute; inset: 0; background: var(--isl-amb-scrim); }
 .isl-media-card {
   position: relative;
   display: flex;
@@ -252,6 +310,12 @@
   border: var(--ink-cBd);
   box-shadow: var(--ink-cSh);
   overflow: hidden;
+  transition: background 360ms ease;
+}
+.island[data-ambient="on"] .isl-media-card {
+  background: var(--isl-amb-card);
+  -webkit-backdrop-filter: blur(10px) saturate(1.2);
+  backdrop-filter: blur(10px) saturate(1.2);
 }
 .isl-cover {
   flex: 0 0 auto;
@@ -274,9 +338,8 @@
 .isl-controls .isl-play { width: 38px; height: 38px; border: var(--ink-bBd) !important; background: var(--ink-bBg) !important; color: var(--ink-bFg); box-shadow: var(--ink-bSh); }
 .isl-controls .isl-play svg { width: 16px; height: 16px; }
 .isl-ask-row { display: flex; align-items: center; gap: 8px; flex: none; }
-.isl-ask-btn {
-  flex: 1 1 auto;
-  min-width: 0;
+.isl-ask-btn,
+.isl-start-btn {
   height: 40px;
   min-height: 40px;
   display: flex;
@@ -292,6 +355,7 @@
   font-weight: var(--ink-bW);
   cursor: pointer;
 }
+.isl-ask-btn { flex: 1 1 auto; min-width: 0; }
 .isl-ask-btn svg { flex: none; }
 .isl-mic-btn, .isl-screen-btn, .isl-stop-btn, .isl-kill-btn {
   width: 40px;
@@ -307,24 +371,12 @@
   cursor: pointer;
 }
 .isl-start-btn {
-  min-height: 40px;
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   padding: 0 14px;
-  border: var(--ink-bBd);
-  border-radius: var(--ink-bR);
-  background: var(--ink-bBg);
-  color: var(--ink-bFg);
-  box-shadow: var(--ink-bSh);
-  font-size: 14px;
-  font-weight: var(--ink-bW);
   white-space: nowrap;
-  cursor: pointer;
 }
 .isl-mic-btn.on { background: var(--ink-amberFg); color: var(--ink-pBg); border-color: var(--ink-amberFg); }
-.isl-kill-btn { color: var(--ink-amFg, #e5484d); border-color: color-mix(in srgb, var(--ink-colour-danger, #ff5a5f) 45%, var(--ink-b2Bg)); }
+.isl-kill-btn { color: var(--ink-colour-danger); border-color: color-mix(in srgb, var(--ink-colour-danger) 45%, var(--ink-b2Bg)); }
 .isl-mic-btn svg, .isl-screen-btn svg, .isl-stop-btn svg, .isl-kill-btn svg { width: 17px; height: 17px; }
 .isl-nothing .isl-disc { width: 64px; height: 64px; display: grid; place-items: center; border-radius: var(--ink-artR); background: var(--ink-pBg); border: var(--ink-cBd); }
 .isl-nothing .isl-disc i { width: 22px; height: 22px; border-radius: 50%; background: radial-gradient(circle, var(--ink-pBg) 0 4px, var(--ink-acc) 5px, var(--ink-acc) 100%); }
@@ -342,6 +394,7 @@
 }
 .isl-key {
   min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -446,6 +499,13 @@
 .isl-perf.net { --c: #EFB45A; }
 .isl-perf.warm { --c: #EFB45A; }
 .isl-perf.hot { --c: #E8655A; }
+html[data-theme="light"] .isl-perf.cpu { --c: #0f766e; }
+html[data-theme="light"] .isl-perf.gpu { --c: #1d4ed8; }
+html[data-theme="light"] .isl-perf.ram { --c: #6d28d9; }
+html[data-theme="light"] .isl-perf.disk { --c: #be185d; }
+html[data-theme="light"] .isl-perf.net { --c: #b45309; }
+html[data-theme="light"] .isl-perf.warm { --c: #b45309; }
+html[data-theme="light"] .isl-perf.hot { --c: #b91c1c; }
 .isl-perf-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
 .isl-perf-head b { font-size: 12px; font-weight: 600; color: var(--ink-pFg); white-space: nowrap; }
 .isl-perf-head span { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ink-pFg); white-space: nowrap; }
@@ -458,7 +518,7 @@
 .isl-top li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
 .isl-top-name { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .isl-top-name em { font-style: normal; color: var(--ink-pFg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.isl-top-name small { color: var(--ink-pFg2); font-size: 11px; }
+.isl-top-name small { flex: none; color: var(--ink-pFg2); font-size: 11px; }
 .isl-top b { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink-pFg); }
 
 @media (prefers-reduced-motion: reduce) {
