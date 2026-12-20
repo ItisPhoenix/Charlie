@@ -4,7 +4,7 @@ import { ambienceLayers, idleView, liveView, meetingLine, openView, popupView, t
 import { openContentHeight } from "./layout";
 
 /** An assistant scene (captions, a decision, a timer…) the island hosts when one owns it. */
-export interface IslandScene {
+interface IslandScene {
   key: string;
   html: string;
   width: number;
@@ -55,13 +55,13 @@ function openRoomHeight(): number {
 const canAnimate = typeof Element !== "undefined" && typeof Element.prototype.animate === "function";
 const prefersReducedMotion = (): boolean => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export interface IslandHost {
+interface IslandHost {
   bridge: Omit<IslandBridge, "mediaState" | "mediaControl">;
   onAction(action: string): void;
   onChange(): void;
 }
 
-export interface IslandRect {
+interface IslandRect {
   x: number;
   width: number;
   height: number;
@@ -115,6 +115,7 @@ export class Island {
   private shownMode: Mode | null = null;
   private shownTitle: string | null = null;
   private lastSize: Size = { width: 0, height: 0 };
+  private titleScroll: { key: string; startedAt: number } | null = null;
 
   constructor(parent: HTMLElement, private readonly host: IslandHost) {
     this.el = document.createElement("div");
@@ -208,7 +209,9 @@ export class Island {
     const slider = under.map((element) => element.closest<HTMLElement>("[data-slider]")).find((element) => element && this.el.contains(element));
     if (slider) {
       const box = slider.getBoundingClientRect();
-      this.sliding = { kind: slider.dataset.slider === "volume" ? "volume" : "seek", left: box.left, width: Math.max(1, box.width) };
+      const track = slider.querySelector<HTMLElement>(".isl-vol-track")?.getBoundingClientRect();
+      const rect = track && track.width > 0 ? track : box;
+      this.sliding = { kind: slider.dataset.slider === "volume" ? "volume" : "seek", left: rect.left, width: Math.max(1, rect.width) };
       this.slide(x);
       return true;
     }
@@ -651,12 +654,33 @@ export class Island {
       void old.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90, fill: "forwards" }).finished.then(() => old.remove(), () => old.remove());
     }
     this.box.innerHTML = html;
+    this.decorateTitle();
     if (reduced && canAnimate && (modeChanged || tabChanged)) {
       this.box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: "linear" });
     }
     if (motion && (modeChanged || tabChanged || titleChanged)) this.rise();
     this.shownMode = this.mode;
     this.shownTab = this.mode === "open" ? this.tab : null;
+  }
+
+  /** A title wider than the track scrolls gently back and forth, keeping its phase across re-renders. */
+  private decorateTitle(): void {
+    const title = this.box.querySelector<HTMLElement>(".isl-title");
+    const text = title?.querySelector<HTMLElement>("b");
+    if (!title || !text) return;
+    const reduced = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const overflow = title.scrollWidth - title.clientWidth;
+    if (reduced || overflow <= 2) {
+      title.classList.remove("scroll");
+      return;
+    }
+    const key = `${text.textContent ?? ""}\u0000${Math.round(overflow)}`;
+    if (!this.titleScroll || this.titleScroll.key !== key) this.titleScroll = { key, startedAt: Date.now() };
+    const seconds = Math.max(6, (overflow + 64) / 28);
+    title.classList.add("scroll");
+    text.style.setProperty("--isl-shift", `${-Math.round(overflow)}px`);
+    text.style.animationDuration = `${seconds}s`;
+    text.style.animationDelay = `-${((Date.now() - this.titleScroll.startedAt) / 1000) % seconds}s`;
   }
 
   private rise(): void {

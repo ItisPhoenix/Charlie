@@ -1,5 +1,5 @@
 import type { ClipEntry, MediaWidgetState, TaskSnapshot, TopApp } from "./bridge";
-import { TABS, clock, graphPoints, fileName, mmss, playbackPosition, rate, showStartListening, type IdleStyle, type PerfHistory, type PerfScale, type Popup, type Tab } from "./model";
+import { TABS, clock, graphPoints, fileName, mmss, playbackPosition, rate, showStartListening, sourceName, type IdleStyle, type PerfHistory, type PerfScale, type Popup, type Tab } from "./model";
 import { listenLine, type ListenStyle } from "../notch/model";
 import { APP_COLOURS, appInitial } from "./apps";
 
@@ -13,11 +13,15 @@ const solid = (body: string, size = 16) => `<svg viewBox="0 0 24 24" width="${si
 
 
 const MEDIA_ICONS = {
-  previous: solid('<path d="M6 5h2v14H6zM20 5v14L9 12z"></path>', 16),
-  next: solid('<path d="M16 5h2v14h-2zM4 5v14l11-7z"></path>', 16),
-  play: solid('<path d="M7 4v16l13-8z"></path>', 16),
-  pause: solid('<path d="M7 5h3v14H7zM14 5h3v14h-3z"></path>', 16),
+  previous: solid('<path d="M6 5h2v14H6zM20 5v14L9 12z"></path>', 18),
+  next: solid('<path d="M16 5h2v14h-2zM4 5v14l11-7z"></path>', 18),
+  play: solid('<path d="M7 4v16l13-8z"></path>', 20),
+  pause: solid('<path d="M7 5h3v14H7zM14 5h3v14h-3z"></path>', 20),
 };
+
+const NOTE = '<path d="M9 18V5l10-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/>';
+const SPEAKER = '<path d="M4 9v6h4l5 4V5L8 9z"/>';
+const WAVES = ['<path d="M16 10a3 3 0 0 1 0 4"/>', '<path d="M18.2 8a6 6 0 0 1 0 8"/>', '<path d="M20.4 6a9 9 0 0 1 0 12"/>'];
 
 const GEAR = '<circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path>';
 const COPY = '<rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15H4V4h11v1"></path>';
@@ -41,7 +45,7 @@ export function ambienceLayers(cover: string | null, previous: string | null = n
 }
 
 /** What the closed island carries beside the time: a running timer, the next meeting, and a mute button while the mic listens. */
-export interface IdleExtra {
+interface IdleExtra {
   timer?: string | null;
   meeting?: string | null;
   mic?: boolean;
@@ -69,7 +73,7 @@ export function liveView(media: MediaWidgetState, cover: string | null, _now: Da
     : `<span class="isl-live-art" aria-hidden="true"></span>`;
   const title = media.title ?? "";
   const label = media.artist ? `${title} · ${media.artist}` : title;
-  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b>${esc(title)}</b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
+  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b><span class="hl hl-low">${esc(title)}</span></b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
 }
 
 const POPUP_ICONS: Record<string, string> = {
@@ -97,12 +101,7 @@ function popupKind(popup: Popup): keyof typeof POPUP_ICONS {
 export function popupView(popup: Popup): string {
   const kind = popupKind(popup);
   const bar = popup.progress === null ? `<span class="isl-pop-gap"></span>` : `<span class="isl-level"><i style="width:${Math.round(Math.min(1, Math.max(0, popup.progress)) * 100)}%"></i></span>`;
-  const colour =
-    kind === "battery"
-      ? "var(--ink-ok)"
-      : kind === "headphones" || kind === "microphone"
-        ? "var(--ink-accFg)"
-        : "var(--ink-pFg)";
+  const colour = kind === "battery" ? "var(--ink-ok)" : "var(--ink-pFg)";
   const icon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:0 0 auto;color:${colour}">${POPUP_ICONS[kind]}</svg>`;
   const level = popup.progress !== null ? " has-level" : " info";
   return `<div class="isl-popup${level}" role="status" aria-label="${attr(`${popup.label} ${popup.value}`)}">${icon}<span class="isl-pop-label" title="${attr(popup.label)}">${esc(popup.label)}</span>${bar}<span class="isl-pop-value">${esc(popup.value)}</span></div>`;
@@ -118,7 +117,7 @@ function tabStrip(active: Tab, shown: readonly Tab[]): string {
   return `<div class="isl-tabs" role="tablist" aria-label="Island" style="grid-template-columns:repeat(${n},minmax(0,1fr))"><span class="isl-thumb" aria-hidden="true" style="left:calc(3px + ${index} * (100% - 6px) / ${n});width:calc((100% - 6px) / ${n})"></span>${buttons}</div>`;
 }
 
-/** The master volume as the player shows it; kept for callers that still pass it. */
+/** The master volume as the player shows it; null until it has been read. */
 export interface VolumeState {
   percent: number;
   muted: boolean;
@@ -134,10 +133,51 @@ function audioChip(output?: string): string {
 }
 
 function listeningLine(style?: ListenStyle, output?: string): string {
-  return `<div class="isl-now-line"><span class="cb isl-bars" aria-hidden="true" style="color:var(--ink-acc);height:12px"><i></i><i></i><i></i></span><span class="isl-now-text">${esc(listenLine(style))}</span>${audioChip(output)}</div>`;
+  const line = listenLine(style);
+  const word = style === "always" ? "listening" : "Listening";
+  const at = style === "hold" ? -1 : line.indexOf(word);
+  const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl hl-low">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
+  return `<div class="isl-now-line"><span class="cb isl-bars" aria-hidden="true" style="height:12px"><i></i><i></i><i></i></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
 }
 
-function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volume: VolumeState | null, seek: number | null, input: OpenInput): string {
+/** A steady hue per track title for the fallback note tile. */
+function hue(name: string): number {
+  let h = 0;
+  for (const c of name) h = (h * 31 + (c.codePointAt(0) ?? 0)) % 360;
+  return h;
+}
+
+/** The speaker with as many waves as the level, or crossed out when muted (0..1). */
+function volumeIcon(level: number, muted: boolean, size = 15): string {
+  if (muted || level <= 0) return svg(`${SPEAKER}<path d="m16 9.5 5 5M21 9.5l-5 5"/>`, size, 1.8);
+  return svg(`${SPEAKER}${WAVES.slice(0, level < 0.34 ? 1 : level < 0.67 ? 2 : 3).join("")}`, size, 1.8);
+}
+
+function volumeBar(volume: VolumeState | null): string {
+  if (!volume) return "";
+  const level = volume.muted ? 0 : Math.min(1, Math.max(0, volume.percent / 100));
+  const percent = Math.round(level * 100);
+  const label = volume.muted ? "Muted" : `${percent}%`;
+  return (
+    `<span class="isl-vol" data-slider="volume" role="slider" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${attr(label)}" title="Volume ${attr(label)}">` +
+    `${volumeIcon(level, volume.muted)}<span class="isl-vol-track"><i style="width:${percent}%"></i></span></span>`
+  );
+}
+
+/** Cover art: the track's own picture when Windows has one, else a tinted note tile. */
+function trackArt(cover: string | null, title: string): string {
+  if (cover) return `<span class="isl-cover has-cover" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>`;
+  return `<span class="isl-cover" style="--h:${hue(title)}" aria-hidden="true">${svg(NOTE, 28, 1.8)}</span>`;
+}
+
+/** While dragged the bar sits where the pointer is; otherwise it runs on its own between refreshes from the current place. */
+function seekFill(percent: number, position: number | null, media: MediaWidgetState, seek: number | null, nowMs: number): string {
+  if (seek !== null || position === null) return `<i style="width:${percent.toFixed(2)}%"></i>`;
+  const state = `width:${percent.toFixed(2)}%;--isl-seek-ms:${Math.max(0, Math.round(media.durationMs ?? 0))}ms;--isl-seek-at:-${Math.round(Math.max(0, position))}ms;--isl-seek-run:${media.playing ? "running" : "paused"};--isl-wave-at:-${Math.round(nowMs % 1000)}ms`;
+  return `<i style="${state}"></i>`;
+}
+
+function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volume: VolumeState | null, seek: number | null, input: OpenInput): string {
   const configuredListen = input.configuredListen ?? input.listeningStyle;
   const startListening = showStartListening(configuredListen, Boolean(input.listeningStopped));
   const top = startListening
@@ -163,30 +203,59 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volu
     const { time, date } = clock(now);
     return (
       top +
-      `<div class="isl-media-card isl-nothing"><span class="isl-cover isl-disc" aria-hidden="true"><i></i></span><span class="isl-track"><b>Nothing playing</b><span>${esc(time)} · ${esc(date)}</span></span></div>` +
+      `<div class="isl-media-card isl-nothing"><div class="isl-idle-now"><span class="isl-disc" aria-hidden="true"><i></i></span><span class="isl-track isl-idle-text"><b>Nothing playing</b><span>${esc(time)} · ${esc(date)}</span></span></div></div>` +
       askRow
     );
   }
+  const title = media.title;
+  const artist = media.artist?.trim() ?? "";
+  const source = sourceName(media.sourceApp);
   const played = playbackPosition(media.positionMs, media.durationMs, media.playing, media.fetchedAtMs, now.getTime());
-  const fraction = seek !== null ? seek : played !== null && media.durationMs ? played / media.durationMs : 0;
-  const percent = Math.min(100, Math.max(0, fraction * 100));
-  const coverStyle = cover ? `style="background-image:url('${attr(cover)}')"` : "";
-  const toggle = media.playing
-    ? `<button type="button" class="isl-play cbtn" data-hl data-act="media-pause" aria-label="Pause">${MEDIA_ICONS.pause}</button>`
-    : `<button type="button" class="isl-play cbtn" data-hl data-act="media-play" aria-label="Play">${MEDIA_ICONS.play}</button>`;
-  const times = media.durationMs
-    ? `<span class="isl-times"><span>${mmss(played ?? 0)}</span><span class="isl-progress" data-slider="seek" aria-label="Position"><span style="width:${percent.toFixed(2)}%"></span></span><span>${mmss(media.durationMs)}</span></span>`
-    : "";
+  const duration = media.durationMs && media.durationMs > 0 ? media.durationMs : 0;
+  const position = seek !== null && duration ? seek * duration : played;
+  const hasTimeline = duration > 0 && position !== null;
+  const percent = hasTimeline ? Math.min(100, Math.max(0, ((position ?? 0) / duration) * 100)) : 0;
+  const playing = Boolean(media.playing);
+  const meta =
+    artist || source
+      ? `<span class="isl-meta">` +
+        (artist ? `<span class="isl-artist" title="${attr(artist)}">${esc(artist)}</span>` : "") +
+        (artist && source ? `<span class="isl-dot" aria-hidden="true">·</span>` : "") +
+        (source ? `<span class="isl-source" title="${attr(media.sourceApp ?? source)}">${esc(source)}</span>` : "") +
+        `</span>`
+      : `<span class="isl-meta" aria-hidden="true"></span>`;
+  const coverWrap =
+    `<span class="isl-cover-wrap">${trackArt(cover, title)}` +
+    (playing ? `<span class="isl-cover-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>` : "") +
+    `</span>`;
+  const toggle = playing
+    ? `<button type="button" class="isl-play cbtn" data-hl data-act="media-pause" aria-label="Pause" title="Pause">${MEDIA_ICONS.pause}</button>`
+    : `<button type="button" class="isl-play cbtn" data-hl data-act="media-play" aria-label="Play" title="Play">${MEDIA_ICONS.play}</button>`;
+  const controls =
+    `<span class="isl-controls" role="group" aria-label="Playback controls">` +
+    `<button type="button" class="isl-skip cbtn" data-hl data-act="media-previous" aria-label="Previous track" title="Previous track">${MEDIA_ICONS.previous}</button>` +
+    toggle +
+    `<button type="button" class="isl-skip cbtn" data-hl data-act="media-next" aria-label="Next track" title="Next track">${MEDIA_ICONS.next}</button>` +
+    `</span>`;
+  const seekHtml =
+    duration > 0
+      ? `<div class="isl-seek${playing && seek === null && hasTimeline ? " wave" : ""}${seek !== null ? " held" : ""}" data-slider="seek" role="slider" aria-label="Playback position" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="${Math.round(duration / 1000)}" aria-valuenow="${Math.round((position ?? 0) / 1000)}" aria-valuetext="${attr(`${mmss(position ?? 0)} of ${mmss(duration)}`)}" title="Drag to seek">${seekFill(percent, position, media, seek, now.getTime())}</div>`
+      : "";
+  const footer =
+    hasTimeline || volume
+      ? `<div class="isl-times"><small>${hasTimeline ? esc(mmss(position ?? 0)) : ""}</small>${volumeBar(volume)}<small class="isl-remaining">${hasTimeline ? esc(`-${mmss(Math.max(0, duration - (position ?? 0)))}`) : ""}</small></div>`
+      : "";
   return (
     top +
-    `<div class="isl-media-card">` +
-    `<span class="isl-cover${cover ? " has-cover" : ""}" ${coverStyle} aria-hidden="true"></span>` +
-    `<span class="isl-track"><b title="${attr(media.title ?? "")}">${esc(media.title ?? "")}</b><span class="isl-artist" title="${attr(media.artist ?? "")}">${esc(media.artist ?? "")}</span>${times}</span>` +
-    `<span class="isl-controls">` +
-    `<button type="button" class="cbtn" data-hl data-act="media-previous" aria-label="Previous track">${MEDIA_ICONS.previous}</button>` +
-    toggle +
-    `<button type="button" class="cbtn" data-hl data-act="media-next" aria-label="Next track">${MEDIA_ICONS.next}</button>` +
-    `</span></div>` +
+    `<div class="isl-media-card isl-player-card">` +
+    `<div class="isl-player${playing ? "" : " paused"}">` +
+    coverWrap +
+    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b><span class="hl">${esc(title)}</span></b></span>${meta}</span>` +
+    controls +
+    `</div>` +
+    seekHtml +
+    footer +
+    `</div>` +
     askRow
   );
 }
@@ -239,7 +308,7 @@ function shelfBody(shelf: readonly string[]): string {
 }
 
 /** How long ago, in the mockup's short words. */
-export function ago(thenMs: number, nowMs: number): string {
+function ago(thenMs: number, nowMs: number): string {
   const s = Math.max(0, Math.round((nowMs - thenMs) / 1000));
   if (s < 60) return "Just now";
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
@@ -267,17 +336,17 @@ const percentOf = (value: number, total: number) => (total > 0 ? Math.min(100, M
 const gb = (mb: number) => (mb / 1024).toFixed(1);
 
 /** A filled line graph of the readings, newest at the right edge, scaled to `max`. */
-export function graph(metric: string, values: readonly number[], max: number): string {
+function graph(metric: string, values: readonly number[], max: number): string {
   const { start, points } = graphPoints(values, max);
   const shape = values.length < 2 ? "" : `<polygon points="${start.toFixed(2)},40 ${points} 100,40"/><polyline points="${points}" vector-effect="non-scaling-stroke"/>`;
   return `<div class="isl-graph" data-graph="${metric}"><svg viewBox="0 0 100 40" preserveAspectRatio="none">${shape}</svg></div>`;
 }
 
 /** Busy at 60 %, very busy at 85 % (pure). */
-export const heat = (percent: number) => (percent >= 85 ? " hot" : percent >= 60 ? " warm" : "");
+const heat = (percent: number) => (percent >= 85 ? " hot" : percent >= 60 ? " warm" : "");
 
 /** The busiest apps' rows: name, memory and CPU share. */
-export function topAppsRows(apps: readonly TopApp[]): string {
+function topAppsRows(apps: readonly TopApp[]): string {
   return apps
     .map((app) => {
       const ram = app.ramMb >= 1024 ? `${(app.ramMb / 1024).toFixed(1)} GB` : `${Math.round(app.ramMb)} MB`;

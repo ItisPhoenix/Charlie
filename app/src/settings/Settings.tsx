@@ -35,12 +35,8 @@ const BODY: Record<PageId, () => ReactNode> = {
 };
 
 const MARK = (
-  <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true">
-    <rect x="2" y="3" width="12" height="10" rx="3" fill="#5ee6f5" />
-    <rect x="5" y="6" width="2" height="3" fill="#06202a" />
-    <rect x="9" y="6" width="2" height="3" fill="#06202a" />
-    <rect x="14" y="5" width="2" height="1" fill="#5ee6f5" opacity=".6" />
-    <rect x="0" y="9" width="2" height="1" fill="#5ee6f5" opacity=".45" />
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+    <path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
   </svg>
 );
 

@@ -88,7 +88,10 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "headerImage": "../../design/installer/header.bmp",
+        "sidebarImage": "../../design/installer/sidebar.bmp",
+        "installerIcon": "icons/icon.ico"
       }
     }
   }

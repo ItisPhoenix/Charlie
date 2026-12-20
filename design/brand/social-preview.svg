@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Charlie social preview: graphite ground with the Charlie wordmark, pointer mark and cursor, and a highlighted Listening pill">
+  <rect width="1280" height="640" fill="#18181a"/>
+  <text x="88" y="286" font-family="Geist, Segoe UI, sans-serif" font-weight="600" font-size="168" letter-spacing="-8.4" fill="#f4f1ea">Charlie</text>
+  <path transform="translate(79 300) scale(1.571429 0.681818)" fill="#ffd84d" d="M4 12 C18 5 34 10 52 6 C72 2 92 10 111 6 C124 3 134 6 137 9 C140 16 138 25 134 31 C124 39 106 33 86 38 C64 43 42 35 24 39 C13 41 5 35 3 28 C1 22 2 16 4 12 Z"/>
+  <svg x="944" y="172" width="128" height="128" viewBox="0 0 24 24" aria-hidden="true">
+    <path fill="#ffd84d" stroke="#1a1a1a" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke" d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z"/>
+  </svg>
+  <path d="M112 32 L112 77 L123 66 L131 87 L139 83 L131 63 L147 61 Z" transform="translate(924 150) scale(1.75)" fill="#f4f1ea" stroke="#18181a" stroke-width="2.2" stroke-linejoin="round"/>
+  <line x1="88" y1="416" x2="1192" y2="416" stroke="#f4f1ea" stroke-opacity="0.14" stroke-width="1.5"/>
+  <text x="88" y="532" font-family="Geist Mono, Consolas, monospace" font-weight="500" font-size="18" letter-spacing="2.2" fill="#8a877f">WINDOWS · OPEN SOURCE · MIT</text>
+  <path transform="translate(1057 494) scale(0.964286 1.181818)" fill="#ffd84d" d="M4 12 C18 5 34 10 52 6 C72 2 92 10 111 6 C124 3 134 6 137 9 C140 16 138 25 134 31 C124 39 106 33 86 38 C64 43 42 35 24 39 C13 41 5 35 3 28 C1 22 2 16 4 12 Z"/>
+  <text x="1067" y="529" font-family="Geist, Segoe UI, sans-serif" font-weight="600" font-size="27" letter-spacing="-0.5" fill="#1a1a1a">Listening</text>
+</svg>

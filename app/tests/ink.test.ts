@@ -114,8 +114,9 @@ function walk(dir: string, extensions: readonly string[]): string[] {
 }
 
 function cssDeclarations(css: string): Record<string, string> {
+  const root = /^:root\s*\{([\s\S]*?)\n\}/m.exec(css)?.[1] ?? css;
   const map: Record<string, string> = {};
-  for (const match of css.matchAll(/--ink-([A-Za-z0-9_-]+)\s*:\s*([^;]+);/g)) map[match[1]] = match[2].trim();
+  for (const match of root.matchAll(/--ink-([A-Za-z0-9_-]+)\s*:\s*([^;]+);/g)) map[match[1]] = match[2].trim();
   return map;
 }
 
@@ -319,7 +320,7 @@ describe("Ink foundation", () => {
   it("idle_forms_render", () => {
     const at: SizeInput = { tab: "now", viewportWidth: 1920, scene: null, idle: "clock", level: false };
     const date = new Date(2026, 11, 18, 10, 24);
-    const clock = idleView(date, "#5ee6f5", "clock");
+    const clock = idleView(date, "var(--ink-pFg)", "clock");
     expect(clock).toContain("isl-idle");
     expect(clock).toContain("isl-clock");
     expect(clock).toContain("isl-time");
@@ -333,7 +334,7 @@ describe("Ink foundation", () => {
     expect(read("src/island/island.css")).toMatch(/\.isl-idle\s*\{[^}]*justify-content:\s*center/);
     expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
 
-    expect(idleView(date, "#5ee6f5", "line")).toBe("");
+    expect(idleView(date, "var(--ink-pFg)", "line")).toBe("");
     expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 112, height: 6 });
 
     const music = liveView({ available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 0, durationMs: 1000 }, null, date);
@@ -516,17 +517,50 @@ describe("Ink foundation", () => {
     expect(overlay).toContain("ink-reduced-fade .15s ease both");
   });
 
-  it("focus_ring_uses_accent", () => {
+  it("focus_ring_uses_ink_at_60_percent", () => {
     const theme = read("src/ui/theme.css");
-    expect(theme).toContain("outline: 2px solid var(--ink-acc);");
+    const tokens = read("src/ui/ink-tokens.css");
+    expect(theme).toContain("outline: 2px solid var(--ink-focus);");
     expect(theme).toContain("outline-offset: 2px;");
-    if (tokensJson) expect(tokensJson.tokens.acc).toBe("#5ee6f5");
+    expect(tokens).toContain("--ink-focus: rgba(244,241,234,.6);");
+    expect(tokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-focus: rgba\(26,26,26,\.6\);/);
+    if (tokensJson) expect(tokensJson.tokens.acc).toBe("#ffd84d");
     for (const file of walk(path.join(appRoot, "src"), [".css", ".ts", ".tsx"])) {
       expect(readFileSync(file, "utf8"), path.relative(appRoot, file)).not.toContain("#4c9dff");
     }
     for (const file of ["src/settings/settings.css", "src/notch/notch.css", "src/island/island.css", "src/companion/overlay.ts"]) {
-      expect(read(file), file).toContain("outline: 2px solid var(--ink-acc)");
+      expect(read(file), file).toContain("outline: 2px solid var(--ink-focus)");
     }
+  });
+
+  it("brand_tokens_are_the_single_source_and_old_accents_are_gone", () => {
+    const tokens = read("src/ui/ink-tokens.css");
+    expect(tokens).toContain("--brand-highlight: #ffd84d;");
+    expect(tokens).toContain("--brand-pencil: #e5484d;");
+    expect(tokens).toContain("--brand-support: #8a877f;");
+    expect(tokens).toContain("--brand-ground: #18181a;");
+    expect(tokens).toMatch(/html\[data-theme="light"\]\s*\{[^}]*--brand-ground: #f6f3ec;/);
+    expect(tokens).toMatch(/html\[data-theme="light"\]\s*\{[^}]*--brand-ink: #1a1a1a;/);
+    expect(read("src/ui/theme.css")).not.toMatch(/--ink-[A-Za-z0-9-]+\s*:/);
+    for (const file of walk(path.join(appRoot, "src"), [".css", ".ts", ".tsx"])) {
+      const source = readFileSync(file, "utf8");
+      const rel = path.relative(appRoot, file);
+      for (const old of ["#22d3ee", "#5ee6f5", "#4f46e5", "#7a2cff", "#67e8f9", "#c4b5fd"]) {
+        expect(source, `${rel} still has ${old}`).not.toContain(old);
+      }
+    }
+  });
+
+  it("glass_finish_is_optional_and_uses_the_margin_notes_palette", () => {
+    const tokens = read("src/ui/ink-tokens.css");
+    const theme = read("src/ui/theme.css");
+    expect(tokens).toContain("--ink-glassBg: rgba(24,24,26,.72);");
+    expect(tokens).toContain("--ink-glassBorder: rgba(244,241,234,.24);");
+    expect(tokens).toContain("--ink-glassHi: rgba(255,255,255,.10);");
+    expect(tokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
+    expect(tokens).toMatch(/html\[data-theme="light"\]\[data-glass="true"\]\s*\{[^}]*--ink-pFg2: #33302b;/);
+    expect(theme).toContain("backdrop-filter: blur(22px) saturate(140%);");
+    expect(theme).not.toMatch(/saturate\((1[5-9]\d|[2-9]\d\d)%\)/);
   });
 
   it("rewind_card_matches_mockup", () => {

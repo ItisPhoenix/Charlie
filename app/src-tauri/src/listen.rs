@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use crate::behavior::ControlMode;
 use crate::brain::BrainKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,10 +28,6 @@ pub(crate) fn effective_style(style: ListenStyle, wake_available: bool) -> Liste
         (ListenStyle::Wake, false) => ListenStyle::Hold,
         _ => style,
     }
-}
-
-pub(crate) fn hold_key_listens(_style: ListenStyle) -> bool {
-    true
 }
 
 /// Which background loop owns always listening for the current brain.
@@ -139,35 +134,6 @@ pub(crate) fn parse_voice_command(text: &str) -> Option<VoiceCommand> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum HandsPause {
-    #[default]
-    Active,
-    Paused,
-    Stopped,
-}
-
-impl HandsPause {
-    pub(crate) fn mouse_touch(self, mode: ControlMode) -> Self {
-        match (self, mode) {
-            (HandsPause::Active, ControlMode::Drive) => HandsPause::Paused,
-            _ => self,
-        }
-    }
-
-    pub(crate) fn voice_command(self, command: VoiceCommand) -> Self {
-        match command {
-            VoiceCommand::Stop => HandsPause::Stopped,
-            VoiceCommand::GoOn if self == HandsPause::Paused => HandsPause::Active,
-            VoiceCommand::GoOn => self,
-        }
-    }
-
-    pub(crate) fn escape(self) -> Self {
-        HandsPause::Stopped
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,13 +168,6 @@ mod tests {
         assert_eq!(effective_style(ListenStyle::Wake, true), ListenStyle::Wake);
         assert_eq!(effective_style(ListenStyle::Hold, true), ListenStyle::Hold);
         assert_eq!(effective_style(ListenStyle::Always, false), ListenStyle::Always);
-    }
-
-    #[test]
-    fn hold_key_works_in_every_style() {
-        for style in [ListenStyle::Hold, ListenStyle::Wake, ListenStyle::Always] {
-            assert!(hold_key_listens(style), "{style:?}");
-        }
     }
 
     #[test]
@@ -249,21 +208,4 @@ mod tests {
         assert_eq!(parse_voice_command(""), None);
     }
 
-    #[test]
-    fn mouse_touch_pauses_and_go_on_resumes() {
-        let active = HandsPause::Active;
-        assert_eq!(active.mouse_touch(ControlMode::Drive), HandsPause::Paused);
-        for mode in [ControlMode::Background, ControlMode::Guide] {
-            assert_eq!(active.mouse_touch(mode), active);
-        }
-        assert_eq!(HandsPause::Paused.mouse_touch(ControlMode::Drive), HandsPause::Paused);
-        let paused = active.mouse_touch(ControlMode::Drive);
-        let command = parse_voice_command("Go on").expect("go on command");
-        assert_eq!(paused.voice_command(command), HandsPause::Active);
-        assert_eq!(active.voice_command(command), HandsPause::Active);
-        assert_eq!(active.escape(), HandsPause::Stopped);
-        assert_eq!(paused.escape(), HandsPause::Stopped);
-        assert_eq!(HandsPause::Stopped.voice_command(command), HandsPause::Stopped);
-        assert_eq!(paused.voice_command(VoiceCommand::Stop), HandsPause::Stopped);
-    }
 }

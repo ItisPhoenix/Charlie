@@ -13,7 +13,6 @@ export interface BrainSettingsView {
   backup_brain?: string | null;
   listen?: "hold" | "wake" | "always";
   live_voice?: string;
-  live_language?: string;
   live_echo_tail_ms?: number;
   live_silence_ms: number;
   live_sensitivity: string;
@@ -37,7 +36,6 @@ export function brainSaveArgs(view: BrainSettingsView, overrides: Record<string,
     backupBrain: view.backup_brain ?? null,
     listen: view.listen ?? "hold",
     liveVoice: view.live_voice ?? "",
-    liveLanguage: view.live_language ?? "",
     liveEchoTailMs: view.live_echo_tail_ms ?? 600,
     liveSilenceMs: view.live_silence_ms,
     liveSensitivity: view.live_sensitivity,

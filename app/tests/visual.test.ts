@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
 import { chromium, type Browser } from "playwright";
@@ -240,6 +240,8 @@ describe.skipIf(!existsSync(shotsPath))("Ink visual match", () => {
         await page.waitForTimeout(120);
         const stage = page.locator(".pv-stage");
         const screenshot = await stage.screenshot({ animations: "disabled" });
+        // UPDATE_VISUAL=1 re-baselines the references after an intended visual change.
+        if (process.env.UPDATE_VISUAL === "1") writeFileSync(referencePath, screenshot);
         const expected = decodePng(readFileSync(referencePath));
         const actual = decodePng(screenshot);
         const { diff, pct, note } = compare(expected, actual);

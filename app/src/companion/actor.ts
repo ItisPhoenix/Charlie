@@ -1,7 +1,7 @@
 import { roundedCursor } from "./comet";
 
 /** A target rectangle in the overlay's CSS pixels. */
-export type ActorRect = { x: number; y: number; width: number; height: number };
+type ActorRect = { x: number; y: number; width: number; height: number };
 
 /** Events the backend sends while Charlie acts through Background UI Automation. */
 export type ActorEvent =
@@ -14,8 +14,9 @@ const ACTOR_FADE_MS = 180;
 const ACTOR_TRAIL_MS = 260;
 const CLICK_RING_MS = 560;
 const ACTOR_IDLE_CLEAR_MS = 4500;
-const COLOR_A = "#818cf8";
-const COLOR_B = "#22d3ee";
+const COLOR_A = "#ffd84d";
+const COLOR_B = "#8a877f";
+const POINTER_OUTLINE = "#1a1a1a";
 
 /** Smooth ease for Charlie's independent cursor glide. */
 export function easeOutCubic(t: number): number {
@@ -150,17 +151,11 @@ export class CharlieCursor {
     g.save();
     g.translate(this.pos.x, this.pos.y);
     g.scale(1.35 * press, 1.35 * press);
-    const fill = g.createLinearGradient(0, 0, 11, 15);
-    fill.addColorStop(0, COLOR_A);
-    fill.addColorStop(1, COLOR_B);
-    g.shadowColor = COLOR_A;
-    g.shadowBlur = 18;
-    g.fillStyle = fill;
+    g.fillStyle = COLOR_A;
     roundedCursor(g);
     g.fill();
-    g.shadowBlur = 0;
-    g.strokeStyle = "rgba(255,255,255,.9)";
-    g.lineWidth = 1;
+    g.strokeStyle = POINTER_OUTLINE;
+    g.lineWidth = 1.5 / (1.35 * press);
     g.lineJoin = "round";
     g.stroke();
     g.restore();
@@ -176,10 +171,6 @@ export class CharlieCursor {
     g.globalAlpha = this.opacity * (0.32 + pulse * 0.55);
     g.strokeStyle = COLOR_B;
     g.lineWidth = 1.6 + pulse * 1.2;
-    if (pulse > 0) {
-      g.shadowColor = COLOR_A;
-      g.shadowBlur = 12;
-    }
     roundedRect(g, rect.x, rect.y, rect.width, rect.height, Math.min(10, Math.min(rect.width, rect.height) / 2));
     g.stroke();
     g.restore();
@@ -195,8 +186,6 @@ export class CharlieCursor {
       g.globalAlpha = this.opacity * (1 - t) * 0.85;
       g.strokeStyle = COLOR_B;
       g.lineWidth = 2.4 * (1 - t * 0.6);
-      g.shadowColor = COLOR_A;
-      g.shadowBlur = 10;
       g.beginPath();
       g.arc(this.to.x, this.to.y, 7 + 24 * e, 0, Math.PI * 2);
       g.stroke();

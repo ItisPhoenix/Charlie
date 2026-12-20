@@ -66,6 +66,5 @@ mod tests {
         assert!(!should_auto_undo(ControlMode::Drive, VerifyOutcome::Changed, true));
         assert!(!should_auto_undo(ControlMode::Drive, VerifyOutcome::NoChange, true));
         assert!(!should_auto_undo(ControlMode::Background, VerifyOutcome::ChangedElsewhere, true));
-        assert!(!should_auto_undo(ControlMode::Guide, VerifyOutcome::ChangedElsewhere, true));
     }
 }

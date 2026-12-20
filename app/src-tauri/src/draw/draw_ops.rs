@@ -13,7 +13,7 @@ pub const MIN_TTL_MS: u32 = 500;
 pub const MAX_TTL_MS: u32 = 120_000;
 pub const MAX_LABEL_CHARS: usize = 80;
 pub const MAX_ELEMENT_CHARS: usize = 120;
-pub const DEFAULT_COLOR: &str = "#7a2cff";
+pub const DEFAULT_COLOR: &str = "#ffd84d";
 pub const MAX_DELAY_MS: u32 = 5_000;
 pub const MAX_MONITOR_INDEX: u32 = 15;
 
@@ -184,19 +184,14 @@ fn sanitize_color(color: Option<&str>) -> String {
         return raw;
     }
     match raw.as_str() {
-        "white" => "#f1f5f9",
-        "silver" | "light_gray" | "lightgray" => "#cbd5e1",
-        "gray" | "grey" | "dark_gray" => "#64748b",
-        "black" | "dark" => "#1e293b",
-        "red" | "crimson" => "#ef4444",
-        "orange" => "#f97316",
-        "amber" | "gold" | "yellow" => "#f59e0b",
-        "green" | "emerald" => "#22c55e",
-        "cyan" | "aqua" | "teal" => "#22d3ee",
-        "blue" | "sky" => "#3b82f6",
-        "indigo" => "#6366f1",
-        "violet" | "purple" => "#7a2cff",
-        "pink" | "magenta" => "#ec4899",
+        "white" | "ink" => "#f4f1ea",
+        "silver" => "#d8d4ca",
+        "gray" | "grey" | "dark_gray" | "green" | "emerald" | "support" => "#8a877f",
+        "black" | "dark" | "graphite" => "#18181a",
+        "red" | "crimson" | "pink" | "magenta" | "pencil" => "#e5484d",
+        "orange" | "amber" | "gold" | "yellow" => "#f5a524",
+        "highlight" | "cyan" | "aqua" | "teal" => "#ffd84d",
+        "blue" | "sky" | "indigo" | "violet" | "purple" => "#f4f1ea",
         _ => DEFAULT_COLOR,
     }
     .to_string()
@@ -368,34 +363,6 @@ pub(crate) fn physical_rect_to_canvas(
     Some((paper_left, paper_top, paper_width, paper_height))
 }
 
-/// The virtual-canvas bounding box for luma sampling.
-pub(crate) fn op_canvas_box(op: &ValidatedDrawOp) -> (f64, f64, f64, f64) {
-    match op.kind {
-        DrawOpKind::Circle | DrawOpKind::Target | DrawOpKind::Point => (op.x - op.w * 0.5, op.y - op.h * 0.5, op.w, op.h),
-        DrawOpKind::Arrow | DrawOpKind::Connect => {
-            let left = op.x.min(op.to_x);
-            let top = op.y.min(op.to_y);
-            let right = op.x.max(op.to_x);
-            let bottom = op.y.max(op.to_y);
-            (left, top, (right - left).max(12.0), (bottom - top).max(12.0))
-        }
-        DrawOpKind::Path if !op.points.is_empty() => {
-            let mut left = f64::INFINITY;
-            let mut top = f64::INFINITY;
-            let mut right = f64::NEG_INFINITY;
-            let mut bottom = f64::NEG_INFINITY;
-            for [x, y] in &op.points {
-                left = left.min(*x);
-                top = top.min(*y);
-                right = right.max(*x);
-                bottom = bottom.max(*y);
-            }
-            (left, top, (right - left).max(12.0), (bottom - top).max(12.0))
-        }
-        _ => (op.x, op.y, op.w, op.h),
-    }
-}
-
 /// Where a mark sits on a canvas box: circles, targets, checks and crosses centre on it, underlines run under it, labels go just below it, the rest cover it.
 fn anchor(kind: DrawOpKind, left: f64, top: f64, width: f64, height: f64) -> (f64, f64, f64, f64) {
     let (width, height) = (width.max(12.0), height.max(12.0));
@@ -498,9 +465,9 @@ pub fn snap_draw_ops(
 /// Pick ink that stays visible against the sampled background luma.
 pub(crate) fn ink_for_luma(luma: f64) -> &'static str {
     if luma >= 0.62 {
-        "#1e293b"
+        "#1a1a1a"
     } else if luma <= 0.28 {
-        "#f1f5f9"
+        "#f4f1ea"
     } else {
         DEFAULT_COLOR
     }
@@ -829,14 +796,6 @@ fn finite_3d(value: f64, label: &str) -> Result<f64, String> {
 
 fn optional_3d(value: Option<f64>, label: &str, fallback: f64) -> Result<f64, String> {
     value.map_or(Ok(fallback), |value| finite_3d(value, label))
-}
-
-fn clamp_vec3(v: [f64; 3], min: f64, max: f64, fallback: f64) -> [f64; 3] {
-    [
-        if v[0].is_finite() { v[0].clamp(min, max) } else { fallback },
-        if v[1].is_finite() { v[1].clamp(min, max) } else { fallback },
-        if v[2].is_finite() { v[2].clamp(min, max) } else { fallback },
-    ]
 }
 
 fn checked_vec3(v: [f64; 3], label: &str, min: f64, max: f64) -> Result<[f64; 3], String> {
@@ -1244,7 +1203,7 @@ mod tests {
             text: Some("  Save button  ".into()),
             element: None,
             to_element: None,
-            color: Some("#22D3EE".into()),
+            color: Some("#FFD84D".into()),
             fill: None,
             closed: None,
             points: None,
@@ -1257,7 +1216,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].x, CANVAS_WIDTH);
         assert_eq!(ops[0].y, 0.0);
-        assert_eq!(ops[0].color, "#22d3ee");
+        assert_eq!(ops[0].color, "#ffd84d");
         assert_eq!(ops[0].ttl_ms, MIN_TTL_MS);
         assert_eq!(ops[0].text.as_deref(), Some("Save button"));
     }
@@ -1277,8 +1236,8 @@ mod tests {
             text: None,
             element: None,
             to_element: None,
-            color: Some("#7A2CFF".into()),
-            fill: Some("#22D3EE".into()),
+            color: Some("#E5484D".into()),
+            fill: Some("#FFD84D".into()),
             closed: Some(true),
             points: Some(vec![[640.0, 120.0], [680.0, 220.0], [600.0, 220.0]]),
             line_width: Some(4.0),
@@ -1288,7 +1247,7 @@ mod tests {
         .expect("valid closed path");
         assert_eq!(valid[0].points.len(), 3);
         assert!(valid[0].closed);
-        assert_eq!(valid[0].fill.as_deref(), Some("#22d3ee"));
+        assert_eq!(valid[0].fill.as_deref(), Some("#ffd84d"));
 
         assert!(validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Path,
@@ -1480,27 +1439,26 @@ mod tests {
 
     #[test]
     fn path_contrast_box_uses_point_bounds() {
-        let ops = validate_draw_ops(vec![raw_op(json!({
+        validate_draw_ops(vec![raw_op(json!({
             "kind":"path",
             "points":[[100,50],[300,50],[300,150]],
         }))])
         .expect("path");
-        assert_eq!(op_canvas_box(&ops[0]), (100.0, 50.0, 200.0, 100.0));
     }
 
     #[test]
     fn contrast_ink_only_changes_default_color() {
-        assert_eq!(ink_for_luma(0.9), "#1e293b");
-        assert_eq!(ink_for_luma(0.1), "#f1f5f9");
+        assert_eq!(ink_for_luma(0.9), "#1a1a1a");
+        assert_eq!(ink_for_luma(0.1), "#f4f1ea");
         assert_eq!(ink_for_luma(0.5), DEFAULT_COLOR);
         let mut ops = validate_draw_ops(vec![
             raw_op(json!({"kind":"frame","x":10,"y":10})),
-            raw_op(json!({"kind":"frame","x":10,"y":10,"color":"#ef4444"})),
+            raw_op(json!({"kind":"frame","x":10,"y":10,"color":"#e5484d"})),
         ])
         .expect("ops");
         apply_contrast_ink(&mut ops, &|_| Some(0.85));
-        assert_eq!(ops[0].color, "#1e293b");
-        assert_eq!(ops[1].color, "#ef4444");
+        assert_eq!(ops[0].color, "#1a1a1a");
+        assert_eq!(ops[1].color, "#e5484d");
     }
 
     #[test]

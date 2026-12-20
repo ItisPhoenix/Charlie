@@ -4,7 +4,7 @@ import { errorDetail, plainError } from "../ui/plainError";
 import type { Draw3dPayload, Part3d, Scene3d, UiComponent, UiOp, UiPayload } from "./types";
 import { modelCreditLine, realModelQuery, type RealModelFindResult, type RealModelMeta } from "./real3dMeta";
 
-export interface Rect {
+interface Rect {
   x: number;
   y: number;
   w: number;
@@ -17,7 +17,7 @@ interface Point {
 }
 
 /** Minimal Scene3dPainter surface the kit uses; the real painter is loaded lazily. */
-export interface Scene3dLike {
+interface Scene3dLike {
   enqueue(payload: Draw3dPayload, now?: number): void;
   remove(groupId: string): void;
   setReducedMotion(enabled: boolean): void;
@@ -30,7 +30,7 @@ export interface Scene3dLike {
   setScenePlacement(groupId: string, placement: { x: number; y: number; w: number; h: number }): boolean;
 }
 
-export interface UiKitHost {
+interface UiKitHost {
   ensureScene3d: () => Promise<Scene3dLike | null>;
   getScene3d: () => Scene3dLike | null;
   removeScene3d: (groupId: string) => void;
@@ -421,50 +421,50 @@ interface KitItem {
 }
 
 const STYLE = `
-.ui-kit-layer { position: fixed; inset: 0; z-index: 20; pointer-events: none; font: 13px/1.4 var(--ink-font, "Geist", system-ui, sans-serif); color: #eef2ff; }
-.ui-kit-item { position: fixed; box-sizing: border-box; pointer-events: auto; border-radius: 18px; border: 1px solid rgba(148,163,184,.28); background: rgba(15,18,28,.82); box-shadow: 0 12px 34px rgba(0,0,0,.38); backdrop-filter: blur(14px) saturate(1.2); overflow: visible; user-select: none; touch-action: none; }
-.ui-kit-item.ui-kit-note { background: linear-gradient(150deg, rgba(30,41,59,.74), rgba(15,23,42,.62)); border-color: rgba(125,211,252,.35); }
+.ui-kit-layer { position: fixed; inset: 0; z-index: 20; pointer-events: none; font: 13px/1.4 var(--ink-font, "Geist", system-ui, sans-serif); color: var(--ink-pFg); }
+.ui-kit-item { position: fixed; box-sizing: border-box; pointer-events: auto; border-radius: 18px; border: 1px solid var(--ink-pLine); background: var(--ink-cBg); box-shadow: var(--ink-nSh); overflow: visible; user-select: none; touch-action: none; }
+.ui-kit-item.ui-kit-note { background: var(--ink-cBg); border-color: var(--ink-pLine); }
 .ui-kit-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px 6px 12px; cursor: grab; }
 .ui-kit-head:active { cursor: grabbing; }
 .ui-kit-title { flex: 1 1 auto; min-width: 0; font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ui-kit-btn { border: 1px solid rgba(148,163,184,.28); background: rgba(30,41,59,.65); color: #cbd5e1; border-radius: 10px; padding: 2px 7px; font: inherit; font-size: 11px; line-height: 1.4; cursor: pointer; }
-.ui-kit-btn:hover { color: #fff; border-color: rgba(125,211,252,.55); }
-.ui-kit-btn:focus-visible { outline: 2px solid var(--ink-acc, #5ee6f5); outline-offset: 2px; }
-.ui-kit-btn.on { color: #7dd3fc; border-color: rgba(125,211,252,.7); background: rgba(14,116,144,.35); }
+.ui-kit-btn { border: 1px solid var(--ink-pLine); background: var(--ink-b2Bg); color: var(--ink-b2Fg); border-radius: 10px; padding: 2px 7px; font: inherit; font-size: 11px; line-height: 1.4; cursor: pointer; }
+.ui-kit-btn:hover { color: var(--ink-pFg); border-color: var(--ink-pFg2); }
+.ui-kit-btn:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
+.ui-kit-btn.on { color: var(--ink-bFg); border-color: var(--ink-bBg); background: var(--ink-bBg); }
 .ui-kit-body { position: relative; padding: 4px 12px 12px; overflow: hidden; height: calc(100% - 34px); box-sizing: border-box; }
-.ui-kit-note .ui-kit-body, .ui-kit-card .ui-kit-body { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(148,163,184,.35) transparent; }
-.ui-kit-text { white-space: pre-wrap; overflow-wrap: anywhere; color: #e2e8f0; }
+.ui-kit-note .ui-kit-body, .ui-kit-card .ui-kit-body { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
+.ui-kit-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-pFg); }
 .ui-kit-bullets { margin: 6px 0 0; padding-left: 18px; }
 .ui-kit-bullets li { margin: 2px 0; overflow-wrap: anywhere; }
 .ui-kit-checks { list-style: none; margin: 6px 0 0; padding: 0; }
 .ui-kit-checks li { display: flex; gap: 7px; align-items: flex-start; margin: 3px 0; overflow-wrap: anywhere; }
-.ui-kit-checks .box { width: 13px; height: 13px; margin-top: 2px; border-radius: 4px; border: 1px solid rgba(148,163,184,.6); display: inline-grid; place-items: center; font-size: 10px; color: #0f172a; flex: none; }
-.ui-kit-checks .box.done { background: #22d3ee; border-color: #22d3ee; }
+.ui-kit-checks .box { width: 13px; height: 13px; margin-top: 2px; border-radius: 4px; border: 1px solid var(--ink-pFg2); display: inline-grid; place-items: center; font-size: 10px; color: var(--ink-pBg); flex: none; }
+.ui-kit-checks .box.done { background: var(--ink-pFg); border-color: var(--ink-pFg); }
 .ui-kit-rows { display: grid; grid-template-columns: minmax(48px, max-content) 1fr; gap: 4px 12px; margin: 8px 0 0; }
-.ui-kit-rows dt { color: #94a3b8; overflow-wrap: anywhere; }
-.ui-kit-rows dd { margin: 0; color: #f8fafc; overflow-wrap: anywhere; }
-.ui-kit-sources { margin-top: 8px; font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
-.ui-kit-image { display: block; max-width: 100%; max-height: 120px; margin-top: 8px; border-radius: 12px; border: 1px solid rgba(148,163,184,.25); object-fit: cover; }
+.ui-kit-rows dt { color: var(--ink-pFg2); overflow-wrap: anywhere; }
+.ui-kit-rows dd { margin: 0; color: var(--ink-pFg); overflow-wrap: anywhere; }
+.ui-kit-sources { margin-top: 8px; font-size: 11px; color: var(--ink-pFg2); overflow-wrap: anywhere; }
+.ui-kit-image { display: block; max-width: 100%; max-height: 120px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--ink-pLine); object-fit: cover; }
 .ui-kit-chart { display: block; width: 100%; height: 100%; }
 .ui-kit-steps { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin-top: 4px; }
-.ui-kit-step { flex: 1 1 100px; min-width: 84px; padding: 7px 8px; border-radius: 12px; border: 1px solid rgba(125,211,252,.35); background: rgba(30,41,59,.55); opacity: 0; transform: translateY(5px); transition: opacity .25s ease, transform .25s ease; overflow-wrap: anywhere; }
+.ui-kit-step { flex: 1 1 100px; min-width: 84px; padding: 7px 8px; border-radius: 12px; border: 1px solid var(--ink-pLine); background: var(--ink-segBg); opacity: 0; transform: translateY(5px); transition: opacity .25s ease, transform .25s ease; overflow-wrap: anywhere; }
 .ui-kit-step.shown { opacity: 1; transform: none; }
-.ui-kit-step b { display: block; font-size: 10px; color: #7dd3fc; margin-bottom: 2px; }
-.ui-kit-step small { display: block; color: #94a3b8; margin-top: 2px; }
-.ui-kit-arrow { align-self: center; color: #7dd3fc; opacity: 0; transition: opacity .2s ease; }
+.ui-kit-step b { display: block; font-size: 10px; color: var(--ink-pFg2); margin-bottom: 2px; }
+.ui-kit-step small { display: block; color: var(--ink-pFg2); margin-top: 2px; }
+.ui-kit-arrow { align-self: center; color: var(--ink-pFg2); opacity: 0; transition: opacity .2s ease; }
 .ui-kit-arrow.shown { opacity: 1; }
-.ui-kit-foot { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 10.5px; color: #94a3b8; }
+.ui-kit-foot { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 10.5px; color: var(--ink-pFg2); }
 .ui-kit-save { min-width: 0; overflow-wrap: anywhere; }
-.ui-kit-save.error { color: #ff7b7b; }
+.ui-kit-save.error { color: var(--brand-pencil); }
 .ui-kit-resize { position: absolute; right: 1px; bottom: 1px; width: 16px; height: 16px; cursor: nwse-resize; opacity: .55; }
-.ui-kit-resize::after { content: ""; position: absolute; right: 4px; bottom: 4px; width: 7px; height: 7px; border-right: 1.5px solid #cbd5e1; border-bottom: 1.5px solid #cbd5e1; }
-.ui-kit-object3d { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; }
-.ui-kit-object3d.focused { border-color: rgba(125,211,252,.35); }
-.ui-kit-object3d .ui-kit-head { background: rgba(15,18,28,.86); border-radius: 16px 16px 0 0; border-bottom: 1px solid rgba(148,163,184,.18); }
+.ui-kit-resize::after { content: ""; position: absolute; right: 4px; bottom: 4px; width: 7px; height: 7px; border-right: 1.5px solid var(--ink-pFg2); border-bottom: 1.5px solid var(--ink-pFg2); }
+.ui-kit-object3d { background: transparent; border-color: transparent; box-shadow: none; }
+.ui-kit-object3d.focused { border-color: var(--ink-pLine); }
+.ui-kit-object3d .ui-kit-head { background: var(--ink-cBg); border-radius: 16px 16px 0 0; border-bottom: 1px solid var(--ink-pLine); }
 .ui-kit-object3d .ui-kit-body { padding: 0; cursor: grab; }
 .ui-kit-object3d .ui-kit-body:active { cursor: grabbing; }
-.ui-kit-credit { position: absolute; left: 8px; right: 8px; bottom: 5px; font-size: 10px; line-height: 1.3; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,.55); }
-.ui-kit-focus { outline: 2px solid rgba(125,211,252,.85); outline-offset: 2px; }
+.ui-kit-credit { position: absolute; left: 8px; right: 8px; bottom: 5px; font-size: 10px; line-height: 1.3; color: var(--ink-pFg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.ui-kit-focus { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
   .ui-kit-step, .ui-kit-arrow { transition: none !important; }
 }
@@ -1241,7 +1241,11 @@ function elapsed01(now: number, started: number, duration = 760): number {
   return 1 - (1 - t) ** 3;
 }
 
-const CHART_COLORS = ["#22d3ee", "#7a2cff", "#f59e0b", "#22c55e", "#ec4899", "#38bdf8", "#fb7185", "#a3e635"];
+const CHART_COLORS = ["#ffd84d", "#f4f1ea", "#8a877f", "#e5484d", "#f5a524", "#d8d4ca", "#b9b5ab", "#e6b93f"];
+
+function chartToken(canvas: HTMLCanvasElement, name: string, fallback: string): string {
+  return getComputedStyle(canvas).getPropertyValue(name).trim() || fallback;
+}
 
 function drawChart(item: KitItem, now: number): void {
   const canvas = item.element.querySelector<HTMLCanvasElement>("canvas.ui-kit-chart");
@@ -1273,8 +1277,12 @@ function drawChart(item: KitItem, now: number): void {
   const min = Math.min(...values, 0);
   const range = max - min || 1;
   const font = '11px "Geist", system-ui, sans-serif';
+  const textColour = chartToken(canvas, "--ink-pFg", "#f4f1ea");
+  const mutedColour = chartToken(canvas, "--ink-pFg2", "#8a877f");
+  const lineColour = chartToken(canvas, "--ink-pLine", "rgba(244,241,234,.22)");
+  const panelColour = chartToken(canvas, "--ink-cBg", "#202023");
   ctx.font = font;
-  ctx.fillStyle = "#cbd5e1";
+  ctx.fillStyle = textColour;
   if (kind === "pie" || kind === "donut") {
     const total = values.reduce((sum, value) => sum + Math.max(0, value), 0);
     if (total <= 0) return;
@@ -1295,7 +1303,7 @@ function drawChart(item: KitItem, now: number): void {
     if (kind === "donut") {
       ctx.beginPath();
       ctx.arc(cx, cy, radius * 0.55, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(15,18,28,.92)";
+      ctx.fillStyle = panelColour;
       ctx.fill();
     }
     const legendX = Math.max(4, cx - radius - 80);
@@ -1304,7 +1312,7 @@ function drawChart(item: KitItem, now: number): void {
       if (index > 7) return;
       ctx.fillStyle = CHART_COLORS[index % CHART_COLORS.length];
       ctx.fillRect(legendX, legendY - 7, 8, 8);
-      ctx.fillStyle = "#cbd5e1";
+      ctx.fillStyle = textColour;
       ctx.fillText(`${labels[index].slice(0, 12)} ${value}${units}`, legendX + 12, legendY);
       legendY += 13;
     });
@@ -1316,14 +1324,14 @@ function drawChart(item: KitItem, now: number): void {
   const padB = 22;
   const plotW = Math.max(10, width - padL - padR);
   const plotH = Math.max(10, height - padT - padB);
-  ctx.strokeStyle = "rgba(148,163,184,.25)";
+  ctx.strokeStyle = lineColour;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(padL, padT);
   ctx.lineTo(padL, padT + plotH);
   ctx.lineTo(padL + plotW, padT + plotH);
   ctx.stroke();
-  ctx.fillStyle = "#94a3b8";
+  ctx.fillStyle = mutedColour;
   ctx.fillText(`${max}${units}`, 2, padT + 8);
   ctx.fillText(`${min}${units}`, 2, padT + plotH);
   const xAt = (index: number): number => padL + (values.length <= 1 ? plotW / 2 : (index / (values.length - 1)) * plotW);
@@ -1338,7 +1346,7 @@ function drawChart(item: KitItem, now: number): void {
       ctx.fillStyle = CHART_COLORS[index % CHART_COLORS.length];
       ctx.fillRect(x, y, barW, barH);
       if (values.length <= 12) {
-        ctx.fillStyle = "#94a3b8";
+        ctx.fillStyle = mutedColour;
         ctx.fillText(labels[index].slice(0, 8), x - 2, height - 6);
       }
     });
@@ -1355,7 +1363,7 @@ function drawChart(item: KitItem, now: number): void {
     const lastPoint = shown.at(-1);
     if (lastPoint) ctx.lineTo(lastPoint[0], padT + plotH);
     ctx.closePath();
-    ctx.fillStyle = "rgba(34,211,238,.22)";
+    ctx.fillStyle = "rgba(255,216,77,.16)";
     ctx.fill();
   }
   ctx.beginPath();
@@ -1363,10 +1371,10 @@ function drawChart(item: KitItem, now: number): void {
     if (index === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = "#22d3ee";
+  ctx.strokeStyle = CHART_COLORS[0];
   ctx.lineWidth = 2;
   ctx.stroke();
-  ctx.fillStyle = "#7dd3fc";
+  ctx.fillStyle = textColour;
   for (const [x, y] of shown) {
     ctx.beginPath();
     ctx.arc(x, y, 2.5, 0, Math.PI * 2);
@@ -1374,7 +1382,7 @@ function drawChart(item: KitItem, now: number): void {
   }
   const step = Math.max(1, Math.ceil(values.length / 8));
   for (let index = 0; index < values.length; index += step) {
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = mutedColour;
     ctx.fillText(labels[index].slice(0, 8), Math.min(width - 36, xAt(index) - 10), height - 6);
   }
 }

@@ -15,53 +15,37 @@ import { Onboarding } from "../onboarding/Onboarding";
 import { OVERLAY_STYLE } from "../companion/overlay";
 import { Settings } from "../settings/Settings";
 import type { PageId } from "../settings/settingsModel";
-import { applyTheme } from "../ui/themeMode";
+import { applyGlass, applyTheme } from "../ui/themeMode";
 import { installMock } from "./mock";
 
 const params = new URLSearchParams(window.location.search);
 installMock(params);
 
+const MARK_PATH = "M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z";
 const scr = params.get("scr") ?? "settings";
 const glass = params.get("glass") === "true";
 const surface = glass ? "glass" : "solid";
 const theme = params.get("theme");
 applyTheme(theme === "light" || theme === "system" ? theme : "dark");
-document.documentElement.dataset.glass = String(glass);
+applyGlass(glass);
 const page = (params.get("page") ?? "brain") as PageId;
 const step = Number(params.get("step") ?? 0);
 const itab = (params.get("itab") ?? "now") as Tab;
 const open = params.get("open") !== "false";
 const SAMPLE_COVER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#12204f"/>
-      <stop offset=".45" stop-color="#5b2a83"/>
-      <stop offset=".72" stop-color="#d94f5c"/>
-      <stop offset="1" stop-color="#f6b352"/>
-    </linearGradient>
-    <radialGradient id="lamp" cx=".5" cy=".5" r=".5">
-      <stop offset="0" stop-color="#ffd58a" stop-opacity=".9"/>
-      <stop offset="1" stop-color="#ffd58a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="desk" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b1838"/>
-      <stop offset="1" stop-color="#090b1a"/>
-    </linearGradient>
-  </defs>
-  <rect width="256" height="256" fill="url(#sky)"/>
-  <circle cx="196" cy="68" r="46" fill="#ffe2a8"/>
-  <circle cx="196" cy="68" r="46" fill="url(#lamp)" opacity=".65"/>
-  <path d="M0 156 L48 115 L94 144 L144 102 L200 148 L256 122 L256 256 L0 256Z" fill="#2a1c5e" opacity=".8"/>
-  <path d="M0 178 L64 148 L120 168 L184 136 L256 170 L256 256 L0 256Z" fill="url(#desk)"/>
-  <rect x="36" y="164" width="92" height="54" rx="5" fill="#f0c27a"/>
-  <path d="M82 164v54" stroke="#b78a4b" stroke-width="3"/>
-  <path d="M48 178h24M48 190h24M48 202h18M94 178h24M94 190h24M94 202h18" stroke="#7b5a36" stroke-width="3" stroke-linecap="round"/>
-  <rect x="176" y="154" width="48" height="62" rx="8" fill="#2c2a66"/>
-  <rect x="182" y="160" width="36" height="50" rx="4" fill="#6b5cff" opacity=".55"/>
-  <circle cx="58" cy="70" r="2" fill="#fff" opacity=".8"/>
-  <circle cx="84" cy="44" r="1.6" fill="#fff" opacity=".7"/>
-  <circle cx="122" cy="76" r="1.8" fill="#fff" opacity=".7"/>
-  <circle cx="150" cy="38" r="1.4" fill="#fff" opacity=".6"/>
+  <rect width="256" height="256" fill="#18181a"/>
+  <circle cx="196" cy="68" r="46" fill="#ffd84d"/>
+  <path d="M0 156 L48 115 L94 144 L144 102 L200 148 L256 122 L256 256 L0 256Z" fill="#8a877f" opacity=".65"/>
+  <path d="M0 178 L64 148 L120 168 L184 136 L256 170 L256 256 L0 256Z" fill="#202023"/>
+  <rect x="36" y="164" width="92" height="54" rx="5" fill="#f4f1ea"/>
+  <path d="M82 164v54" stroke="#8a877f" stroke-width="3"/>
+  <path d="M48 178h24M48 190h24M48 202h18M94 178h24M94 190h24M94 202h18" stroke="#1a1a1a" stroke-width="3" stroke-linecap="round"/>
+  <rect x="176" y="154" width="48" height="62" rx="8" fill="#e5484d"/>
+  <rect x="182" y="160" width="36" height="50" rx="4" fill="#18181a" opacity=".35"/>
+  <circle cx="58" cy="70" r="2" fill="#f4f1ea" opacity=".8"/>
+  <circle cx="84" cy="44" r="1.6" fill="#f4f1ea" opacity=".7"/>
+  <circle cx="122" cy="76" r="1.8" fill="#f4f1ea" opacity=".7"/>
+  <circle cx="150" cy="38" r="1.4" fill="#f4f1ea" opacity=".6"/>
 </svg>`;
 const SAMPLE_COVER = `data:image/svg+xml,${encodeURIComponent(SAMPLE_COVER_SVG)}`;
 const previewCover = (): string | null => (params.get("cover") === "none" ? null : SAMPLE_COVER);
@@ -100,7 +84,7 @@ function SettingsScene() {
       <Stage minHeight={700}>
         <div className="pv-notch-closed">
           <div className="island" data-mode="idle" data-idle="clock" data-surface={surface} style={{ position: "relative", left: "auto", transform: "none", width: 176, height: 36 }}>
-            <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "#5ee6f5", "clock") }} />
+            <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "var(--ink-pFg)", "clock") }} />
           </div>
           <p>Click the notch to drop Settings down.</p>
         </div>
@@ -143,9 +127,13 @@ function islandInputs(): OpenInput {
   const expanded = params.get("expanded") === "true";
   const cover = previewCover();
   const configuredListen = (params.get("listen") ?? "always") as "hold" | "wake" | "always";
-  const media = long
-    ? { available: true, title: "A Very Long Song Title That Keeps Going Until It Finally Stops", artist: "The Extremely Long Artist Name Featuring Several Collaborators, Spotify", playing: true, positionMs: 72_000, durationMs: 188_000 }
-    : { available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 72_000, durationMs: 188_000 };
+  const pausedQuery = params.get("paused") === "true";
+  const emptyQuery = params.get("empty") === "true";
+  const media = emptyQuery
+    ? { available: false, title: null, artist: null, playing: null, positionMs: null, durationMs: null }
+    : long
+      ? { available: true, title: "A Very Long Song Title That Keeps Going Until It Finally Stops", artist: "The Extremely Long Artist Name Featuring Several Collaborators", sourceApp: "Spotify", playing: !pausedQuery, positionMs: 72_000, durationMs: 188_000 }
+      : { available: true, title: "Midnight Study", artist: "Lofi Radio", sourceApp: "Spotify", playing: !pausedQuery, positionMs: 72_000, durationMs: 188_000 };
   const clips = [
     { id: 7, kind: "text" as const, text: "cargo build --release", preview: null, atMs: now.getTime() - 10_000 },
     { id: 8, kind: "text" as const, text: "https://example.com/charlie-notes", preview: null, atMs: now.getTime() - 4 * 60_000 },
@@ -179,7 +167,7 @@ function islandInputs(): OpenInput {
     clips,
     tasks,
     history: Array.from({ length: 40 }, (_, i) => i).reduce((h, i) => ({ cpu: [...h.cpu, 20 + 12 * Math.sin(i / 3)], gpu: [...h.gpu, 8 + 6 * Math.sin(i / 5)], ram: [...h.ram, 58 + 3 * Math.sin(i / 7)], disk: [...h.disk, 600_000 + 500_000 * Math.sin(i / 2)], net: [...h.net, 300_000 + 200_000 * Math.cos(i / 4)] }), emptyHistory()),
-    volume: null,
+    volume: { percent: 64, muted: false },
     seek: null,
     now,
     expanded,
@@ -207,7 +195,7 @@ function IdleForms() {
         <figure className="pv-idle-figure">
           <div className="pv-idle-wrap" style={{ width: 176 }}>
             <div className="island" data-mode="idle" data-idle="clock" data-surface={surface} style={islandStyle(176, 36)}>
-              <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "#5ee6f5", "clock") }} />
+              <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "var(--ink-pFg)", "clock") }} />
             </div>
           </div>
           <figcaption>Clock, the default</figcaption>
@@ -399,16 +387,14 @@ function ChatScene() {
           <span className="pv-comet" aria-hidden="true">
             <span className="pv-comet-tail" />
             <svg viewBox="0 0 24 24" width="26" height="26">
-              <path d="M5 3l14 7-6 2-2 6z" fill="#5ee6f5" stroke="#06202a" strokeWidth="1.2" strokeLinejoin="round" />
+              <path d={MARK_PATH} fill="#ffd84d" stroke="#1a1a1a" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
             </svg>
           </span>
           <div className="pv-chat-card">
             <div className="me">How much free space is on D drive?</div>
             <div className="them">
-              <svg className="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
-                <rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)" />
-                <rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)" />
-                <rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)" />
+              <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path d={MARK_PATH} fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
               </svg>
               <span>About 212 GB free out of 931 GB. The Charlie models folder uses 2.4 GB of it.</span>
             </div>
@@ -464,7 +450,7 @@ function LivepillScene() {
                 dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now, row.status ?? null, row.expanded ?? false) }}
               />
             </div>
-            <figcaption style={{ fontSize: 12.5, color: "#22303f" }}>{row.cap}</figcaption>
+            <figcaption style={{ fontSize: 12.5, color: "var(--ink-pFg)" }}>{row.cap}</figcaption>
           </figure>
         ))}
       </div>
@@ -502,7 +488,7 @@ function Scene3dScene() {
             { shape: "sphere", material: "gloss", color: "#ff5a36", pos: [1.2, 0.6, 0.4], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
             { shape: "torus", material: "glass", color: "#9fe1cb", pos: [0.55, 0.75, 1.2], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
             { shape: "rounded_box", material: "brushed", color: "#8d99ae", radius: 0.16, pos: [-0.2, 0.35, -0.9], rot: [0, 0.5, 0], scale: [0.8, 0.5, 0.8], outline: false },
-            { shape: "capsule", material: "glow", color: "#22d3ee", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
+            { shape: "capsule", material: "glow", color: "#ffd84d", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
           ],
         },
       });
@@ -531,10 +517,8 @@ function Scene3dScene() {
 
 function OverlayScene() {
   const mark = (
-    <svg className="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
-      <rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)" />
-      <rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)" />
-      <rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)" />
+    <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <path d={MARK_PATH} fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
     </svg>
   );
   return (

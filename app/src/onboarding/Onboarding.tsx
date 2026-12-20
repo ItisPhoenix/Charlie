@@ -21,10 +21,8 @@ import "./onboarding.css";
 type ScreenCheck = { width: number; height: number; ms: number; image: string };
 
 const MARK = (
-  <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
-    <rect x="2" y="3" width="12" height="10" rx="3" fill="#5ee6f5" />
-    <rect x="5" y="6" width="2" height="3" fill="#06202a" />
-    <rect x="9" y="6" width="2" height="3" fill="#06202a" />
+  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+    <path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
   </svg>
 );
 
@@ -245,8 +243,8 @@ export function Onboarding({ initialStep = 0 }: { initialStep?: number }) {
         <ol className="ob-steps" aria-label="Steps">
           {WELCOME_STEPS.map((item, index) => (
             <li key={item.label} className={index <= step ? "done" : ""} aria-current={index === step ? "step" : undefined}>
-              <span className="ob-step-bar" style={{ background: index <= step ? "var(--ink-acc)" : "var(--ink-segBg)" }} />
-              {item.label}
+              <span className="ob-step-bar" style={{ background: index <= step ? "var(--ink-pFg)" : "var(--ink-segBg)" }} />
+              {index === step ? <span className="hl hl-low">{item.label}</span> : item.label}
             </li>
           ))}
         </ol>

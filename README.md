@@ -1,3 +1,5 @@
+![Charlie](design/brand/banner.png)
+
 # Charlie
 
 Charlie is an open-source cursor companion for Windows. A comet rides on top of the pointer, sees the screen through UI Automation and OCR, talks, draws anchored marks and 3D scenes when asked, and operates the PC under your control. It runs either with **Gemini Live** (Realtime) or with a **Classic** text brain on this PC, online, or through the Codex / Claude Code CLI. Zero telemetry. Charlie's code is MIT; optional model weights are downloaded separately under their own licences and are never bundled.
@@ -108,6 +110,8 @@ HTTPS is required everywhere except this PC and local/private network addresses.
 - [`docs/MEMORY.md`](docs/MEMORY.md) — local memory, shared Hindsight bank and learned skills
 - [`docs/CONNECTIONS.md`](docs/CONNECTIONS.md) — TinyFish, Hermes and Hindsight
 - [`docs/COMPARISON.md`](docs/COMPARISON.md) — comparison with adjacent open-source projects
+- [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) — visual map of how Charlie works, with diagrams for each part
+- [`docs/BRAND.md`](docs/BRAND.md) — brand guide: name, mark, wordmark, palette, type and asset list
 - `bench/scorecard.md` and `bench/run.ps1` — manual Windows scorecard (local results only, never CI)
 - `RELEASE_NOTES.md` — what is in 0.1.0 and what a release contains
 - `THIRD-PARTY-NOTICES.md` — optional models and licences

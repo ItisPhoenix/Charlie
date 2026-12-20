@@ -772,12 +772,33 @@ fn turn_ask_uses_transcript_chunks_trimmed_capped_and_placeholder_only_when_empt
 
 #[test]
 fn a_forgotten_resumption_handle_opens_fresh() {
-    assert!(super::stale_resumption("Gemini Live refused (1008): Requested entity was not found."));
-    assert!(super::stale_resumption("Gemini Live refused (1008): REQUESTED ENTITY WAS NOT FOUND"));
-    assert!(super::stale_resumption("setup error: (1008) session handle not found"));
-    assert!(!super::stale_resumption("Gemini Live refused (1011): You exceeded your current quota"));
-    assert!(!super::stale_resumption("Gemini Live refused (1008): policy violation"), "1008 without not-found is not stale");
-    assert!(!super::stale_resumption("Gemini Live refused (1007): entity was not found"), "another code is not stale");
-    assert!(!super::stale_resumption("Gemini Live refused 1008: missing"));
-    assert!(!super::stale_resumption(""));
+    assert!(crate::live::stale_resumption("Gemini Live refused (1008): Requested entity was not found."));
+    assert!(crate::live::stale_resumption("Gemini Live refused (1008): REQUESTED ENTITY WAS NOT FOUND"));
+    assert!(crate::live::stale_resumption("setup error: (1008) session handle not found"));
+    assert!(!crate::live::stale_resumption("Gemini Live refused (1011): You exceeded your current quota"));
+    assert!(!crate::live::stale_resumption("Gemini Live refused (1008): policy violation"), "1008 without not-found is not stale");
+    assert!(!crate::live::stale_resumption("Gemini Live refused (1007): entity was not found"), "another code is not stale");
+    assert!(!crate::live::stale_resumption("Gemini Live refused 1008: missing"));
+    assert!(!crate::live::stale_resumption(""));
+}
+
+#[test]
+fn a_stale_close_after_a_resumed_socket_reconnects_fresh_without_failing() {
+    let stale = Err("Gemini Live refused (1008): Requested entity was not found.".to_string());
+    assert_eq!(super::next_session(stale, true), super::SessionNext::Fresh);
+    assert_eq!(
+        super::next_session(Err("Gemini Live closed (1008): policy violation".into()), true),
+        super::SessionNext::Failed("Gemini Live closed (1008): policy violation".into()),
+        "a non-stale close still fails and surfaces"
+    );
+    assert_eq!(
+        super::next_session(Err("Gemini Live refused (1008): Requested entity was not found.".into()), false),
+        super::SessionNext::Failed("Gemini Live refused (1008): Requested entity was not found.".into()),
+        "without a resumption handle the refusal is a real setup error"
+    );
+    assert_eq!(
+        super::next_session(Ok(super::ConnectionEnd::Rotate(Some("h-new".into()))), false),
+        super::SessionNext::Rotate(Some("h-new".into()))
+    );
+    assert_eq!(super::next_session(Ok(super::ConnectionEnd::Stopped), true), super::SessionNext::Stopped);
 }

@@ -325,7 +325,6 @@ mod tests {
         assert!(may_run_locally(ControlMode::Drive, Some("Delete")));
         assert!(!may_run_locally(ControlMode::Drive, Some("Sign out")));
         assert!(!may_run_locally(ControlMode::Background, None));
-        assert!(!may_run_locally(ControlMode::Guide, None));
     }
 
     #[test]

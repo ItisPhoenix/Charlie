@@ -27,7 +27,7 @@ export interface MeshAnchor {
   top: number;
 }
 
-export interface AnchoredLabel {
+interface AnchoredLabel {
   text: string;
   position: [number, number, number];
   say?: string;

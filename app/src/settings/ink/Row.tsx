@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export interface RowProps {
+interface RowProps {
   label?: string;
   hint?: string;
   children?: ReactNode;

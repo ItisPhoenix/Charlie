@@ -12,10 +12,8 @@ pub enum ControlMode {
     Background,
     /// Full real mouse and keyboard control, with take-back.
     #[default]
-    #[serde(alias = "dry_run")]
+    #[serde(alias = "dry_run", alias = "guide")]
     Drive,
-    /// Legacy saved value: loads as Hands on.
-    Guide,
 }
 
 fn yes() -> bool {
@@ -40,14 +38,6 @@ fn default_judge_absent() -> f32 {
 
 fn default_judge_done() -> f32 {
     0.8
-}
-
-/// Maps legacy saved modes onto the current modes.
-pub(crate) fn normalize_mode(mode: ControlMode) -> ControlMode {
-    match mode {
-        ControlMode::Guide => ControlMode::Drive,
-        mode => mode,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,7 +82,7 @@ struct StoredBehavior {
 impl From<StoredBehavior> for Behavior {
     fn from(stored: StoredBehavior) -> Self {
         Self {
-            mode: normalize_mode(stored.mode),
+            mode: stored.mode,
             frame_threshold: stored.frame_threshold,
             judge_enabled: stored.judge_enabled,
             judge_click_top: stored.judge_click_top,
@@ -138,7 +128,6 @@ pub(crate) fn judge_thresholds() -> crate::brain::judge::JudgeThresholds {
 }
 
 fn save(behavior: &Behavior) -> Result<(), String> {
-    let behavior = Behavior { mode: normalize_mode(behavior.mode), ..behavior.clone() };
     let path = path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -164,7 +153,7 @@ pub fn behavior_save(
     crate::require_window(&window, &["island"])?;
     let previous = load();
     let behavior = Behavior {
-        mode: normalize_mode(mode),
+        mode,
         judge_enabled: judge_enabled.unwrap_or(previous.judge_enabled),
         ..previous
     };
@@ -225,9 +214,6 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             assert_eq!(loaded.mode, mode);
         }
-        assert_eq!(normalize_mode(ControlMode::Drive), ControlMode::Drive);
-        assert_eq!(normalize_mode(ControlMode::Background), ControlMode::Background);
-        assert_eq!(normalize_mode(ControlMode::Guide), ControlMode::Drive);
     }
 
     #[test]

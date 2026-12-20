@@ -14,7 +14,7 @@ export interface LiveControlsHost {
   render(): void;
 }
 
-export interface LiveControls {
+interface LiveControls {
   /** Runs one live control action by its `data-action` name; false when the action belongs elsewhere. */
   handle(action: string): boolean;
 }

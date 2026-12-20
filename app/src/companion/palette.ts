@@ -1,20 +1,36 @@
-// Soft colour pairs the comet drifts between; amber is reserved for "your turn" hand-backs.
+// Brand highlighter pointer, with state pairs kept inside the Margin notes palette.
+export const POINTER_FILL = "#ffd84d";
+export const POINTER_OUTLINE = "#1a1a1a";
+export const SUPPORT = "#8a877f";
+export const INK = "#f4f1ea";
+export const HIGHLIGHT = POINTER_FILL;
+export const HIGHLIGHT_LIGHT = "#ffe680";
+export const HIGHLIGHT_DEEP = "#f0be3c";
+export const HIGHLIGHT_AMBER = "#e6b93f";
+
+export type CometState = "idle" | "listen" | "think" | "act" | "done" | "hand";
+
+/** Soft colour pairs the comet drifts between; amber is reserved for "your turn" hand-backs. */
 export const PALETTE: ReadonlyArray<readonly [string, string]> = [
-  ["#a78bfa", "#22d3ee"],
-  ["#818cf8", "#f0abfc"],
-  ["#60a5fa", "#5eead4"],
-  ["#c084fc", "#fda4af"],
-  ["#38bdf8", "#a5b4fc"],
-  ["#2dd4bf", "#93c5fd"],
-  ["#f472b6", "#c4b5fd"],
-  ["#7dd3fc", "#bef264"],
+  [HIGHLIGHT, HIGHLIGHT_LIGHT],
+  [HIGHLIGHT, HIGHLIGHT_DEEP],
+  [HIGHLIGHT_LIGHT, HIGHLIGHT],
+  [HIGHLIGHT, HIGHLIGHT_AMBER],
 ];
-export const HAND: readonly [string, string] = ["#fbbf24", "#fde68a"];
+export const STATE_COLORS: Readonly<Record<CometState, readonly [string, string]>> = {
+  idle: [HIGHLIGHT, HIGHLIGHT],
+  listen: [HIGHLIGHT, HIGHLIGHT_LIGHT],
+  think: [HIGHLIGHT, HIGHLIGHT_DEEP],
+  act: [HIGHLIGHT, HIGHLIGHT_AMBER],
+  done: [SUPPORT, INK],
+  hand: ["#fbbf24", "#fde68a"],
+};
+export const HAND: readonly [string, string] = STATE_COLORS.hand;
 export const BLEND_MS = 450;
 
 type Rgb = [number, number, number];
 
-export function hexToRgb(hex: string): Rgb {
+function hexToRgb(hex: string): Rgb {
   return [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)) as Rgb;
 }
 

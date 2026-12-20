@@ -1,5 +1,5 @@
 export type BrainKind = "gemini_live" | "cloud" | "local" | "cli";
-export type BrainProvider = "compatible" | "codex" | "claude";
+type BrainProvider = "compatible" | "codex" | "claude";
 
 /** The endpoint URL is editable for cloud and local text brains, not Gemini Live or CLI brains. */
 export function endpointUrlVisible(kind: BrainKind, provider: BrainProvider): boolean {

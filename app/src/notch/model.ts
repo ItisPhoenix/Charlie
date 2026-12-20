@@ -1,6 +1,6 @@
 /** Beside the cursor, or at the notch. */
 export type Place = "cursor" | "notch";
-export type Theme = "dark" | "light" | "system";
+type Theme = "dark" | "light" | "system";
 /** Closed island style: the classic clock or the thin minimized line. */
 export type ClosedStyle = "clock" | "line";
 /** Legacy saved closed styles: the old small pill becomes the clock, mini/minimized becomes the line. */
@@ -43,7 +43,7 @@ export const PILL_HEIGHT = 36;
 /** Width of each curved shoulder (matches the island's). */
 export const SHOULDER = 20;
 export const CLOSED_NOTCH_SIZE: Size = { width: 176, height: 36 };
-export const PAUSED_SIZE: Size = { width: 240, height: 36 };
+const PAUSED_SIZE: Size = { width: 240, height: 36 };
 export const REWIND_CARD_HEIGHT = 96;
 /** Floating always-listening controls: room for Pause/Resume and Stop beside the mic and screen buttons. */
 export const LIVE_PILL_WIDTH = 300;
@@ -65,7 +65,7 @@ export function isAlwaysListening(state: NotchState): boolean {
 }
 
 /** Where a state is shown: the floating pill owns listening states/status while visible, everything else stays on the notch. */
-export type StateTarget = "pill" | "notch";
+type StateTarget = "pill" | "notch";
 
 /** True when a state is a listening-session status/error from Gemini Live or the local loop. */
 export function isListeningStatus(state: NotchState & { from?: string }): boolean {
@@ -211,8 +211,8 @@ export function reconnectCaption(seconds = 3): string {
 
 /** A status or reconnecting payload rendered by the floating pill's status row. */
 export type LiveStatusState = Extract<NotchState, { kind: "status" | "reconnecting" }>;
-export type ListeningStatusTone = "retrying" | "failed";
-export interface ListeningStatusSummary {
+type ListeningStatusTone = "retrying" | "failed";
+interface ListeningStatusSummary {
   /** Amber while connecting/retrying, red for a failure. */
   tone: ListeningStatusTone;
   /** One-line text shown in the pill; the full reason stays in `full`. */
@@ -265,7 +265,7 @@ export const SETTINGS_SIZE: Size = {
 };
 
 /** Settings stays open when focus leaves; only Esc, the close X or the fold button dismiss it. */
-export type SettingsTrigger = "esc" | "x" | "fold" | "blur";
+type SettingsTrigger = "esc" | "x" | "fold" | "blur";
 export function settingsClosesOn(trigger: SettingsTrigger): boolean {
   return trigger === "esc" || trigger === "x" || trigger === "fold";
 }

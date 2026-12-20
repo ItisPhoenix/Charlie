@@ -48,12 +48,6 @@ fn still_current(generation: u64) -> bool {
     GENERATION.load(Ordering::Acquire) == generation
 }
 
-/// The overlay label under the current cursor, for scripted lessons.
-pub(crate) fn cursor_overlay_label() -> Option<String> {
-    let (x, y) = cursor_position()?;
-    overlays().into_iter().find(|overlay| overlay.contains(x, y)).map(|overlay| overlay.label)
-}
-
 /// The overlay under a global physical point and its full monitor rectangle.
 pub(crate) fn overlay_for_point(x: i32, y: i32) -> Option<(String, (i32, i32, u32, u32))> {
     let overlay = overlays().into_iter().find(|overlay| overlay.contains(x, y))?;

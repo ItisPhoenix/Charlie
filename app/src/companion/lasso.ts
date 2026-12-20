@@ -1,5 +1,5 @@
 export type Point = { x: number; y: number };
-export type Region = { x: number; y: number; width: number; height: number };
+type Region = { x: number; y: number; width: number; height: number };
 
 const MIN_POINTS = 6;
 const MIN_SIDE = 12;

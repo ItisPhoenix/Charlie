@@ -3,7 +3,7 @@
  * The catalog is metadata for Classic OpenAI-compatible endpoints; the saved base URL stays authoritative.
  */
 
-export type ProviderGroup = "cloud" | "local";
+type ProviderGroup = "cloud" | "local";
 
 export interface ModelProvider {
   id: string;
@@ -20,7 +20,7 @@ export interface ModelProvider {
 
 export const GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
 export const CUSTOM_PROVIDER = "custom";
-export const CUSTOM_PROVIDER_LABEL = "Custom endpoint";
+const CUSTOM_PROVIDER_LABEL = "Custom endpoint";
 
 const normalizeUrl = (value: string): string => value.trim().replace(/\/+$/, "").toLowerCase();
 

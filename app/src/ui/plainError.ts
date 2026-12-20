@@ -1,4 +1,4 @@
-export interface PlainError {
+interface PlainError {
   /** Short, plain-language line safe to show in the interface. */
   text: string;
   /** Original detail, kept for hover titles and support reports. */

@@ -53,7 +53,6 @@ pub(crate) type Rect = (i32, i32, i32, i32);
 pub(crate) struct Control {
     pub role: &'static str,
     pub name: String,
-    pub value: String,
     pub rect: Rect,
 }
 
@@ -131,7 +130,7 @@ pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, Strin
         elevated: elevated_above_us(hwnd),
         process,
         title,
-        controls: controls.into_iter().map(|(role, name, value, rect)| Control { role, name: name.to_lowercase(), value, rect }).collect(),
+        controls: controls.into_iter().map(|(role, name, _, rect)| Control { role, name: name.to_lowercase(), rect }).collect(),
         window: window_rect(hwnd),
     }
 }
@@ -293,7 +292,7 @@ mod tests {
             process: "chrome.exe".into(),
             controls: controls
                 .iter()
-                .map(|(r, n)| Control { role: r, name: n.to_string(), value: String::new(), rect: (0, 0, 0, 0) })
+                .map(|(r, n)| Control { role: r, name: n.to_string(), rect: (0, 0, 0, 0) })
                 .collect(),
             ..Front::default()
         }

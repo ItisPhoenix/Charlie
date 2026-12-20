@@ -1,6 +1,6 @@
 import { Row } from "./Row";
 
-export interface FieldProps {
+interface FieldProps {
   label: string;
   hint?: string;
   value: string;

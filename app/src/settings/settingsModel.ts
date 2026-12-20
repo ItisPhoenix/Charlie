@@ -3,7 +3,7 @@ import type { BrainKind } from "./brainUrl";
 
 export type PageId = "brain" | "voice" | "control" | "island" | "downloads" | "shortcuts" | "connections" | "advanced" | "diagnostics" | "about";
 
-export interface PageDef {
+interface PageDef {
   id: PageId;
   name: string;
   line: string;
@@ -250,10 +250,10 @@ export function cliAppName(provider: string): string {
   return provider === "claude" ? "Claude Code" : "Codex";
 }
 
-export const CLICK_CHECK_NOTE = "Uses Laya first. If Laya is not sure, your brain makes the call.";
-export const CLICK_CHECK_LOCAL_END = "Nothing leaves your PC.";
-export const CLICK_CHECK_REMOTE_END = "Laya runs on this PC.";
-export const CLICK_CHECK_OFF = "Charlie clicks without a second check. It may click the wrong thing more often.";
+const CLICK_CHECK_NOTE = "Uses Laya first. If Laya is not sure, your brain makes the call.";
+const CLICK_CHECK_LOCAL_END = "Nothing leaves your PC.";
+const CLICK_CHECK_REMOTE_END = "Laya runs on this PC.";
+const CLICK_CHECK_OFF = "Charlie clicks without a second check. It may click the wrong thing more often.";
 
 /** Click check note: the privacy sentence only appears when the brain runs on this PC. */
 export function clickCheckNote(localBrain: boolean, enabled: boolean): string {

@@ -4,7 +4,7 @@ import { validateModelBuffer, type MeshAnchor } from "./real3dMeta";
 
 const MODEL_STAGE_SIZE = 2.4;
 
-export interface PreparedRealModel {
+interface PreparedRealModel {
   root: THREE.Group;
   meshes: MeshAnchor[];
   bounds: THREE.Box3;

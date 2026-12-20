@@ -18,7 +18,7 @@ const MAX_DPR = 2;
 const DEFAULT_CAMERA = { yaw: 0.6056, pitch: 0.3935, distance: 6.838 };
 
 /** Material parameters per validated material preset; used by createPartMaterial and unit tests. */
-export interface MaterialPresetSpec {
+interface MaterialPresetSpec {
   metalness: number;
   roughness: number;
   clearcoat: number;
@@ -121,7 +121,7 @@ export function gearShape(teeth: number, outer: number, inner: number, holeRadiu
 }
 
 /** Expands typed 2D outline steps (points and arcs) into polygon/profile points. */
-export function outlineStepPoints(steps: OutlineStep[]): Array<[number, number]> {
+function outlineStepPoints(steps: OutlineStep[]): Array<[number, number]> {
   const points: Array<[number, number]> = [];
   for (const step of steps) {
     if (step.arc) {
@@ -138,14 +138,14 @@ export function outlineStepPoints(steps: OutlineStep[]): Array<[number, number]>
   return points;
 }
 
-export function profileShape(profile: Array<[number, number]>): THREE.Shape {
+function profileShape(profile: Array<[number, number]>): THREE.Shape {
   const shape = new THREE.Shape(profile.map(([x, y]) => new THREE.Vector2(x, y)));
   shape.closePath();
   return shape;
 }
 
 /** Adds validated circles and polygons as holes cut through a THREE.Shape outline. */
-export function applyHoles(shape: THREE.Shape, holes: Hole3d[]): void {
+function applyHoles(shape: THREE.Shape, holes: Hole3d[]): void {
   for (const hole of holes) {
     if (hole.points && hole.points.length >= 3) {
       const path = new THREE.Path(hole.points.map(([x, y]) => new THREE.Vector2(x, y)));
@@ -178,7 +178,7 @@ export function extrudeShape(part: Part3d, extraHoles: Hole3d[] = []): THREE.Sha
   return null;
 }
 
-export function subtractOutlinePoints(part: Part3d): Array<[number, number]> | null {
+function subtractOutlinePoints(part: Part3d): Array<[number, number]> | null {
   if (part.shape === "extrude") return part.profile && part.profile.length >= 3 ? part.profile : null;
   if (part.shape === "shape") {
     const points = outlineStepPoints(part.outline2d ?? []);
@@ -320,11 +320,11 @@ function labelSprite(text: string): THREE.Sprite {
     width = Math.min(480, Math.ceil(context.measureText(text).width) + 36);
     canvas.width = width;
     context.font = font;
-    context.fillStyle = "rgba(12, 14, 24, 0.82)";
+    context.fillStyle = "rgba(24, 24, 26, 0.9)";
     context.beginPath();
     context.roundRect(2, 22, width - 4, 84, 20);
     context.fill();
-    context.fillStyle = "#f4f4fb";
+    context.fillStyle = "#f4f1ea";
     context.textBaseline = "middle";
     context.fillText(text, 18, 65);
   }

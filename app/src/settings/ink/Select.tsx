@@ -2,12 +2,12 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { CHEVRON_ICON } from "./icons";
 import { Row } from "./Row";
 
-export interface SelectOption {
+interface SelectOption {
   value: string;
   label: string;
 }
 
-export interface InkSelectProps {
+interface InkSelectProps {
   label: string;
   hint?: string;
   value: string;

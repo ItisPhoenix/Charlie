@@ -1,6 +1,6 @@
 /** Routing rules for `companion://say` payloads shared by Classic and Realtime modes. */
 
-export interface SayRouting {
+interface SayRouting {
   turn: number;
   say: string;
   voiced: boolean;

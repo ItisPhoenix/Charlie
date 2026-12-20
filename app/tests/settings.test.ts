@@ -9,6 +9,7 @@ import {
   AUDIO_OUTPUT_OPTIONS,
   BRAIN_HINTS,
   BRAIN_OPTIONS,
+  CLI_APP_OPTIONS,
   CLOSED_STYLE_OPTIONS,
   CONTROL_MODE_OPTIONS,
   LISTEN_OPTIONS,
@@ -124,9 +125,12 @@ describe("brain kind settings", () => {
     expect(LIVE_SILENCE_OPTIONS.map((option) => [option.label, option.value])).toEqual([["Short", "350"], ["Normal", "700"], ["Long", "1000"]]);
     expect(LIVE_SENSITIVITY_OPTIONS.map((option) => [option.label, option.value])).toEqual([["Normal", "low"], ["Sensitive", "high"]]);
     expect(LIVE_SCREEN_OPTIONS.map((option) => [option.label, option.value])).toEqual([["When it changes", "frames"], ["Only when I ask", "on_ask"], ["Never", "off"]]);
-    for (const field of ["liveSilenceMs", "liveSensitivity", "liveScreen", "liveVoice", "liveLanguage", "backupBrain"]) {
+    for (const field of ["liveSilenceMs", "liveSensitivity", "liveScreen", "liveVoice", "backupBrain"]) {
       expect(brainForm).toContain(field);
     }
+    expect(brainForm).not.toContain("liveLanguage");
+    expect(brainForm).not.toContain('label="Language"');
+    expect(brainApi).not.toContain("liveLanguage");
     expect(brainForm).toContain('title="Gemini Live only"');
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
     expect(brainForm).toContain("Coding apps as the brain");
@@ -146,9 +150,10 @@ describe("brain kind settings", () => {
     expect(brainForm).toMatch(/\{displayKind === "local" && localFields\}/);
     expect(brainForm).toMatch(/\{displayKind === "cloud" && cloudFields\}/);
     expect(brainForm).toMatch(/label="Long tasks and backup"[\s\S]*\{backupBrain === "local" && localFields\}[\s\S]*\{backupBrain === "cloud" && cloudFields\}[\s\S]*\{backupBrain === "cli" &&/);
-    expect(brainForm).toContain('{ value: "codex", label: "ChatGPT" }');
-    expect(brainForm).toContain('{ value: "claude", label: "Claude" }');
-    expect(brainForm).toMatch(/<Field label="Model" hint="Empty uses the app's default" value=\{cliModel\} onChange=\{setCliModel\}/);
+    expect(brainForm).toMatch(/<Field label="Model" hint=\{`\$\{appName\} · empty uses the app's default`\} value=\{cliModel\} onChange=\{setCliModel\}/);
+    expect(CLI_APP_OPTIONS.map((option) => option.value)).toEqual(["codex", "claude"]);
+    expect(brainForm).toMatch(/<Segmented label="App"[^>]*options=\{CLI_APP_OPTIONS\}/);
+    expect(brainForm).toContain('hint="Also picks the app for a Gemini Live backup"');
   });
 
   it("gemini_live_backup_saves_endpoint_fields_without_touching_live", () => {
@@ -447,7 +452,8 @@ describe("Ink settings pages", () => {
     expect(read("src/settings/ink/Row.tsx")).toMatch(/ink-row-text/);
     expect(aboutPage).toContain("TextRow");
     expect(aboutPage).toMatch(/<TextRow label="Charlie" hint="Free and open source \(MIT\)"/);
-    expect(aboutPage).not.toContain("<Toggle");
+    expect(aboutPage).toContain("Automatic updates");
+    expect(aboutPage).toContain("Channel");
     expect(aboutPage).not.toContain("<Select");
     expect(read("src/island/views.ts")).toContain("Pin apps in Settings, Island.");
   });
@@ -482,16 +488,15 @@ describe("Ink settings pages", () => {
   });
 
   it("hint_contrast_meets_aa", () => {
-    expect(inkTokens).toContain("--ink-pFg2: #8f929d;");
-    expect(inkTokens).toContain("--ink-colour-hintOnLight: #5b6070");
-    expect(themeCss).toMatch(/--ink-pFg2:\s*#5b6070;/);
+    expect(inkTokens).toContain("--ink-pFg2: #8a877f;");
+    expect(inkTokens).toContain("--ink-colour-hintOnLight: #67635b;");
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-pFg2:\s*#67635b;/);
     expect(inkCss).toMatch(/\.ink-row-hint\s*\{[^}]*color:\s*var\(--ink-pFg2\)/);
     expect(inkCss).toMatch(/\.ink-note\s*\{[^}]*color:\s*var\(--ink-pFg\)/);
-    expect(contrast("#8f929d", "#000000")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#8f929d", "#121214")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#8f929d", "#1c1c1f")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#5b6070", "#ffffff")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#5b6070", "#f1f2f4")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#8a877f", "#18181a")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#8a877f", "#202023")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#67635b", "#f6f3ec")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#1a1a1a", "#ffd84d")).toBeGreaterThanOrEqual(4.5);
     expect(onboardingCss + settingsCss).toContain("var(--ink-pFg2)");
   });
 
@@ -521,15 +526,32 @@ describe("island and advanced settings", () => {
     expect(islandPage).toContain("glassNotch");
     expect(islandPage).toContain('label="Glass"');
     const notch = read("src/notch/notch.ts");
-    expect(notch).toContain("shape.dataset.surface = next.glassNotch ? \"glass\" : \"solid\"");
+    expect(notch).toContain('shape.dataset.surface = next.glassNotch ? "glass" : "solid"');
     expect(notch).toContain('surface: prefs.glassNotch ? "glass" : "solid"');
     expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
     expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(themeCss).toContain("--ink-glassBg:");
-    expect(themeCss).toMatch(/html\[data-theme="light"\]\s*\{[^}]*--ink-glassBg:/);
+    expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*blur\(22px\)/);
+    expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
+    expect(inkTokens).toContain("--ink-glassBg: rgba(24,24,26,.72);");
+    expect(inkTokens).toContain("--ink-glassBorder: rgba(244,241,234,.24);");
+    expect(inkTokens).toContain("--ink-glassHi: rgba(255,255,255,.10);");
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(255,255,255,\.80\);/);
+    expect(themeCss).toContain("backdrop-filter: blur(22px) saturate(140%);");
+    expect(themeCss).toContain("html[data-glass=\"true\"] .ui-kit-item:not(.ui-kit-object3d)");
+    expect(themeCss).not.toContain("saturate(160%)");
   });
 
-  it("settings_look_shows_exactly_closed_style_glass_and_bigger_player", () => {
+  it("glass_light_keeps_body_and_muted_text_readable", () => {
+    const paperGlass = composite([246, 243, 236], 0.86, "#14161f");
+    expect(contrast("#1a1a1a", paperGlass)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#33302b", paperGlass)).toBeGreaterThanOrEqual(4.5);
+    const graphiteGlass = composite([24, 24, 26], 0.72, "#ffffff");
+    expect(contrast("#f4f1ea", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#dedad0", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("settings_look_shows_closed_style_glass_and_bigger_player", () => {
     expect(CLOSED_STYLE_OPTIONS.map((option) => [option.value, option.label])).toEqual([
       ["clock", "Clock"],
       ["line", "Minimized line"],
@@ -666,4 +688,12 @@ function contrast(foreground: string, background: string): number {
   const first = luminance(foreground);
   const second = luminance(background);
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+}
+
+function composite(rgb: [number, number, number], alpha: number, background: string): string {
+  const value = background.replace("#", "");
+  const channels = [0, 2, 4].map((offset, index) =>
+    Math.round(rgb[index] * alpha + Number.parseInt(value.slice(offset, offset + 2), 16) * (1 - alpha)),
+  );
+  return `#${channels.map((part) => part.toString(16).padStart(2, "0")).join("")}`;
 }

@@ -62,7 +62,7 @@ export function jobElapsed(job: Job, nowMs: number): string {
 }
 
 /** The long-task row: spinner, task text, runner, elapsed and cancel, or the finished job's result. */
-export function jobRowView(job: Job, nowMs: number): string {
+function jobRowView(job: Job, nowMs: number): string {
   if (job.status !== "running") {
     const result = job.output?.trim() || job.status;
     const failed = job.status !== "done";
@@ -94,7 +94,7 @@ export function jobRowView(job: Job, nowMs: number): string {
 }
 
 /** The pill's listening status row: amber while connecting/retrying, red on failure, with the same Pause/Stop controls. */
-export function statusRowView(listen: LiveListenState | null, status: LivePillStatus, expanded: boolean): string {
+function statusRowView(listen: LiveListenState | null, status: LivePillStatus, expanded: boolean): string {
   const summary = listeningStatusSummary(status);
   const tone = summary.tone === "failed" ? "pill-failed" : "pill-amber";
   const icon = summary.tone === "failed" ? statusAlertIcon : statusSpinIcon;
@@ -109,7 +109,7 @@ export function statusRowView(listen: LiveListenState | null, status: LivePillSt
 }
 
 /** The full reason shown under the pill after tapping the status text; hover shows the same title. */
-export function statusDetailView(status: LivePillStatus): string {
+function statusDetailView(status: LivePillStatus): string {
   const summary = listeningStatusSummary(status);
   return `<div class="livepill-status-detail" role="note" data-tauri-drag-region="deep">${esc(summary.full)}</div>`;
 }

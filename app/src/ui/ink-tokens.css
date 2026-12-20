@@ -1,4 +1,4 @@
-/* Charlie Ink design tokens. Values mirror docs/design/ink/tokens.json exactly. */
+/* Charlie brand and Ink design tokens. The single runtime token source for every app surface. */
 @font-face {
   font-family: "Geist";
   font-style: normal;
@@ -15,42 +15,51 @@
 }
 
 :root {
+  /* Margin notes brand */
+  --brand-highlight: #ffd84d;
+  --brand-pencil: #e5484d;
+  --brand-support: #8a877f;
+  --brand-ground: #18181a;
+  --brand-ink: #f4f1ea;
+  --brand-highlightInk: #1a1a1a;
+  --brand-pencilInk: #18181a;
+
   --ink-font: 'Geist', system-ui, sans-serif;
   --ink-mono: 'Geist Mono', ui-monospace, monospace;
-  --ink-desk: linear-gradient(165deg,#1d2331 0%,#2a2f45 55%,#4a3b52 100%);
-  --ink-deskFg: #d9dbe6;
-  --ink-pBg: #000000;
-  --ink-pTop: #000000;
-  --ink-nBgSolid: #000000;
-  --ink-pFg: #f5f5f7;
-  --ink-pFg2: #8f929d;
-  --ink-pLine: rgba(255,255,255,.09);
-  --ink-pBd: 1px solid transparent;
+  --ink-desk: #18181a;
+  --ink-deskFg: #f4f1ea;
+  --ink-pBg: #18181a;
+  --ink-pTop: #18181a;
+  --ink-nBgSolid: #202023;
+  --ink-pFg: #f4f1ea;
+  --ink-pFg2: #8a877f;
+  --ink-pLine: rgba(244,241,234,.14);
+  --ink-pBd: 1px solid #35353b;
   --ink-pSh: 0 24px 60px rgba(0,0,0,.55);
   --ink-nSh: 0 8px 22px rgba(0,0,0,.35);
   --ink-pR: 28px;
   --ink-nR: 18px;
   --ink-shN: 14px;
   --ink-shSmN: 8px;
-  --ink-cBg: #121214;
-  --ink-cBd: 1px solid rgba(255,255,255,.05);
+  --ink-cBg: #202023;
+  --ink-cBd: 1px solid #2f2f34;
   --ink-cR: 18px;
   --ink-cSh: none;
-  --ink-navBg: rgba(255,255,255,.10);
-  --ink-navFg: #ffffff;
-  --ink-navFg0: #a3a6b1;
+  --ink-navBg: rgba(244,241,234,.10);
+  --ink-navFg: #f4f1ea;
+  --ink-navFg0: #8a877f;
   --ink-navR: 12px;
   --ink-navBar: transparent;
   --ink-navSh: none;
-  --ink-segBg: #1c1c1f;
+  --ink-segBg: #131315;
   --ink-segBd: 1px solid transparent;
   --ink-segR: 12px;
   --ink-segIn: none;
-  --ink-thBg: #f5f5f7;
-  --ink-thFg: #000000;
-  --ink-thSh: 0 2px 8px rgba(0,0,0,.45);
+  --ink-thBg: #ffd84d;
+  --ink-thFg: #1a1a1a;
+  --ink-thSh: none;
   --ink-thR: 9px;
-  --ink-segFg: #c3c5ce;
+  --ink-segFg: #b9b5ab;
   --ink-thW8: 600;
   --ink-tW: 46px;
   --ink-tH: 28px;
@@ -58,61 +67,62 @@
   --ink-kTop: 2px;
   --ink-kL: 2px;
   --ink-kX: 18px;
-  --ink-tOn: #5ee6f5;
-  --ink-tOff: #38383c;
-  --ink-tOnBd: 1px solid #5ee6f5;
-  --ink-tOffBd: 1px solid #38383c;
-  --ink-kOn: #ffffff;
-  --ink-kOff: #ffffff;
-  --ink-kSh: 0 2px 4px rgba(0,0,0,.35);
+  --ink-tOn: #f4f1ea;
+  --ink-tOff: #35353b;
+  --ink-tOnBd: 1px solid #f4f1ea;
+  --ink-tOffBd: 1px solid #35353b;
+  --ink-kOn: #18181a;
+  --ink-kOff: #f4f1ea;
+  --ink-kSh: none;
   --ink-tIn: none;
-  --ink-bBg: #f5f5f7;
-  --ink-bFg: #000000;
-  --ink-bBd: 1px solid #f5f5f7;
+  --ink-bBg: #f4f1ea;
+  --ink-bFg: #18181a;
+  --ink-bBd: 1px solid #f4f1ea;
   --ink-bSh: none;
   --ink-bR: 999px;
   --ink-bH: 36px;
   --ink-bW: 600;
-  --ink-b2Bg: #1f1f22;
-  --ink-b2Fg: #f5f5f7;
-  --ink-b2Bd: 1px solid #2c2c30;
+  --ink-b2Bg: #19191b;
+  --ink-b2Fg: #f4f1ea;
+  --ink-b2Bd: 1px solid #35353b;
   --ink-b2Sh: none;
   --ink-iconR: 12px;
-  --ink-fBg: #1c1c1f;
-  --ink-fBd: 1px solid #2a2a2e;
+  --ink-fBg: #131315;
+  --ink-fBd: 1px solid #35353b;
   --ink-fR: 12px;
   --ink-fSh: none;
   --ink-chipR: 999px;
-  --ink-acc: #5ee6f5;
-  --ink-accSoft: rgba(94,230,245,.14);
-  --ink-accFg: #5ee6f5;
-  --ink-ok: #4ade80;
+  --ink-acc: #ffd84d;
+  --ink-accSoft: rgba(255,216,77,.16);
+  --ink-accFg: #1a1a1a;
+  --ink-ok: #8a877f;
   --ink-amberFg: #f5a524;
+  --ink-focus: rgba(244,241,234,.6);
   --ink-ease: cubic-bezier(.32,.72,0,1);
   --ink-dur: .38s;
   --ink-drop: .62s;
   --ink-fadeDelay: .22s;
-  --ink-kbdBg: #1c1c1f;
-  --ink-kbdBd: 1px solid #333338;
-  --ink-kbdFg: #e6e6ea;
+  --ink-kbdBg: #19191b;
+  --ink-kbdBd: 1px solid #35353b;
+  --ink-kbdFg: #f4f1ea;
   --ink-kbdR: 7px;
   --ink-kbdSh: none;
-  --ink-pillBtn: #1f1f22;
+  --ink-pillBtn: #19191b;
   --ink-artR: 12px;
-  --ink-chatBg: #000000;
+  --ink-chatBg: #202023;
   --ink-chatR: 22px;
   --ink-chatTail: false;
   --ink-bubR: 16px;
   --ink-sendR: 50%;
 
   /* Named colours from tokens.json plus the one danger tone used by Stop/remove controls. */
-  --ink-colour-accent: #5ee6f5;
-  --ink-colour-accentSoft: rgba(94,230,245,.14);
-  --ink-colour-ok: #4ade80;
+  --ink-colour-accent: #ffd84d;
+  --ink-colour-accentSoft: rgba(255,216,77,.16);
+  --ink-colour-ok: #8a877f;
   --ink-colour-amber: #f5a524;
-  --ink-colour-danger: #ff7b7b;
-  --ink-colour-hintOnDark: #8f929d;
-  --ink-colour-hintOnLight: #5b6070 (Light theme not designed yet);
+  --ink-colour-danger: #e5484d;
+  --ink-colour-hintOnDark: #8a877f;
+  --ink-colour-hintOnLight: #67635b;
 
   /* Motion summary values. */
   --ink-motion-ease: cubic-bezier(.32,.72,0,1);
@@ -124,8 +134,146 @@
   --ink-motion-navHover: brightness(1.18);
   --ink-motion-voiceBars: cbar 1s ease-in-out infinite;
   --ink-motion-spinner: cspin 1s linear infinite;
-  --ink-motion-glow: cglow 2.4s ease-in-out infinite;
   --ink-motion-captionTicker: ctick 12s linear infinite;
+
+  /* The one hand-drawn highlighter swipe, a fixed inline SVG (never randomised or animated). */
+  --ink-hl-swipe: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20140%2044'%20preserveAspectRatio='none'%3E%3Cpath%20fill='%23ffd84d'%20d='M4%2012%20C18%205%2034%2010%2052%206%20C72%202%2092%2010%20111%206%20C124%203%20134%206%20137%209%20C140%2016%20138%2025%20134%2031%20C124%2039%20106%2033%2086%2038%20C64%2043%2042%2035%2024%2039%20C13%2041%205%2035%203%2028%20C1%2022%202%2016%204%2012%20Z'/%3E%3C/svg%3E");
+
+  /* Optional Glass finish: translucent graphite, 1px light hairline, faint top sheen. */
+  --ink-glassBg: rgba(24,24,26,.72);
+  --ink-glassBorder: rgba(244,241,234,.24);
+  --ink-glassHi: rgba(255,255,255,.10);
+  --ink-glassSh: 0 24px 54px rgba(6,8,18,.30);
+}
+
+html[data-theme="light"] {
+  --brand-highlight: #ffd84d;
+  --brand-pencil: #e5484d;
+  --brand-support: #8a877f;
+  --brand-ground: #f6f3ec;
+  --brand-ink: #1a1a1a;
+  --brand-highlightInk: #1a1a1a;
+  --brand-pencilInk: #18181a;
+
+  --ink-desk: #f6f3ec;
+  --ink-deskFg: #1a1a1a;
+  --ink-pBg: #f6f3ec;
+  --ink-pTop: #f6f3ec;
+  --ink-nBgSolid: #fbf9f3;
+  --ink-pFg: #1a1a1a;
+  --ink-pFg2: #67635b;
+  --ink-pLine: rgba(24,24,26,.13);
+  --ink-pBd: 1px solid #d7d1c4;
+  --ink-pSh: 0 18px 48px rgba(24,24,26,.16), 0 2px 8px rgba(24,24,26,.08);
+  --ink-nSh: 0 6px 18px rgba(24,24,26,.12);
+  --ink-cBg: #fbf9f3;
+  --ink-cBd: 1px solid #ddd7cb;
+  --ink-navBg: rgba(24,24,26,.07);
+  --ink-navFg: #1a1a1a;
+  --ink-navFg0: #67635b;
+  --ink-segBg: #f1ede4;
+  --ink-thBg: #ffd84d;
+  --ink-thFg: #1a1a1a;
+  --ink-segFg: #55524b;
+  --ink-tOn: #1a1a1a;
+  --ink-tOff: #e7e2d7;
+  --ink-tOnBd: 1px solid #1a1a1a;
+  --ink-tOffBd: 1px solid #c9c3b6;
+  --ink-kOn: #fbf9f3;
+  --ink-kOff: #fbf9f3;
+  --ink-bBg: #1a1a1a;
+  --ink-bFg: #f6f3ec;
+  --ink-bBd: 1px solid #1a1a1a;
+  --ink-b2Bg: #f1ede4;
+  --ink-b2Fg: #1a1a1a;
+  --ink-b2Bd: 1px solid #d7d1c4;
+  --ink-fBg: #fbf9f3;
+  --ink-fBd: 1px solid #d2ccbf;
+  --ink-acc: #ffd84d;
+  --ink-accSoft: rgba(255,216,77,.20);
+  --ink-accFg: #1a1a1a;
+  --ink-ok: #67635b;
+  --ink-amberFg: #92400e;
+  --ink-focus: rgba(26,26,26,.6);
+  --ink-kbdBg: #f1ede4;
+  --ink-kbdBd: 1px solid #d7d1c4;
+  --ink-kbdFg: #1a1a1a;
+  --ink-pillBtn: #f1ede4;
+  --ink-chatBg: #fbf9f3;
+  --ink-colour-ok: #67635b;
+
+  /* Paper glass is raised from the reference .64 so text keeps AA contrast over dark content. */
+  --ink-glassBg: rgba(246,243,236,.86);
+  --ink-glassBorder: rgba(255,255,255,.80);
+  --ink-glassHi: rgba(255,255,255,.48);
+  --ink-glassSh: 0 24px 54px rgba(70,45,20,.18);
+}
+
+/* Glass finish: inner cards, controls and secondary text follow the translucent surface. */
+html[data-glass="true"] {
+  --ink-pFg2: #dedad0;
+  --ink-navFg0: #dedad0;
+  --ink-ok: #dedad0;
+  --ink-segFg: #dedad0;
+  --ink-cBg: rgba(18,18,20,.44);
+  --ink-cBd: 1px solid rgba(244,241,234,.20);
+  --ink-segBg: rgba(18,18,20,.40);
+  --ink-b2Bg: rgba(18,18,20,.44);
+  --ink-b2Bd: 1px solid rgba(244,241,234,.24);
+  --ink-fBg: rgba(18,18,20,.44);
+  --ink-fBd: 1px solid rgba(244,241,234,.26);
+  --ink-pLine: rgba(244,241,234,.20);
+  --ink-kbdBg: rgba(18,18,20,.44);
+  --ink-kbdBd: 1px solid rgba(244,241,234,.24);
+  --ink-pillBtn: rgba(18,18,20,.44);
+  --ink-navBg: rgba(244,241,234,.14);
+  --ink-chatBg: var(--ink-glassBg);
+}
+html[data-theme="light"][data-glass="true"] {
+  --ink-pFg2: #33302b;
+  --ink-navFg0: #33302b;
+  --ink-ok: #33302b;
+  --ink-segFg: #33302b;
+  --ink-cBg: rgba(251,249,243,.55);
+  --ink-cBd: 1px solid rgba(26,26,26,.14);
+  --ink-segBg: rgba(255,255,255,.26);
+  --ink-b2Bg: rgba(255,255,255,.26);
+  --ink-b2Bd: 1px solid rgba(26,26,26,.16);
+  --ink-fBg: rgba(255,255,255,.46);
+  --ink-fBd: 1px solid rgba(26,26,26,.18);
+  --ink-pLine: rgba(26,26,26,.14);
+  --ink-kbdBg: rgba(255,255,255,.46);
+  --ink-kbdBd: 1px solid rgba(26,26,26,.18);
+  --ink-pillBtn: rgba(255,255,255,.26);
+  --ink-navBg: rgba(255,255,255,.40);
+  --ink-chatBg: var(--ink-glassBg);
+}
+
+/* The one shared highlighter swipe behind a live word: fixed hand-drawn shape, stretched to the word. */
+.hl {
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+  display: inline-block;
+  max-width: 100%;
+  padding: 4px 12px 5px;
+  margin: -3px -7px;
+  background: var(--ink-hl-swipe) center / 100% 100% no-repeat;
+  color: var(--brand-highlightInk);
+  font-weight: 600;
+  white-space: nowrap;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+/* Text under 13px (tabs, chips, steps): the same shape as an underline at ~45% height, in ink. */
+.hl-low {
+  padding: 2px 8px 7px;
+  margin: -2px -3px;
+  background-position: left bottom;
+  background-size: 100% 45%;
+  color: var(--ink-pFg);
 }
 
 @keyframes cdrop { from{clip-path:inset(0 calc(50% - 88px) calc(100% - 36px) calc(50% - 88px) round 0 0 18px 18px)}to{clip-path:inset(0 0 0 0 round 0)} }
@@ -134,4 +282,3 @@
 @keyframes cbar { 0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)} }
 @keyframes ctick { 0%{transform:translateX(0)}100%{transform:translateX(-50%)} }
 @keyframes cspin { to{transform:rotate(360deg)} }
-@keyframes cglow { 0%,100%{opacity:.55}50%{opacity:1} }

@@ -44,6 +44,21 @@ cargo test --offline --locked --lib
 - **Code style.** TypeScript/React lives in `app/src/`, Rust in `app/src-tauri/src/`. Comments explain what and why, not history or dates. Do not add blanket lint disables or config-wide rule switches; rules in `oxlint.config.ts` are enabled one at a time with fixes or a written reason. If a specific line genuinely needs an exception, scope it narrowly with a written explanation.
 - Keep responses and UI free of filler; fix layout rather than adding helper taglines.
 
+## Releasing
+
+1. Bump the version in `app/package.json`, `app/src-tauri/Cargo.toml` and `app/src-tauri/tauri.conf.json`.
+2. Update `RELEASE_NOTES.md` with a `## <version>` section for the release.
+3. Commit the changes, tag the release and push the tag:
+
+   ```powershell
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+Pushing a `v*.*.*` tag runs `.github/workflows/release.yml`, which builds the NSIS installer, writes and signs `latest.json`, and publishes the installer and manifest to the GitHub Release. Tags with a hyphen (for example `v0.2.0-beta.1`) are published as prereleases.
+
+One-time setup: add the repository secret `UPDATE_SIGNING_KEY` containing the PEM private key contents. Generate the key pair with `node scripts/sign-update.mjs keygen update-signing.pem`; the command writes the private key to the local file and prints the base64 public key. Keep the private key secret and never commit it (the public key is embedded in `app/src-tauri/src/updater.rs`). The workflow writes the secret to a temporary file only to sign the manifest and deletes it afterwards.
+
 ## Documentation to update
 
 Update the affected docs in the same change:

@@ -16,11 +16,11 @@
 }
 .settings * { box-sizing: border-box; }
 .settings button:focus-visible, .settings input:focus-visible, .settings textarea:focus-visible {
-  outline: 2px solid var(--ink-acc);
+  outline: 2px solid var(--ink-focus);
   outline-offset: 2px;
 }
 .settings .ink-seg button:focus-visible, .settings .ink-toggle:focus-visible, .settings [role="radio"]:focus-visible, .settings [role="switch"]:focus-visible {
-  outline: 2px solid var(--ink-acc);
+  outline: 2px solid var(--ink-focus);
   outline-offset: 2px;
 }
 
@@ -108,7 +108,7 @@
   transition: background var(--ink-dur) var(--ink-ease), color var(--ink-dur) var(--ink-ease);
 }
 .side button:hover { filter: brightness(1.18); color: var(--ink-navFg); }
-.side button.on { background: var(--ink-navBg); color: var(--ink-navFg); font-weight: 600; }
+.side button.on { background: var(--ink-hl-swipe) center / 100% 100% no-repeat; color: var(--brand-highlightInk); font-weight: 600; }
 .side svg { width: 17px; height: 17px; flex: none; }
 .side-version { margin-top: auto; padding: 8px 12px 2px; font-size: 12px; color: var(--ink-pFg2); }
 

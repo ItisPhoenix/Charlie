@@ -105,6 +105,7 @@ pub fn run() {
             eprintln!("charlie dpi: {}", crate::platform::monitors::dpi_awareness_label());
             autostart::ensure_default(app.handle());
             tray::init(app.handle())?;
+            updater::start(app.handle().clone());
             if let Ok(dir) = brain::data_dir(app.handle()) {
                 act::set_notes_dir(dir);
             }
@@ -183,6 +184,7 @@ pub fn run() {
             diagnostics::diagnostics_copy_logs,
             diagnostics::diagnostics_open_folder,
             updater::update_get,
+            updater::update_save,
             updater::update_check,
             updater::update_install,
             companion::companion_text_closed,

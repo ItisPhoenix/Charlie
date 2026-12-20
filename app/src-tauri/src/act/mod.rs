@@ -843,17 +843,6 @@ pub(crate) fn take_resume() -> Option<Vec<Step>> {
         .filter(|steps| !steps.is_empty())
 }
 
-fn guide_report(steps: &[Step]) -> Result<String, String> {
-    for step in steps {
-        desktop::validate(step)?;
-    }
-    let lines = steps
-        .iter()
-        .map(|step| format!("Guide: ask the user to {}.", describe(step).to_lowercase()))
-        .collect::<Vec<_>>();
-    Ok(lines.join("\n"))
-}
-
 /// Sleeps while checking for stop in short slices, so Esc or a newer ask ends a background cursor glide at once.
 fn pause_background(ms: u64, stop: &dyn Fn() -> bool) -> bool {
     let started = std::time::Instant::now();
@@ -1242,15 +1231,6 @@ fn run_with_behavior(
         }
     }
     match behavior.mode {
-        crate::behavior::ControlMode::Guide => {
-            let report = guide_report(steps);
-            if let Ok(report) = &report {
-                for line in report.lines() {
-                    on_step(line);
-                }
-            }
-            return (report, ActMetrics::default());
-        }
         crate::behavior::ControlMode::Background => {
             take_back::start();
             return run_background(steps, stop, status, background, on_step);
@@ -1485,7 +1465,7 @@ mod tests {
     fn hard_stops_hand_back_with_the_field_marked() {
         let front = stops::Front {
             process: "chrome.exe".into(),
-            controls: vec![stops::Control { role: "checkbox", name: "i'm not a robot".into(), value: String::new(), rect: (40, 60, 80, 100) }],
+            controls: vec![stops::Control { role: "checkbox", name: "i'm not a robot".into(), rect: (40, 60, 80, 100) }],
             ..Default::default()
         };
         let hard = stops::classify(&front, "click", None).expect("captcha stop");
@@ -1521,18 +1501,6 @@ mod tests {
         assert!(crate::confirm::blocked("type", None, Some("Remove-Item C:\\x -Recurse"), &[], &front.title, &front.process).is_some());
         let captcha = stops::front_under_point((10, 20), |_| Some(100), |_| stops::Front { title: "Just a CAPTCHA".into(), process: "chrome.exe".into(), ..Default::default() });
         assert_eq!(stops::classify(&captcha, "click", Some("Send")), Some(stops::Stop::Captcha));
-    }
-
-    #[test]
-    fn guide_mode_reports_without_touching_the_pc() {
-        let steps: Vec<Step> = vec![
-            serde_json::from_value(serde_json::json!({ "action": "click", "name": "Save" })).unwrap(),
-            serde_json::from_value(serde_json::json!({ "action": "wait", "amount": 1 })).unwrap(),
-        ];
-        let guide = guide_report(&steps).unwrap();
-        assert!(guide.lines().all(|line| line.starts_with("Guide: ask the user to ")), "{guide}");
-        assert!(guide.contains("click save"));
-        assert_eq!(guide.lines().count(), 2);
     }
 
     #[test]

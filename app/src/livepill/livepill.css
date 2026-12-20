@@ -52,8 +52,8 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
   border-color: var(--ink-glassBorder);
   box-shadow: inset 0 1px 0 var(--ink-glassHi);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
 }
 
 .livepill-controls .pill-card { width: 100%; height: 100%; min-width: 0; }
@@ -74,9 +74,9 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   text-overflow: ellipsis;
   cursor: pointer;
 }
-.pill-status .pill-status-text:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.pill-status .pill-status-text:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 .pill-status.pill-amber, .pill-status.pill-amber .pill-status-text { color: var(--ink-amberFg); }
-.pill-status.pill-failed, .pill-status.pill-failed .pill-status-text { color: var(--ink-colour-danger); }
+.pill-status.pill-failed, .pill-status.pill-failed .pill-status-text { color: var(--brand-pencil); }
 
 .pill-job {
   display: flex;
@@ -88,8 +88,8 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   min-width: 0;
   padding: 0 6px 0 10px;
 }
-.pill-job-spin, .pill-job-check { flex: none; color: var(--ink-acc); }
-.pill-job-result.is-failed .pill-job-check { color: var(--ink-colour-danger); }
+.pill-job-spin, .pill-job-check { flex: none; color: var(--ink-pFg2); }
+.pill-job-result.is-failed .pill-job-check { color: var(--brand-pencil); }
 .pill-job-task {
   flex: 1 1 auto;
   min-width: 0;
@@ -104,8 +104,8 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   max-width: 84px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--ink-accSoft);
-  color: var(--ink-accFg);
+  background: var(--ink-segBg);
+  color: var(--ink-pFg2);
   font-size: 11px;
   font-weight: 400;
   white-space: nowrap;
@@ -117,8 +117,8 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   flex: none;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--ink-accSoft);
-  color: var(--ink-accFg);
+  background: var(--ink-segBg);
+  color: var(--ink-pFg2);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -146,7 +146,7 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 }
 .pill-job-cancel svg { width: 12px; height: 12px; }
 .pill-job-cancel:focus-visible,
-.livepill button:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.livepill button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
   .pill-job-spin, .pill-orb, .pill-spinner { animation: none !important; }

@@ -1,30 +1,9 @@
 //! Pure luma shift estimation used when annotations follow a scroll without
 //! UIA child rectangles (browser canvas, Electron content, custom lists).
 //!
-//! Two estimators live here:
-//! - [`best_shift_both_ways`]: the original integer search (kept unchanged for
-//!   existing callers/tests).
-//! - [`best_shift_refined`]: coarse-to-fine search on a fine grid with
-//!   reliability guards (detail, zero-shift margin, ambiguity, quadrant
-//!   support). Returns `None` for unreliable shifts instead of guessing.
-//!
-//! The activity clock at the bottom is the single wakeup source for the
-//! draw-follow worker: [`note_input_activity`] stamps the last-input time and
-//! bumps a generation counter that waiters sleep on via
-//! [`wait_for_activity_change`]. No OS events are handled here.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
-
-/// Coarse grid the refined estimator searches first (80x45).
-pub(crate) const COARSE_GRID_W: u32 = 80;
-/// Coarse grid height.
-pub(crate) const COARSE_GRID_H: u32 = 45;
-/// Fine grid the refined estimator refines on (160x90 = 2x the coarse grid).
-pub(crate) const FINE_GRID_W: u32 = 160;
-/// Fine grid height.
-pub(crate) const FINE_GRID_H: u32 = 90;
+//! [`best_shift_refined`] is a coarse-to-fine search on a fine grid with
+//! reliability guards (detail, zero-shift margin, ambiguity, quadrant
+//! support). Returns `None` for unreliable shifts instead of guessing.
 
 /// Downsample a top-down RGBA/BGRA-ish frame to a small Rec.709 luma grid.
 pub(crate) fn luma_grid(
@@ -74,65 +53,6 @@ pub(crate) fn luma_grid(
         }
     }
     out
-}
-
-/// Find the integer `(dx, dy)` that best aligns `before` content inside
-/// `after`, where a positive shift means content moved right/down.
-pub(crate) fn best_shift_both_ways(
-    before: &[u8],
-    after: &[u8],
-    width: usize,
-    height: usize,
-    max_dx: i32,
-    max_dy: i32,
-) -> Option<(i32, i32, f32)> {
-    if width == 0 || height == 0 || before.len() < width * height || after.len() < width * height {
-        return None;
-    }
-    let max_dx = max_dx.clamp(0, width as i32 - 1);
-    let max_dy = max_dy.clamp(0, height as i32 - 1);
-    let total_pixels = (width * height) as usize;
-    let mut best: Option<(i32, i32, f32)> = None;
-    for dy in -max_dy..=max_dy {
-        for dx in -max_dx..=max_dx {
-            let y_start = (-dy).max(0) as usize;
-            let y_end = (height as i32 - dy).min(height as i32).max(0) as usize;
-            let x_start = (-dx).max(0) as usize;
-            let x_end = (width as i32 - dx).min(width as i32).max(0) as usize;
-            if y_end <= y_start || x_end <= x_start {
-                continue;
-            }
-            let overlap = (y_end - y_start) * (x_end - x_start);
-            if overlap * 4 < total_pixels {
-                continue;
-            }
-            let mut diff = 0u64;
-            for y in y_start..y_end {
-                let before_row = y * width;
-                let after_row = ((y as i32 + dy) as usize) * width;
-                for x in x_start..x_end {
-                    let b = before[before_row + x] as i32;
-                    let a = after[after_row + (x as i32 + dx) as usize] as i32;
-                    diff += (b - a).unsigned_abs() as u64;
-                }
-            }
-            let mean_diff = diff as f64 / overlap as f64;
-            let score = (1.0 - mean_diff / 255.0) as f32;
-            let candidate = (dx, dy, score);
-            let better = match best {
-                None => true,
-                Some((bdx, bdy, bscore)) => {
-                    score > bscore + 1e-4
-                        || ((score - bscore).abs() <= 1e-4
-                            && (dx.abs() + dy.abs()) < (bdx.abs() + bdy.abs()))
-                }
-            };
-            if better {
-                best = Some(candidate);
-            }
-        }
-    }
-    best.filter(|(_, _, score)| *score >= 0.55)
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +201,7 @@ fn full_rect(width: usize, height: usize) -> (usize, usize, usize, usize) {
 }
 
 /// All scored candidates in the inclusive range, winner first (ties broken by
-/// smaller Manhattan distance, matching [`best_shift_both_ways`]).
+/// smaller Manhattan distance).
 fn ranked_candidates(
     before: &[u8],
     after: &[u8],
@@ -477,86 +397,6 @@ pub(crate) fn best_shift_refined(
     Some((bdx as f64 + off_x, bdy as f64 + off_y, bscore))
 }
 
-// ---------------------------------------------------------------------------
-// Input-activity clock + wakeup generation
-// ---------------------------------------------------------------------------
-
-static ACTIVITY_BASE: OnceLock<Instant> = OnceLock::new();
-/// Milliseconds since base of the last noted input; `0` = never.
-static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
-/// Wakeup generation: bumped by [`note_input_activity`] and [`wake`].
-static ACTIVITY_STATE: Mutex<u64> = Mutex::new(0);
-static ACTIVITY_CV: Condvar = Condvar::new();
-
-fn activity_base() -> Instant {
-    *ACTIVITY_BASE.get_or_init(Instant::now)
-}
-
-fn elapsed_ms() -> u64 {
-    // Floor at 1 so millisecond truncation near the base instant can never
-    // make a later reading smaller than a recorded stamp (`0` means never).
-    (activity_base().elapsed().as_millis().min(u64::MAX as u128) as u64).max(1)
-}
-
-fn lock_activity() -> MutexGuard<'static, u64> {
-    ACTIVITY_STATE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
-
-fn bump_generation() {
-    let mut guard = lock_activity();
-    *guard = guard.wrapping_add(1);
-    drop(guard);
-    ACTIVITY_CV.notify_all();
-}
-
-/// Pure activity-window check (millisecond stamps; `last_ms == 0` = never).
-fn activity_within(last_ms: u64, now_ms: u64, window_ms: u64) -> bool {
-    last_ms != 0 && matches!(now_ms.checked_sub(last_ms), Some(elapsed) if elapsed <= window_ms)
-}
-
-/// Record user input activity now: stamps the activity clock and wakes any
-/// [`wait_for_activity_change`] waiter (e.g. the draw-follow worker).
-pub(crate) fn note_input_activity() {
-    LAST_ACTIVITY_MS.store(elapsed_ms().max(1), Ordering::Release);
-    bump_generation();
-}
-
-/// Wake [`wait_for_activity_change`] waiters without stamping activity
-/// (e.g. a new follow group was registered and the worker should re-check).
-pub(crate) fn wake() {
-    bump_generation();
-}
-
-/// Whether input activity was noted within the last `window_ms` milliseconds.
-pub(crate) fn input_active(window_ms: u64) -> bool {
-    activity_within(
-        LAST_ACTIVITY_MS.load(Ordering::Acquire),
-        elapsed_ms(),
-        window_ms,
-    )
-}
-
-/// Current wakeup generation (see [`wait_for_activity_change`]).
-pub(crate) fn activity_generation() -> u64 {
-    *lock_activity()
-}
-
-/// Block until the generation differs from `previous` or `timeout` elapses;
-/// returns the current generation. The generation also changes on
-/// [`wake`], so callers re-check their own conditions after waking.
-pub(crate) fn wait_for_activity_change(previous: u64, timeout: Duration) -> u64 {
-    let mut guard = lock_activity();
-    if *guard == previous && timeout > Duration::ZERO {
-        guard = match ACTIVITY_CV.wait_timeout(guard, timeout) {
-            Ok((guard, _)) => guard,
-            Err(poison) => poison.into_inner().0,
-        };
-    }
-    *guard
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,37 +406,6 @@ mod tests {
         let pixels = vec![255u8; 4 * 4 * 3];
         assert_eq!(luma_grid(&pixels, 4, 4, 2, 2), vec![255, 255, 255, 255]);
         assert!(luma_grid(&pixels, 0, 4, 2, 2).is_empty());
-    }
-
-    #[test]
-    fn finds_known_shift_between_frames() {
-        let width = 24usize;
-        let height = 16usize;
-        let mut before = vec![30u8; width * height];
-        for y in 4..10 {
-            for x in 4..16 {
-                before[y * width + x] = 220;
-            }
-        }
-        let shift = |dx: i32, dy: i32| {
-            let mut after = vec![30u8; width * height];
-            for y in 0..height as i32 {
-                for x in 0..width as i32 {
-                    let sx = x - dx;
-                    let sy = y - dy;
-                    if (0..width as i32).contains(&sx) && (0..height as i32).contains(&sy) {
-                        after[(y as usize) * width + x as usize] =
-                            before[(sy as usize) * width + sx as usize];
-                    }
-                }
-            }
-            after
-        };
-        let after = shift(2, 3);
-        let result = best_shift_both_ways(&before, &after, width, height, 4, 4).unwrap();
-        assert_eq!((result.0, result.1), (2, 3));
-        assert!(result.2 > 0.9);
-        assert!(best_shift_both_ways(&before, &after, 0, height, 4, 4).is_none());
     }
 
     /// Deterministic pseudo-random grid (LCG) with rich detail everywhere.
@@ -705,14 +514,7 @@ mod tests {
         let before = blur(&blur(&random_grid(w, h, 0x0bad_5eed_1234_5678)));
         let after = shifted(&before, w, h, 5, 3);
         let (dx, dy, _) = best_shift_refined(&before, &after, w, h, 8, 8).expect("odd shift");
-        // Coarse-only can only land on even fine offsets, so its x error is
-        // at least one fine cell; the refined estimate must be closer.
-        let (bc, cw, ch) = downsample_grid_2x(&before, w, h);
-        let (ac, _, _) = downsample_grid_2x(&after, w, h);
-        let (cdx, _, _) = best_shift_both_ways(&bc, &ac, cw, ch, 4, 4).expect("coarse shift");
-        let coarse_err = (cdx as f64 * 2.0 - 5.0).abs();
-        assert!(coarse_err >= 1.0, "coarse err={coarse_err}");
-        assert!((dx - 5.0).abs() < coarse_err, "refined dx={dx}");
+        // Coarse-only lands on even fine offsets; the refined estimate must land on the odd shift.
         assert!(
             (dx - 5.0).abs() < 0.75 && (dy - 3.0).abs() < 0.75,
             "dx={dx} dy={dy}"
@@ -746,28 +548,4 @@ mod tests {
         assert_eq!(parabolic_offset(1.0, 0.5, 1.0), 0.0);
     }
 
-    #[test]
-    fn activity_window_math() {
-        assert!(!activity_within(0, 100, 1000));
-        assert!(activity_within(100, 100, 0));
-        assert!(activity_within(100, 1100, 1000));
-        assert!(!activity_within(100, 1101, 1000));
-        assert!(!activity_within(200, 100, 1000));
-    }
-
-    #[test]
-    fn noted_activity_is_visible_and_bumps_generation() {
-        let before_gen = activity_generation();
-        note_input_activity();
-        assert!(activity_generation() > before_gen);
-        assert!(input_active(60_000));
-        let gen = activity_generation();
-        wake();
-        assert!(activity_generation() > gen);
-        // Waiting on the current generation with a zero timeout returns at once.
-        assert_eq!(
-            wait_for_activity_change(activity_generation(), Duration::ZERO),
-            activity_generation()
-        );
-    }
 }

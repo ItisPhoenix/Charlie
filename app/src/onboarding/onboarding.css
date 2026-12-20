@@ -21,7 +21,7 @@ html, body, #root { margin: 0; height: 100%; background: var(--ink-pBg); }
 }
 .ob *, .ob *::before, .ob *::after { box-sizing: border-box; }
 .ob button:focus-visible, .ob input:focus-visible, .ob textarea:focus-visible {
-  outline: 2px solid var(--ink-acc);
+  outline: 2px solid var(--ink-focus);
   outline-offset: 2px;
 }
 .ob-head {
@@ -97,15 +97,15 @@ html, body, #root { margin: 0; height: 100%; background: var(--ink-pBg); }
   height: 40px;
   flex: none;
   border-radius: var(--ink-iconR);
-  background: var(--ink-accSoft);
-  color: var(--ink-accFg);
+  background: var(--ink-segBg);
+  color: var(--ink-pFg);
   display: grid;
   place-items: center;
 }
 .ob-check-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 .ob-check-copy b { font-size: 14px; font-weight: 600; color: var(--ink-pFg); }
 .ob-check-copy span { font-size: 12.5px; color: var(--ink-pFg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ob-check-bars { color: var(--ink-acc); height: 16px; }
+.ob-check-bars { color: var(--ink-pFg); height: 16px; }
 .ob-check-status { font-size: 13px; color: var(--ink-ok); font-weight: 600; white-space: nowrap; }
 .ob-check-works { font-size: 13px; color: var(--ink-ok); font-weight: 600; display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
 .ob-check-works svg { width: 15px; height: 15px; }
@@ -137,7 +137,7 @@ html, body, #root { margin: 0; height: 100%; background: var(--ink-pBg); }
   gap: 8px;
   padding: 0 14px;
 }
-.ob-try-bars { color: var(--ink-acc); }
+.ob-try-bars { color: var(--ink-pFg); }
 .ob-try-pill > span:last-child { font-size: 13px; font-weight: 600; }
 .ob-try-line { margin: 0; font-size: 19px; line-height: 1.4; font-weight: 600; max-width: 30ch; color: var(--ink-pFg); }
 .ob-try-hint { margin: 0; font-size: 13.5px; color: var(--ink-pFg2); max-width: 40ch; }
@@ -158,7 +158,7 @@ html, body, #root { margin: 0; height: 100%; background: var(--ink-pBg); }
   border: 0;
   border-radius: var(--ink-bR);
   background: transparent;
-  color: var(--ink-accFg);
+  color: var(--ink-pFg);
   font: 600 13.5px/1 var(--ink-font);
   cursor: pointer;
 }
@@ -182,7 +182,7 @@ html, body, #root { margin: 0; height: 100%; background: var(--ink-pBg); }
   color: var(--ink-bFg);
   box-shadow: var(--ink-bSh);
 }
-.ob-error { margin: 0; font-size: 12.5px; color: var(--ink-colour-danger); overflow-wrap: anywhere; }
+.ob-error { margin: 0; font-size: 12.5px; color: var(--brand-pencil); overflow-wrap: anywhere; }
 
 @media (prefers-reduced-motion: reduce) {
   .ob, .ob *, .ob *::before, .ob *::after {

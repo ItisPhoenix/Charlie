@@ -214,6 +214,10 @@ export function ConnectionsPage() {
     }
   };
 
+  const saveHermesOnBlur = (): void => {
+    if (hermesUrl.trim() && (hermesKey.trim() || hermes?.configured)) void saveHermes();
+  };
+
   const testHermes = async (): Promise<void> => {
     setHermesNote("");
     try {
@@ -356,9 +360,7 @@ export function ConnectionsPage() {
               hint="Address of the Hermes server"
               value={hermesUrl}
               onChange={setHermesUrl}
-              onBlur={() => {
-                if (hermesUrl.trim() && hermesKey.trim()) void saveHermes();
-              }}
+              onBlur={saveHermesOnBlur}
               placeholder="http://127.0.0.1:8080"
             />
             <Field
@@ -368,9 +370,8 @@ export function ConnectionsPage() {
               mono
               value={hermesKey}
               onChange={setHermesKey}
-              onBlur={() => {
-                if (hermesUrl.trim() && hermesKey.trim()) void saveHermes();
-              }}
+              onBlur={saveHermesOnBlur}
+              placeholder={hermes?.configured ? "Saved" : ""}
             />
             <Buttons label="Hermes connection" hint={hermes?.configured ? (hermes.state === "connected" ? "Connected" : "Saved") : "Not connected"}>
               <Button onClick={() => void testHermes()} disabled={!hermes?.configured}>

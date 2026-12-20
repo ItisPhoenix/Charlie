@@ -20,7 +20,7 @@ export function AdvancedPage() {
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
   const [behavior, setBehavior] = useState<BehaviorView | null>(null);
   const [judge, setJudge] = useState(true);
-  const [routinesOn, setRoutinesOn] = useState(false);
+  const [routinesOpen, setRoutinesOpen] = useState(false);
   const [routines, setRoutines] = useState<Routine[]>([]);
   const [routineTask, setRoutineTask] = useState("");
   const [routineMinutes, setRoutineMinutes] = useState("30");
@@ -156,17 +156,19 @@ export function AdvancedPage() {
         <Note tone={judge ? "info" : "warn"}>{clickCheckNote(localBrain, judge)}</Note>
       </Group>
       <Group title="Routines">
-        <Toggle
-          label="Routines"
-          hint="Runs your saved routines while you work"
-          checked={routinesOn}
-          onChange={(next) => {
-            setRoutinesOn(next);
-            if (next) void loadRoutines();
-          }}
-        />
-        {routinesOn && (
+        <Buttons label="Routines" hint="Runs your saved routines while you work">
+          <Button onClick={() => {
+            setRoutinesOpen((open) => {
+              if (!open) void loadRoutines();
+              return !open;
+            });
+          }}>
+            {routinesOpen ? "Hide" : "Manage"}
+          </Button>
+        </Buttons>
+        {routinesOpen && (
           <>
+            {routines.length === 0 && <Note>No routines yet.</Note>}
             {routines.map((routine) => (
               <Row key={routine.id} label={routine.task} hint={`Every ${routine.interval_minutes} minutes`}>
                 <Button onClick={() => void toggleRoutine(routine)}>{routine.enabled ? "Pause" : "Resume"}</Button>

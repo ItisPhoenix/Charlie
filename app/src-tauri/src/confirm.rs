@@ -1,70 +1,8 @@
 //! Risk words for the judge, and the hard block list: actions Charlie never takes. Nothing here asks the user.
 
-use serde::Serialize;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ConfirmKind {
-    Send,
-    Delete,
-    Pay,
-    Shell,
-    Credential,
-    CloseQuit,
-}
-
-fn contains_any(haystack: &str, words: &[&str]) -> bool {
-    haystack.split(|c: char| !c.is_alphanumeric()).any(|word| words.contains(&word))
-}
-
 fn looks_like(text: &str, phrases: &[&str]) -> bool {
     let lower = text.trim().to_lowercase();
     phrases.iter().any(|phrase| lower.contains(phrase))
-}
-
-/// Pure: the confirmation an action needs, judged from the step and the front window.
-pub(crate) fn classify(action: &str, target: Option<&str>, text: Option<&str>, keys: &[String], window_title: &str, process: &str) -> Option<ConfirmKind> {
-    let target = target.unwrap_or_default().to_lowercase();
-    let title = window_title.to_lowercase();
-    let process = process.to_lowercase();
-    let keys_lower: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
-    let click = action.contains("click");
-    if click && (looks_like(&target, &["close", "quit", "exit", "sign out", "log out", "shut down", "restart", "uninstall"]) || contains_any(&title, &["shutdown", "restart"])) {
-        return Some(ConfirmKind::CloseQuit);
-    }
-    if action == "key" && keys_lower.iter().any(|key| key == "alt+f4" || (keys_lower.contains(&"alt".into()) && keys_lower.contains(&"f4".into()))) {
-        return Some(ConfirmKind::CloseQuit);
-    }
-    let credential_words = ["password", "passcode", "passkey", "2fa", "twofactor", "recovery", "apitoken", "credential", "credentials", "secret"];
-    let credential_text = format!("{target} {title}");
-    if looks_like(&credential_text, &["password", "passcode", "passkey", "2fa", "two-factor", "two factor", "recovery code", "recovery key", "api key", "api token", "security key", "sign in", "log in", "credentials"]) || contains_any(&credential_text, &credential_words) {
-        if click || action == "type" || action == "key" {
-            return Some(ConfirmKind::Credential);
-        }
-    }
-    if click && looks_like(&target, &["pay", "pay now", "buy", "buy now", "place order", "checkout", "purchase", "subscribe", "donate", "confirm payment", "complete purchase"]) {
-        return Some(ConfirmKind::Pay);
-    }
-    if (click || action == "key") && (looks_like(&target, &["delete", "delete forever", "remove", "trash", "discard", "erase", "destroy", "clear all", "reset all"]) || keys_lower.iter().any(|key| key == "delete" || key == "shift+delete")) {
-        return Some(ConfirmKind::Delete);
-    }
-    let command_window = ["powershell", "pwsh", "cmd.exe", "cmd", "windowsterminal", "terminal", "conhost", "openconsole", "bash", "wsl"]
-        .iter()
-        .any(|name| process == *name || title.contains(name));
-    let risky_command = text.is_some_and(|value| looks_like(value, &["rm -rf", "del /", "format c:", "format d:", "shutdown /", "reg delete", "remove-item", "stop-computer", "curl | sh", "wget | sh", "powershell -enc", "cmd /c", "rmdir /s", "sudo rm"]));
-    if risky_command || (command_window && (action == "type" || action == "key")) {
-        return Some(ConfirmKind::Shell);
-    }
-    if click && looks_like(&target, &["send", "send now", "send message", "post", "post now", "reply", "reply all", "publish", "tweet", "share", "comment", "submit", "submit payment"]) {
-        return Some(ConfirmKind::Send);
-    }
-    let chat_window = ["outlook", "gmail", "mail", "slack", "teams", "discord", "whatsapp", "telegram", "messages", "chat"]
-        .iter()
-        .any(|name| title.contains(name) || process.contains(name));
-    if chat_window && action == "key" && keys_lower.iter().any(|key| key == "enter" || key == "ctrl+enter") {
-        return Some(ConfirmKind::Send);
-    }
-    None
 }
 
 fn chord_parts(key: &str) -> Vec<String> {
@@ -158,8 +96,6 @@ mod tests {
         assert!(block("type", None, Some("git status"), &[], "Windows PowerShell", "powershell.exe").is_none());
     }
 
-    use super::*;
-
     #[test]
     fn reload_and_close_tab_are_refused_when_the_document_recently_received_input() {
         let keys = |list: &[&str]| list.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
@@ -171,20 +107,6 @@ mod tests {
         assert_eq!(check("key", &["ctrl", "r"], false), None);
         assert_eq!(check("key", &["ctrl", "s"], true), None);
         assert_eq!(check("click", &["ctrl", "r"], true), None);
-    }
-
-    #[test]
-    fn risky_actions_are_classified_for_the_judge() {
-        assert_eq!(classify("click", Some("Send"), None, &[], "New message", "slack.exe"), Some(ConfirmKind::Send));
-        assert_eq!(classify("click", Some("Delete"), None, &[], "Explorer", "explorer.exe"), Some(ConfirmKind::Delete));
-        assert_eq!(classify("click", Some("Pay now"), None, &[], "Checkout", "chrome.exe"), Some(ConfirmKind::Pay));
-        assert_eq!(classify("click", Some("Close"), None, &[], "Notes", "notepad.exe"), Some(ConfirmKind::CloseQuit));
-        assert_eq!(classify("click", Some("Sign in"), None, &[], "Login", "chrome.exe"), Some(ConfirmKind::Credential));
-        assert_eq!(classify("type", None, Some("rm -rf /"), &[], "Windows PowerShell", "powershell.exe"), Some(ConfirmKind::Shell));
-        assert_eq!(classify("type", None, Some("shutdown /s /t 0"), &[], "Run", "explorer.exe"), Some(ConfirmKind::Shell));
-        assert_eq!(classify("type", None, Some("format the report"), &[], "Notes", "notepad.exe"), None);
-        assert_eq!(classify("click", Some("Save"), None, &[], "Notes", "notepad.exe"), None);
-        assert_eq!(classify("type", None, Some("hello"), &[], "Notes", "notepad.exe"), None);
     }
 
 }

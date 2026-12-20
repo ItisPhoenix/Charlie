@@ -44,7 +44,7 @@ export interface ClipEntry {
   atMs: number;
 }
 
-export interface Meeting {
+interface Meeting {
   title: string;
   startMs: number;
   endMs: number;
@@ -60,6 +60,8 @@ export interface MediaWidgetState {
   playing: boolean | null;
   positionMs: number | null;
   durationMs: number | null;
+  /** Windows' source app user-model id for the session (`…!Spotify`), when the OS reports one. */
+  sourceApp?: string | null;
   fetchedAtMs?: number;
 }
 

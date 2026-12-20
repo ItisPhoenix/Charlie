@@ -4,7 +4,7 @@ import { Row } from "./Row";
 import { CHEVRON_ICON } from "./icons";
 import { flatVoices, oneVoiceLine, resolveVoice, voiceLabel, type VoiceGroupView } from "./models";
 
-export interface VoicePickerProps {
+interface VoicePickerProps {
   modelName: string;
   groups: readonly VoiceGroupView[];
   value: string;

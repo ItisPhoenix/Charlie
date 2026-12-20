@@ -71,3 +71,11 @@ model-config.*
 !/docs/CONNECTIONS.md
 !/docs/MEMORY.md
 !/docs/SETTINGS-MAP.md
+!/docs/HOW-IT-WORKS.md
+!/docs/BRAND.md
+!/docs/img/
+/design/comet-mockups.html
+/design/notch-mockups.html
+/PRODUCT.md
+/DESIGN.md
+/.impeccable/

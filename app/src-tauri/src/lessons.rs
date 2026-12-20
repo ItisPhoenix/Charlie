@@ -6,8 +6,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const FILE: &str = "lessons.json";
-const MAX_LESSONS: usize = 50;
-const MAX_SCRIPT_CHARS: usize = 20_000;
 const MAX_LOG_LINES: usize = 100;
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 static WRITE: Mutex<()> = Mutex::new(());
@@ -29,10 +27,6 @@ fn path() -> PathBuf {
     crate::downloads::app_data_dir().join(FILE)
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 fn load() -> Vec<Lesson> {
     std::fs::read(path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
@@ -47,35 +41,6 @@ fn save(lessons: &[Lesson]) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(lessons).map_err(|error| error.to_string())?;
     std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, &path).map_err(|error| error.to_string())
-}
-
-fn validate(name: &str, script: &str) -> Result<(String, String), String> {
-    let name = name.trim();
-    let script = script.trim();
-    if name.is_empty() || name.chars().count() > 80 {
-        return Err("Give the lesson a name of 1 to 80 characters.".into());
-    }
-    if script.is_empty() || script.chars().count() > MAX_SCRIPT_CHARS {
-        return Err("A lesson script must be 1 to 20000 characters.".into());
-    }
-    Ok((name.to_string(), script.to_string()))
-}
-
-fn upsert(mut lessons: Vec<Lesson>, id: Option<&str>, name: &str, script: &str) -> Result<Vec<Lesson>, String> {
-    let (name, script) = validate(name, script)?;
-    if let Some(existing) = id.and_then(|id| lessons.iter_mut().find(|lesson| lesson.id == id)) {
-        if existing.script != script {
-            existing.completed_step = 0;
-        }
-        existing.name = name;
-        existing.script = script;
-        return Ok(lessons);
-    }
-    if lessons.len() >= MAX_LESSONS {
-        return Err("Saved lessons are full; delete one first.".into());
-    }
-    lessons.push(Lesson { id: uuid::Uuid::new_v4().to_string(), name, script, created_at: now_ms(), completed_step: 0, log: Vec::new() });
-    Ok(lessons)
 }
 
 fn record_progress(lessons: &mut [Lesson], id: &str, completed_step: Option<u32>, log: Option<&str>) -> Result<Lesson, String> {
@@ -94,65 +59,12 @@ fn record_progress(lessons: &mut [Lesson], id: &str, completed_step: Option<u32>
     Ok(lesson.clone())
 }
 
-/// The next step that should run after `completed_step`; waits and drawing of finished steps are skipped on rerun.
-#[cfg(test)]
-pub(crate) fn first_pending_step(completed_step: u32, max_step: u32) -> u32 {
-    if completed_step >= max_step { 1 } else { completed_step + 1 }
-}
-
-#[tauri::command]
-pub fn lessons_list() -> Vec<Lesson> {
-    load()
-}
-
-#[tauri::command]
-pub fn lessons_save(id: Option<String>, name: String, script: String) -> Result<Lesson, String> {
-    let lessons = upsert(load(), id.as_deref(), &name, &script)?;
-    let saved = lessons.iter().rev().find(|lesson| Some(lesson.id.as_str()) == id.as_deref() || lesson.name == name.trim()).cloned();
-    save(&lessons)?;
-    saved.ok_or_else(|| "Lesson could not be saved.".into())
-}
-
-#[tauri::command]
-pub fn lessons_delete(id: String) -> Result<Vec<Lesson>, String> {
-    let mut lessons = load();
-    lessons.retain(|lesson| lesson.id != id);
-    save(&lessons)?;
-    Ok(lessons)
-}
-
 #[tauri::command]
 pub fn lessons_progress(id: String, completed_step: Option<u32>, log: Option<String>) -> Result<Lesson, String> {
     let mut lessons = load();
     let lesson = record_progress(&mut lessons, &id, completed_step, log.as_deref())?;
     save(&lessons)?;
     Ok(lesson)
-}
-
-#[tauri::command]
-pub fn lessons_reset(id: String) -> Result<Lesson, String> {
-    let mut lessons = load();
-    let lesson = lessons.iter_mut().find(|lesson| lesson.id == id).ok_or("That lesson no longer exists.")?;
-    lesson.completed_step = 0;
-    lesson.log.clear();
-    let done = lesson.clone();
-    save(&lessons)?;
-    Ok(done)
-}
-
-#[tauri::command]
-pub fn lessons_run(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    use tauri::Emitter;
-    let lesson = load().into_iter().find(|lesson| lesson.id == id).ok_or("That lesson no longer exists.")?;
-    let label = crate::companion::cursor_overlay_label().ok_or("No screen under the cursor.")?;
-    app.emit_to(&label, "companion://lesson", serde_json::json!({
-        "id": lesson.id,
-        "name": lesson.name,
-        "script": lesson.script,
-        "completedStep": lesson.completed_step,
-        "log": lesson.log,
-    }))
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,38 +149,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lessons_upsert_resets_progress_when_the_script_changes() {
-        let lessons = upsert(Vec::new(), None, "Open Downloads", "step(1); say(\"Hi\");").unwrap();
-        assert_eq!(lessons.len(), 1);
-        let id = lessons[0].id.clone();
-        let mut with_progress = lessons.clone();
-        record_progress(&mut with_progress, &id, Some(2), Some("hovered Save")).unwrap();
-        assert_eq!(with_progress[0].completed_step, 2);
-        assert_eq!(with_progress[0].log.len(), 1);
-        let unchanged = upsert(with_progress.clone(), Some(&id), "Open Downloads", "step(1); say(\"Hi\");").unwrap();
-        assert_eq!(unchanged[0].completed_step, 2);
-        let changed = upsert(with_progress, Some(&id), "Open Downloads", "step(1); say(\"Hello\");").unwrap();
-        assert_eq!(changed[0].completed_step, 0);
-        assert_eq!(changed[0].log.len(), 1);
-    }
-
-    #[test]
-    fn lesson_validation_and_bounds_hold() {
-        assert!(validate("", "say(\"x\");").is_err());
-        assert!(validate("name", "").is_err());
-        assert!(upsert(vec![], None, "x", &"a".repeat(MAX_SCRIPT_CHARS + 1)).is_err());
-        let lesson = Lesson { id: "a".into(), name: "a".into(), script: "x".into(), created_at: 0, completed_step: 0, log: Vec::new() };
-        let mut many = vec![lesson; MAX_LESSONS];
-        assert!(upsert(many.clone(), None, "extra", "say(\"x\");").is_err());
-        many.pop();
-        assert!(upsert(many, None, "extra", "say(\"x\");").is_ok());
-    }
-
-    #[test]
-    fn resume_skips_completed_steps_and_hit_testing_is_bounded() {
-        assert_eq!(first_pending_step(0, 3), 1);
-        assert_eq!(first_pending_step(2, 3), 3);
-        assert_eq!(first_pending_step(3, 3), 1);
+    fn hit_testing_is_bounded() {
         assert!(inside((10, 20, 110, 60), (10, 20)));
         assert!(inside((10, 20, 110, 60), (109, 59)));
         assert!(!inside((10, 20, 110, 60), (110, 20)));

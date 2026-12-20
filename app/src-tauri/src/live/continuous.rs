@@ -667,9 +667,29 @@ pub(super) async fn send_out(sink: &Sink, value: Value) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum ConnectionEnd {
     Stopped,
     Rotate(Option<String>),
+}
+
+/// What the hands-free supervisor does after one socket ends.
+#[derive(Debug, PartialEq)]
+enum SessionNext {
+    Stopped,
+    Rotate(Option<String>),
+    Fresh,
+    Failed(String),
+}
+
+/// Pure: a stale-resumption refusal after a resumed socket ends reconnects fresh and silently; every other error fails.
+fn next_session(outcome: Result<ConnectionEnd, String>, resumed: bool) -> SessionNext {
+    match outcome {
+        Ok(ConnectionEnd::Stopped) => SessionNext::Stopped,
+        Ok(ConnectionEnd::Rotate(next)) => SessionNext::Rotate(next),
+        Err(error) if resumed && stale_resumption(&error) => SessionNext::Fresh,
+        Err(error) => SessionNext::Failed(error),
+    }
 }
 
 struct Turn {
@@ -1124,6 +1144,7 @@ async fn run_session(
     note_tx: tokio::sync::broadcast::Sender<String>,
 ) -> Result<(), String> {
     let mut resumption: Option<String> = None;
+    let mut quiet_connect = false;
     let ledger = Arc::new(StdMutex::new(ToolLedger::default()));
     let view = Arc::new(StdMutex::new(SessionView::default()));
     let owner = Arc::new(StdMutex::new(OwnerState::default()));
@@ -1147,17 +1168,13 @@ async fn run_session(
             _ => None,
         };
         let wake_gate = Arc::new(StdMutex::new(WakeGate::new()));
-        crate::notch::emit_state(app, connecting_status(&output_label()));
-        // A rotation handle Gemini no longer knows ("Requested entity was not found", 1008) must not end the session:
-        // open fresh instead.
-        let warm = match open_warm(&key, &model, resumption.clone(), true, &options).await {
-            Err(error) if resumption.is_some() && stale_resumption(&error) => {
-                log_live("resumption_dropped", "stale handle");
-                open_warm(&key, &model, None, true, &options).await?
-            }
-            other => other?,
-        };
-        let Warm { ws, speaker, non_blocking, status_block, .. } = warm;
+        if quiet_connect {
+            quiet_connect = false;
+        } else {
+            crate::notch::emit_state(app, connecting_status(&output_label()));
+        }
+        let warm = open_warm(&key, &model, resumption.clone(), true, &options).await?;
+        let Warm { ws, speaker, non_blocking, status_block, resumed, .. } = warm;
         let queue = speaker.queue.clone();
         let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(crate::companion::mic::MAX_PENDING_CHUNKS);
         let mic = crate::companion::mic::start_continuous(mic_tx, paused.clone())?;
@@ -1353,20 +1370,23 @@ async fn run_session(
         turn_active.store(false, Ordering::Release);
         ready.store(false, Ordering::Release);
 
-        match outcome {
-            Ok(ConnectionEnd::Stopped) => return Ok(()),
-            Ok(ConnectionEnd::Rotate(next)) => {
+        match next_session(outcome, resumed) {
+            SessionNext::Stopped => return Ok(()),
+            SessionNext::Rotate(next) => {
                 resumption = next;
                 continue;
             }
-            Err(error) => return Err(error),
+            SessionNext::Fresh => {
+                // A rotation handle Gemini no longer knows ("Requested entity was not found", 1008) must not end the
+                // session or flash an error: reconnect fresh without a status change.
+                log_live("resumption_dropped", "stale handle");
+                resumption = None;
+                quiet_connect = true;
+                continue;
+            }
+            SessionNext::Failed(error) => return Err(error),
         }
     }
-}
-
-/// Pure: Gemini's refusal of a session-resumption handle it no longer holds.
-fn stale_resumption(error: &str) -> bool {
-    error.contains("(1008)") && error.to_ascii_lowercase().contains("not found")
 }
 
 /// Buffers the last two seconds of mic audio and checks the wake word at the configured interval.

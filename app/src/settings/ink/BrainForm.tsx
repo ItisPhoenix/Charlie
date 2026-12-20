@@ -53,13 +53,9 @@ type BrainView = {
   backup_brain?: string | null;
   listen?: "hold" | "wake" | "always";
   live_voice?: string;
-  live_language?: string;
-  live_echo_tail_ms?: number;
   live_silence_ms: number;
   live_sensitivity: string;
   live_screen: string;
-  audio_output?: string;
-  delegate_hermes?: boolean;
 };
 
 interface BrainFields {
@@ -73,13 +69,9 @@ interface BrainFields {
   backupBrain: string | null;
   listen: "hold" | "wake" | "always";
   liveVoice: string;
-  liveLanguage: string;
-  liveEchoTailMs: number;
   liveSilenceMs: number;
   liveSensitivity: string;
   liveScreen: string;
-  audioOutput: string;
-  delegateHermes: boolean;
   key: string;
   liveKey: string;
 }
@@ -87,7 +79,7 @@ interface BrainFields {
 const snapshotOf = (fields: BrainFields): string => JSON.stringify(fields);
 
 /** Voices offered by Gemini Live models. */
-export const LIVE_VOICES = [
+const LIVE_VOICES = [
   "Zephyr",
   "Puck",
   "Charon",
@@ -120,11 +112,6 @@ export const LIVE_VOICES = [
   "Sulafat",
 ];
 
-const BACKUP_CLI_OPTIONS = [
-  { value: "codex", label: "ChatGPT" },
-  { value: "claude", label: "Claude" },
-] as const;
-
 /** One Brain form for Settings and the welcome card, saving every change in place. */
 export function BrainForm({ variant = "settings" }: { variant?: "settings" | "welcome" }) {
   const markSaved = useSaved();
@@ -146,13 +133,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [backupBrain, setBackupBrain] = useState<string | null>(null);
   const [listen, setListen] = useState<"hold" | "wake" | "always">("hold");
   const [liveVoice, setLiveVoice] = useState("");
-  const [liveLanguage, setLiveLanguage] = useState("");
-  const [liveEchoTailMs, setLiveEchoTailMs] = useState(600);
   const [liveSilenceMs, setLiveSilenceMs] = useState(700);
   const [liveSensitivity, setLiveSensitivity] = useState("low");
   const [liveScreen, setLiveScreen] = useState("frames");
-  const [audioOutput, setAudioOutput] = useState("auto");
-  const [delegateHermes, setDelegateHermes] = useState(false);
   const [tested, setTested] = useState(false);
   const [testMs, setTestMs] = useState(0);
   const [backupResult, setBackupResult] = useState<{ text: string; ok: boolean } | null>(null);
@@ -209,13 +192,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           backupBrain: loadedBackupBrain,
           listen: view.listen ?? "hold",
           liveVoice: view.live_voice ?? "",
-          liveLanguage: view.live_language ?? "",
-          liveEchoTailMs: view.live_echo_tail_ms ?? 600,
           liveSilenceMs: view.live_silence_ms,
           liveSensitivity: view.live_sensitivity,
           liveScreen: view.live_screen,
-          audioOutput: view.audio_output ?? "auto",
-          delegateHermes: Boolean(view.delegate_hermes),
           key: "",
           liveKey: "",
         };
@@ -236,13 +215,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setBackupBrain(fields.backupBrain);
         setListen(fields.listen);
         setLiveVoice(fields.liveVoice);
-        setLiveLanguage(fields.liveLanguage);
-        setLiveEchoTailMs(fields.liveEchoTailMs);
         setLiveSilenceMs(fields.liveSilenceMs);
         setLiveSensitivity(fields.liveSensitivity);
         setLiveScreen(fields.liveScreen);
-        setAudioOutput(fields.audioOutput);
-        setDelegateHermes(fields.delegateHermes);
         savedSnapshot.current = snapshotOf(fields);
         loaded.current = true;
         if (view.brain_kind === "gemini_live" && (view.has_live_key || view.has_key)) {
@@ -291,13 +266,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     backupBrain,
     listen,
     liveVoice,
-    liveLanguage,
-    liveEchoTailMs,
     liveSilenceMs,
     liveSensitivity,
     liveScreen,
-    audioOutput,
-    delegateHermes,
     key,
     liveKey,
   });
@@ -323,13 +294,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       backupBrain: next.backupBrain,
       listen: next.listen,
       liveVoice: next.liveVoice,
-      liveLanguage: next.liveLanguage,
-      liveEchoTailMs: next.liveEchoTailMs,
       liveSilenceMs: next.liveSilenceMs,
       liveSensitivity: next.liveSensitivity,
       liveScreen: next.liveScreen,
-      audioOutput: next.audioOutput,
-      delegateHermes: next.delegateHermes,
     };
   };
 
@@ -362,7 +329,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     return () => window.clearTimeout(timer);
     // The form saves itself whenever any field changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveLanguage, liveEchoTailMs, liveSilenceMs, liveSensitivity, liveScreen, audioOutput, delegateHermes, cliModel, cliProvider]);
+  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
 
   useEffect(
     () => () => {
@@ -566,7 +533,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       />
       <Field label="Key" hint="Kept on this PC" type="password" mono value={key} onChange={setKey} placeholder={hasKey ? "••••••••••••3f9a" : ""} />
       <Row label="Model">
-        <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick one after the key works" />
+        <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick a model" />
         <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
           {REFRESH_ICON}
         </button>
@@ -616,7 +583,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
             onChange={setLiveVoice}
           />
-          <Select label="Language" value={liveLanguage} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveLanguage} />
           <Select
             label="Long tasks and backup"
             hint="Runs long tasks for Gemini Live, and answers if Live can't connect"
@@ -630,10 +596,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           {backupBrain === "local" && localFields}
           {backupBrain === "cloud" && cloudFields}
           {backupBrain === "cli" && (
-            <>
-              <Segmented label="App" value={cliProvider} options={BACKUP_CLI_OPTIONS} onChange={(next) => setCliProvider(next as CliProvider)} />
-              <Field label="Model" hint="Empty uses the app's default" value={cliModel} onChange={setCliModel} />
-            </>
+            <Field label="Model" hint={`${appName} · empty uses the app's default`} value={cliModel} onChange={setCliModel} />
           )}
           {backupBrain !== null && (
             <>
@@ -649,7 +612,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       )}
       {variant === "settings" && (
         <Group title="Coding apps as the brain">
-          <Segmented label="App" value={cliProvider} options={CLI_APP_OPTIONS} onChange={(next) => setCliProvider(next as CliProvider)} />
+          <Segmented label="App" hint="Also picks the app for a Gemini Live backup" value={cliProvider} options={CLI_APP_OPTIONS} onChange={(next) => setCliProvider(next as CliProvider)} />
           <Row label={appName} hint={account?.connected ? account.who || "Connected" : `Needs ${appName} installed and signed in on this PC`}>
             <Button primary disabled={signing} onClick={() => void connectCli()}>
               {account?.connected ? "Disconnect" : "Connect"}

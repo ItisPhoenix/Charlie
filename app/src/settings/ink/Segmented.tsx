@@ -1,12 +1,12 @@
 import type { KeyboardEvent } from "react";
 import { Row } from "./Row";
 
-export interface Option {
+interface Option {
   value: string;
   label: string;
 }
 
-export interface SegmentedProps {
+interface SegmentedProps {
   label: string;
   hint?: string;
   value: string;

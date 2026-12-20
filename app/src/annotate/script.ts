@@ -4,32 +4,42 @@ const MAX_SCRIPT_CHARS = 20_000;
 const MAX_CALLS = 200;
 const MAX_DEPTH = 8;
 
+const HIGHLIGHT = "#ffd84d";
+const PENCIL = "#e5484d";
+const SUPPORT = "#8a877f";
+const INK = "#f4f1ea";
+const GRAPHITE = "#18181a";
+const AMBER = "#f5a524";
+
 const TONES: Record<string, string> = {
-  violet: "#7a2cff",
-  purple: "#7a2cff",
-  amber: "#f59e0b",
-  gold: "#f59e0b",
-  yellow: "#f59e0b",
-  cyan: "#22d3ee",
-  aqua: "#22d3ee",
-  teal: "#14b8a6",
-  red: "#ef4444",
-  crimson: "#ef4444",
-  green: "#22c55e",
-  emerald: "#22c55e",
-  blue: "#3b82f6",
-  sky: "#3b82f6",
-  indigo: "#6366f1",
-  pink: "#ec4899",
-  magenta: "#ec4899",
-  white: "#f1f5f9",
-  silver: "#cbd5e1",
-  gray: "#64748b",
-  grey: "#64748b",
-  black: "#1e293b",
+  highlight: HIGHLIGHT,
+  yellow: HIGHLIGHT,
+  amber: AMBER,
+  gold: AMBER,
+  orange: AMBER,
+  red: PENCIL,
+  crimson: PENCIL,
+  pink: PENCIL,
+  magenta: PENCIL,
+  green: SUPPORT,
+  emerald: SUPPORT,
+  gray: SUPPORT,
+  grey: SUPPORT,
+  support: SUPPORT,
+  white: INK,
+  silver: INK,
+  ink: INK,
+  black: GRAPHITE,
+  graphite: GRAPHITE,
+  purple: INK,
+  indigo: INK,
+  blue: INK,
+  sky: INK,
+  aqua: HIGHLIGHT,
+  teal: HIGHLIGHT,
 };
 
-export type ScriptEvent =
+type ScriptEvent =
   | { type: "step"; n: number }
   | { type: "say"; text: string }
   | { type: "draw"; op: DrawOp }
@@ -38,12 +48,12 @@ export type ScriptEvent =
   | { type: "seen"; text: string }
   | { type: "waitFor"; target: string; mode: "hover" | "click" };
 
-export interface ScriptProgram {
+interface ScriptProgram {
   events: ScriptEvent[];
   maxStep: number;
 }
 
-export interface StepGroup {
+interface StepGroup {
   step: number;
   events: ScriptEvent[];
 }
@@ -58,7 +68,7 @@ const object = (value: Value | undefined): { [key: string]: Value } | null =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
 
-function color(value: Value | undefined, fallback = "#7a2cff"): string {
+function color(value: Value | undefined, fallback = HIGHLIGHT): string {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   if (/^#[0-9a-f]{6}$/.test(raw)) return raw;
   return TONES[raw] ?? fallback;
@@ -82,7 +92,7 @@ function drawOp(kind: DrawOpKind, fields: Partial<DrawOp> & { x: number; y: numb
     to_y: clamp(number(fields.to_y, y), 0, 720),
     text: fields.text?.slice(0, 80),
     color: color(fields.color),
-    fill: fields.fill ? color(fields.fill, "#1e293b") : undefined,
+    fill: fields.fill ? color(fields.fill, "#202023") : undefined,
     closed: fields.closed,
     points: fields.points,
     line_width: fields.line_width ? clamp(number(fields.line_width, 3.25), 1, 12) : undefined,
@@ -217,7 +227,7 @@ function scenePart(value: Value, index: number): Part3d | null {
     pos: vec3(part.pos, [0, 0, 0], -12, 12),
     rot: vec3(part.rot, [0, 0, 0], -Math.PI * 2, Math.PI * 2),
     scale: vec3(part.scale, [1, 1, 1], 0.05, 8),
-    color: color(part.color, "#7a2cff"),
+    color: color(part.color, HIGHLIGHT),
     outline: part.outline !== false,
     material,
     profile,
@@ -595,9 +605,9 @@ class Parser {
         const h = number(spec?.h ?? args[3], 180);
         const title = text(spec?.title ?? (typeof args[4] === "string" ? args[4] : ""), "");
         const body = text(spec?.text ?? spec?.body ?? (typeof args[5] === "string" ? args[5] : ""), "");
-        const out: ScriptEvent[] = [{ type: "draw", op: drawOp("frame", { x, y, w, h, color: tone(spec) ?? "#f59e0b", fill: typeof spec?.fill === "string" ? spec.fill : "#15151d", line_width: 3.25 }) }];
-        if (title.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 16, text: title.slice(0, 80), color: tone(spec) ?? "#f1f5f9" }) });
-        if (body.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 56, text: body.slice(0, 80), color: "#cbd5e1" }) });
+        const out: ScriptEvent[] = [{ type: "draw", op: drawOp("frame", { x, y, w, h, color: tone(spec) ?? AMBER, fill: typeof spec?.fill === "string" ? spec.fill : GRAPHITE, line_width: 3.25 }) }];
+        if (title.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 16, text: title.slice(0, 80), color: tone(spec) ?? INK }) });
+        if (body.trim()) out.push({ type: "draw", op: drawOp("label", { x: x + 16, y: y + 56, text: body.slice(0, 80), color: SUPPORT }) });
         return out;
       }
       case "shape3d":

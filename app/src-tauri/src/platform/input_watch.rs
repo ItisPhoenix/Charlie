@@ -15,50 +15,26 @@
 //! callers should fall back to polling (see `draw_follow`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Instant;
 
-// Input-activity clock + wakeup generation, consumed by scroll/draw followers.
+// Input-activity generation, consumed by draw followers.
 
 static ACTIVITY_BASE: OnceLock<Instant> = OnceLock::new();
-/// Milliseconds since base of the last noted input; `0` = never.
-static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 /// Wakeup generation: bumped by [`note_input_activity`] and [`wake`].
-static ACTIVITY_STATE: Mutex<u64> = Mutex::new(0);
-static ACTIVITY_CV: Condvar = Condvar::new();
-
-fn activity_base() -> Instant {
-    *ACTIVITY_BASE.get_or_init(Instant::now)
-}
+static ACTIVITY_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn elapsed_ms() -> u64 {
-    // Floor at 1 so millisecond truncation near the base instant can never
-    // make a later reading smaller than a recorded stamp (`0` means never).
-    (activity_base().elapsed().as_millis().min(u64::MAX as u128) as u64).max(1)
-}
-
-fn lock_activity() -> MutexGuard<'static, u64> {
-    ACTIVITY_STATE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+    let base = *ACTIVITY_BASE.get_or_init(Instant::now);
+    (base.elapsed().as_millis().min(u64::MAX as u128) as u64).max(1)
 }
 
 fn bump_generation() {
-    let mut guard = lock_activity();
-    *guard = guard.wrapping_add(1);
-    drop(guard);
-    ACTIVITY_CV.notify_all();
+    ACTIVITY_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Pure activity-window check (millisecond stamps; `last_ms == 0` = never).
-fn activity_within(last_ms: u64, now_ms: u64, window_ms: u64) -> bool {
-    last_ms != 0 && matches!(now_ms.checked_sub(last_ms), Some(elapsed) if elapsed <= window_ms)
-}
-
-/// Record user input activity now: stamps the activity clock and wakes any
-/// [`wait_for_activity_change`] waiter (e.g. the draw-follow worker).
+/// Record user input activity now: bumps the generation and refreshes overlays.
 pub(crate) fn note_input_activity() {
-    LAST_ACTIVITY_MS.store(elapsed_ms().max(1), Ordering::Release);
     bump_generation();
     notify_overlays();
 }
@@ -78,38 +54,14 @@ fn notify_overlays() {
     }
 }
 
-/// Wake [`wait_for_activity_change`] waiters without stamping activity
-/// (e.g. a new follow group was registered and the worker should re-check).
+/// Wake followers without stamping activity (e.g. a new follow group was registered).
 pub(crate) fn wake() {
     bump_generation();
 }
 
-/// Whether input activity was noted within the last `window_ms` milliseconds.
-pub(crate) fn input_active(window_ms: u64) -> bool {
-    activity_within(
-        LAST_ACTIVITY_MS.load(Ordering::Acquire),
-        elapsed_ms(),
-        window_ms,
-    )
-}
-
-/// Current wakeup generation (see [`wait_for_activity_change`]).
+/// Current wakeup generation.
 pub(crate) fn activity_generation() -> u64 {
-    *lock_activity()
-}
-
-/// Block until the generation differs from `previous` or `timeout` elapses;
-/// returns the current generation. The generation also changes on
-/// [`wake`], so callers re-check their own conditions after waking.
-pub(crate) fn wait_for_activity_change(previous: u64, timeout: Duration) -> u64 {
-    let mut guard = lock_activity();
-    if *guard == previous && timeout > Duration::ZERO {
-        guard = match ACTIVITY_CV.wait_timeout(guard, timeout) {
-            Ok((guard, _)) => guard,
-            Err(poison) => poison.into_inner().0,
-        };
-    }
-    *guard
+    ACTIVITY_GEN.load(Ordering::Relaxed)
 }
 
 // Raw Input / virtual-key constants (Win32 values; windows-sys 0.59 does not

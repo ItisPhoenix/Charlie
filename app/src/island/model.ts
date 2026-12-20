@@ -34,7 +34,7 @@ export type IdleStyle = ClosedStyle;
 export type Mode = "hidden" | "scene" | "popup" | "open" | "live" | "idle";
 
 /** Each side of a thin closed form reserves a smaller shoulder (matches --sh in island.css). */
-export const THIN_SHOULDER = 10;
+const THIN_SHOULDER = 10;
 
 /** Shoulder width per side for an island mode and idle style; mirrors the --sh selectors in island.css. */
 export function shoulderFor(mode: Mode, idle: IdleStyle): number {
@@ -53,10 +53,10 @@ export interface Size {
 
 const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 176, height: 36 }, line: { width: 112, height: 6 } };
 /** Music playing while closed: art, title and bars. */
-export const LIVE_SIZE: Size = { width: 300, height: 36 };
+const LIVE_SIZE: Size = { width: 300, height: 36 };
 /** A popup with a level bar (volume, brightness, charging) and one without. */
-export const LEVEL_SIZE: Size = { width: 236, height: 40 };
-export const POPUP_SIZE: Size = { width: 316, height: 48 };
+const LEVEL_SIZE: Size = { width: 236, height: 40 };
+const POPUP_SIZE: Size = { width: 316, height: 48 };
 /** The closed island is at least this tall for hover, even as a line. */
 export const MIN_HIT_HEIGHT = 12;
 export const OPEN_WIDTH = 480;
@@ -67,9 +67,9 @@ export const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 332, dock: 332, 
 
 /** How long a shelf drop keeps the island open. */
 export const TASK_POLL_MS = 2000;
-export const SHELF_MAX = 10;
+const SHELF_MAX = 10;
 
-export interface ModeInput {
+interface ModeInput {
   foreground: ForegroundState;
   decisionPending: boolean;
   /** An assistant scene (captions, a decision, a timer…) owns the island. */
@@ -132,7 +132,7 @@ export function sizeFor(mode: Mode, { tab, viewportWidth, scene, idle, level, ex
 }
 
 /** How many readings each performance graph keeps (two seconds apart). */
-export const PERF_SAMPLES = 40;
+const PERF_SAMPLES = 40;
 
 export interface PerfHistory {
   cpu: number[];
@@ -145,7 +145,7 @@ export interface PerfHistory {
 export const emptyHistory = (): PerfHistory => ({ cpu: [], gpu: [], ram: [], disk: [], net: [] });
 
 /** Horizontal distance between readings on the 0..100 graph scale. */
-export const GRAPH_STEP = 100 / (PERF_SAMPLES - 1);
+const GRAPH_STEP = 100 / (PERF_SAMPLES - 1);
 
 /** Points on the 0..100 by 0..40 graph canvas, newest at the right edge (pure). */
 export function graphPoints(values: readonly number[], max: number): { start: number; points: string; lastY: number } {
@@ -201,6 +201,22 @@ export function addToShelf(shelf: readonly string[], paths: readonly string[]): 
 
 export function fileName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+/** A short, human name from Windows' source app id for the playing session (`…!Spotify`, `…ZuneMusic…`), or null (pure). */
+export function sourceName(raw?: string | null): string | null {
+  const value = raw?.trim();
+  if (!value) return null;
+  const [packageId = value, appId = ""] = value.split("!");
+  const tail = appId.trim().toLowerCase() === "app" ? packageId : appId || packageId;
+  const file = tail.split(/[\\/]/).filter(Boolean).at(-1) ?? tail;
+  const app = file.replace(/\.exe$/i, "").replace(/_[a-z0-9]{6,}$/i, "").replace(/^Microsoft\./i, "");
+  const last = app.split(".").filter(Boolean).at(-1) ?? app;
+  if (!last) return null;
+  let label = last;
+  if (!/^i[A-Z]/.test(label)) label = label.replaceAll(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replaceAll(/([a-z0-9])([A-Z])/g, "$1 $2");
+  if (/^[a-z]/.test(label) && !/^i[A-Z]/.test(label)) label = `${label[0]?.toUpperCase() ?? ""}${label.slice(1)}`;
+  return label.trim() || null;
 }
 
 /** The line Charlie hears for a drop: file names only, never paths (pure). */

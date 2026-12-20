@@ -20,7 +20,7 @@ import {
 const esc = (text: string) => text.replaceAll(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] ?? c);
 const attr = (text: string) => text.replaceAll(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
 
-const monitorFace = (wideEyes: boolean, size = 16, colour = "var(--ink-acc)") => {
+const monitorFace = (wideEyes: boolean, size = 16, colour = "var(--ink-pFg)") => {
   const r = wideEyes ? 4 : 3.2;
   return `<svg class="pill-face" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" style="flex:0 0 auto;color:${colour}"><circle cx="12" cy="12" r="${r}" fill="currentColor"></circle></svg>`;
 };
@@ -34,7 +34,8 @@ const micIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" str
 const micPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M4 4l16 16"></path></svg>`;
 const screenIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM10 9v4M14 9v4"></path></svg>`;
 const screenPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM4 4l16 16"></path></svg>`;
-const pointerIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"></path></svg>`;
+const MARK_PATH = "M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z";
+const pointerIcon = `<svg class="pointer-mark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="${MARK_PATH}" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
 const pauseIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"></path></svg>`;
 const quietPauseIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"></path></svg>`;
 const quietPlayIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>`;
@@ -75,6 +76,29 @@ export interface PillRender {
   html: string;
 }
 
+/** Width and height of the small update-ready notch pill. */
+export const UPDATE_PILL_WIDTH = 248;
+
+/** Pure: the update pill shows for a new version, never twice for the same shown version. */
+export function shouldShowUpdatePill(version: string, shownVersion?: string | null): boolean {
+  const next = version.trim();
+  return next !== "" && next !== (shownVersion ?? "").trim();
+}
+
+/** The dismissible "Update ready" notch pill; returns null when this version was already shown. */
+export function updatePillView(version: string, opts: { shownVersion?: string | null } = {}): PillRender | null {
+  if (!shouldShowUpdatePill(version, opts.shownVersion)) return null;
+  const label = `Update ready · ${version.trim()}`;
+  return {
+    width: UPDATE_PILL_WIDTH,
+    height: PILL_HEIGHT,
+    html:
+      `<div class="pill-card pill-update" role="status" aria-label="${attr(`${label}. Open Settings to install.`)}">` +
+      `<div class="pill-row"><span class="pill-label" title="${attr(label)}">${esc(label)}</span>` +
+      `<button type="button" class="pill-icon-btn cbtn" data-action="update-dismiss" aria-label="Dismiss update" title="Dismiss update">${killIcon}</button></div></div>`,
+  };
+}
+
 /** The shared mic/screen pause, quiet Pause/Resume and Stop buttons for the floating listening pill. */
 export function liveButtonsHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOptions = {}): string {
   const paused = Boolean(state.paused ?? opts.livePaused);
@@ -103,7 +127,7 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
     const aria = `${label}${toGemini}${screenPaused ? " · Screen paused" : ""}${output ? ` · Output: ${output}` : ""}`;
     return (
       `<div class="pill-card pill-live${paused ? " is-paused" : ""}${screenPaused ? " is-screen-paused" : ""}" role="status" aria-label="${attr(aria)}">` +
-      `<div class="pill-row"><span class="pill-orb" aria-hidden="true"></span><span class="pill-label">${label}</span>` +
+      `<div class="pill-row"><span class="pill-orb" aria-hidden="true">${pointerIcon}</span><span class="pill-label">${paused ? esc(label) : `<span class="hl">${esc(label)}</span>`}</span>` +
       liveButtonsHtml(state, opts) +
       `</div></div>`
     );
@@ -118,7 +142,7 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
   const output = outputLabel(state);
   return (
     `<div class="pill-card pill-hold" role="status" aria-label="${attr(`Listening${output ? ` · Output: ${output}` : ""}`)}">` +
-    `<div class="pill-row">${bars(4)}<span class="pill-label">Listening</span>${kbd}</div></div>`
+    `<div class="pill-row">${bars(4)}<span class="pill-label"><span class="hl">Listening</span></span>${kbd}</div></div>`
   );
 }
 

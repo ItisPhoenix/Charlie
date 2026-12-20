@@ -1,7 +1,7 @@
 import { APP_COLOURS, appInitial } from "../../island/apps";
 import { CLOSE_ICON } from "./icons";
 
-export interface DockItem {
+interface DockItem {
   name: string;
   color?: string;
   initial?: string;

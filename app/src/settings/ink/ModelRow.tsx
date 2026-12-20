@@ -3,7 +3,7 @@ import { Button } from "./Buttons";
 import { CHECK_ICON, CHEVRON_ICON, CLOSE_ICON, DOWNLOAD_ICON, PLAY_ICON, TRASH_ICON } from "./icons";
 import { modelRowView, removeQuestion, type ModelView } from "./models";
 
-export interface ModelRowProps {
+interface ModelRowProps {
   model: ModelView;
   onDownload: (id: string) => void;
   onStop: (id: string) => void;

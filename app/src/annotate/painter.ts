@@ -2,7 +2,10 @@ import { DEFAULT_INK, type ActiveMark, type DrawOp, type DrawPayload, type Proje
 
 const DEFAULT_REVEAL_MS = 520;
 const FADE_OUT_MS = 650;
-const GLOW_COLOR = "#22d3ee";
+const OUTLINE_COLOR = "#1a1a1a";
+const LABEL_BG = "rgba(24,24,26,.92)";
+const LABEL_BORDER = "#ffd84d";
+const LABEL_FG = "#f4f1ea";
 const GLIDE_TAU_MS = 80;
 const GLIDE_SNAP_EPS = 0.5;
 
@@ -31,13 +34,13 @@ function wobbleAt(seed: number, i: number, amplitude = 1.35): number {
   return Math.sin(seed * 1.7 + i * 1.85) * amplitude;
 }
 
-/** Stroke the current path twice: a wide translucent cyan glow pass, then the ink pass. */
-function strokeGlow(ctx: CanvasRenderingContext2D): void {
+/** Stroke the current path with a flat ink outline under the ink pass so marks read on any background. */
+function strokeOutline(ctx: CanvasRenderingContext2D): void {
   const width = ctx.lineWidth;
   ctx.save();
-  ctx.strokeStyle = GLOW_COLOR;
-  ctx.globalAlpha *= 0.3;
-  ctx.lineWidth = width * 2.4 + 1.5;
+  ctx.strokeStyle = OUTLINE_COLOR;
+  ctx.globalAlpha *= 0.9;
+  ctx.lineWidth = width + 2;
   ctx.stroke();
   ctx.restore();
   ctx.stroke();
@@ -87,7 +90,7 @@ function strokePolyline(
   progress: number,
   closed = false,
 ): void {
-  if (tracePolyline(ctx, points, progress, closed)) strokeGlow(ctx);
+  if (tracePolyline(ctx, points, progress, closed)) strokeOutline(ctx);
 }
 
 /** Build a smooth quadratic spline path through dense `points` up to `progress` (0..1). */
@@ -116,7 +119,7 @@ function strokeSmoothPath(
   points: ReadonlyArray<readonly [number, number]>,
   progress: number,
 ): void {
-  if (traceSmoothPath(ctx, points, progress)) strokeGlow(ctx);
+  if (traceSmoothPath(ctx, points, progress)) strokeOutline(ctx);
 }
 
 /**
@@ -475,7 +478,7 @@ export class AnnotationPainter {
         break;
       }
       case "target": {
-        // Tight glow outline hugging the resolved box, plus a small centre mark.
+        // Tight outline hugging the resolved box, plus a small centre mark.
         const pad = 4;
         const left = pos.x - size.x / 2 - pad;
         const top = pos.y - size.y / 2 - pad;
@@ -575,7 +578,7 @@ export class AnnotationPainter {
               ctx.beginPath();
               ctx.moveTo(startX, y + 6);
               ctx.lineTo(startX + measure(shownLine), y + 6);
-              strokeGlow(ctx);
+              strokeOutline(ctx);
             }
           }
           ctx.restore();
@@ -601,7 +604,7 @@ export class AnnotationPainter {
           ctx.lineTo(to.x - 13 * Math.cos(angle - 0.45), to.y - 13 * Math.sin(angle - 0.45));
           ctx.moveTo(to.x, to.y);
           ctx.lineTo(to.x - 13 * Math.cos(angle + 0.45), to.y - 13 * Math.sin(angle + 0.45));
-          strokeGlow(ctx);
+          strokeOutline(ctx);
         }
         if (op.text && progress > 0.45) {
           this.drawPillLabel(ctx, pos.x, Math.max(14, pos.y - 30), op.text, viewWidth, viewHeight);
@@ -667,7 +670,7 @@ export class AnnotationPainter {
         const grow = this.reducedMotion ? 1 : easeOutBack(Math.min(1, progress * 1.25));
         ctx.beginPath();
         ctx.arc(pos.x, pos.y, Math.max(2, radius * grow), 0, Math.PI * 2);
-        strokeGlow(ctx);
+        strokeOutline(ctx);
         if (progress > 0.2) {
           ctx.beginPath();
           ctx.arc(pos.x, pos.y, 4.5, 0, Math.PI * 2);
@@ -715,21 +718,15 @@ export class AnnotationPainter {
       }
     }
     ctx.shadowBlur = 0;
-    ctx.fillStyle = "rgba(15, 19, 30, 0.92)";
+    ctx.fillStyle = LABEL_BG;
     ctx.beginPath();
     ctx.roundRect(left, top, pillW, pillH, 999);
     ctx.fill();
-    ctx.save();
-    ctx.globalAlpha *= 0.35;
-    ctx.strokeStyle = GLOW_COLOR;
-    ctx.lineWidth = 4.2;
-    ctx.stroke();
-    ctx.restore();
-    ctx.strokeStyle = GLOW_COLOR;
+    ctx.strokeStyle = LABEL_BORDER;
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    ctx.fillStyle = "#eef2ff";
+    ctx.fillStyle = LABEL_FG;
     ctx.fillText(text, left + padX, top + 17);
     ctx.restore();
   }

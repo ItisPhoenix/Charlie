@@ -132,10 +132,15 @@ async fn probe(config: &Config) -> Result<(), String> {
 pub fn hermes_save(window: tauri::WebviewWindow, app: tauri::AppHandle, url: String, key: String) -> Result<Status, String> {
     crate::require_window(&window, &["island"])?;
     let url = crate::brain::endpoint(&url)?;
-    let key = key.trim().to_owned();
-    if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
-        return Err("Enter the Hermes API key.".into());
-    }
+    let typed = key.trim().to_owned();
+    let key = if typed.is_empty() {
+        load().map(|config| config.key).ok_or_else(|| "Enter the Hermes API key.".to_string())?
+    } else {
+        if typed.len() > 512 || typed.chars().any(char::is_control) {
+            return Err("Enter the Hermes API key.".into());
+        }
+        typed
+    };
     save(&Config { url, key })?;
     note("unverified");
     crate::capabilities::changed(&app);

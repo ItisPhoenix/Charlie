@@ -124,7 +124,6 @@ export function installMock(params: URLSearchParams): void {
     backup_brain: null as string | null,
     listen: params.get("listen") ?? "wake",
     live_voice: "",
-    live_language: "",
     live_echo_tail_ms: 600,
     live_silence_ms: 700,
     live_sensitivity: "low",
@@ -173,41 +172,43 @@ export function installMock(params: URLSearchParams): void {
     provider("gpt4all", "GPT4All", "http://127.0.0.1:4891/v1", "local"),
   ];
 
+  const mockHindsightSettings = {
+    memory_mode: "hybrid",
+    auto_retain: true,
+    auto_recall: true,
+    recall_sync: false,
+    retain_tags: ["charlie"],
+    retain_context: "conversation between Charlie and the user",
+    recall_tags: [],
+    recall_tags_match: "any",
+    recall_exclude_tags: ["private"],
+    recall_types: ["observation", "world", "experience"],
+    recall_budget: "low",
+    recall_max_tokens: 1024,
+    recall_max_items: 8,
+    upload_on_connect: "ask",
+    timeline_sync: true,
+  };
+  const mockHindsightCounts = { facts: 12, chats: 4, prefs: 3, skills: 2, timeline: 8 };
+  let mockHindsight: Record<string, unknown> = {
+    connected: false,
+    endpoint: null,
+    bank: null,
+    pending: 0,
+    saved: false,
+    key_saved: false,
+    upload_prompt: false,
+    upload_counts: mockHindsightCounts,
+    settings: mockHindsightSettings,
+  };
+  let update = { automatic: true, channel: "stable" };
+
   let nextCallback = 1;
   const callbacks = new Map<number, unknown>();
   const internals = {
     invoke: (cmd: string, args: Record<string, unknown> = {}) => {
-      const mockHindsightSettings = {
-        memory_mode: "hybrid",
-        auto_retain: true,
-        auto_recall: true,
-        recall_sync: false,
-        retain_tags: ["charlie"],
-        retain_context: "conversation between Charlie and the user",
-        recall_tags: [],
-        recall_tags_match: "any",
-        recall_exclude_tags: ["private"],
-        recall_types: ["observation", "world", "experience"],
-        recall_budget: "low",
-        recall_max_tokens: 1024,
-        recall_max_items: 8,
-        upload_on_connect: "ask",
-        timeline_sync: true,
-      };
-      const mockHindsightCounts = { facts: 12, chats: 4, prefs: 3, skills: 2, timeline: 8 };
-      let mockHindsight: Record<string, unknown> = {
-        connected: false,
-        endpoint: null,
-        bank: null,
-        pending: 0,
-        saved: false,
-        key_saved: false,
-        upload_prompt: false,
-        upload_counts: mockHindsightCounts,
-        settings: mockHindsightSettings,
-      };
       const handlers: Record<string, Handler> = {
-        "plugin:app|version": () => "0.2.0",
+        "plugin:app|version": () => "0.1.0",
         "plugin:event|listen": () => nextCallback++,
         "plugin:event|unlisten": () => null,
         autostart_get: () => autostart,
@@ -298,8 +299,12 @@ export function installMock(params: URLSearchParams): void {
         frames_stats: () => ({ considered: 260, sent: 48, skipped: 212, bytes_not_sent: 4096, skipped_share: 212 / 260 }),
         diagnostics_copy_logs: () => "Charlie logs",
         diagnostics_open_folder: () => null,
-        update_get: () => ({ manifest_url: "", public_key: "", current_version: "0.2.0" }),
-        update_check: () => ({ available: false, current_version: "0.2.0", version: "0.2.0", notes: "", url: "", sha256: "", published_at: "" }),
+        update_get: () => ({ manifest_url: "", public_key: "", current_version: "0.1.0", ...update, ready: null }),
+        update_save: (input) => {
+          update = { automatic: input.automatic === undefined ? update.automatic : Boolean(input.automatic), channel: input.channel === "beta" ? "beta" : "stable" };
+          return { manifest_url: "", public_key: "", current_version: "0.1.0", ...update, ready: null };
+        },
+        update_check: () => ({ available: false, current_version: "0.1.0", version: "0.1.0", notes: "", url: "", sha256: "", published_at: "" }),
         onboarding_open: () => null,
         onboarding_finish: () => null,
         onboarding_mic_level: () => 0.2,
@@ -338,11 +343,13 @@ export function installMock(params: URLSearchParams): void {
         },
         hindsight_save_settings: (input) => {
           const patch = typeof input.settings === "object" && input.settings !== null ? input.settings : {};
-          mockHindsight = { ...mockHindsight, settings: { ...mockHindsightSettings, ...patch } };
+          const settings = (mockHindsight.settings as Record<string, unknown>) ?? mockHindsightSettings;
+          mockHindsight = { ...mockHindsight, settings: { ...settings, ...patch } };
           return mockHindsight;
         },
         hindsight_upload: (input) => {
-          mockHindsight = { ...mockHindsight, upload_prompt: false, settings: { ...mockHindsightSettings, upload_on_connect: input.choice } };
+          const settings = (mockHindsight.settings as Record<string, unknown>) ?? mockHindsightSettings;
+          mockHindsight = { ...mockHindsight, upload_prompt: false, settings: { ...settings, upload_on_connect: input.choice } };
           return mockHindsight;
         },
         routines_list: () => [],

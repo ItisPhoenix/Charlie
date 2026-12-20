@@ -121,7 +121,7 @@ export function startNotch(): void {
     decisionPending: false,
     busy: false,
     visible: islandVisible(state, settings !== null, rewind !== null, listeningPillVisible),
-    dotColor: "var(--ink-acc)",
+    dotColor: "var(--ink-pFg)",
     media,
     scene: null,
     idle: normalizeClosedStyle(prefs.closedStyle),

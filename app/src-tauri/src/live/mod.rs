@@ -329,6 +329,13 @@ struct Warm {
     non_blocking: bool,
     /// The capability block sent in this session's setup, so status updates skip unchanged text.
     status_block: String,
+    /// Whether the socket was opened with a resumption handle; a later 1008 not-found close is then a stale handle.
+    resumed: bool,
+}
+
+/// Pure: Gemini's refusal of a session-resumption handle it no longer holds.
+pub(super) fn stale_resumption(error: &str) -> bool {
+    error.contains("(1008)") && error.to_ascii_lowercase().contains("not found")
 }
 
 /// Pure: whether a setup failure names the NON_BLOCKING tool declarations or behavior field.
@@ -486,14 +493,21 @@ async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, cont
 }
 
 async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool, options: &LiveOptions) -> Result<Warm, String> {
+    let mut resumed = resumption.is_some();
     let (ws, non_blocking, status_block) = match open_socket_auto(key, model, resumption.as_deref(), continuous, options).await {
         Ok(triple) => triple,
-        Err(first) if resumption.is_some() => open_socket_auto(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?,
+        Err(first) if resumption.is_some() => {
+            if stale_resumption(&first) {
+                guards::log_live("resumption_dropped", "stale handle");
+            }
+            resumed = false;
+            open_socket_auto(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?
+        }
         Err(error) => return Err(error),
     };
     let speaker = tauri::async_runtime::spawn_blocking(playback::Speaker::open).await.map_err(|e| e.to_string())??;
     let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
-    Ok(Warm { id, key: key.to_string(), model: model.to_string(), options: options.clone(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now(), non_blocking, status_block })
+    Ok(Warm { id, key: key.to_string(), model: model.to_string(), options: options.clone(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now(), non_blocking, status_block, resumed })
 }
 
 fn spawn_idle_closer(id: u64) {
@@ -1435,7 +1449,6 @@ mod tests {
         let cases = [
             (ControlMode::Drive, vec!["real mouse and keyboard"]),
             (ControlMode::Background, vec!["ui automation", "without moving the user's mouse", "clicks only"]),
-            (ControlMode::Guide, vec!["tells the user what to do"]),
         ];
         for (mode, needles) in cases {
             let value = setup_with("gemini-4-live", None, true, &SetupOptions { control_mode: mode, ..SetupOptions::default() });

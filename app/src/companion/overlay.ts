@@ -35,7 +35,7 @@ const ERROR_MS = 7000;
 const BLUR_GRACE_MS = 150;
 const DONE_MS = 900;
 
-const CHAT_MARK = `<svg class="mark" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>`;
+const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
 
 export const OVERLAY_STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
@@ -52,7 +52,7 @@ button:not(:disabled):active { transform: scale(.96); }
 .chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
 .chat .msgs:empty { display: none; }
 .me, .them { font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: var(--ink-bubR); background: var(--ink-accSoft); color: var(--ink-pFg); }
+.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: var(--ink-bubR); background: var(--ink-segBg); color: var(--ink-pFg); }
 .them { display: flex; gap: 8px; align-items: flex-start; color: var(--ink-pFg); }
 .them .mark { flex: 0 0 auto; margin-top: 1px; width: 18px; height: 18px; }
 .them .text { flex: 1 1 auto; min-width: 0; }
@@ -61,9 +61,9 @@ button:not(:disabled):active { transform: scale(.96); }
 .ask { display: flex; align-items: center; gap: 8px; }
 .ask input { flex: 1 1 auto; min-width: 0; height: 38px; box-sizing: border-box; padding: 0 12px; border: var(--ink-fBd); border-radius: var(--ink-fR); background: var(--ink-fBg); color: var(--ink-pFg); box-shadow: var(--ink-fSh); font-size: 13.5px; }
 .ask input::placeholder { color: var(--ink-pFg2); }
-.ask input:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.ask input:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 .ask .send { display: grid; place-items: center; width: 38px; height: 38px; flex: none; cursor: pointer; border: var(--ink-bBd); border-radius: var(--ink-sendR); background: var(--ink-bBg); color: var(--ink-bFg); box-shadow: var(--ink-bSh); }
-.ask .send:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.ask .send:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 .ask .send svg { width: 16px; height: 16px; }
 .chat-hint { font-size: 11.5px; color: var(--ink-pFg2); }
 .next { position: fixed; display: none; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 420px; pointer-events: auto; }
@@ -71,7 +71,7 @@ button:not(:disabled):active { transform: scale(.96); }
 .next::before { content: "Next"; margin-right: 1px; color: var(--ink-pFg2); font: 600 11px/1 var(--ink-font); }
 .next button { border: var(--ink-b2Bd); border-radius: var(--ink-bR); padding: 7px 12px; background: var(--ink-b2Bg); color: var(--ink-b2Fg); font: 500 12px/1.2 var(--ink-font); cursor: pointer; box-shadow: var(--ink-b2Sh); transition: transform .18s ease, filter .18s ease; max-width: 100%; overflow-wrap: anywhere; }
 .next button:hover { filter: brightness(1.07); }
-.next button:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.next button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: opacity .15s ease !important; }
   .chat.show, .next button { animation: ink-reduced-fade .15s ease both !important; }
@@ -794,17 +794,17 @@ export function startOverlay(): void {
 
 function drawLasso(g: CanvasRenderingContext2D, points: readonly Point[]): void {
   if (points.length < 2) return;
-  g.strokeStyle = "#8b5cf6";
-  g.lineWidth = 3.2;
   g.lineCap = "round";
   g.lineJoin = "round";
-  g.shadowColor = "rgba(139,92,246,.55)";
-  g.shadowBlur = 10;
   g.beginPath();
   g.moveTo(points[0].x, points[0].y);
   for (const p of points.slice(1)) g.lineTo(p.x, p.y);
+  g.strokeStyle = "#1a1a1a";
+  g.lineWidth = 5;
   g.stroke();
-  g.shadowBlur = 0;
+  g.strokeStyle = "#ffd84d";
+  g.lineWidth = 3.2;
+  g.stroke();
 }
 
 function reportPerf(times: number[]): void {

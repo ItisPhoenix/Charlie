@@ -23,14 +23,14 @@ export interface ModelView {
   voices: VoiceGroupView[];
 }
 
-export interface ModelFact {
+interface ModelFact {
   key: string;
   value: string;
 }
 
-export type ModelRowState = "download" | "downloading" | "use" | "in_use" | "ready";
+type ModelRowState = "download" | "downloading" | "use" | "in_use" | "ready";
 
-export interface ModelRowView {
+interface ModelRowView {
   id: string;
   kind: string;
   name: string;

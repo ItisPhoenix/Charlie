@@ -1,4 +1,4 @@
-export const DEFAULT_INK = "#7a2cff";
+export const DEFAULT_INK = "#ffd84d";
 
 export type DrawOpKind =
   | "circle"
@@ -57,7 +57,7 @@ export interface ActiveMark {
   slot: number;
 }
 
-export type Part3dShape =
+type Part3dShape =
   | "cylinder"
   | "cone"
   | "box"
@@ -85,7 +85,7 @@ export interface Bevel3d {
   segments: number;
 }
 
-export interface Arc2d {
+interface Arc2d {
   x: number;
   y: number;
   r: number;
@@ -136,7 +136,7 @@ export interface ProjectedLabel {
   text: string;
 }
 
-export type SceneAnchor =
+type SceneAnchor =
   | { kind: "item"; id: number }
   | { kind: "region"; x: number; y: number; w: number; h: number };
 
@@ -167,9 +167,9 @@ export interface Draw3dPayload {
 /** Live UI kit: the model sends typed ops; local generators render them in one frame. */
 export type UiComponent = "note" | "card" | "chart" | "steps" | "object3d";
 
-export type UiOpKind = "create" | "update" | "append" | "remove" | "focus";
+type UiOpKind = "create" | "update" | "append" | "remove" | "focus";
 
-export interface UiNoteData {
+interface UiNoteData {
   title?: string;
   text?: string;
   bullets?: string[];
@@ -177,7 +177,7 @@ export interface UiNoteData {
   pinned?: boolean;
 }
 
-export interface UiCardData {
+interface UiCardData {
   title?: string;
   text?: string;
   bullets?: string[];
@@ -186,7 +186,7 @@ export interface UiCardData {
   sources?: string[];
 }
 
-export interface UiChartData {
+interface UiChartData {
   kind?: "bar" | "line" | "pie" | "donut" | "area";
   title?: string;
   labels?: Array<string | { text: string }>;
@@ -195,14 +195,14 @@ export interface UiChartData {
   sources?: string[];
 }
 
-export interface UiStepsData {
+interface UiStepsData {
   title?: string;
   steps?: Array<string | { text: string; detail?: string }>;
 }
 
-export type UiObject3dData = Partial<Scene3d> & { parts: Part3d[] };
+type UiObject3dData = Partial<Scene3d> & { parts: Part3d[] };
 
-export type UiData = UiNoteData | UiCardData | UiChartData | UiStepsData | UiObject3dData;
+type UiData = UiNoteData | UiCardData | UiChartData | UiStepsData | UiObject3dData;
 
 export interface UiOp {
   op: UiOpKind;

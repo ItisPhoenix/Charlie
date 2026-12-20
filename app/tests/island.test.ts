@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
-import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, fitOpenHeight, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, type SizeInput } from "../src/island/model";
+import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, fitOpenHeight, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, sourceName, type SizeInput } from "../src/island/model";
 import { ambienceLayers, idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
 import { islandWindowSize } from "../src/notch/model";
 
@@ -146,6 +146,18 @@ describe("island data", () => {
     expect(playbackPosition(199_000, 200_000, true, 0, 9000)).toBe(200_000);
     expect(playbackPosition(null, null, true, 0, 0)).toBeNull();
   });
+
+  it("shortens Windows source app ids for the player", () => {
+    expect(sourceName(null)).toBeNull();
+    expect(sourceName("  ")).toBeNull();
+    expect(sourceName("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify")).toBe("Spotify");
+    expect(sourceName("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic")).toBe("Zune Music");
+    expect(sourceName("Microsoft.ZuneMusic_8wekyb3d8bbwe!App")).toBe("Zune Music");
+    expect(sourceName(String.raw`C:\Program Files\iTunes\iTunes.exe`)).toBe("iTunes");
+    expect(sourceName("AppleInc.iTunes_nzyj5cx40ttqa!iTunes")).toBe("iTunes");
+    expect(sourceName("chrome.exe")).toBe("Chrome");
+    expect(sourceName("MSEdge")).toBe("MS Edge");
+  });
 });
 
 describe("island views", () => {
@@ -162,7 +174,7 @@ describe("island views", () => {
     expect(resumed).toContain('aria-label="Resume listening"');
     expect(resumed).toContain('data-act="listening-stop"');
     const date = new Date(2026, 11, 13, 14, 5);
-    const html = idleView(date, "#5ee6f5", "clock");
+    const html = idleView(date, "var(--ink-pFg)", "clock");
     expect(html).toContain("isl-idle");
     expect(html).toContain("isl-clock");
     expect(html).toContain("isl-time");
@@ -173,7 +185,7 @@ describe("island views", () => {
     const wrapped = document.createElement("div");
     wrapped.innerHTML = html;
     expect(wrapped.textContent).toBe(`${clock(date).time} · ${clock(date).date}`);
-    expect(idleView(new Date(), "#5ee6f5", "line")).toBe("");
+    expect(idleView(new Date(), "var(--ink-pFg)", "line")).toBe("");
   });
 
   it("shows Start listening in the open Now tab only when always/wake listening is configured and stopped", () => {
@@ -207,7 +219,7 @@ describe("island views", () => {
     expect(popupView({ label: "Volume", value: "Muted", progress: 0 })).toContain("M16 9.5l5 5");
     expect(popupView({ label: "Caps Lock", value: "On", progress: null })).toContain("M12 4l7 8h-4v6H9v-6H5z");
     expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("M4 15v-3a8 8 0 0 1 16 0v3");
-    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("var(--ink-accFg)");
+    expect(popupView({ label: "Headphones (Arctis 7)", value: "Output", progress: null })).toContain("var(--ink-pFg)");
   });
 
   it("marks busy load and counts numbers from the last reading", () => {
@@ -224,13 +236,42 @@ describe("island views", () => {
     expect(html).toContain("isl-graph");
   });
 
-  it("puts the volume bar in the player once the level is known", () => {
+  it("puts the wave progress and volume bar in the player once the level is known", () => {
     const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
     const html = openView({ ...base, media: playing });
     expect(html).toContain('data-slider="seek"');
+    expect(html).toContain('aria-label="Playback position"');
+    expect(html).toContain("isl-seek wave");
     expect(html).toContain("width:1.67%");
+    expect(html).toContain("--isl-seek-ms:60000ms");
+    expect(html).toContain("--isl-seek-at:-1000ms");
+    expect(html).toContain("--isl-seek-run:running");
+    expect(html).toContain("<small>0:01</small>");
+    expect(html).toContain("-0:59");
+    expect(html).not.toContain('data-slider="volume"');
+    const withVolume = openView({ ...base, media: playing, volume: { percent: 30, muted: false } });
+    expect(withVolume).toContain('data-slider="volume"');
+    expect(withVolume).toContain('aria-valuetext="30%"');
+    expect(withVolume).toContain("isl-vol-track");
+    expect(withVolume).toContain("width:30%");
+    const muted = openView({ ...base, media: playing, volume: { percent: 30, muted: true } });
+    expect(muted).toContain('aria-valuetext="Muted"');
+    expect(muted).toContain("m16 9.5 5 5M21 9.5l-5 5");
     const half = openView({ ...base, media: playing, seek: 0.5 });
     expect(half).toContain("width:50.00%");
+    expect(half).toContain("isl-seek held");
+    expect(half).not.toContain("wave");
+    expect(half).toContain("<small>0:30</small>");
+    expect(half).toContain("-0:30");
+  });
+
+  it("shows the quiet vinyl and clock when nothing plays", () => {
+    const html = openView({ ...base, tab: "now" });
+    expect(html).toContain("isl-nothing");
+    expect(html).toContain("isl-disc");
+    expect(html).toContain("Nothing playing");
+    expect(html).not.toContain('data-act="media-play"');
+    expect(html).not.toContain("isl-player");
   });
 
   it("shows the playing title with art and bars, escaped", () => {
@@ -243,9 +284,38 @@ describe("island views", () => {
   it("escapes text from outside", () => {
     expect(openView({ ...base, tab: "dock", dock: ["<img onerror=x>"] })).not.toContain("<img");
     expect(popupView({ label: "<b>", value: "1", progress: 0.5 })).not.toContain("<b>&");
+    const playing = { ...noMedia, available: true, title: "<b>", artist: "<i>", sourceApp: "<img onerror=x>", playing: true, positionMs: 1000, durationMs: 60_000 };
+    const html = openView({ ...base, media: playing });
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;b&gt;");
+    expect(html).toContain("&lt;i&gt;");
+    expect(html).toContain("&lt;img onerror=x&gt;");
   });
 
-  it("tints the island body and both shoulders with the cover, without a glow inside the media card", () => {
+  it("shows the track's art fallback, source app and accessible controls, and settles when paused", () => {
+    const playing = { ...noMedia, available: true, title: "Song", artist: "Band", sourceApp: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", playing: true, positionMs: 1000, durationMs: 60_000 };
+    const html = openView({ ...base, media: playing });
+    expect(html).toContain('class="isl-cover"');
+    expect(html).toContain("--h:");
+    expect(html).toContain("M9 18V5l10-2v13");
+    expect(html).toContain('class="isl-artist" title="Band">Band</span>');
+    expect(html).toContain('class="isl-source" title="SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify">Spotify</span>');
+    expect(html).toContain('class="isl-title" title="Song"');
+    expect(html).toContain('role="group" aria-label="Playback controls"');
+    expect(html).toContain('aria-label="Previous track"');
+    expect(html).toContain('aria-label="Pause"');
+    expect(html).toContain('aria-label="Next track"');
+    const paused = openView({ ...base, media: { ...playing, playing: false, sourceApp: "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic" } });
+    expect(paused).toContain("isl-player paused");
+    expect(paused).not.toContain("isl-cover-bars");
+    expect(paused).not.toContain("isl-seek wave");
+    expect(paused).toContain("--isl-seek-run:paused");
+    expect(paused).toContain('aria-label="Play"');
+    expect(paused).not.toContain('aria-label="Pause"');
+    expect(paused).toContain("Zune Music");
+  });
+
+  it("tints the island body and both shoulders with the cover, with a cover glow inside the player card", () => {
     const cover = "data:image/png;base64,QQ==";
     const layers = ambienceLayers(cover);
     expect(layers).toContain("isl-amb-body");
@@ -258,6 +328,7 @@ describe("island views", () => {
     const html = openView({ ...base, media: playing, cover });
     expect(html).toContain("isl-cover has-cover");
     expect(html).not.toContain("isl-glow");
+    expect(html).toContain("isl-cover-bars");
     expect(html).toContain('class="isl-ask-btn cbtn"');
   });
 
@@ -369,6 +440,13 @@ describe("Island", () => {
     expect(el.dataset.mode).toBe("idle");
     expect(el.dataset.idle).toBe("line");
     expect(island.rect()).toEqual({ x: 894, width: 132, height: 12 });
+  });
+
+  it("sets the surface dataset for solid and glass", () => {
+    const { island, el } = make();
+    expect(el.dataset.surface).toBe("solid");
+    island.update(input({ surface: "glass" }));
+    expect(el.dataset.surface).toBe("glass");
   });
 
   it("opens on click, stays open when the pointer leaves, and closes only with the close cross", () => {
@@ -606,6 +684,45 @@ describe("Island", () => {
     island.pointer(1100, 100);
     island.release();
     expect(bridge.mediaSeek).toHaveBeenCalledWith(75_000);
+  });
+
+  it("drags the player's volume track and writes the level", async () => {
+    const { island, bridge, el } = make();
+    const playing = { ...noMedia, available: true, title: "Song", artist: "Band", playing: true, positionMs: 0, durationMs: 60_000, fetchedAtMs: 0 };
+    island.update(input({ media: playing }));
+    island.click(960, 10);
+    island.update(input({ media: playing }));
+    await vi.advanceTimersByTimeAsync(0);
+    island.update(input({ media: playing }));
+    const slider = el.querySelector<HTMLElement>('[data-slider="volume"]')!;
+    const track = el.querySelector<HTMLElement>(".isl-vol-track")!;
+    expect(slider).not.toBeNull();
+    slider.getBoundingClientRect = () => ({ left: 0, width: 200 }) as DOMRect;
+    track.getBoundingClientRect = () => ({ left: 100, width: 100 }) as DOMRect;
+    document.elementsFromPoint = () => [track];
+    expect(island.click(125, 100)).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.volumeLevel).toHaveBeenLastCalledWith(25);
+    island.pointer(200, 100);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.volumeLevel).toHaveBeenLastCalledWith(100);
+    island.release();
+  });
+
+  it("marquees a long player title when it overflows", () => {
+    const { island, el } = make();
+    const playing = { ...noMedia, available: true, title: "A Very Long Song Title That Keeps Going Until It Finally Stops", artist: "Band", playing: true, positionMs: 0, durationMs: 60_000, fetchedAtMs: 0 };
+    island.update(input({ media: playing }));
+    island.click(960, 10);
+    island.update(input({ media: playing }));
+    const title = el.querySelector<HTMLElement>(".isl-title")!;
+    Object.defineProperty(title, "scrollWidth", { value: 320, configurable: true });
+    Object.defineProperty(title, "clientWidth", { value: 150, configurable: true });
+    (island as unknown as { decorateTitle(): void }).decorateTitle();
+    expect(title.classList.contains("scroll")).toBe(true);
+    const text = title.querySelector<HTMLElement>("b")!;
+    expect(text.style.getPropertyValue("--isl-shift")).toBe("-170px");
+    expect(text.style.animationDuration).toMatch(/s$/);
   });
 
   it("opens on the shelf while files are dragged over it", () => {

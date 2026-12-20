@@ -1,6 +1,4 @@
-import { Blend, HAND } from "./palette";
-
-export type CometState = "idle" | "listen" | "think" | "act" | "done" | "hand";
+import { Blend, POINTER_OUTLINE, STATE_COLORS, type CometState } from "./palette";
 
 /** Rest offset from the system cursor, in CSS pixels, so the comet rides beside it. */
 const TRAIL_MS = 380;
@@ -11,10 +9,10 @@ const FLIGHT_MIN_MS = 420;
 const FLIGHT_MAX_MS = 1200;
 
 type TrailPoint = { x: number; y: number; t: number };
-export type FlightPoint = { x: number; y: number };
+type FlightPoint = { x: number; y: number };
 
 /** Ease in/out for comet point flights. */
-export function easeInOut(t: number): number {
+function easeInOut(t: number): number {
   const x = Math.min(1, Math.max(0, t));
   return x * x * (3 - 2 * x);
 }
@@ -103,7 +101,7 @@ export class Comet {
   setState(state: CometState, now: number): void {
     this.state = state;
     this.stateSince = now;
-    this.blend.shift(now, state === "hand" ? HAND : undefined);
+    this.blend.shift(now, STATE_COLORS[state]);
   }
 
   /** Whether another frame changes anything; idle frames are skipped so the overlay stays cheap. */
@@ -153,22 +151,16 @@ export class Comet {
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
     const size = 1.4 * grow;
     g.scale(size, size);
-    const fill = g.createLinearGradient(0, 0, 11, 15);
-    fill.addColorStop(0, c1);
-    fill.addColorStop(1, c2);
-    g.shadowColor = c1;
-    g.shadowBlur = 18;
-    g.fillStyle = fill;
+    g.fillStyle = c1;
     roundedCursor(g);
     g.fill();
-    g.shadowBlur = 0;
-    g.strokeStyle = "rgba(255,255,255,.85)";
-    g.lineWidth = 1;
+    g.strokeStyle = POINTER_OUTLINE;
+    g.lineWidth = 1.5 / size;
     g.lineJoin = "round";
     g.stroke();
     if (this.state === "think") {
       const k = (el * 1.6) % 1;
-      g.fillStyle = "#fff";
+      g.fillStyle = POINTER_OUTLINE;
       g.globalAlpha = Math.sin(k * Math.PI);
       g.beginPath();
       g.arc(1.5 + k * 5, 4 + k * 6, 1.4, 0, Math.PI * 2);
@@ -176,8 +168,8 @@ export class Comet {
       g.globalAlpha = 1;
     }
     if (this.state === "done") {
-      g.strokeStyle = "#fff";
-      g.lineWidth = 1.4;
+      g.strokeStyle = POINTER_OUTLINE;
+      g.lineWidth = 1.4 / size;
       g.beginPath();
       g.moveTo(2, 8);
       g.lineTo(4, 10.2);

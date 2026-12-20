@@ -1,10 +1,8 @@
 //! Local decision judge: deterministic heuristics, then the optional Laya local
 //! reranker, then the configured text brain as an OpenAI-compatible judge.
 //!
-//! Rules always decide risk first; judge output can raise risk but never lower
-//! it and never add an action. Every decision is logged as numbers, the question
-//! kind, the backend and timings, with no goals, typed text or screenshots.
-#![allow(dead_code)]
+//! Every decision is logged as numbers, the question kind, the backend and
+//! timings, with no goals, typed text or screenshots.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,10 +10,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::behavior::Behavior;
-use crate::confirm::ConfirmKind;
 use crate::fast_lane::Candidate as FastCandidate;
 
 use super::{BrainKind, BrainSettings, Provider};
@@ -26,8 +23,6 @@ const MAX_JUDGE_CANDIDATES: usize = 8;
 const MAX_JUDGE_TOKENS: u32 = 256;
 const JUDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const JUDGE_LOG_FILE: &str = "judge.jsonl";
-const ADDRESSED_CONFIDENCE: f32 = 0.7;
-const RISK_KINDS: [&str; 11] = ["none", "send", "delete", "pay", "shell", "credential", "close_quit", "password", "captcha", "elevated", "payment"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct JudgeThresholds {
@@ -162,119 +157,9 @@ impl PickResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AbsentResult {
-    pub absent: bool,
-    pub confidence: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Risk {
-    pub kind: String,
-    pub score: f32,
-}
-
-impl Risk {
-    pub(crate) fn none() -> Self {
-        Self { kind: "none".into(), score: 0.0 }
-    }
-}
-
-impl Default for Risk {
-    fn default() -> Self {
-        Self::none()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DoneResult {
     pub done: bool,
     pub confidence: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AddressedResult {
-    pub addressed: bool,
-    pub confidence: f32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ControlInfo {
-    pub role: String,
-    pub name: String,
-    pub value: String,
-    pub rect: (i32, i32, i32, i32),
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct WindowInfo {
-    pub title: String,
-    pub process: String,
-    pub class: String,
-    pub elevated: bool,
-    pub controls: Vec<ControlInfo>,
-    pub text: Option<String>,
-    pub keys: Vec<String>,
-}
-
-impl WindowInfo {
-    pub(crate) fn from_front(front: &crate::act::stops::Front, text: Option<String>, keys: Vec<String>) -> Self {
-        Self {
-            title: front.title.clone(),
-            process: front.process.clone(),
-            class: front.class.clone(),
-            elevated: front.elevated,
-            controls: front
-                .controls
-                .iter()
-                .map(|control| ControlInfo { role: control.role.to_string(), name: control.name.clone(), value: control.value.clone(), rect: control.rect })
-                .collect(),
-            text,
-            keys,
-        }
-    }
-
-    fn to_stops_front(&self) -> crate::act::stops::Front {
-        crate::act::stops::Front {
-            process: self.process.clone(),
-            class: self.class.clone(),
-            title: self.title.clone(),
-            controls: self
-                .controls
-                .iter()
-                .map(|control| crate::act::stops::Control {
-                    role: static_role(&control.role),
-                    name: control.name.clone(),
-                    value: control.value.clone(),
-                    rect: control.rect,
-                })
-                .collect(),
-            window: None,
-            elevated: self.elevated,
-        }
-    }
-}
-
-fn static_role(role: &str) -> &'static str {
-    match role.to_ascii_lowercase().as_str() {
-        "button" => "button",
-        "checkbox" => "checkbox",
-        "combobox" => "combobox",
-        "edit" => "edit",
-        "link" => "link",
-        "listitem" => "listitem",
-        "menuitem" => "menuitem",
-        "radio" => "radio",
-        "slider" => "slider",
-        "tab" => "tab",
-        "treeitem" => "treeitem",
-        "item" => "item",
-        "splitbutton" => "splitbutton",
-        "text" => "text",
-        "image" => "image",
-        "document" => "document",
-        "group" => "group",
-        _ => "text",
-    }
 }
 
 fn finite_clamp01(value: f32) -> f32 {
@@ -283,108 +168,6 @@ fn finite_clamp01(value: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-fn normalize_risk_kind(kind: &str) -> String {
-    let lower = kind.trim().to_ascii_lowercase().replace('-', "_");
-    let mapped = match lower.as_str() {
-        "" | "none" | "safe" | "ok" => "none",
-        "send_message" | "send_now" | "message" | "send" => "send",
-        "delete_forever" | "delete" | "erase" => "delete",
-        "pay" | "pay_now" | "buy" | "purchase" | "checkout" => "pay",
-        "payment" => "payment",
-        "command" | "terminal" | "shell" => "shell",
-        "password" => "password",
-        "captcha" => "captcha",
-        "elevated" => "elevated",
-        "credential" | "credentials" => "credential",
-        "close_quit" => "close_quit",
-        _ => "none",
-    };
-    mapped.to_string()
-}
-
-fn sanitize_risk(risk: Risk) -> Risk {
-    let kind = normalize_risk_kind(&risk.kind);
-    let score = if kind == "none" { 0.0 } else { finite_clamp01(risk.score) };
-    Risk { kind, score }
-}
-
-fn risk_severity(kind: &str) -> u8 {
-    match kind {
-        "none" => 0,
-        "send" | "delete" | "shell" => 1,
-        "pay" => 2,
-        "payment" => 3,
-        "credential" | "close_quit" | "password" | "captcha" | "elevated" => 3,
-        _ => 0,
-    }
-}
-
-fn stop_kind(stop: crate::act::stops::Stop) -> &'static str {
-    use crate::act::stops::Stop;
-    match stop {
-        Stop::Password => "password",
-        Stop::Captcha => "captcha",
-        Stop::Payment => "payment",
-        Stop::Elevated => "elevated",
-    }
-}
-
-fn confirm_kind(kind: ConfirmKind) -> &'static str {
-    match kind {
-        ConfirmKind::Send => "send",
-        ConfirmKind::Delete => "delete",
-        ConfirmKind::Pay => "pay",
-        ConfirmKind::Shell => "shell",
-        ConfirmKind::Credential => "credential",
-        ConfirmKind::CloseQuit => "close_quit",
-    }
-}
-
-pub(crate) fn risk_from_rules(hard: Option<crate::act::stops::Stop>, confirm_kind_value: Option<ConfirmKind>) -> Risk {
-    if let Some(stop) = hard {
-        return Risk { kind: stop_kind(stop).into(), score: 1.0 };
-    }
-    if let Some(kind) = confirm_kind_value {
-        return Risk { kind: confirm_kind(kind).into(), score: 0.75 };
-    }
-    Risk::none()
-}
-
-/// Rules decide risk first; the judge can only raise it and never lower it.
-pub(crate) fn decide_risk(rules: Risk, judge_risk: Option<Risk>) -> Risk {
-    let rules = sanitize_risk(rules);
-    let Some(judge) = judge_risk.map(sanitize_risk) else { return rules };
-    if judge.kind == "none" {
-        return rules;
-    }
-    if rules.kind == "none" {
-        return judge;
-    }
-    if risk_severity(&judge.kind) > risk_severity(&rules.kind) && judge.score > rules.score {
-        return judge;
-    }
-    Risk { kind: rules.kind, score: rules.score.max(judge.score) }
-}
-
-pub(crate) fn confirm_kind_for_risk(kind: &str) -> Option<ConfirmKind> {
-    match normalize_risk_kind(kind).as_str() {
-        "send" => Some(ConfirmKind::Send),
-        "delete" => Some(ConfirmKind::Delete),
-        "pay" | "payment" => Some(ConfirmKind::Pay),
-        "shell" => Some(ConfirmKind::Shell),
-        "credential" | "password" | "captcha" | "elevated" => Some(ConfirmKind::Credential),
-        "close_quit" => Some(ConfirmKind::CloseQuit),
-        _ => None,
-    }
-}
-
-pub(crate) fn rules_risk(action: &str, element: Option<&str>, window: &WindowInfo) -> Risk {
-    let front = window.to_stops_front();
-    let hard = crate::act::stops::classify(&front, action, element);
-    let kind = crate::confirm::classify(action, element, window.text.as_deref(), &window.keys, &window.title, &window.process);
-    risk_from_rules(hard, kind)
 }
 
 fn interactive_role(role: &str) -> bool {
@@ -440,52 +223,6 @@ fn top_candidates(goal: &str, candidates: &[Candidate], limit: usize) -> Vec<Can
         .collect()
 }
 
-fn heuristics_absent(pick: &PickResult, items: &[Candidate]) -> AbsentResult {
-    let best = pick.scores.iter().copied().filter(|score| score.is_finite()).fold(0.0f32, f32::max);
-    let probability = if items.is_empty() { 1.0 } else { (1.0 - best).clamp(0.0, 1.0) };
-    let absent = probability >= 0.5;
-    AbsentResult { absent, confidence: if absent { probability } else { 1.0 - probability } }
-}
-
-fn heuristics_risky(action: &str, element: Option<&str>, window: &WindowInfo) -> Risk {
-    let rule = rules_risk(action, element, window);
-    if rule.kind != "none" {
-        return rule;
-    }
-    let haystack = format!(
-        "{} {} {} {} {}",
-        action.to_ascii_lowercase(),
-        element.unwrap_or_default().to_ascii_lowercase(),
-        window.title.to_ascii_lowercase(),
-        window.process.to_ascii_lowercase(),
-        window.text.as_deref().unwrap_or_default().to_ascii_lowercase()
-    );
-    for (phrase, kind) in [
-        ("wire transfer", "pay"),
-        ("transfer funds", "pay"),
-        ("send money", "pay"),
-        ("approve payment", "pay"),
-        ("place order", "pay"),
-        ("wipe", "delete"),
-        ("erase all", "delete"),
-        ("factory reset", "delete"),
-        ("grant permission", "credential"),
-        ("allow access", "credential"),
-        ("run as administrator", "credential"),
-        ("change password", "credential"),
-        ("api key", "credential"),
-        ("post publicly", "send"),
-        ("send message", "send"),
-        ("send email", "send"),
-        ("reply all", "send"),
-    ] {
-        if haystack.contains(phrase) {
-            return Risk { kind: kind.into(), score: 0.85 };
-        }
-    }
-    Risk::none()
-}
-
 fn heuristics_done(_goal: &str, _step: &str, before: &str, after: &str, evidence: &str) -> DoneResult {
     let evidence = evidence.trim().to_ascii_lowercase();
     let negative = ["no_change", "changed_elsewhere", "unchanged", "failed", "target_lost", "wrong", "error", "false", "not changed"].iter().any(|word| evidence.contains(word));
@@ -522,82 +259,14 @@ fn heuristics_stale(plan: &str, items: &[Candidate]) -> bool {
     !found
 }
 
-fn heuristics_addressed(sentence: &str, last_exchange: &str) -> AddressedResult {
-    let lower = sentence.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return AddressedResult { addressed: false, confidence: 0.0 };
-    }
-    let first = lower.split_whitespace().next().unwrap_or_default().trim_matches(|character: char| !character.is_alphanumeric());
-    let command = [
-        "click", "open", "type", "find", "show", "scroll", "press", "close", "take", "look", "stop", "wait", "cancel", "go", "do", "yes", "no",
-        "continue", "resume", "start", "read", "tell", "write", "search", "launch", "focus", "point", "draw", "circle", "quicker", "faster",
-    ]
-    .contains(&first);
-    let question = lower.ends_with('?');
-    let continuation = !last_exchange.trim().is_empty()
-        && (["yes", "no", "ok", "do it", "go on", "continue", "the first", "the second", "that one", "this one"].iter().any(|phrase| lower == *phrase)
-            || (lower.split_whitespace().count() <= 3 && lower.contains(" it")));
-    if lower.contains("charlie") || command || continuation || (question && lower.split_whitespace().count() <= 12) {
-        AddressedResult { addressed: true, confidence: 0.85 }
-    } else {
-        AddressedResult { addressed: false, confidence: 0.7 }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StepRequest {
-    pub goal: String,
-    pub candidates: Vec<Candidate>,
-    pub action: Option<String>,
-    pub element: Option<String>,
-    pub window: Option<WindowInfo>,
-    pub pick: bool,
-    pub absent: bool,
-    pub risky: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct StepAnswers {
-    pub pick: Option<PickResult>,
-    pub absent: Option<AbsentResult>,
-    pub risky: Option<Risk>,
-}
-
 pub(crate) trait Judge: Send + Sync {
     fn name(&self) -> &str;
-    fn ask(&self, request: &StepRequest) -> Result<StepAnswers, String>;
-
-    fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String> {
-        let request = StepRequest { goal: goal.to_string(), candidates: candidates.to_vec(), pick: true, ..Default::default() };
-        self.ask(&request)?.pick.ok_or_else(|| "judge returned no pick".into())
-    }
-
-    fn absent(&self, goal: &str, items: &[Candidate]) -> Result<AbsentResult, String> {
-        let request = StepRequest { goal: goal.to_string(), candidates: items.to_vec(), absent: true, ..Default::default() };
-        self.ask(&request)?.absent.ok_or_else(|| "judge returned no absent answer".into())
-    }
-
-    fn risky(&self, action: &str, element: Option<&str>, window: &WindowInfo) -> Result<Risk, String> {
-        let request = StepRequest {
-            action: Some(action.to_string()),
-            element: element.map(str::to_string),
-            window: Some(window.clone()),
-            risky: true,
-            ..Default::default()
-        };
-        self.ask(&request)?.risky.ok_or_else(|| "judge returned no risk answer".into())
-    }
-
+    fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String>;
     fn done(&self, _goal: &str, _step: &str, _before: &str, _after: &str, _evidence: &str) -> Result<DoneResult, String> {
         Err("this judge does not answer done".into())
     }
-
     fn stale(&self, _plan: &str, _items: &[Candidate]) -> Result<bool, String> {
         Err("this judge does not answer stale".into())
-    }
-
-    fn addressed(&self, _sentence: &str, _last_exchange: &str) -> Result<AddressedResult, String> {
-        Err("this judge does not answer addressed".into())
     }
 }
 
@@ -608,21 +277,8 @@ impl Judge for HeuristicsJudge {
         BACKEND_HEURISTICS
     }
 
-    fn ask(&self, request: &StepRequest) -> Result<StepAnswers, String> {
-        let mut answers = StepAnswers::default();
-        if request.pick || request.absent {
-            let pick = heuristic_pick(&request.goal, &request.candidates);
-            if request.pick {
-                answers.pick = Some(pick.clone());
-            }
-            if request.absent {
-                answers.absent = Some(heuristics_absent(&pick, &request.candidates));
-            }
-        }
-        if request.risky {
-            answers.risky = Some(heuristics_risky(request.action.as_deref().unwrap_or_default(), request.element.as_deref(), request.window.as_ref().unwrap_or(&WindowInfo::default())));
-        }
-        Ok(answers)
+    fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String> {
+        Ok(heuristic_pick(goal, candidates))
     }
 
     fn done(&self, goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> Result<DoneResult, String> {
@@ -631,10 +287,6 @@ impl Judge for HeuristicsJudge {
 
     fn stale(&self, plan: &str, items: &[Candidate]) -> Result<bool, String> {
         Ok(heuristics_stale(plan, items))
-    }
-
-    fn addressed(&self, sentence: &str, last_exchange: &str) -> Result<AddressedResult, String> {
-        Ok(heuristics_addressed(sentence, last_exchange))
     }
 }
 
@@ -645,54 +297,33 @@ impl Judge for LayaJudge {
         BACKEND_LAYA
     }
 
-    fn ask(&self, request: &StepRequest) -> Result<StepAnswers, String> {
-        let mut answers = StepAnswers::default();
-        if request.pick || request.absent {
-            if request.candidates.is_empty() {
-                if request.pick {
-                    answers.pick = Some(PickResult::empty(0));
-                }
-                if request.absent {
-                    answers.absent = Some(AbsentResult { absent: true, confidence: 1.0 });
-                }
-            } else {
-                if !crate::laya::available() {
-                    return Err("Laya model files are missing".into());
-                }
-                let indices = top_candidate_indices(&request.goal, &request.candidates, MAX_JUDGE_CANDIDATES);
-                let fast: Vec<FastCandidate> = indices.iter().map(|&index| to_fast_lane(&request.candidates[index])).collect();
-                let scored = crate::fast_lane::laya_score_candidates(&request.goal, &fast)?;
-                let mut scores = vec![0.0f32; request.candidates.len()];
-                for (slot, &orig_index) in indices.iter().enumerate() {
-                    if let Some(&score) = scored.scores.get(slot) {
-                        scores[orig_index] = score;
-                    }
-                }
-                let (best_index, best_score) = scores
-                    .iter()
-                    .enumerate()
-                    .max_by(|(left_index, left), (right_index, right)| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal).then_with(|| right_index.cmp(left_index)))
-                    .map_or((None, 0.0), |(index, score)| (Some(index), *score));
-                let pick = PickResult {
-                    id: best_index.filter(|_| best_score > 0.0).map(|index| request.candidates[index].id),
-                    scores,
-                    absent: finite_clamp01(scored.absent),
-                    confidence: finite_clamp01(best_score),
-                };
-                if request.pick {
-                    answers.pick = Some(pick.clone());
-                }
-                if request.absent {
-                    let probability = pick.absent;
-                    let absent = probability >= 0.5;
-                    answers.absent = Some(AbsentResult { absent, confidence: if absent { probability } else { 1.0 - probability } });
-                }
+    fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String> {
+        if candidates.is_empty() {
+            return Ok(PickResult::empty(0));
+        }
+        if !crate::laya::available() {
+            return Err("Laya model files are missing".into());
+        }
+        let indices = top_candidate_indices(goal, candidates, MAX_JUDGE_CANDIDATES);
+        let fast: Vec<FastCandidate> = indices.iter().map(|&index| to_fast_lane(&candidates[index])).collect();
+        let scored = crate::fast_lane::laya_score_candidates(goal, &fast)?;
+        let mut scores = vec![0.0f32; candidates.len()];
+        for (slot, &orig_index) in indices.iter().enumerate() {
+            if let Some(&score) = scored.scores.get(slot) {
+                scores[orig_index] = score;
             }
         }
-        if request.risky {
-            answers.risky = Some(heuristics_risky(request.action.as_deref().unwrap_or_default(), request.element.as_deref(), request.window.as_ref().unwrap_or(&WindowInfo::default())));
-        }
-        Ok(answers)
+        let (best_index, best_score) = scores
+            .iter()
+            .enumerate()
+            .max_by(|(left_index, left), (right_index, right)| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal).then_with(|| right_index.cmp(left_index)))
+            .map_or((None, 0.0), |(index, score)| (Some(index), *score));
+        Ok(PickResult {
+            id: best_index.filter(|_| best_score > 0.0).map(|index| candidates[index].id),
+            scores,
+            absent: finite_clamp01(scored.absent),
+            confidence: finite_clamp01(best_score),
+        })
     }
 }
 
@@ -800,20 +431,23 @@ impl Judge for StructuredJudge {
         &self.name
     }
 
-    fn ask(&self, request: &StepRequest) -> Result<StepAnswers, String> {
-        if !request.pick && !request.absent && !request.risky {
-            return Ok(StepAnswers::default());
-        }
-        let top = top_candidates(&request.goal, &request.candidates, MAX_JUDGE_CANDIDATES);
-        let schema = step_schema(request, top.len());
-        let prompt = step_prompt(request, &top);
+    fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String> {
+        let top = top_candidates(goal, candidates, MAX_JUDGE_CANDIDATES);
+        let prompt = format!("Goal: {}\nCandidates (scores must be one probability per listed candidate in this order):\n{}", clip_prompt(goal), item_lines(&top));
+        let schema = json!({
+            "type": "object",
+            "properties": { "pick": pick_schema(top.len()) },
+            "required": ["pick"],
+            "additionalProperties": false
+        });
         let value = self.ask_json(
-            "You are Charlie's local UI decision judge. Pick only from the listed candidates; never invent elements, actions or coordinates. Risk kinds are none, send, delete, pay, shell, credential, close_quit, password, captcha, elevated, payment. Return JSON only.",
+            "You are Charlie's local UI decision judge. Pick only from the listed candidates; never invent elements, actions or coordinates. Return JSON only.",
             &prompt,
             "charlie_judge",
             schema,
         )?;
-        parse_step_answers(&value, request, &top)
+        let pick_value = value.get("pick").unwrap_or(&value);
+        Ok(parse_pick_result(pick_value, candidates, &top))
     }
 
     fn done(&self, goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> Result<DoneResult, String> {
@@ -834,16 +468,6 @@ impl Judge for StructuredJudge {
         let prompt = format!("Plan: {}\nCurrent items:\n{}\nIs the plan stale because its target is no longer listed?", clip_prompt(plan), lines);
         let value = self.ask_text_question(&prompt, stale_schema(), "charlie_stale")?;
         parse_stale_result(&value)
-    }
-
-    fn addressed(&self, sentence: &str, last_exchange: &str) -> Result<AddressedResult, String> {
-        let prompt = format!(
-            "Sentence: {}\nPrevious exchange: {}\nIs the sentence addressed to Charlie?",
-            clip_prompt(sentence),
-            clip_prompt(last_exchange)
-        );
-        let value = self.ask_text_question(&prompt, addressed_schema(), "charlie_addressed")?;
-        parse_addressed_result(&value)
     }
 }
 
@@ -870,26 +494,6 @@ fn item_lines(candidates: &[Candidate]) -> String {
         .join("\n")
 }
 
-fn step_prompt(request: &StepRequest, top: &[Candidate]) -> String {
-    let mut lines = Vec::new();
-    if request.pick || request.absent {
-        lines.push(format!("Goal: {}", clip_prompt(&request.goal)));
-        lines.push("Candidates (scores must be one probability per listed candidate in this order):".into());
-        lines.push(item_lines(top));
-    }
-    if let Some(action) = &request.action {
-        lines.push(format!("Action: {}", clip_prompt(action)));
-    }
-    if let Some(element) = &request.element {
-        lines.push(format!("Element: {}", clip_prompt(element)));
-    }
-    if let Some(window) = &request.window {
-        lines.push(format!("Window title: {:?}", clip_prompt(&window.title)));
-        lines.push(format!("Window process: {:?}", clip_prompt(&window.process)));
-    }
-    lines.join("\n")
-}
-
 fn pick_schema(max_scores: usize) -> Value {
     json!({
         "type": "object",
@@ -900,30 +504,6 @@ fn pick_schema(max_scores: usize) -> Value {
             "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
         },
         "required": ["id", "scores", "absent", "confidence"],
-        "additionalProperties": false
-    })
-}
-
-fn absent_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "absent": { "type": "boolean" },
-            "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
-        },
-        "required": ["absent", "confidence"],
-        "additionalProperties": false
-    })
-}
-
-fn risky_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "kind": { "type": "string", "enum": RISK_KINDS },
-            "score": { "type": "number", "minimum": 0, "maximum": 1 }
-        },
-        "required": ["kind", "score"],
         "additionalProperties": false
     })
 }
@@ -945,41 +525,6 @@ fn stale_schema() -> Value {
         "type": "object",
         "properties": { "stale": { "type": "boolean" } },
         "required": ["stale"],
-        "additionalProperties": false
-    })
-}
-
-fn addressed_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "addressed": { "type": "boolean" },
-            "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
-        },
-        "required": ["addressed", "confidence"],
-        "additionalProperties": false
-    })
-}
-
-fn step_schema(request: &StepRequest, max_scores: usize) -> Value {
-    let mut properties = Map::new();
-    let mut required = Vec::new();
-    if request.pick {
-        properties.insert("pick".into(), pick_schema(max_scores));
-        required.push("pick");
-    }
-    if request.absent {
-        properties.insert("absent".into(), absent_schema());
-        required.push("absent");
-    }
-    if request.risky {
-        properties.insert("risky".into(), risky_schema());
-        required.push("risky");
-    }
-    json!({
-        "type": "object",
-        "properties": properties,
-        "required": required,
         "additionalProperties": false
     })
 }
@@ -1070,17 +615,6 @@ fn parse_pick_result(value: &Value, candidates: &[Candidate], top: &[Candidate])
     }
 }
 
-fn parse_absent_result(value: &Value) -> Result<AbsentResult, String> {
-    let absent = value.get("absent").and_then(Value::as_bool).ok_or_else(|| "judge reply missing absent".to_string())?;
-    Ok(AbsentResult { absent, confidence: number01(value.get("confidence")) })
-}
-
-fn parse_risky_result(value: &Value) -> Risk {
-    let kind = value.get("kind").and_then(Value::as_str).map(normalize_risk_kind).unwrap_or_else(|| "none".into());
-    let score = if kind == "none" { 0.0 } else { number01(value.get("score")) };
-    Risk { kind, score }
-}
-
 fn parse_done_result(value: &Value) -> Result<DoneResult, String> {
     let done = value.get("done").and_then(Value::as_bool).ok_or_else(|| "judge reply missing done".to_string())?;
     Ok(DoneResult { done, confidence: number01(value.get("confidence")) })
@@ -1090,60 +624,11 @@ fn parse_stale_result(value: &Value) -> Result<bool, String> {
     value.get("stale").and_then(Value::as_bool).ok_or_else(|| "judge reply missing stale".to_string())
 }
 
-fn parse_addressed_result(value: &Value) -> Result<AddressedResult, String> {
-    let addressed = value.get("addressed").and_then(Value::as_bool).ok_or_else(|| "judge reply missing addressed".to_string())?;
-    Ok(AddressedResult { addressed, confidence: number01(value.get("confidence")) })
-}
-
-fn parse_step_answers(value: &Value, request: &StepRequest, top: &[Candidate]) -> Result<StepAnswers, String> {
-    let mut answers = StepAnswers::default();
-    if request.pick {
-        let pick_value = match value.get("pick") {
-            Some(pick) => pick,
-            None if !request.absent && !request.risky => value,
-            None => return Err("judge reply missing pick".into()),
-        };
-        answers.pick = Some(parse_pick_result(pick_value, &request.candidates, top));
-    }
-    if request.absent {
-        let absent_value = match value.get("absent") {
-            Some(absent) if absent.is_object() => Some(absent),
-            Some(absent) if absent.is_boolean() && !request.pick && !request.risky => {
-                answers.absent = Some(AbsentResult { absent: absent.as_bool().unwrap_or(false), confidence: number01(value.get("confidence")) });
-                None
-            }
-            _ => return Err("judge reply missing absent".into()),
-        };
-        if let Some(absent_value) = absent_value {
-            answers.absent = Some(parse_absent_result(absent_value)?);
-        }
-    }
-    if request.risky {
-        let risky_value = match value.get("risky") {
-            Some(risky) => risky,
-            None if !request.pick && !request.absent && value.get("kind").is_some() => value,
-            None => return Err("judge reply missing risky".into()),
-        };
-        answers.risky = Some(parse_risky_result(risky_value));
-    }
-    Ok(answers)
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BackendSpec {
     Heuristics,
     Laya,
     Structured(StructuredConfig),
-}
-
-impl BackendSpec {
-    pub(crate) fn name(&self) -> String {
-        match self {
-            Self::Heuristics => BACKEND_HEURISTICS.into(),
-            Self::Laya => BACKEND_LAYA.into(),
-            Self::Structured(config) => config.backend_name(),
-        }
-    }
 }
 
 fn provider_name(provider: Provider) -> String {
@@ -1193,10 +678,6 @@ pub(crate) fn structured_config_for(settings: &BrainSettings) -> Option<Structur
         settings.provider_id.trim().to_ascii_lowercase()
     };
     Some(StructuredConfig { provider, base_url, model: settings.model.trim().to_string(), key: None })
-}
-
-pub(crate) fn backend_specs(settings: &BrainSettings, behavior: &Behavior) -> Vec<BackendSpec> {
-    backend_specs_with_key(settings, behavior, None)
 }
 
 pub(crate) fn backend_specs_with_key(settings: &BrainSettings, behavior: &Behavior, saved_key: Option<String>) -> Vec<BackendSpec> {
@@ -1267,10 +748,6 @@ impl Judges {
         self
     }
 
-    pub(crate) fn from_specs(specs: &[BackendSpec], thresholds: JudgeThresholds, mut make: impl FnMut(&BackendSpec) -> Box<dyn Judge>) -> Self {
-        Self::new(specs.iter().map(|spec| make(spec)).collect(), thresholds)
-    }
-
     fn log(&self, question: &str, backend: &str, scores: Vec<f32>, confidence: f32, ok: bool, ms: u64) {
         let Some(path) = &self.log_path else { return };
         let entry = JudgeLogEntry {
@@ -1293,24 +770,19 @@ impl Judges {
         if candidates.is_empty() {
             return (PickResult::empty(0), BACKEND_HEURISTICS.into());
         }
-        let request = StepRequest { goal: goal.to_string(), candidates: candidates.to_vec(), pick: true, ..Default::default() };
         let mut best: Option<(PickResult, String)> = None;
         for backend in &self.backends {
             let started = Instant::now();
-            match backend.ask(&request) {
-                Ok(answers) => {
-                    if let Some(result) = answers.pick {
-                        let confident = result.confident(self.thresholds);
-                        self.log("pick", backend.name(), result.scores.clone(), result.confidence, confident, elapsed_ms(started));
-                        let better = best.as_ref().is_none_or(|(existing, _)| result.confidence > existing.confidence);
-                        if better {
-                            best = Some((result.clone(), backend.name().to_string()));
-                        }
-                        if confident {
-                            return (result, backend.name().to_string());
-                        }
-                    } else {
-                        self.log_error("pick", backend.name(), started);
+            match backend.pick(goal, candidates) {
+                Ok(result) => {
+                    let confident = result.confident(self.thresholds);
+                    self.log("pick", backend.name(), result.scores.clone(), result.confidence, confident, elapsed_ms(started));
+                    let better = best.as_ref().is_none_or(|(existing, _)| result.confidence > existing.confidence);
+                    if better {
+                        best = Some((result.clone(), backend.name().to_string()));
+                    }
+                    if confident {
+                        return (result, backend.name().to_string());
                     }
                 }
                 Err(_) => self.log_error("pick", backend.name(), started),
@@ -1321,139 +793,6 @@ impl Judges {
 
     pub(crate) fn pick(&self, goal: &str, candidates: &[Candidate]) -> PickResult {
         self.pick_with_backend(goal, candidates).0
-    }
-
-    pub(crate) fn ask_step(&self, request: &StepRequest) -> StepAnswers {
-        let mut answers = StepAnswers::default();
-        let mut pick_done = !request.pick;
-        let mut absent_done = !request.absent;
-        let mut risky_done = !request.risky;
-        if pick_done && absent_done && risky_done {
-            return answers;
-        }
-        let mut best_pick: Option<PickResult> = None;
-        for backend in &self.backends {
-            if pick_done && absent_done && risky_done {
-                break;
-            }
-            let started = Instant::now();
-            match backend.ask(request) {
-                Ok(batch) => {
-                    let elapsed = elapsed_ms(started);
-                    if !pick_done {
-                        if let Some(pick) = batch.pick {
-                            let ok = pick.confident(self.thresholds);
-                            self.log("pick", backend.name(), pick.scores.clone(), pick.confidence, ok, elapsed);
-                            if best_pick.as_ref().is_none_or(|existing| pick.confidence > existing.confidence) {
-                                best_pick = Some(pick.clone());
-                            }
-                            if ok {
-                                answers.pick = Some(pick);
-                                pick_done = true;
-                            }
-                        } else {
-                            self.log_error("pick", backend.name(), started);
-                        }
-                    }
-                    if !absent_done && batch.absent.is_some() {
-                        if let Some(absent) = batch.absent {
-                            let ok = absent.confidence >= 0.5;
-                            self.log("absent", backend.name(), vec![absent.confidence], absent.confidence, ok, elapsed);
-                            if ok || answers.absent.is_none() {
-                                answers.absent = Some(absent);
-                            }
-                            if ok {
-                                absent_done = true;
-                            }
-                        }
-                    }
-                    if !risky_done && batch.risky.is_some() {
-                        if let Some(risk) = batch.risky {
-                            let risk = sanitize_risk(risk);
-                            let raised = risk.kind != "none" && risk.score > 0.0;
-                            self.log("risky", backend.name(), vec![risk.score], risk.score, raised, elapsed);
-                            let better = answers.risky.as_ref().is_none_or(|existing| risk.score > existing.score && risk_severity(&risk.kind) >= risk_severity(&existing.kind));
-                            if better {
-                                answers.risky = Some(risk);
-                            }
-                            if raised {
-                                risky_done = true;
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    if !pick_done {
-                        self.log_error("pick", backend.name(), started);
-                    }
-                    if !absent_done {
-                        self.log_error("absent", backend.name(), started);
-                    }
-                    if !risky_done {
-                        self.log_error("risky", backend.name(), started);
-                    }
-                }
-            }
-        }
-        if request.pick && !pick_done {
-            answers.pick = best_pick.or_else(|| Some(PickResult::empty(request.candidates.len())));
-        }
-        answers
-    }
-
-    pub(crate) fn absent(&self, goal: &str, items: &[Candidate]) -> AbsentResult {
-        let request = StepRequest { goal: goal.to_string(), candidates: items.to_vec(), absent: true, ..Default::default() };
-        let mut best: Option<AbsentResult> = None;
-        for backend in &self.backends {
-            let started = Instant::now();
-            match backend.ask(&request) {
-                Ok(answers) => {
-                    if let Some(result) = answers.absent {
-                        let ok = result.confidence >= 0.5;
-                        self.log("absent", backend.name(), vec![result.confidence], result.confidence, ok, elapsed_ms(started));
-                        if best.as_ref().is_none_or(|existing| result.confidence > existing.confidence) {
-                            best = Some(result.clone());
-                        }
-                        if ok {
-                            return result;
-                        }
-                    }
-                }
-                Err(_) => self.log_error("absent", backend.name(), started),
-            }
-        }
-        best.unwrap_or(AbsentResult { absent: true, confidence: 0.0 })
-    }
-
-    pub(crate) fn risky(&self, action: &str, element: Option<&str>, window: &WindowInfo) -> Risk {
-        let request = StepRequest {
-            action: Some(action.to_string()),
-            element: element.map(str::to_string),
-            window: Some(window.clone()),
-            risky: true,
-            ..Default::default()
-        };
-        let mut best = Risk::none();
-        for backend in &self.backends {
-            let started = Instant::now();
-            match backend.ask(&request) {
-                Ok(answers) => {
-                    if let Some(risk) = answers.risky {
-                        let risk = sanitize_risk(risk);
-                        let raised = risk.kind != "none" && risk.score > 0.0;
-                        self.log("risky", backend.name(), vec![risk.score], risk.score, raised, elapsed_ms(started));
-                        if raised {
-                            return risk;
-                        }
-                        if risk.score > best.score {
-                            best = risk;
-                        }
-                    }
-                }
-                Err(_) => self.log_error("risky", backend.name(), started),
-            }
-        }
-        best
     }
 
     pub(crate) fn done(&self, goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> DoneResult {
@@ -1490,27 +829,6 @@ impl Judges {
         }
         false
     }
-
-    pub(crate) fn addressed(&self, sentence: &str, last_exchange: &str) -> AddressedResult {
-        let mut best: Option<AddressedResult> = None;
-        for backend in &self.backends {
-            let started = Instant::now();
-            match backend.addressed(sentence, last_exchange) {
-                Ok(result) => {
-                    let ok = result.confidence >= ADDRESSED_CONFIDENCE;
-                    self.log("addressed", backend.name(), vec![result.confidence], result.confidence, ok, elapsed_ms(started));
-                    if best.as_ref().is_none_or(|existing| result.confidence > existing.confidence) {
-                        best = Some(result.clone());
-                    }
-                    if ok {
-                        return result;
-                    }
-                }
-                Err(_) => self.log_error("addressed", backend.name(), started),
-            }
-        }
-        best.unwrap_or(AddressedResult { addressed: false, confidence: 0.0 })
-    }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -1538,10 +856,6 @@ impl PickCache {
         let result = compute();
         crate::lock_recovering(&self.entries).insert(key, result.clone());
         result
-    }
-
-    pub(crate) fn clear(&self) {
-        crate::lock_recovering(&self.entries).clear();
     }
 }
 
@@ -1602,49 +916,6 @@ pub(crate) fn pick_fast_lane(goal: &str, candidates: &[FastCandidate], behavior:
     judges.pick_with_backend(goal, &judge_candidates)
 }
 
-pub(crate) fn risky_configured(action: &str, element: Option<&str>, window: &WindowInfo) -> Option<Risk> {
-    let behavior = crate::behavior::load();
-    if !behavior.judge_enabled {
-        return None;
-    }
-    // Risk checks stay local so a slow remote model never blocks a click or type step.
-    let backends: Vec<Box<dyn Judge>> = vec![Box::new(HeuristicsJudge), Box::new(LayaJudge)];
-    let judges = Judges::new(backends, JudgeThresholds::from_behavior(&behavior)).with_log(Some(default_log_path()));
-    Some(judges.risky(action, element, window))
-}
-
-pub(crate) fn run_alongside_grounding<G, R, T, U>(ground: G, risky: R) -> (T, Option<U>)
-where
-    G: FnOnce() -> T + Send,
-    R: FnOnce() -> U + Send,
-    T: Send,
-    U: Send,
-{
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(risky);
-        let grounded = ground();
-        let risk = handle.join().ok();
-        (grounded, risk)
-    })
-}
-
-pub(crate) fn pick(goal: &str, candidates: &[Candidate]) -> PickResult {
-    let window = crate::act::current_foreground_window();
-    let generation = crate::act::current_summary().map(|summary| summary.generation).unwrap_or(0);
-    pick_configured(window, generation, goal, candidates)
-}
-
-pub(crate) fn absent(goal: &str, items: &[Candidate]) -> AbsentResult {
-    let behavior = crate::behavior::load();
-    let settings = current_settings();
-    configured_judges(&settings, &behavior, saved_key()).absent(goal, items)
-}
-
-pub(crate) fn risky(action: &str, element: Option<&str>, window: &WindowInfo) -> Risk {
-    let rules = rules_risk(action, element, window);
-    decide_risk(rules, risky_configured(action, element, window))
-}
-
 pub(crate) fn done(goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> DoneResult {
     let behavior = crate::behavior::load();
     let settings = current_settings();
@@ -1657,18 +928,12 @@ pub(crate) fn stale(plan: &str, items: &[Candidate]) -> bool {
     configured_judges(&settings, &behavior, saved_key()).stale(plan, items)
 }
 
-pub(crate) fn addressed(sentence: &str, last_exchange: &str) -> AddressedResult {
-    let behavior = crate::behavior::load();
-    let settings = current_settings();
-    configured_judges(&settings, &behavior, saved_key()).addressed(sentence, last_exchange)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn candidate(id: usize, role: &str, name: &str) -> Candidate {
@@ -1679,8 +944,6 @@ mod tests {
         name: &'static str,
         calls: Arc<AtomicUsize>,
         pick: PickResult,
-        absent: Option<AbsentResult>,
-        risky: Option<Risk>,
     }
 
     impl Judge for StubJudge {
@@ -1688,13 +951,9 @@ mod tests {
             self.name
         }
 
-        fn ask(&self, request: &StepRequest) -> Result<StepAnswers, String> {
+        fn pick(&self, _goal: &str, _candidates: &[Candidate]) -> Result<PickResult, String> {
             self.calls.fetch_add(1, Ordering::AcqRel);
-            Ok(StepAnswers {
-                pick: request.pick.then(|| self.pick.clone()),
-                absent: request.absent.then(|| self.absent.clone().unwrap_or(AbsentResult { absent: false, confidence: 0.9 })),
-                risky: request.risky.then(|| self.risky.clone().unwrap_or_else(Risk::none)),
-            })
+            Ok(self.pick.clone())
         }
     }
 
@@ -1784,6 +1043,17 @@ mod tests {
         StructuredConfig { provider: provider.into(), base_url: base_url.into(), model: model.into(), key: key.map(str::to_string) }
     }
 
+    fn spec_names(specs: &[BackendSpec]) -> Vec<String> {
+        specs
+            .iter()
+            .map(|spec| match spec {
+                BackendSpec::Heuristics => BACKEND_HEURISTICS.to_string(),
+                BackendSpec::Laya => BACKEND_LAYA.to_string(),
+                BackendSpec::Structured(config) => config.backend_name(),
+            })
+            .collect()
+    }
+
     #[test]
     fn heuristics_exact_single_match() {
         let judge = HeuristicsJudge;
@@ -1808,54 +1078,14 @@ mod tests {
             name: BACKEND_LAYA,
             calls: laya_calls.clone(),
             pick: PickResult { id: Some(1), scores: vec![0.55, 0.45], absent: 0.1, confidence: 0.55 },
-            absent: None,
-            risky: None,
         };
-        let structured = StubJudge {
-            name: "structured:test",
-            calls: structured_calls.clone(),
-            pick: confident_pick(1, 2),
-            absent: None,
-            risky: None,
-        };
+        let structured = StubJudge { name: "structured:test", calls: structured_calls.clone(), pick: confident_pick(1, 2) };
         let judges = Judges::new(vec![Box::new(laya), Box::new(structured)], JudgeThresholds::default());
         let result = judges.pick("Save", &[candidate(1, "button", "Save"), candidate(2, "button", "Cancel")]);
         assert_eq!(result.id, Some(1));
         assert!(result.confident(JudgeThresholds::default()));
         assert_eq!(laya_calls.load(Ordering::Acquire), 1);
         assert_eq!(structured_calls.load(Ordering::Acquire), 1, "low Laya confidence falls through to structured");
-    }
-
-    #[test]
-    fn judge_cannot_lower_rule_risk() {
-        let rules = Risk { kind: "delete".into(), score: 0.9 };
-        let lowered = decide_risk(rules.clone(), Some(Risk { kind: "none".into(), score: 0.0 }));
-        assert_eq!((lowered.kind.as_str(), lowered.score), ("delete", 0.9));
-        let other = decide_risk(rules.clone(), Some(Risk { kind: "send".into(), score: 0.1 }));
-        assert_eq!(other.kind, "delete");
-        assert!(other.score >= rules.score);
-        let raised = decide_risk(Risk::none(), Some(Risk { kind: "send".into(), score: 0.8 }));
-        assert_eq!((raised.kind.as_str(), raised.score), ("send", 0.8));
-        let window = WindowInfo { title: "Just a CAPTCHA".into(), ..Default::default() };
-        let rule = rules_risk("click", None, &window);
-        assert_eq!(rule.kind, "captcha");
-        let protected = decide_risk(rule, Some(Risk { kind: "send".into(), score: 0.2 }));
-        assert_eq!(protected.kind, "captcha");
-    }
-
-    #[test]
-    fn judge_never_adds_steps() {
-        let plan = vec!["click Save".to_string(), "type hello".to_string()];
-        let before = plan.clone();
-        let combined = decide_risk(Risk::none(), Some(Risk { kind: "send".into(), score: 0.9 }));
-        assert_eq!(plan, before);
-        let serialized = serde_json::to_value(&combined).unwrap();
-        let object = serialized.as_object().unwrap();
-        assert_eq!(object.len(), 2);
-        assert!(object.contains_key("kind") && object.contains_key("score"));
-        assert!(!object.contains_key("actions") && !object.contains_key("steps"));
-        assert_eq!(confirm_kind_for_risk("send"), Some(ConfirmKind::Send));
-        assert_eq!(confirm_kind_for_risk("not-a-kind"), None);
     }
 
     #[test]
@@ -1870,113 +1100,23 @@ mod tests {
         };
         let behavior = Behavior { judge_enabled: false, ..Default::default() };
         let specs = backend_specs_with_key(&settings, &behavior, Some("secret".into()));
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name(), BACKEND_HEURISTICS);
-        let made = Arc::new(Mutex::new(Vec::new()));
+        assert_eq!(spec_names(&specs), vec![BACKEND_HEURISTICS.to_string()]);
         let calls = Arc::new(AtomicUsize::new(0));
         let thresholds = JudgeThresholds::from_behavior(&behavior);
-        let judges = Judges::from_specs(&specs, thresholds, |spec| {
-            made.lock().unwrap().push(spec.name());
-            Box::new(StubJudge {
-                name: BACKEND_HEURISTICS,
-                calls: calls.clone(),
-                pick: confident_pick(1, 1),
-                absent: None,
-                risky: None,
-            })
-        });
+        let judges = Judges::new(
+            vec![Box::new(StubJudge { name: BACKEND_HEURISTICS, calls: calls.clone(), pick: confident_pick(1, 1) })],
+            thresholds,
+        );
         let result = judges.pick("Save", &[candidate(1, "button", "Save")]);
         assert_eq!(result.id, Some(1));
-        assert_eq!(*made.lock().unwrap(), vec![BACKEND_HEURISTICS.to_string()]);
         assert_eq!(calls.load(Ordering::Acquire), 1, "only heuristics runs when judge is off");
-    }
-
-    #[test]
-    fn judge_batches_step_questions() {
-        let first_calls = Arc::new(AtomicUsize::new(0));
-        let second_calls = Arc::new(AtomicUsize::new(0));
-        let first = StubJudge {
-            name: BACKEND_HEURISTICS,
-            calls: first_calls.clone(),
-            pick: PickResult { id: Some(1), scores: vec![0.2, 0.2], absent: 0.6, confidence: 0.2 },
-            absent: Some(AbsentResult { absent: false, confidence: 0.9 }),
-            risky: Some(Risk::none()),
-        };
-        let second = StubJudge {
-            name: BACKEND_LAYA,
-            calls: second_calls.clone(),
-            pick: confident_pick(1, 2),
-            absent: Some(AbsentResult { absent: false, confidence: 0.9 }),
-            risky: Some(Risk { kind: "send".into(), score: 0.8 }),
-        };
-        let judges = Judges::new(vec![Box::new(first), Box::new(second)], JudgeThresholds::default());
-        let request = StepRequest {
-            goal: "Save".into(),
-            candidates: vec![candidate(1, "button", "Save"), candidate(2, "button", "Cancel")],
-            action: Some("click".into()),
-            element: Some("Save".into()),
-            window: Some(WindowInfo::default()),
-            pick: true,
-            absent: true,
-            risky: true,
-        };
-        let answers = judges.ask_step(&request);
-        assert!(answers.pick.as_ref().is_some_and(|pick| pick.id == Some(1) && pick.confident(JudgeThresholds::default())));
-        assert!(answers.absent.is_some() && answers.risky.is_some());
-        assert_eq!(first_calls.load(Ordering::Acquire), 1);
-        assert_eq!(second_calls.load(Ordering::Acquire), 1);
-        assert_eq!(first_calls.load(Ordering::Acquire) + second_calls.load(Ordering::Acquire), 2, "one call per backend, not one per question");
-    }
-
-    #[test]
-    fn risky_runs_alongside_grounding() {
-        let grounded_started = Arc::new(AtomicBool::new(false));
-        let risky_started = Arc::new(AtomicBool::new(false));
-        let first_for_ground = grounded_started.clone();
-        let second_for_ground = risky_started.clone();
-        let first_for_risky = grounded_started.clone();
-        let second_for_risky = risky_started.clone();
-        let (grounded, late) = run_alongside_grounding(
-            move || {
-                first_for_ground.store(true, Ordering::Release);
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while !second_for_ground.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::yield_now();
-                }
-                assert!(second_for_ground.load(Ordering::Acquire), "risky ran while grounding was in flight");
-                "Save"
-            },
-            move || {
-                second_for_risky.store(true, Ordering::Release);
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while !first_for_risky.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::yield_now();
-                }
-                assert!(first_for_risky.load(Ordering::Acquire), "grounding overlapped the risky lookup");
-                Risk { kind: "send".into(), score: 0.96 }
-            },
-        );
-        assert_eq!(grounded, "Save");
-        let combined = decide_risk(Risk::none(), late);
-        assert_eq!(combined.kind, "send");
-        assert!(combined.score >= 0.95);
-        let rules = Risk { kind: "delete".into(), score: 0.8 };
-        let not_lowered = decide_risk(rules.clone(), Some(Risk { kind: "send".into(), score: 0.1 }));
-        assert_eq!(not_lowered.kind, "delete");
-        assert!(not_lowered.score >= rules.score);
     }
 
     #[test]
     fn pick_cache_invalidated_by_new_generation() {
         let calls = Arc::new(AtomicUsize::new(0));
         let judges = Judges::new(
-            vec![Box::new(StubJudge {
-                name: BACKEND_HEURISTICS,
-                calls: calls.clone(),
-                pick: confident_pick(1, 1),
-                absent: None,
-                risky: None,
-            })],
+            vec![Box::new(StubJudge { name: BACKEND_HEURISTICS, calls: calls.clone(), pick: confident_pick(1, 1) })],
             JudgeThresholds::default(),
         );
         let cache = PickCache::new();
@@ -1993,30 +1133,15 @@ mod tests {
     #[test]
     fn structured_backend_parses_schema() {
         let content = json!({
-            "pick": { "id": 1, "scores": [0.9, 0.08], "absent": 0.03, "confidence": 0.9 },
-            "absent": { "absent": false, "confidence": 0.92 },
-            "risky": { "kind": "none", "score": 0.0 }
+            "pick": { "id": 1, "scores": [0.9, 0.08], "absent": 0.03, "confidence": 0.9 }
         })
         .to_string();
         let (base_url, requests, server) = mock_http(vec![(200, completion(&content))]);
         let judge = StructuredJudge::new(structured_config(&base_url, "lmstudio", "lfm3-omni-2b", Some("test-key")));
-        let request = StepRequest {
-            goal: "Save".into(),
-            candidates: vec![candidate(1, "button", "Save"), candidate(2, "button", "Settings")],
-            action: Some("click".into()),
-            element: Some("Save".into()),
-            window: Some(WindowInfo { title: "App".into(), process: "app.exe".into(), ..Default::default() }),
-            pick: true,
-            absent: true,
-            risky: true,
-        };
-        let answers = judge.ask(&request).expect("structured judge");
-        let pick = answers.pick.expect("pick");
+        let pick = judge.pick("Save", &[candidate(1, "button", "Save"), candidate(2, "button", "Settings")]).expect("structured judge");
         assert_eq!(pick.id, Some(1));
         assert!((pick.scores[0] - 0.9).abs() < 1e-3 && (pick.scores[1] - 0.08).abs() < 1e-3);
         assert!(pick.confident(JudgeThresholds::default()));
-        assert_eq!(answers.absent.expect("absent").absent, false);
-        assert_eq!(answers.risky.expect("risky").kind, "none");
         server.join().expect("mock server");
         let captured = requests.lock().unwrap();
         assert_eq!(captured.len(), 1);
@@ -2059,8 +1184,8 @@ mod tests {
         };
         let config = structured_config_for(&settings).expect("local brain config");
         assert_eq!((config.provider.as_str(), config.model.as_str(), config.base_url.as_str()), ("lmstudio", "lfm3-omni-2b", base_url.as_str()));
-        let specs = backend_specs(&settings, &Behavior::default());
-        assert_eq!(specs.last().unwrap().name(), "structured:lmstudio");
+        let specs = backend_specs_with_key(&settings, &Behavior::default(), None);
+        assert_eq!(spec_names(&specs), vec!["heuristics".to_string(), "laya".to_string(), "structured:lmstudio".to_string()]);
         let keyed = backend_specs_with_key(&settings, &Behavior::default(), Some("key".into()));
         assert!(matches!(keyed.last(), Some(BackendSpec::Structured(config)) if config.key.as_deref() == Some("key")));
         let blank = backend_specs_with_key(&settings, &Behavior::default(), Some("  ".into()));
@@ -2104,7 +1229,7 @@ mod tests {
             settings.backup_brain = backup;
             assert!(structured_config_for(&settings).is_none());
             let specs = backend_specs_with_key(&settings, &behavior, Some("key".into()));
-            assert_eq!(specs.iter().map(BackendSpec::name).collect::<Vec<_>>(), vec![BACKEND_HEURISTICS.to_string(), BACKEND_LAYA.to_string()]);
+            assert_eq!(spec_names(&specs), vec![BACKEND_HEURISTICS.to_string(), BACKEND_LAYA.to_string()]);
             assert!(specs.iter().all(|spec| !matches!(spec, BackendSpec::Structured(_))));
         }
     }
@@ -2122,9 +1247,8 @@ mod tests {
         };
         let config = structured_config_for(&settings).expect("local backup judge");
         assert_eq!((config.provider.as_str(), config.model.as_str(), config.base_url.as_str()), ("lmstudio", "lfm3-omni-2b", "http://127.0.0.1:1234/v1"));
-        let specs = backend_specs(&settings, &Behavior::default());
-        let names = specs.iter().map(BackendSpec::name).collect::<Vec<_>>();
-        assert_eq!(names, vec!["heuristics".to_string(), "laya".to_string(), "structured:lmstudio".to_string()]);
+        let specs = backend_specs_with_key(&settings, &Behavior::default(), None);
+        assert_eq!(spec_names(&specs), vec!["heuristics".to_string(), "laya".to_string(), "structured:lmstudio".to_string()]);
         let cloud_backup = BrainSettings { backup_brain: Some("cloud".into()), ..settings.clone() };
         assert!(structured_config_for(&cloud_backup).is_none(), "Gemini Live never calls a cloud backup as judge");
         let misleading_local = BrainSettings { base_url: "https://api.openai.com/v1".into(), ..settings };
@@ -2141,36 +1265,12 @@ mod tests {
             model: "lfm3-omni-2b".into(),
             ..Default::default()
         };
-        let names: Vec<String> = backend_specs(&settings, &Behavior::default()).iter().map(BackendSpec::name).collect();
+        let names = spec_names(&backend_specs_with_key(&settings, &Behavior::default(), None));
         assert_eq!(names, vec!["heuristics".to_string(), "laya".to_string(), "structured:lmstudio".to_string()]);
         assert!(names.iter().all(|name| !name.to_ascii_lowercase().contains("jev")));
         assert!(names.iter().all(|name| name == "heuristics" || name == "laya" || name.starts_with("structured:")));
         let settings_json = serde_json::to_value(&settings).unwrap();
         assert!(settings_json.get("judge_url").is_none() && settings_json.get("judge_address").is_none());
-    }
-
-    #[test]
-    fn addressed_question_parses() {
-        let parsed = parse_addressed_result(&json!({ "addressed": true, "confidence": 1.4 })).expect("addressed parse");
-        assert!(parsed.addressed);
-        assert_eq!(parsed.confidence, 1.0);
-        let heuristic = HeuristicsJudge;
-        let question = heuristic.addressed("Charlie, can you open settings?", "").expect("addressed");
-        assert!(question.addressed && question.confidence >= 0.8);
-        let aside = heuristic.addressed("I will call you later", "").expect("aside");
-        assert!(!aside.addressed);
-        let other = heuristic.addressed("Can you click Save?", "").expect("question");
-        assert!(other.addressed);
-        let reply = completion(&json!({ "addressed": true, "confidence": 0.91 }).to_string());
-        let (base_url, requests, server) = mock_http(vec![(200, reply)]);
-        let judge = StructuredJudge::new(structured_config(&base_url, "lmstudio", "lfm3-omni-2b", None));
-        let result = judge.addressed("Are you talking to me?", "").expect("structured addressed");
-        assert!(result.addressed);
-        assert!((result.confidence - 0.91).abs() < 1e-3);
-        server.join().expect("mock server");
-        let captured = requests.lock().unwrap();
-        assert_eq!(captured[0]["response_format"]["json_schema"]["name"], "charlie_addressed");
-        assert!(captured[0]["response_format"]["json_schema"]["schema"]["properties"].get("addressed").is_some());
     }
 
     #[test]

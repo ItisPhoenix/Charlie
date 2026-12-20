@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm 12.18.0
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Install dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+
+      - name: Build installer
+        working-directory: app
+        run: pnpm tauri build
+
+      - name: Build and sign update manifest
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG_NAME
+          $version = $tag -replace '^v', ''
+          $installer = Get-ChildItem -Path "app/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer was not found." }
+          $sha256 = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
+
+          $notes = ""
+          if (Test-Path "RELEASE_NOTES.md") {
+            $lines = Get-Content "RELEASE_NOTES.md"
+            $start = -1
+            $heading = "^##\s+\[?v?" + [regex]::Escape($version) + "\]?(\s|$)"
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match $heading) { $start = $i + 1; break }
+            }
+            if ($start -ge 0) {
+              $section = @()
+              for ($i = $start; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match "^##\s") { break }
+                $section += $lines[$i]
+              }
+              $notes = ($section -join "`n").Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
+          }
+          if ($notes.Length -gt 2000) { $notes = $notes.Substring(0, 2000) }
+
+          $manifest = [ordered]@{
+            version = $version
+            notes = $notes
+            url = "https://github.com/ItisPhoenix/Charlie/releases/download/$tag/$($installer.Name)"
+            sha256 = $sha256
+            published_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $manifestPath = Join-Path $env:RUNNER_TEMP "update-manifest.json"
+          $keyPath = Join-Path $env:RUNNER_TEMP "update-signing.pem"
+          $signedPath = Join-Path $env:RUNNER_TEMP "latest.json"
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding utf8NoBOM
+          Set-Content -Path $notesPath -Value $notes -Encoding utf8NoBOM
+          try {
+            [System.IO.File]::WriteAllText($keyPath, $env:UPDATE_SIGNING_KEY)
+            node scripts/sign-update.mjs sign $keyPath $manifestPath | Set-Content -Path $signedPath -Encoding utf8NoBOM
+            if ($LASTEXITCODE -ne 0) { throw "Signing the update manifest failed." }
+            if (-not (Test-Path $signedPath) -or (Get-Item $signedPath).Length -eq 0) { throw "The signed manifest was not written." }
+          } finally {
+            Remove-Item -Path $keyPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path $manifestPath -Force -ErrorAction SilentlyContinue
+          }
+          "EXE_PATH=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LATEST_JSON=$signedPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arguments = @(
+            "release", "create", $env:TAG_NAME,
+            $env:EXE_PATH, $env:LATEST_JSON,
+            "--repo", "ItisPhoenix/Charlie",
+            "--title", "Charlie $env:TAG_NAME",
+            "--notes-file", $env:NOTES_PATH
+          )
+          if ($env:TAG_NAME -match "-") { $arguments += "--prerelease" }
+          & gh @arguments
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }

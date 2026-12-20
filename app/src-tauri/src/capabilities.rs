@@ -86,7 +86,6 @@ fn control_line(mode: ControlMode) -> &'static str {
     match mode {
         ControlMode::Drive => "Hands on - you use the real mouse and keyboard; moving the mouse or Esc pauses acting.",
         ControlMode::Background => "Background - you click through UI Automation without moving the user's mouse.",
-        ControlMode::Guide => "Guide - you tell the user what to do without touching the mouse or keyboard.",
     }
 }
 
