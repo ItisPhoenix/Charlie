@@ -1,5 +1,5 @@
 import type { ClipEntry, MediaWidgetState, TaskSnapshot, TopApp } from "./bridge";
-import { TABS, clock, fileName, mmss, playbackPosition, rate, type IdleStyle, type PerfHistory, type PerfScale, type Popup, type Tab } from "./model";
+import { TABS, clock, graphPoints, fileName, mmss, playbackPosition, rate, showStartListening, type IdleStyle, type PerfHistory, type PerfScale, type Popup, type Tab } from "./model";
 import { listenLine, type ListenStyle } from "../notch/model";
 import { APP_COLOURS, appInitial } from "./apps";
 
@@ -11,8 +11,6 @@ const svg = (body: string, size = 20, stroke = 1.7) =>
 
 const solid = (body: string, size = 16) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true">${body}</svg>`;
 
-const MARK_SMALL = '<svg class="isl-mark" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>';
-const MARK_ASK = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="3" fill="var(--ink-acc)"></rect><rect x="5" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect><rect x="9" y="6" width="2" height="3" fill="var(--ink-pBg)"></rect></svg>';
 
 const MEDIA_ICONS = {
   previous: solid('<path d="M6 5h2v14H6zM20 5v14L9 12z"></path>', 16),
@@ -35,21 +33,11 @@ export interface IdleExtra {
   mic?: boolean;
 }
 
-const MIC_SMALL_OFF = svg(MIC_OFF, 14, 1.7);
-
-/** The closed island in its four Ink forms: clock, small pill, thin line or music. */
-export function idleView(now: Date, dot: string, style: IdleStyle, extra: IdleExtra = {}): string {
+/** The closed island: the classic centered clock line (time · short date), or the minimized line with no content. */
+export function idleView(now: Date, _dot: string, style: IdleStyle, _extra: IdleExtra = {}): string {
   if (style === "line") return "";
-  if (style === "pill") {
-    return `<button type="button" class="isl-idle isl-pill" aria-label="Open the island"><span class="isl-dot" style="background:${attr(dot)}"></span></button>`;
-  }
   const { time, date } = clock(now);
-  const timer = extra.timer ? `<b class="isl-timer">${esc(extra.timer)}</b>` : `<span class="isl-time">${esc(time)}</span>`;
-  const side = extra.meeting ? `<span class="isl-meet">${esc(extra.meeting)}</span>` : "";
-  const mark = extra.mic
-    ? `<button type="button" class="isl-mic" data-act="mic-mute" title="Mute the mic" aria-label="Mute the mic">${MIC_SMALL_OFF}</button>`
-    : "";
-  return `<button type="button" class="isl-idle isl-clock" aria-label="${attr(`Open the island. ${time}, ${date}`)}">${MARK_SMALL}${timer}${side}${mark}</button>`;
+  return `<button type="button" class="isl-idle isl-clock" aria-label="${attr(`Open the island. ${time}, ${date}`)}"><span class="isl-time">${esc(time)}</span><span class="isl-sep" aria-hidden="true"> · </span><span class="isl-date">${esc(date)}</span></button>`;
 }
 
 /** The next meeting as the closed island shows it: soon, now, or nothing (pure). */
@@ -134,16 +122,27 @@ function listeningLine(style?: ListenStyle, output?: string): string {
 }
 
 function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volume: VolumeState | null, seek: number | null, input: OpenInput): string {
-  const top = listeningLine(input.listeningStyle, input.audioOutput);
+  const configuredListen = input.configuredListen ?? input.listeningStyle;
+  const startListening = showStartListening(configuredListen, Boolean(input.listeningStopped));
+  const top = startListening
+    ? `<div class="isl-now-line"><span class="isl-now-text">Listening stopped</span></div>`
+    : listeningLine(input.listeningStyle, input.audioOutput);
   const micPaused = Boolean(input.micPaused);
-  const stopIcon = svg('<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"></rect>', 15, 1.9);
-  const askRow =
-    `<div class="isl-ask-row">` +
-    `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie">${MARK_ASK}<span>Ask Charlie</span></button>` +
-    `<button type="button" class="isl-mic-btn cbtn${micPaused ? " on" : ""}" data-act="listen-mute" aria-pressed="${micPaused}" aria-label="${micPaused ? "Resume the microphone" : "Pause the microphone"}" title="${micPaused ? "Resume the microphone" : "Pause the microphone"}">${svg(micPaused ? MIC_OFF : MIC_ON, 17, 1.9)}</button>` +
-    `<button type="button" class="isl-screen-btn cbtn" data-act="screen-pause" aria-label="Pause screen sharing" title="Pause screen sharing">${svg(SCREEN, 17, 1.9)}</button>` +
-    `<button type="button" class="isl-stop-btn cbtn" data-act="live-stop" aria-label="Stop Charlie" title="Stop Charlie">${stopIcon}</button>` +
-    `</div>`;
+  const pauseBarsIcon = svg('<path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" stroke="none"></path>', 15, 1.9);
+  const playIcon = svg('<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"></path>', 15, 1.9);
+  const stopListeningIcon = svg('<path d="M6 6l12 12M18 6L6 18"></path>', 15, 2.2);
+  const askRow = startListening
+    ? `<div class="isl-ask-row">` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-start-btn cbtn" data-act="listening-start" aria-label="Start Charlie listening" title="Start Charlie listening"><span>Start listening</span></button>` +
+      `</div>`
+    : `<div class="isl-ask-row">` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-mic-btn cbtn${micPaused ? " on" : ""}" data-act="listen-mute" aria-pressed="${micPaused}" aria-label="${micPaused ? "Resume the microphone" : "Pause the microphone"}" title="${micPaused ? "Resume the microphone" : "Pause the microphone"}">${svg(micPaused ? MIC_OFF : MIC_ON, 17, 1.9)}</button>` +
+      `<button type="button" class="isl-screen-btn cbtn" data-act="screen-pause" aria-label="Pause screen sharing" title="Pause screen sharing">${svg(SCREEN, 17, 1.9)}</button>` +
+      `<button type="button" class="isl-stop-btn cbtn" data-act="live-quiet-toggle" aria-label="${micPaused ? "Resume listening" : "Pause listening"}" title="${micPaused ? "Resume listening" : "Pause listening"}">${micPaused ? playIcon : pauseBarsIcon}</button>` +
+      `<button type="button" class="isl-kill-btn cbtn" data-act="listening-stop" aria-label="Stop listening" title="Stop listening">${stopListeningIcon}</button>` +
+      `</div>`;
   if (!media.available || !media.title) {
     const { time, date } = clock(now);
     return (
@@ -165,6 +164,7 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, _volu
   return (
     top +
     `<div class="isl-media-card">` +
+    (cover ? `<span class="isl-glow" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>` : "") +
     `<span class="isl-cover${cover ? " has-cover" : ""}" ${coverStyle} aria-hidden="true"></span>` +
     `<span class="isl-track"><b>${esc(media.title ?? "")}</b><span class="isl-artist">${esc(media.artist ?? "")}</span>${times}</span>` +
     `<span class="isl-controls">` +
@@ -247,44 +247,21 @@ function clipBody(clips: readonly ClipEntry[], now: Date): string {
   return `<div class="isl-clips">${rows}<p class="isl-clip-hint">Copy something and it shows here.</p></div>`;
 }
 
-/** A filled line graph of the readings on a fixed time scale, newest at the right edge; kept for older callers. */
-export function graph(metric: string, values: readonly number[], max: number): string {
-  void metric;
-  void values;
-  void max;
-  return "";
-}
-
 const percentOf = (value: number, total: number) => (total > 0 ? Math.min(100, Math.max(0, (value / total) * 100)) : 0);
 
 const gb = (mb: number) => (mb / 1024).toFixed(1);
-const clampPercent = (value: number | undefined, fallback: number) => Math.min(100, Math.max(0, value ?? fallback));
 
-/** Task Manager in small: value, bar and detail for CPU, GPU, memory, disk and network. */
-function tasksBody(t: TaskSnapshot | null, history: PerfHistory, _scale?: PerfScale): string {
-  if (!t) return empty("Reading…");
-  const ram = history.ram.at(-1);
-  const ramPercent = ram !== undefined && ram > 0 && ram <= 100 ? ram : percentOf(t.ramUsedMb, t.ramTotalMb);
-  const netTotal = t.netDownBps + t.netUpBps;
-  const diskPercent = clampPercent(t.diskPercent, percentOf(t.diskBps, 4 * 1024 * 1024));
-  const netPercent = clampPercent(t.netPercent, percentOf(netTotal, 1.9 * 1024 * 1024));
-  const card = (name: string, value: string, width: number, detail: string, span = false) =>
-    `<div class="isl-perf${span ? " span" : ""}"><div class="isl-perf-head"><b>${name}</b><span>${esc(value)}</span></div>` +
-    `<span class="isl-perf-bar"><span style="width:${Math.round(Math.min(100, Math.max(0, width)))}%"></span></span>` +
-    `<span class="isl-perf-detail">${esc(detail)}</span></div>`;
-  const gpuDetail = t.gpu === null ? "No reading yet" : `Busiest engine${t.gpuEngine ? `: ${t.gpuEngine}` : ""}`;
-  return (
-    `<div class="isl-perfs">` +
-    card("CPU", `${Math.round(t.cpu)}%`, t.cpu, `${t.processes} processes`) +
-    card("GPU", t.gpu === null ? "—" : `${Math.round(t.gpu)}%`, t.gpu ?? 0, gpuDetail) +
-    card("Memory", `${Math.round(ramPercent)}%`, ramPercent, `${gb(t.ramUsedMb)} of ${gb(t.ramTotalMb)} GB`) +
-    card("Disk", rate(t.diskBps), diskPercent, "Read and write") +
-    card("Network", rate(netTotal), netPercent, `↓ ${rate(t.netDownBps)}  ↑ ${rate(t.netUpBps)}`, true) +
-    `</div>`
-  );
+/** A filled line graph of the readings, newest at the right edge, scaled to `max`. */
+export function graph(metric: string, values: readonly number[], max: number): string {
+  const { start, points } = graphPoints(values, max);
+  const shape = values.length < 2 ? "" : `<polygon points="${start.toFixed(2)},40 ${points} 100,40"/><polyline points="${points}" vector-effect="non-scaling-stroke"/>`;
+  return `<div class="isl-graph" data-graph="${metric}"><svg viewBox="0 0 100 40" preserveAspectRatio="none">${shape}</svg></div>`;
 }
 
-/** The busiest apps' rows, kept for older callers. */
+/** Busy at 60 %, very busy at 85 % (pure). */
+export const heat = (percent: number) => (percent >= 85 ? " hot" : percent >= 60 ? " warm" : "");
+
+/** The busiest apps' rows: name, memory and CPU share. */
 export function topAppsRows(apps: readonly TopApp[]): string {
   return apps
     .map((app) => {
@@ -292,6 +269,27 @@ export function topAppsRows(apps: readonly TopApp[]): string {
       return `<li><span class="isl-top-name"><em>${esc(app.name)}</em><small>${ram}</small></span><b>${Math.round(app.cpu)}%</b></li>`;
     })
     .join("");
+}
+
+/** Task Manager in small: CPU, GPU, memory, disk and network with their recent history, and the busiest apps. */
+function tasksBody(t: TaskSnapshot | null, h: PerfHistory, scale?: PerfScale): string {
+  if (!t) return empty("Reading…");
+  const ram = h.ram.at(-1) ?? percentOf(t.ramUsedMb, t.ramTotalMb);
+  const netTotal = t.netDownBps + t.netUpBps;
+  const card = (metric: string, name: string, value: string, detail: string, values: readonly number[], max: number, hot = "") =>
+    `<div class="isl-perf ${metric}${hot}"><div class="isl-perf-head"><b>${name}</b><span>${esc(value)}</span></div>` +
+    `<span class="isl-perf-detail">${esc(detail)}</span>${graph(metric, values, max)}</div>`;
+  const top = t.top.length ? `<div class="isl-perf top"><div class="isl-perf-head"><b>Top apps</b></div><ul class="isl-top">${topAppsRows(t.top.slice(0, 3))}</ul></div>` : "";
+  return (
+    `<div class="isl-perfs">` +
+    card("cpu", "CPU", `${Math.round(t.cpu)}%`, `${t.processes} processes`, h.cpu, 100, heat(t.cpu)) +
+    card("gpu", "GPU", t.gpu === null ? "—" : `${Math.round(t.gpu)}%`, t.gpu === null ? "No reading yet" : `Busiest engine${t.gpuEngine ? `: ${t.gpuEngine}` : ""}`, h.gpu, 100, heat(t.gpu ?? 0)) +
+    card("ram", "Memory", `${Math.round(ram)}%`, `${gb(t.ramUsedMb)} of ${gb(t.ramTotalMb)} GB`, h.ram, 100, heat(ram)) +
+    card("disk", "Disk", rate(t.diskBps), "Read and write", h.disk, scale?.disk ?? Math.max(256 * 1024, ...h.disk) * 1.15) +
+    card("net", "Network", rate(netTotal), `↓ ${rate(t.netDownBps)}  ↑ ${rate(t.netUpBps)}`, h.net, scale?.net ?? Math.max(256 * 1024, ...h.net) * 1.15) +
+    top +
+    `</div>`
+  );
 }
 
 export interface OpenInput {
@@ -313,6 +311,9 @@ export interface OpenInput {
   now: Date;
   expanded?: boolean;
   listeningStyle?: ListenStyle;
+  /** Configured listening style in Settings; the Start button uses this. */
+  configuredListen?: ListenStyle;
+  listeningStopped?: boolean;
   audioOutput?: string;
   micPaused?: boolean;
   screenPaused?: boolean;

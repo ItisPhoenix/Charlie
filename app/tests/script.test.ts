@@ -61,4 +61,30 @@ describe("drawing script interpreter", () => {
     expect(event && event.type === "scene3d" ? event.scene.mode : null).toBe("davinci");
     expect(event && event.type === "scene3d" ? event.scene.labels?.[0].text : null).toBe("Axis");
   });
+
+  it("accepts new 3D shapes, materials, holes, parents and label ties", () => {
+    const program = parseScript(`scene3d({ parts: [
+      { shape: "extrude", profile: [[-1,-1],[1,-1],[1,1],[-1,1]], holes: [{ x: 0, y: 0, r: 0.3 }, { points: [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2]] }], bevel: { size: 0.05, segments: 9 }, material: "metal" },
+      { shape: "extrude", profile: [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]], parent: 0, subtract: true },
+      { shape: "gear", teeth: 12, outer_radius: 1, inner_radius: 0.75, hole_radius: 0.25, material: "brushed", parent: 0 },
+      { shape: "shape", outline2d: [{ x: 0, y: 0 }, { arc: { x: 0.5, y: 0.5, r: 0.5, from: 0, to: 3.14 } }, { x: 1, y: 0 }], material: "glow" },
+      { shape: "rounded_box", radius: 0.2, material: "gloss" },
+      { shape: "capsule", material: "glass" }
+    ], labels: [{ part: 2, text: "Gear", say: "this gear" }] });`);
+    const event = program.events.find((item) => item.type === "scene3d");
+    if (!event || event.type !== "scene3d") throw new Error("missing scene");
+    expect(event.scene.parts).toHaveLength(6);
+    const extrude = event.scene.parts[0];
+    expect(extrude.material).toBe("metal");
+    expect(extrude.holes).toHaveLength(2);
+    expect(extrude.bevel?.segments).toBe(6);
+    expect(event.scene.parts[1]).toMatchObject({ parent: 0, subtract: true });
+    expect(event.scene.parts[2]).toMatchObject({ shape: "gear", teeth: 12, material: "brushed", parent: 0 });
+    expect(event.scene.parts[3].shape).toBe("shape");
+    expect(event.scene.parts[4]).toMatchObject({ shape: "rounded_box", radius: 0.2, material: "gloss" });
+    expect(event.scene.parts[5]).toMatchObject({ shape: "capsule", radius: 0.35, material: "glass" });
+    expect(event.scene.labels?.[0]).toMatchObject({ part: 2, text: "Gear", say: "this gear" });
+    expect(parseScript(`scene3d({ parts: [{ shape: "gear", teeth: 99 }] });`).events).toHaveLength(0);
+    expect(parseScript(`scene3d({ parts: [{ shape: "box", parent: 1 }, { shape: "box" }] });`).events).toHaveLength(0);
+  });
 });

@@ -13,11 +13,16 @@ import {
   BACKUP_BRAIN_OPTIONS,
   BRAIN_HINTS,
   BRAIN_OPTIONS,
+  CLI_APP_OPTIONS,
   LIVE_SCREEN_OPTIONS,
   LIVE_SENSITIVITY_OPTIONS,
   LIVE_SILENCE_OPTIONS,
   LOCAL_APPS,
   LOCAL_APP_URLS,
+  brainEndpointKind,
+  brainProvider,
+  cliAppName,
+  formatLatency,
   localAppFrom,
   localAppHint,
 } from "../settingsModel";
@@ -32,6 +37,8 @@ import { Segmented } from "./Segmented";
 import { Select } from "./Select";
 
 type CliProvider = "codex" | "claude";
+type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
+type Ping = { ok: boolean; ms: number; error?: string };
 type BrainView = {
   base_url: string;
   model: string;
@@ -112,11 +119,10 @@ export const LIVE_VOICES = [
   "Sulafat",
 ];
 
-const TEST_OK: Record<string, string> = {
-  local: "It works. Charlie got an answer in under a second.",
-  cloud: "It works. OpenRouter accepted your key.",
-  gemini_live: "It works. Gemini Live is connected.",
-};
+const BACKUP_CLI_OPTIONS = [
+  { value: "codex", label: "ChatGPT" },
+  { value: "claude", label: "Claude" },
+] as const;
 
 /** One Brain form for Settings and the welcome card, saving every change in place. */
 export function BrainForm({ variant = "settings" }: { variant?: "settings" | "welcome" }) {
@@ -147,7 +153,12 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [audioOutput, setAudioOutput] = useState("auto");
   const [delegateHermes, setDelegateHermes] = useState(false);
   const [tested, setTested] = useState(false);
-  const [busy, setBusy] = useState<"models" | "live" | null>(null);
+  const [testMs, setTestMs] = useState(0);
+  const [backupResult, setBackupResult] = useState<{ text: string; ok: boolean } | null>(null);
+  const [account, setAccount] = useState<Account | null>(null);
+  const [signing, setSigning] = useState(false);
+  const [cliNote, setCliNote] = useState("");
+  const [busy, setBusy] = useState<"models" | "live" | "backup" | null>(null);
   const [error, setError] = useState("");
   const loaded = useRef(false);
   const savedSnapshot = useRef("");
@@ -185,15 +196,16 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         const loadedProviderId = resolvedProviderId(list, view.provider_id ?? "", base);
         const loadedApp = localAppFrom(loadedProviderId, base);
         const loadedCli: CliProvider = view.provider === "claude" ? "claude" : "codex";
+        const loadedBackupBrain = view.backup_brain ?? null;
         const fields: BrainFields = {
           baseUrl: base,
           model: view.model,
           kind: view.brain_kind,
           liveModel: view.live_model,
-          provider: view.brain_kind === "cli" ? (view.provider === "claude" ? "claude" : "codex") : "compatible",
+          provider: brainProvider(view.brain_kind, loadedBackupBrain, loadedCli),
           cliModel: view.cli_model,
           providerId: loadedProviderId,
-          backupBrain: view.backup_brain ?? null,
+          backupBrain: loadedBackupBrain,
           listen: view.listen ?? "hold",
           liveVoice: view.live_voice ?? "",
           liveLanguage: view.live_language ?? "",
@@ -252,12 +264,27 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     };
   }, []);
 
+  useEffect(() => {
+    let alive = true;
+    void invoke<Account>("brain_cli_account", { provider: cliProvider }).then(
+      (found) => {
+        if (alive) setAccount(found);
+      },
+      () => {
+        if (alive) setAccount(null);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [cliProvider]);
+
   const fields = (): BrainFields => ({
     baseUrl: url,
     model,
     kind,
     liveModel,
-    provider: kind === "cli" ? cliProvider : "compatible",
+    provider: brainProvider(kind, backupBrain, cliProvider),
     cliModel,
     providerId,
     backupBrain,
@@ -277,12 +304,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const payloadFor = (next: BrainFields): Record<string, unknown> => {
     const typedKey = next.key.trim();
     const typedLive = next.liveKey.trim();
-    const baseUrl =
-      next.kind === "cloud" || (next.kind === "local" && (app === "lmstudio" || app === "ollama"))
-        ? next.kind === "local"
-          ? LOCAL_APP_URLS[app] ?? next.baseUrl
-          : endpointUrlToSave("cloud", "compatible", next.baseUrl, savedUrl.current)
-        : endpointUrlToSave(next.kind, next.provider, next.baseUrl, savedUrl.current);
+    const endpointKind = brainEndpointKind(next.kind, next.backupBrain);
+    const localAppUrl = endpointKind === "local" && (app === "lmstudio" || app === "ollama");
+    const baseUrl = localAppUrl
+      ? LOCAL_APP_URLS[app] ?? next.baseUrl
+      : endpointUrlToSave(endpointKind, next.provider, next.baseUrl, savedUrl.current);
     return {
       baseUrl,
       model: next.model,
@@ -335,7 +361,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     return () => window.clearTimeout(timer);
     // The form saves itself whenever any field changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveLanguage, liveEchoTailMs, liveSilenceMs, liveSensitivity, liveScreen, audioOutput, delegateHermes, cliModel]);
+  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveLanguage, liveEchoTailMs, liveSilenceMs, liveSensitivity, liveScreen, audioOutput, delegateHermes, cliModel, cliProvider]);
 
   useEffect(
     () => () => {
@@ -414,78 +440,146 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
   const test = async (): Promise<void> => {
     setError("");
-    if (displayKind === "gemini_live") {
-      setBusy("live");
+    setTested(false);
+    if (kind === "cli") {
+      setBusy("backup");
       try {
-        const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: liveKey.trim() || null });
-        setLiveModels(list);
-        setLiveModel((current) => current || list[0] || "");
+        const result = await invoke<Ping>("cli_ping", { provider: cliProvider });
+        if (!result.ok) {
+          setError(result.error ?? "Test failed.");
+          return;
+        }
+        setTestMs(result.ms);
         setTested(true);
       } catch (error) {
-        setTested(false);
         setError(String(error));
       } finally {
         setBusy(null);
       }
       return;
     }
+    if (displayKind === "gemini_live") {
+      setBusy("live");
+      const started = performance.now();
+      try {
+        const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: liveKey.trim() || null });
+        setLiveModels(list);
+        setLiveModel((current) => current || list[0] || "");
+        setTestMs(Math.round(performance.now() - started));
+        setTested(true);
+      } catch (error) {
+        setError(String(error));
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+    setBusy("backup");
     try {
-      const list = await invoke<string[]>("brain_models", { baseUrl: url, key: key.trim() || null });
-      setModels(list);
-      setModel((current) => current || list[0] || "");
+      const result = await invoke<Ping>("brain_ping", { baseUrl: url, key: key.trim() || null, model });
+      if (!result.ok) {
+        setError(result.error ?? "Test failed.");
+        return;
+      }
+      setTestMs(result.ms);
       setTested(true);
     } catch (error) {
-      setTested(false);
       setError(String(error));
+    } finally {
+      setBusy(null);
     }
   };
 
-  const success = displayKind === "cloud" ? `It works. ${serviceValue || "The service"} accepted your key.` : TEST_OK[displayKind] ?? TEST_OK.local;
+  const testBackup = async (): Promise<void> => {
+    setBackupResult(null);
+    if (!backupBrain) return;
+    setBusy("backup");
+    try {
+      const result =
+        backupBrain === "cli"
+          ? await invoke<Ping>("cli_ping", { provider: cliProvider })
+          : await invoke<Ping>("brain_ping", { baseUrl: url, key: key.trim() || null, model });
+      if (!result.ok) {
+        setBackupResult({ text: result.error ?? "Test failed.", ok: false });
+        return;
+      }
+      setBackupResult({ text: `Works · ${formatLatency(result.ms)}`, ok: true });
+    } catch (error) {
+      setBackupResult({ text: String(error), ok: false });
+    } finally {
+      setBusy(null);
+    }
+  };
 
+  const connectCli = async (): Promise<void> => {
+    setSigning(true);
+    setCliNote("");
+    try {
+      const connecting = !account?.connected;
+      const command = connecting ? "brain_cli_connect" : "brain_cli_disconnect";
+      const found = await invoke<Account>(command, { provider: cliProvider });
+      setAccount(found);
+      if (connecting) {
+        setKind("cli");
+        setTested(false);
+        markSaved();
+      }
+    } catch (error) {
+      setCliNote(String(error));
+    } finally {
+      setSigning(false);
+    }
+  };
+
+  const localFields = (
+    <>
+      <Segmented label="App" value={app} options={LOCAL_APPS} onChange={pickApp} />
+      {app === "other" && <Field label="Address" hint="Shown in your app" value={url} onChange={setUrl} placeholder="http://localhost:8080/v1" mono />}
+      <Row label="Model" hint={localAppHint(app)}>
+        <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Choose a model" />
+        <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+          {REFRESH_ICON}
+        </button>
+      </Row>
+    </>
+  );
+
+  const cloudFields = (
+    <>
+      <Select
+        label="Service"
+        hint="26 to choose from"
+        value={serviceValue}
+        options={serviceOptions}
+        placeholder="OpenRouter"
+        onChange={(next) => {
+          const picked = providerByName(cloudProviders, next);
+          if (!picked) return;
+          setProviderId(picked.id);
+          setUrl(picked.baseUrl);
+          setModels([]);
+          setModel("");
+          setHasKey(false);
+          setTested(false);
+        }}
+      />
+      <Field label="Key" hint="Kept on this PC" type="password" mono value={key} onChange={setKey} placeholder={hasKey ? "••••••••••••3f9a" : ""} />
+      <Row label="Model">
+        <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick one after the key works" />
+        <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+          {REFRESH_ICON}
+        </button>
+      </Row>
+    </>
+  );
+
+  const appName = cliAppName(cliProvider);
   return (
     <>
       <Group>
         <Segmented label="Brain" hint={BRAIN_HINTS[displayKind]} value={displayKind} options={BRAIN_OPTIONS} onChange={pickKind} wide />
-        {displayKind === "local" && (
-          <>
-            <Segmented label="App" value={app} options={LOCAL_APPS} onChange={pickApp} />
-            {app === "other" && <Field label="Address" hint="Shown in your app" value={url} onChange={setUrl} placeholder="http://localhost:8080/v1" mono />}
-            <Row label="Model" hint={localAppHint(app)}>
-              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Choose a model" />
-              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
-                {REFRESH_ICON}
-              </button>
-            </Row>
-          </>
-        )}
-        {displayKind === "cloud" && (
-          <>
-            <Select
-              label="Service"
-              hint="26 to choose from"
-              value={serviceValue}
-              options={serviceOptions}
-              placeholder="OpenRouter"
-              onChange={(next) => {
-                const picked = providerByName(cloudProviders, next);
-                if (!picked) return;
-                setProviderId(picked.id);
-                setUrl(picked.baseUrl);
-                setModels([]);
-                setModel("");
-                setHasKey(false);
-                setTested(false);
-              }}
-            />
-            <Field label="Key" hint="Kept on this PC" type="password" mono value={key} onChange={setKey} placeholder={hasKey ? "••••••••••••3f9a" : ""} />
-            <Row label="Model">
-              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick one after the key works" />
-              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
-                {REFRESH_ICON}
-              </button>
-            </Row>
-          </>
-        )}
+        {displayKind === "local" && localFields}
+        {displayKind === "cloud" && cloudFields}
         {displayKind === "gemini_live" && (
           <>
             <Field label="Gemini key" hint="Kept on this PC" type="password" mono value={liveKey} onChange={setLiveKey} placeholder={hasLiveKey ? "••••••••••••a71c" : ""} />
@@ -500,7 +594,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         <Buttons label="Check it works">
           <Button onClick={() => void test()} disabled={busy !== null}>Test</Button>
         </Buttons>
-        {tested && <Note tone="ok">{success}</Note>}
+        {tested && <Note tone="ok">{`Works · ${formatLatency(testMs)}`}</Note>}
         {error && <Note tone="warn">{error}</Note>}
       </Group>
       {variant === "settings" && displayKind === "gemini_live" && (
@@ -515,12 +609,45 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             onChange={setLiveVoice}
           />
           <Select label="Language" value={liveLanguage} options={[{ value: "", label: "Gemini default" }]} onChange={setLiveLanguage} />
-          <Select label="Backup brain" hint="Used if Gemini Live cannot connect" value={backupBrain ?? "none"} options={BACKUP_BRAIN_OPTIONS} onChange={(next) => setBackupBrain(next === "none" ? null : next)} />
+          <Select
+            label="Long tasks and backup"
+            hint="Runs long tasks for Gemini Live, and answers if Live can't connect"
+            value={backupBrain ?? "none"}
+            options={BACKUP_BRAIN_OPTIONS}
+            onChange={(next) => {
+              setBackupBrain(next === "none" ? null : next);
+              setBackupResult(null);
+            }}
+          />
+          {backupBrain === "local" && localFields}
+          {backupBrain === "cloud" && cloudFields}
+          {backupBrain === "cli" && (
+            <>
+              <Segmented label="App" value={cliProvider} options={BACKUP_CLI_OPTIONS} onChange={(next) => setCliProvider(next as CliProvider)} />
+              <Field label="Model" hint="Empty uses the app's default" value={cliModel} onChange={setCliModel} />
+            </>
+          )}
+          {backupBrain !== null && (
+            <>
+              <Buttons label="Backup check">
+                <Button onClick={() => void testBackup()} disabled={busy !== null}>
+                  Test
+                </Button>
+              </Buttons>
+              {backupResult && <Note tone={backupResult.ok ? "ok" : "warn"}>{backupResult.text}</Note>}
+            </>
+          )}
         </Group>
       )}
       {variant === "settings" && (
-        <Group>
-          <Note>Codex and Claude Code are in Advanced.</Note>
+        <Group title="Coding apps as the brain">
+          <Segmented label="App" value={cliProvider} options={CLI_APP_OPTIONS} onChange={(next) => setCliProvider(next as CliProvider)} />
+          <Row label={appName} hint={account?.connected ? account.who || "Connected" : `Needs ${appName} installed and signed in on this PC`}>
+            <Button primary disabled={signing} onClick={() => void connectCli()}>
+              {account?.connected ? "Disconnect" : "Connect"}
+            </Button>
+          </Row>
+          {cliNote && <Note tone="warn">{cliNote}</Note>}
         </Group>
       )}
     </>

@@ -1,5 +1,3 @@
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
 use std::sync::OnceLock;
 use tauri::AppHandle;
 
@@ -7,25 +5,35 @@ use tauri::AppHandle;
 #[allow(dead_code)]
 pub mod draw;
 mod act;
+mod assist;
+mod autostart;
+mod awareness;
 mod behavior;
 mod brain;
+mod capabilities;
 mod companion;
 mod confirm;
 mod diagnostics;
 mod dictation;
 mod downloads;
 mod echo;
+mod explore;
 #[allow(dead_code)] mod fast_lane;
 #[allow(dead_code)] mod hermes;
 mod icon_detect;
+mod learning;
+mod timeline;
+mod web_search;
 #[allow(dead_code)] mod jobs;
 mod laya;
 #[allow(dead_code)] mod lessons;
 #[allow(dead_code)] mod listen;
 mod listen_loop;
 mod live;
+mod livepill;
 mod local_command;
-#[allow(dead_code)] mod memory;
+mod memory;
+mod models3d;
 mod notch;
 mod onboarding;
 mod rewind;
@@ -34,6 +42,7 @@ mod rewind;
 #[allow(dead_code)] mod tts;
 mod tts_text;
 mod tts_kokoro;
+mod tray;
 mod turns;
 mod tts_phonemes;
 mod tts_piper;
@@ -43,6 +52,7 @@ mod voice_models;
 mod voice_preview;
 mod frame_gate;
 #[allow(dead_code)] mod system;
+mod system_tool;
 #[allow(dead_code)]
 pub mod platform;
 
@@ -87,36 +97,31 @@ pub(crate) fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) ->
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| notch::open_settings(app)))
+        .on_window_event(tray::on_window_event)
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             eprintln!("charlie dpi: {}", crate::platform::monitors::dpi_awareness_label());
-            let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&settings, &quit])?;
-            let mut tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "settings" => notch::open_settings(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
+            autostart::ensure_default(app.handle());
+            tray::init(app.handle())?;
             if let Ok(dir) = brain::data_dir(app.handle()) {
                 act::set_notes_dir(dir);
             }
             companion::start(app.handle())?;
+            awareness::start(app.handle().clone());
             notch::start(app.handle());
+            livepill::start(app.handle());
             #[cfg(windows)]
             companion::keep_on_top(app.handle());
             system::system_watch::spawn_watch(app.handle().clone());
             system::clipboard_history::spawn_watch();
             jobs::start_routines(app.handle().clone());
+            memory::start_background_flush();
+            assist::start(app.handle().clone());
             live::start_live_supervisor(app.handle().clone());
             listen_loop::start(app.handle().clone());
-            onboarding::maybe_show(app.handle());
+            if !autostart::background_launch() {
+                onboarding::maybe_show(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,21 +131,45 @@ pub fn run() {
             companion::overlay_pointer,
             companion::companion_open_chat,
             companion::companion_resume,
-            companion::plan_go,
-            companion::plan_cancel,
-            confirm::confirm_answer,
             behavior::behavior_get,
             behavior::behavior_save,
+            autostart::autostart_get,
+            autostart::autostart_set,
             onboarding::onboarding_open,
             onboarding::onboarding_finish,
             onboarding::onboarding_mic_level,
             onboarding::onboarding_mic_name,
             onboarding::onboarding_screen_check,
-            onboarding::onboarding_ask_count,
             hermes::hermes_status,
             hermes::hermes_save,
             hermes::hermes_test,
             hermes::hermes_disconnect,
+            web_search::tinyfish_save,
+            web_search::tinyfish_test,
+            web_search::tinyfish_status,
+            web_search::tinyfish_disconnect,
+            memory::memory_view,
+            memory::memory_add_fact,
+            memory::memory_update_fact,
+            memory::memory_delete_fact,
+            memory::memory_set_preference,
+            memory::memory_delete_preference,
+            memory::memory_clear_chats,
+            memory::memory_search,
+            memory::hindsight::hindsight_status,
+            memory::hindsight::hindsight_connect,
+            memory::hindsight::hindsight_test,
+            memory::hindsight::hindsight_disconnect,
+            memory::hindsight::hindsight_remove_key,
+            memory::hindsight::hindsight_save_settings,
+            memory::hindsight::hindsight_upload,
+            memory::agent::memory_history_list,
+            memory::agent::memory_history_undo,
+            learning::skills_list,
+            learning::skills_update,
+            learning::skills_delete,
+            timeline::timeline_list,
+            timeline::timeline_clear,
             jobs::jobs_list,
             jobs::jobs_start,
             jobs::jobs_cancel,
@@ -152,33 +181,39 @@ pub fn run() {
             diagnostics::diagnostics_copy_logs,
             diagnostics::diagnostics_open_folder,
             updater::update_get,
-            updater::update_save,
             updater::update_check,
             updater::update_install,
             companion::companion_text_closed,
             companion::companion_perf,
+            draw::ui_kit::ui_note_save,
+            draw::ui_kit::ui_card_image,
+            models3d::models3d_find,
+            models3d::models3d_file,
             companion_follow_marks,
             companion_follow_clear,
             brain::brain_settings,
             brain::brain_save,
             brain::brain_models,
+            brain::brain_ping,
             brain::providers::brain_providers,
-            brain::cli::brain_cli_models,
             brain::cli::brain_cli_account,
             brain::cli::brain_cli_connect,
             brain::cli::brain_cli_disconnect,
+            brain::cli::cli_ping,
             notch::notch_resize,
             notch::notch_focus,
+            livepill::live_pill_state,
+            livepill::live_pill_moved,
+            livepill::live_pill_fit,
             live::live_models,
             rewind::rewind_list,
             rewind::rewind_show,
             rewind::rewind_reopen,
-            downloads::downloads_catalog,
-            downloads::downloads_state,
-            downloads::downloads_start,
             live::live_set_paused,
             live::live_set_screen_paused,
             live::live_stop_now,
+            listen::listening_stop,
+            listen::listening_start,
             dictation::dictation_view,
             dictation::dictation_save,
             dictation::dictation_clear_learned,

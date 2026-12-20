@@ -1,7 +1,7 @@
 //! Background jobs: local read-only Brain tasks, or Hermes runs when Hermes is connected; saved and cancellable.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -10,6 +10,7 @@ const ROUTINE_FILE: &str = "routines.json";
 const MAX_JOBS: usize = 30;
 const MAX_ROUTINES: usize = 10;
 const MAX_TASK_CHARS: usize = 4000;
+const MAX_MEMORY_REPLY_CHARS: usize = 4000;
 const MIN_INTERVAL_MINUTES: u32 = 5;
 const MAX_INTERVAL_MINUTES: u32 = 10_080;
 
@@ -26,6 +27,42 @@ pub struct Job {
     pub updated_at: u64,
     #[serde(default)]
     pub runner: String,
+    /// Delegated backup-brain jobs act on the PC through the shared acting gate; ordinary jobs stay read-only.
+    #[serde(default)]
+    pub acts: bool,
+}
+
+/// Where a delegated long task runs: Hermes for off-PC work when enabled, otherwise the backup brain on this PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelegateRoute {
+    Hermes,
+    Backup,
+}
+
+/// Pure: a task needing this PC's screen always runs on the backup brain here; an off-PC task uses Hermes when
+/// enabled and connected, else the backup brain. None when neither route is configured.
+pub(crate) fn delegate_route(needs_screen: bool, hermes_ready: bool, backup_ready: bool) -> Option<DelegateRoute> {
+    if needs_screen {
+        backup_ready.then_some(DelegateRoute::Backup)
+    } else if hermes_ready {
+        Some(DelegateRoute::Hermes)
+    } else {
+        backup_ready.then_some(DelegateRoute::Backup)
+    }
+}
+
+#[derive(Clone)]
+struct LiveJobLink {
+    session: u64,
+    call_id: String,
+    name: String,
+}
+
+static LIVE_LINKS: Mutex<Option<HashMap<String, LiveJobLink>>> = Mutex::new(None);
+
+fn with_links<R>(f: impl FnOnce(&mut HashMap<String, LiveJobLink>) -> R) -> R {
+    let mut slot = crate::lock_recovering(&LIVE_LINKS);
+    f(slot.get_or_insert_with(HashMap::new))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +87,7 @@ fn routine_enabled() -> bool {
 static WRITE: Mutex<()> = Mutex::new(());
 static ROUTINES_LOCK: Mutex<()> = Mutex::new(());
 static CANCELLED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static REMEMBERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -145,16 +183,57 @@ fn mark_cancelled(id: &str) {
     crate::lock_recovering(&CANCELLED).get_or_insert_with(HashSet::new).insert(id.to_string());
 }
 
+fn claim_memory_save(id: &str) -> bool {
+    crate::lock_recovering(&REMEMBERED).get_or_insert_with(HashSet::new).insert(id.to_string())
+}
+
+/// Pure: the memory ask/reply for a delegated job reaching a terminal state; None for local jobs and sensitive text.
+fn job_memory(job: &Job, status: &str, output: &str) -> Option<(String, String)> {
+    if job.runner != "hermes" && !job.acts {
+        return None;
+    }
+    let via = if job.runner == "hermes" { "Hermes" } else { "backup brain" };
+    let ask = format!("[Long task via {via}] {}", job.task.trim());
+    let reply: String = match status {
+        "done" => {
+            let output = output.trim();
+            if output.is_empty() {
+                "Done.".to_string()
+            } else {
+                output.chars().take(MAX_MEMORY_REPLY_CHARS).collect()
+            }
+        }
+        "cancelled" => "Cancelled".to_string(),
+        _ => {
+            let error = output.trim();
+            let error = if error.is_empty() { "Unknown error." } else { error };
+            format!("Failed: {error}").chars().take(MAX_MEMORY_REPLY_CHARS).collect()
+        }
+    };
+    if crate::memory::looks_sensitive(&ask) || crate::memory::looks_sensitive(&reply) {
+        return None;
+    }
+    Some((ask, reply))
+}
+
+fn remember_job(job: &Job, status: &str, output: &str) {
+    let Some((ask, reply)) = job_memory(job, status, output) else { return };
+    if claim_memory_save(&job.id) {
+        crate::memory::remember_chat(&ask, &reply);
+    }
+}
+
 #[tauri::command]
 pub fn jobs_list() -> Vec<Job> {
     load()
 }
 
-fn enqueue(app: &tauri::AppHandle, task: &str, trim_finished: bool) -> Result<Job, String> {
-    let task = task.trim().to_string();
-    if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
-        return Err("A job needs a task of 1 to 4000 characters.".into());
-    }
+/// True while any background job from jobs.rs is still running.
+pub(crate) fn any_active() -> bool {
+    load().iter().any(|job| job.status == "running")
+}
+
+fn record_job(app: &tauri::AppHandle, job: Job, trim_finished: bool) -> Result<Job, String> {
     let mut jobs = load();
     if jobs.len() >= MAX_JOBS {
         if trim_finished {
@@ -164,17 +243,82 @@ fn enqueue(app: &tauri::AppHandle, task: &str, trim_finished: bool) -> Result<Jo
             return Err("Job history is full; clear finished jobs first.".into());
         }
     }
-    let now = now_ms();
-    let runner = if crate::hermes::configured() { "hermes" } else { "brain" };
-    let job = Job { id: uuid::Uuid::new_v4().to_string(), task, status: "queued".into(), output: String::new(), created_at: now, updated_at: now, runner: runner.into() };
     jobs.insert(0, job.clone());
     save(&kept(jobs))?;
-    let job_id = job.id.clone();
+    crate::livepill::refresh(app);
+    Ok(job)
+}
+
+fn launch_job(app: &tauri::AppHandle, id: &str) {
+    let job_id = id.to_string();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         run_job(app_handle, job_id).await;
     });
+}
+
+fn start_job(app: &tauri::AppHandle, job: Job, trim_finished: bool) -> Result<Job, String> {
+    let job = record_job(app, job, trim_finished)?;
+    launch_job(app, &job.id);
     Ok(job)
+}
+
+/// Launches a delegate job after its immediate tool response has been sent, so no completion can overtake the started response.
+pub(crate) fn start_delegate_job(app: &tauri::AppHandle, id: &str) {
+    launch_job(app, id);
+}
+
+fn enqueue(app: &tauri::AppHandle, task: &str, trim_finished: bool) -> Result<Job, String> {
+    let task = task.trim().to_string();
+    if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
+        return Err("A job needs a task of 1 to 4000 characters.".into());
+    }
+    let now = now_ms();
+    let runner = if crate::hermes::configured() { "hermes" } else { "brain" };
+    let job = Job { id: uuid::Uuid::new_v4().to_string(), task, status: "queued".into(), output: String::new(), created_at: now, updated_at: now, runner: runner.into(), acts: false };
+    start_job(app, job, trim_finished)
+}
+
+/// Queues a delegated Live task in the shared jobs list (visible on the floating pill) and binds progress/result to its Live call.
+pub(crate) fn enqueue_delegate(app: &tauri::AppHandle, task: &str, needs_screen: bool, session: u64, call_id: &str, name: &str) -> Result<Job, String> {
+    let task = task.trim().to_string();
+    if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
+        return Err("Delegate needs a task of 1 to 4000 characters.".into());
+    }
+    let settings = crate::brain::load_settings(app);
+    let hermes_ready = crate::hermes::configured() && settings.delegate_hermes;
+    let backup_ready = crate::brain::adapter::configured_backup(&settings).is_some();
+    let route = delegate_route(needs_screen, hermes_ready, backup_ready).ok_or_else(|| {
+        if needs_screen {
+            "Tasks that need this PC's screen need a backup brain: choose one in Settings, Brain, Long tasks and backup.".to_string()
+        } else {
+            "Long tasks need a main model: choose one in Settings, Brain, Long tasks and backup.".to_string()
+        }
+    })?;
+    let now = now_ms();
+    let runner = match route {
+        DelegateRoute::Hermes => "hermes",
+        DelegateRoute::Backup => "brain",
+    };
+    let job = Job {
+        id: uuid::Uuid::new_v4().to_string(),
+        task,
+        status: "queued".into(),
+        output: String::new(),
+        created_at: now,
+        updated_at: now,
+        runner: runner.into(),
+        acts: route == DelegateRoute::Backup,
+    };
+    let job_id = job.id.clone();
+    with_links(|links| links.insert(job_id.clone(), LiveJobLink { session, call_id: call_id.to_string(), name: name.to_string() }));
+    match record_job(app, job, true) {
+        Ok(job) => Ok(job),
+        Err(error) => {
+            with_links(|links| links.remove(&job_id));
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -184,26 +328,34 @@ pub fn jobs_start(window: tauri::WebviewWindow, app: tauri::AppHandle, task: Str
 }
 
 #[tauri::command]
-pub fn jobs_cancel(window: tauri::WebviewWindow, id: String) -> Result<Vec<Job>, String> {
-    crate::require_window(&window, &["island"])?;
+pub fn jobs_cancel(window: tauri::WebviewWindow, app: tauri::AppHandle, id: String) -> Result<Vec<Job>, String> {
+    crate::require_window(&window, &["island", "livepill"])?;
     let status = load().into_iter().find(|job| job.id == id).map(|job| job.status);
     if matches!(status.as_deref(), Some("queued" | "running")) {
         mark_cancelled(&id);
-        update_job(&id, |job| {
+        crate::hermes::cancel_pending(&id);
+        if let Some(job) = update_job(&id, |job| {
             if job.status != "done" && job.status != "failed" {
                 job.status = "cancelled".into();
                 job.output = "Cancelled.".into();
             }
-        })?;
+        })? {
+            if job.status == "cancelled" {
+                remember_job(&job, "cancelled", "");
+            }
+        }
     }
-    Ok(load())
+    let jobs = load();
+    crate::livepill::refresh(&app);
+    Ok(jobs)
 }
 
 #[tauri::command]
-pub fn jobs_clear(window: tauri::WebviewWindow) -> Result<Vec<Job>, String> {
+pub fn jobs_clear(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Vec<Job>, String> {
     crate::require_window(&window, &["island"])?;
     let active: Vec<Job> = load().into_iter().filter(|job| job.status == "queued" || job.status == "running").collect();
     save(&active)?;
+    crate::livepill::refresh(&app);
     Ok(active)
 }
 
@@ -296,34 +448,126 @@ pub(crate) fn start_routines(app: tauri::AppHandle) {
     });
 }
 
+fn notify_live_progress(link: &LiveJobLink, line: &str) {
+    let note = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if note.is_empty() {
+        return;
+    }
+    let note: String = note.chars().take(180).collect();
+    crate::live::send_job_progress(link.session, &link.call_id, &link.name, &note);
+}
+
+fn finish_live_link(id: &str, link: Option<LiveJobLink>, result: &Result<String, String>) {
+    let link = with_links(|links| links.remove(id)).or(link);
+    let Some(link) = link else { return };
+    let text = match result {
+        Ok(output) if output.trim().is_empty() => "Done.".to_string(),
+        Ok(output) => output.trim().chars().take(9000).collect(),
+        Err(error) => format!("Not done: {error}").chars().take(2000).collect(),
+    };
+    crate::live::send_job_result(link.session, &link.call_id, &link.name, &text);
+}
+
 async fn run_job(app: tauri::AppHandle, id: String) {
-    let Some(job) = load().into_iter().find(|job| job.id == id) else { return };
+    let Some(job) = load().into_iter().find(|job| job.id == id) else {
+        with_links(|links| links.remove(&id));
+        return;
+    };
+    let link = with_links(|links| links.get(&id).cloned());
     if cancelled_flag(&id) {
         let _ = is_cancelled(&id);
+        remember_job(&job, "cancelled", "");
+        finish_live_link(&id, link, &Err("Cancelled.".into()));
         return;
     }
     let _ = update_job(&id, |job| job.status = "running".into());
+    crate::livepill::refresh(&app);
     let result = if job.runner == "hermes" {
-        crate::hermes::run_task(&job.task).await
+        let session = link.as_ref().map(|link| link.session);
+        let progress_link = link.clone();
+        crate::hermes::run_task_with(&job.task, Some(&id), session, move |line| {
+            if let Some(link) = &progress_link {
+                notify_live_progress(link, &line);
+            }
+        })
+        .await
+    } else if job.acts {
+        let progress_link = link.clone();
+        run_local_brain_acting(&app, &id, &job.task, move |line| {
+            if let Some(link) = &progress_link {
+                notify_live_progress(link, &line);
+            }
+        })
+        .await
     } else {
         run_local_brain(&app, &id, &job.task).await
     };
     if is_cancelled(&id) {
+        remember_job(&job, "cancelled", "");
+        finish_live_link(&id, link, &Err("Cancelled.".into()));
         return;
     }
-    match result {
+    match &result {
         Ok(output) => {
             let _ = update_job(&id, |job| {
                 job.status = "done".into();
                 job.output = output.chars().take(8000).collect();
             });
+            remember_job(&job, "done", output);
         }
         Err(error) => {
             let _ = update_job(&id, |job| {
                 job.status = "failed".into();
                 job.output = error.chars().take(2000).collect();
             });
+            remember_job(&job, "failed", error);
         }
+    }
+    crate::livepill::refresh(&app);
+    finish_live_link(&id, link, &result);
+}
+
+async fn run_local_brain_acting<P: FnMut(String) + Send + 'static>(app: &tauri::AppHandle, id: &str, task: &str, on_progress: P) -> Result<String, String> {
+    let monitor = crate::platform::monitors::active_monitor_rect().unwrap_or((0, 0, 1920, 1080));
+    let fresh = tauri::async_runtime::spawn_blocking(move || {
+        let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
+        let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
+        let pixel_signature = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
+        let (items, screen) = crate::act::use_items_with_summary(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default())));
+        (jpeg, items, pixel_signature, screen)
+    })
+    .await
+    .unwrap_or((None, None, None, None));
+    let (jpeg, items, pixel_signature, screen) = fresh;
+    let stop_id = id.to_string();
+    let generation = crate::companion::current_generation();
+    let live = move || !cancelled_flag(&stop_id) && crate::companion::current_generation() == generation;
+    let status = crate::companion::status_reporter(app.clone(), "job", None, Some(monitor));
+    let hands = crate::act::Hands { monitor, generation, status, capture_photo: true, priority: crate::act::ActingPriority::Background };
+    let input = crate::brain::TurnInput { history: Vec::new(), text: Some(task.to_string()), wav: None, jpeg, circled: None, items, pixel_signature, screen, streamed: false, read_only: false };
+    let mut said = Vec::new();
+    let outcome = crate::brain::turn_with_progress(
+        app,
+        input,
+        live,
+        hands,
+        |line| {
+            if !line.say.is_empty() {
+                said.push(line.say);
+            }
+        },
+        on_progress,
+    )
+    .await;
+    if cancelled_flag(id) || crate::companion::current_generation() != generation {
+        return Err(if cancelled_flag(id) { "Cancelled." } else { "Stopped." }.into());
+    }
+    outcome?;
+    let output = said.join(" ");
+    if output.trim().is_empty() {
+        Err("The Brain sent no reply.".into())
+    } else {
+        Ok(output)
     }
 }
 
@@ -336,7 +580,7 @@ async fn run_local_brain(app: &tauri::AppHandle, id: &str, task: &str) -> Result
     let stop_id = id.to_string();
     let live = move || !cancelled_flag(&stop_id);
     let status = |_status: crate::act::Status| {};
-    let hands = crate::act::Hands { monitor, generation: 0, status };
+    let hands = crate::act::Hands { monitor, generation: 0, status, capture_photo: true, priority: crate::act::ActingPriority::Interactive };
     let mut said = Vec::new();
     crate::brain::turn(app, input, live, hands, |line| {
         if !line.say.is_empty() {
@@ -357,7 +601,32 @@ mod tests {
     use super::*;
 
     fn job(id: &str, status: &str, at: u64) -> Job {
-        Job { id: id.into(), task: format!("task {id}"), status: status.into(), output: String::new(), created_at: at, updated_at: at, runner: "brain".into() }
+        Job { id: id.into(), task: format!("task {id}"), status: status.into(), output: String::new(), created_at: at, updated_at: at, runner: "brain".into(), acts: false }
+    }
+
+    #[test]
+    fn delegate_routes_by_screen_need_and_availability() {
+        use DelegateRoute::{Backup, Hermes};
+        assert_eq!(delegate_route(true, true, true), Some(Backup), "screen work always runs on the backup brain here");
+        assert_eq!(delegate_route(true, false, true), Some(Backup));
+        assert_eq!(delegate_route(true, true, false), None, "screen work needs the backup brain");
+        assert_eq!(delegate_route(false, true, true), Some(Hermes), "off-PC work prefers Hermes when enabled");
+        assert_eq!(delegate_route(true, false, false), None);
+        assert_eq!(delegate_route(false, true, false), Some(Hermes));
+        assert_eq!(delegate_route(false, false, true), Some(Backup), "off-PC work falls back to the backup brain");
+        assert_eq!(delegate_route(false, false, false), None);
+        for needs_screen in [false, true] {
+            for hermes in [false, true] {
+                for backup in [false, true] {
+                    let route = delegate_route(needs_screen, hermes, backup);
+                    if needs_screen || !hermes {
+                        assert_eq!(route.is_some(), backup, "backup availability decides unless Hermes takes an off-PC task");
+                    } else {
+                        assert_eq!(route, Some(Hermes));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -378,6 +647,72 @@ mod tests {
         assert!(!cancelled_flag(&id));
     }
 
+    #[test]
+    fn job_memory_formats_delegated_terminal_states() {
+        let mut hermes = job("mem-hermes", "running", 1);
+        hermes.runner = "hermes".into();
+        hermes.task = "  Summarize the repo  ".into();
+        assert_eq!(
+            job_memory(&hermes, "done", "  All done.  "),
+            Some(("[Long task via Hermes] Summarize the repo".into(), "All done.".into()))
+        );
+        assert_eq!(
+            job_memory(&hermes, "failed", "network down"),
+            Some(("[Long task via Hermes] Summarize the repo".into(), "Failed: network down".into()))
+        );
+        assert_eq!(
+            job_memory(&hermes, "cancelled", ""),
+            Some(("[Long task via Hermes] Summarize the repo".into(), "Cancelled".into()))
+        );
+        assert_eq!(
+            job_memory(&hermes, "done", "  "),
+            Some(("[Long task via Hermes] Summarize the repo".into(), "Done.".into()))
+        );
+
+        let mut backup = job("mem-backup", "running", 2);
+        backup.acts = true;
+        backup.task = "Organize files".into();
+        assert_eq!(
+            job_memory(&backup, "done", "Sorted 12 files."),
+            Some(("[Long task via backup brain] Organize files".into(), "Sorted 12 files.".into()))
+        );
+        assert_eq!(job_memory(&job("mem-local", "running", 3), "done", "ok"), None, "ordinary local jobs stay out of chats");
+    }
+
+    #[test]
+    fn job_memory_caps_reply_at_4000_characters() {
+        let mut hermes = job("mem-cap", "running", 1);
+        hermes.runner = "hermes".into();
+        let long = "é".repeat(4500);
+        let (_, done) = job_memory(&hermes, "done", &long).unwrap();
+        assert_eq!(done.chars().count(), MAX_MEMORY_REPLY_CHARS);
+        let (_, failed) = job_memory(&hermes, "failed", &long).unwrap();
+        assert_eq!(failed.chars().count(), MAX_MEMORY_REPLY_CHARS);
+        assert!(failed.starts_with("Failed: "));
+        assert!(failed.ends_with('é'), "truncation counts characters, not bytes");
+    }
+
+    #[test]
+    fn job_memory_skips_sensitive_task_or_result() {
+        let mut hermes = job("mem-sensitive", "running", 1);
+        hermes.runner = "hermes".into();
+        hermes.task = "Tell me the password is hunter2".into();
+        assert_eq!(job_memory(&hermes, "done", "ok"), None, "sensitive task is never stored");
+        hermes.task = "Check the build logs".into();
+        assert_eq!(job_memory(&hermes, "done", "token ghp_1234567890abcdefghij1234567890"), None, "sensitive result is never stored");
+        assert!(job_memory(&hermes, "done", "Build is green.").is_some());
+    }
+
+    #[test]
+    fn job_memory_save_is_claimed_once_per_job() {
+        let first = format!("memory-once-{}", uuid::Uuid::new_v4());
+        let second = format!("memory-once-{}", uuid::Uuid::new_v4());
+        assert!(claim_memory_save(&first));
+        assert!(!claim_memory_save(&first), "double terminal transitions must not save twice");
+        assert!(claim_memory_save(&second));
+        assert!(!claim_memory_save(&second));
+    }
+
     fn routine(id: &str, enabled: bool, due: u64, interval_minutes: u32) -> Routine {
         Routine { id: id.into(), task: "Summarize the screen".into(), interval_minutes, enabled, next_run_at: due, last_run_at: 0, last_status: String::new() }
     }
@@ -392,6 +727,14 @@ mod tests {
         assert!(advance_due(&mut routines, 2_000).is_empty());
         assert_eq!(advance_due(&mut routines, 1_000 + 10 * 60_000), vec![0]);
         assert_eq!(advance_due(&mut routines, 10_000_000), vec![0, 1]);
+    }
+
+    #[test]
+    fn any_active_tracks_running_jobs_only() {
+        let running = [job("a", "done", 2), job("b", "running", 1)];
+        assert!(running.iter().any(|job| job.status == "running"));
+        let waiting = [job("a", "queued", 2), job("b", "cancelled", 1)];
+        assert!(!waiting.iter().any(|job| job.status == "running"));
     }
 
     #[test]

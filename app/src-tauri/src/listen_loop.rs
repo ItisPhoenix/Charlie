@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::brain::BrainKind;
 use crate::listen::ListenStyle;
@@ -18,6 +18,7 @@ const MIN_WAKE_SAMPLES: usize = 1_600;
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
 static HOLD: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static MIC_PAUSED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static WORKER: OnceLock<StdMutex<Option<Worker>>> = OnceLock::new();
@@ -46,7 +47,7 @@ fn note_failure(app: &AppHandle, error: &str) {
     *failure = Some((Instant::now(), error.to_string()));
     drop(failure);
     if changed {
-        let _ = app.emit_to("island", "notch://state", serde_json::json!({
+        crate::notch::emit_state(app, serde_json::json!({
             "kind": "status",
             "caption": format!("Listening unavailable: {error}"),
             "error": true,
@@ -74,13 +75,59 @@ fn pause_flag() -> Arc<AtomicBool> {
 
 fn refresh_pause() {
     let flag = MIC_PAUSED.get_or_init(|| Arc::new(AtomicBool::new(false)));
-    flag.store(HOLD.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0, Ordering::Release);
+    flag.store(HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0, Ordering::Release);
 }
 
 /// Push-to-talk or another foreground gesture owns the microphone while held.
 pub(crate) fn set_hold(active: bool) {
     HOLD.store(active, Ordering::Release);
     refresh_pause();
+}
+
+/// Quiet pause for the local always-listening loop; the worker and sync loop stay warm.
+pub(crate) fn set_paused(app: &AppHandle, paused: bool) {
+    let style = {
+        let slot = crate::lock_recovering(worker_slot());
+        let Some(worker) = slot.as_ref().filter(|worker| !worker.stop.load(Ordering::Acquire)) else {
+            return;
+        };
+        worker.style
+    };
+    let changed = PAUSED.swap(paused, Ordering::AcqRel) != paused;
+    refresh_pause();
+    if changed {
+        crate::capabilities::changed(app);
+        emit_listen(app, style);
+    }
+}
+
+pub(crate) fn reset_paused() {
+    if PAUSED.swap(false, Ordering::AcqRel) {
+        refresh_pause();
+    }
+}
+
+pub(crate) fn has_worker() -> bool {
+    crate::lock_recovering(worker_slot()).as_ref().is_some_and(|worker| !worker.stop.load(Ordering::Acquire))
+}
+
+fn stop_worker() -> bool {
+    let worker = {
+        let mut slot = crate::lock_recovering(worker_slot());
+        CURRENT_ID.store(0, Ordering::Release);
+        slot.take()
+    };
+    if let Some(worker) = &worker {
+        worker.stop.store(true, Ordering::Release);
+    }
+    worker.is_some()
+}
+
+/// Ends the local/wake loop immediately and clears its listening state.
+pub(crate) fn stop_listening(app: &AppHandle) {
+    if stop_worker() {
+        emit_idle(app);
+    }
 }
 
 /// Keeps the background loop quiet while Charlie is answering so the speaker never feeds the microphone.
@@ -109,10 +156,10 @@ pub(crate) fn start(app: AppHandle) {
 
 fn sync(app: &AppHandle) {
     let settings = crate::brain::load_settings(app);
-    let text_brain = settings.brain_kind != BrainKind::GeminiLive;
     let installed = crate::voice::wake::installed() && crate::voice::vad::installed();
     let style = if installed { crate::listen::effective_style(settings.listen, true) } else { ListenStyle::Hold };
-    let wanted = text_brain && matches!(style, ListenStyle::Wake | ListenStyle::Always);
+    let stopped = crate::listen::listening_stopped(app);
+    let wanted = crate::listen::background_listen(settings.brain_kind, style, stopped) == Some(crate::listen::BackgroundListen::Local);
     let mut slot = crate::lock_recovering(worker_slot());
     if let Some(worker) = slot.as_ref() {
         if !worker.stop.load(Ordering::Acquire) && worker.style == style && worker.brain == settings.brain_kind && wanted {
@@ -199,25 +246,29 @@ fn wake_check(detector: &mut WakeDetector, ring: &mut Vec<f32>, chunk: &[i16], l
     detector.is_triggered(ring)
 }
 
-fn emit_listen(app: &AppHandle, style: ListenStyle) {
-    let _ = app.emit_to("island", "notch://state", serde_json::json!({
+fn listen_payload(style: ListenStyle, paused: bool) -> serde_json::Value {
+    serde_json::json!({
         "kind": "listen",
-        "continuous": false,
-        "paused": false,
+        "continuous": true,
+        "paused": paused,
         "screen_paused": false,
         "style": crate::live::style_name(style),
         "cloud_audio": false,
         "from": "listen",
-    }));
+    })
+}
+
+fn emit_listen(app: &AppHandle, style: ListenStyle) {
+    crate::notch::emit_state(app, listen_payload(style, PAUSED.load(Ordering::Acquire)));
 }
 
 fn emit_idle(app: &AppHandle) {
-    let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "idle", "from": "listen" }));
+    crate::notch::emit_state(app, serde_json::json!({ "kind": "idle", "from": "listen" }));
 }
 
 async fn run_turn(app: &AppHandle, capture: Capture) -> bool {
     let _busy = busy();
-    let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "think", "from": "listen" }));
+    crate::notch::emit_state(app, serde_json::json!({ "kind": "think", "from": "listen" }));
     if capture.samples.is_empty() {
         crate::companion::clear_pending_snapshot();
         return true;
@@ -237,7 +288,7 @@ async fn run_turn(app: &AppHandle, capture: Capture) -> bool {
                 Err(error) => {
                     crate::companion::clear_pending_snapshot();
                     eprintln!("charlie listen: {error}");
-                    let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "status", "caption": error, "error": true, "from": "listen" }));
+                    crate::notch::emit_state(app, serde_json::json!({ "kind": "status", "caption": error, "error": true, "from": "listen" }));
                     false
                 }
             }
@@ -287,7 +338,7 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
             Ok(None) => break,
             Err(_) => None,
         };
-        if HOLD.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0 {
+        if HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0 {
             if capture.take().is_some() {
                 crate::companion::clear_pending_snapshot();
             }
@@ -303,7 +354,7 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
                         eprintln!("charlie listen: {error}");
                         capture = None;
                         crate::companion::clear_pending_snapshot();
-                        let _ = app.emit_to("island", "notch://state", serde_json::json!({ "kind": "status", "caption": error, "error": true, "from": "listen" }));
+                        crate::notch::emit_state(&app, serde_json::json!({ "kind": "status", "caption": error, "error": true, "from": "listen" }));
                         continue;
                     }
                 }
@@ -362,5 +413,33 @@ mod tests {
             assert!(flag.load(Ordering::Acquire));
         }
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_listening_payload_is_continuous_always_listening_for_every_style() {
+        let always = listen_payload(ListenStyle::Always, false);
+        assert_eq!(always["kind"], "listen");
+        assert_eq!(always["continuous"], true);
+        assert_eq!(always["style"], "always");
+        assert_eq!(always["cloud_audio"], false);
+        assert_eq!(always["from"], "listen");
+        assert_eq!(always["paused"], false);
+        let wake_paused = listen_payload(ListenStyle::Wake, true);
+        assert_eq!(wake_paused["continuous"], true);
+        assert_eq!(wake_paused["style"], "wake");
+        assert_eq!(wake_paused["paused"], true);
+    }
+
+    #[test]
+    fn stop_worker_ends_the_local_loop_and_clears_its_state() {
+        let stop = Arc::new(AtomicBool::new(false));
+        *crate::lock_recovering(worker_slot()) = Some(Worker { id: 77, stop: stop.clone(), style: ListenStyle::Always, brain: BrainKind::Local });
+        CURRENT_ID.store(77, Ordering::Release);
+        assert!(has_worker());
+        assert!(stop_worker());
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!has_worker());
+        assert_eq!(CURRENT_ID.load(Ordering::Acquire), 0);
+        assert!(!stop_worker(), "a stopped loop emits idle only once");
     }
 }

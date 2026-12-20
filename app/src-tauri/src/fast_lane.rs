@@ -954,6 +954,7 @@ pub(crate) fn execute_checked<F: FnOnce(&str) -> bool>(route: &str, query: &str,
         decision.confidence,
         result.scorer,
     )?;
+    crate::awareness::note_charlie_input();
     Ok(clicked)
 }
 
@@ -969,7 +970,9 @@ pub(crate) fn execute_at(center: (i32, i32), label: &str) -> Result<FastLaneResu
     let before = capture_ui_snapshot();
     begin_drive()?;
     let _guard = DriveGuard;
-    drive_click(center, &before, Some(label.to_string()), 1.0, "exact")
+    let result = drive_click(center, &before, Some(label.to_string()), 1.0, "exact");
+    crate::awareness::note_charlie_input();
+    result
 }
 
 /// `GetAsyncKeyState` bit 15: the key is down right now.

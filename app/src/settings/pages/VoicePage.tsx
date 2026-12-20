@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen as listenEvent } from "@tauri-apps/api/event";
 import type { ListenStyle } from "../../notch/model";
+import { AudioOutputControl } from "../AudioOutputControl";
 import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
 import { Button, Buttons } from "../ink/Buttons";
 import { Group } from "../ink/Group";
@@ -15,7 +17,7 @@ import { useModels } from "../ink/useModels";
 import { modelName, sortModels } from "../ink/models";
 import { VoicePicker } from "../ink/VoicePicker";
 import type { VoiceGroupView } from "../ink/voiceTypes";
-import { AUDIO_OUTPUT_OPTIONS, DICTATION_LANGUAGES, LISTEN_OPTIONS, listenLineFor, VOICE_SOURCE_OPTIONS, voiceSourceHint } from "../settingsModel";
+import { DICTATION_LANGUAGES, LISTEN_OPTIONS, audioOutputSetting, listenLineFor, VOICE_SOURCE_OPTIONS, voiceSourceHint, type DetectedOutput } from "../settingsModel";
 
 type VoiceModelsView = {
   stt_model: string;
@@ -49,6 +51,7 @@ export function VoicePage() {
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
   const [dictation, setDictation] = useState<DictationView | null>(null);
   const [listen, setListen] = useState<ListenStyle>("hold");
+  const [detectedOutput, setDetectedOutput] = useState<DetectedOutput | null>(null);
   const [sttAdd, setSttAdd] = useState(false);
   const [ttsAdd, setTtsAdd] = useState(false);
   const [groups, setGroups] = useState<VoiceGroupView[]>([]);
@@ -92,6 +95,23 @@ export function VoicePage() {
       alive = false;
     };
   }, [setError]);
+
+  useEffect(() => {
+    let alive = true;
+    void invoke<DetectedOutput>("audio_output_state").then(
+      (next) => {
+        if (alive) setDetectedOutput(next);
+      },
+      () => undefined,
+    );
+    const stop = listenEvent<DetectedOutput>("audio://output", ({ payload }) => {
+      if (alive) setDetectedOutput(payload);
+    });
+    return () => {
+      alive = false;
+      void stop.then((unlisten) => unlisten());
+    };
+  }, []);
 
   useEffect(() => {
     if (!voice?.tts_model) return;
@@ -224,7 +244,7 @@ export function VoicePage() {
   const activeTtsName = activeTts ? modelName(activeTts.id, activeTts.title.split(" — ")[0] ?? activeTts.title) : "";
   const activeUserStt = models.find((model) => model.id === voice?.stt_model && model.source === "user");
   const activeUserTts = models.find((model) => model.id === voice?.tts_model && model.source === "user");
-  const audioOutput = brain?.audio_output ?? "auto";
+  const audioOutput = audioOutputSetting(brain?.audio_output);
 
   return (
     <>
@@ -292,8 +312,7 @@ export function VoicePage() {
         )}
       </Group>
       <Group title="Audio output">
-        <Segmented label="Play through" value={audioOutput} options={AUDIO_OUTPUT_OPTIONS} onChange={(next) => void saveOutput(next)} />
-        {audioOutput === "auto" && <Note>Auto picked Earphones. The notch shows which one is in use.</Note>}
+        <AudioOutputControl value={audioOutput} detected={detectedOutput} onChange={(next) => void saveOutput(next)} />
       </Group>
       <Group title="Dictation">
         <Select

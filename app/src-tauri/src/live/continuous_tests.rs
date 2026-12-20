@@ -1,7 +1,9 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
-use crate::live::guards::{act_result, delegate_result, SpeechGuard, TurnGuard};
+use crate::draw::draw_ops::{validate_scene_3d, RawScene3d};
+use crate::live::guards::delegate_result;
+use crate::tts_text::SpeechGuard;
 
 #[test]
 fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
@@ -10,6 +12,7 @@ fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
         draw: vec![serde_json::from_value(json!({"kind": "circle", "x": 640, "y": 360, "w": 80, "h": 80, "ttl_ms": 20000})).unwrap()],
         act: Vec::new(),
         scene: Vec::new(),
+        ui: Vec::new(),
         next: Vec::new(),
     };
     let draw = crate::brain::draw_payload(mark.draw.clone(), "live-7-0").expect("valid mark payload");
@@ -26,7 +29,7 @@ fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
     let recipe = args.get("scene").cloned().unwrap_or_else(|| args.clone());
     let validated = serde_json::from_value::<RawScene3d>(recipe).ok().and_then(|raw| validate_scene_3d(raw).ok()).expect("valid scene");
     let built = build_draw3d_payload(&validated, "live-7-0-3d-0");
-    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], next: Vec::new() };
+    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], ui: Vec::new(), next: Vec::new() };
     let payload = line_payload(7, &scene_line, None, vec![built]);
     assert_eq!(payload["scene"][0]["canvasWidth"], 1280.0);
     assert_eq!(payload["scene"][0]["scene"]["parts"][0]["shape"], "box");
@@ -193,9 +196,10 @@ fn continuous_smoke() {
     });
 }
 
+static SLOT_TEST: StdMutex<()> = StdMutex::new(());
+
 #[test]
 fn live_task_panic_clears_handle() {
-    static SLOT_TEST: StdMutex<()> = StdMutex::new(());
     let _serial = crate::lock_recovering(&SLOT_TEST);
     let session = SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
     let ready = Arc::new(AtomicBool::new(true));
@@ -228,6 +232,35 @@ fn live_task_panic_clears_handle() {
     assert!(!continuous_active());
     assert!(!live_ready(), "live_ready is false after the session task fails");
     *crate::lock_recovering(handle_slot()) = None;
+}
+
+#[test]
+fn stop_marks_the_live_handle_and_clears_it() {
+    let _serial = crate::lock_recovering(&SLOT_TEST);
+    let session = SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(true));
+    let (focus, _) = tokio::sync::broadcast::channel(1);
+    let (note, _) = tokio::sync::broadcast::channel(1);
+    *crate::lock_recovering(handle_slot()) = Some(Handle {
+        key: String::new(),
+        model: String::new(),
+        options: LiveOptions::default(),
+        style: ListenStyle::Always,
+        session,
+        stop: stop.clone(),
+        interrupt: Arc::new(AtomicBool::new(false)),
+        ready: ready.clone(),
+        paused: Arc::new(AtomicBool::new(false)),
+        activity: Arc::new(Activity::default()),
+        focus,
+        note,
+    });
+    assert!(stop_handle(), "the live session handle is removed");
+    assert!(stop.load(Ordering::Acquire), "the live session receives the stop signal");
+    assert!(!crate::lock_recovering(handle_slot()).is_some(), "no stale handle remains");
+    assert!(!continuous_active());
+    let _ = crate::lock_recovering(handle_slot()).take();
 }
 
 #[test]
@@ -291,6 +324,11 @@ fn notch_shows_live_error() {
     assert_eq!(retry["kind"], "status");
     assert_eq!(retry["caption"], "Gemini Live: reconnecting in 2 s");
     assert_eq!(retry["output"], "Earphones");
+    let connecting = connecting_status("Speakers");
+    assert_eq!(connecting["kind"], "status");
+    assert_eq!(connecting["caption"], "Gemini Live: connecting");
+    assert_eq!(connecting["connecting"], true);
+    assert_eq!(connecting["from"], "live");
     assert_eq!(crate::live::guards::status_message(Some("bad key"), None), "Gemini Live: bad key");
     assert!(crate::live::guards::status_message(None, Some(Duration::from_secs(5))).contains("reconnecting in 5 s"));
     assert_ne!(status["kind"], "idle");
@@ -376,36 +414,12 @@ fn delegate_result_not_restated() {
 }
 
 #[test]
-fn act_success_requests_silence() {
-    let done = "Done; do not speak unless it failed or the user asked a question";
-    assert_eq!(act_result("Clicked Save."), done);
-    assert_eq!(act_result("Clicked Save.\n[1] button \"Save\""), done);
-    assert_eq!(act_result("Not done: input blocked."), "Not done: input blocked.");
-    assert_eq!(act_result("Step 1 (click) failed: target lost. Later steps were not run."), "Step 1 (click) failed: target lost. Later steps were not run.");
-    assert_eq!(act_result("Stopped before step 2 (type): refused"), "Stopped before step 2 (type): refused");
-    assert_eq!(act_result("Dry run, nothing touched: would click Save."), "Dry run, nothing touched: would click Save.");
-}
-
-#[test]
-fn unprompted_turn_is_muted() {
-    let mut guard = TurnGuard::new();
-    assert!(!guard.begin_model_turn(), "a turn with no user request is muted");
-    guard.turn_complete();
-    guard.user_spoke();
-    assert!(guard.begin_model_turn(), "a voiced request is allowed");
-    guard.turn_complete();
-    assert!(!guard.begin_model_turn(), "the next unprompted turn is muted again");
-    guard.interrupt();
-    guard.note_sent();
-    assert!(guard.begin_model_turn());
-    guard.turn_complete();
-    guard.tool_result();
-    assert!(guard.begin_model_turn());
+fn live_log_records_kind_reason_and_time_without_text() {
     let path = std::env::temp_dir().join(format!("charlie-live-log-{}.jsonl", uuid::Uuid::new_v4()));
-    crate::live::guards::log_live_to(&path, "turn_muted", "unprompted").unwrap();
+    crate::live::guards::log_live_to(&path, "nudge_no_action", "unprompted").unwrap();
     let line = std::fs::read_to_string(&path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(parsed["kind"], "turn_muted");
+    assert_eq!(parsed["kind"], "nudge_no_action");
     assert_eq!(parsed["reason"], "unprompted");
     assert!(parsed["at_ms"].as_u64().is_some());
     assert!(parsed.get("text").is_none() && parsed.get("jpeg").is_none());
@@ -415,15 +429,15 @@ fn unprompted_turn_is_muted() {
 #[test]
 fn near_duplicate_sentence_dropped() {
     let t0 = Instant::now();
-    let mut guard = SpeechGuard::new();
+    let mut guard = SpeechGuard::default();
     assert!(guard.accepts("The Save button is top left.", t0));
     assert!(!guard.accepts("the save button is top left!", t0 + Duration::from_secs(1)), "case and punctuation are ignored");
     assert!(!guard.accepts("The Save button is at top left.", t0 + Duration::from_secs(2)), "six of seven words shared reaches 0.8");
     assert!(guard.accepts("Open Notepad from the Start menu.", t0 + Duration::from_secs(3)));
     assert!(guard.accepts("The Save button is top left.", t0 + Duration::from_secs(21)), "the 20 s window expired");
-    let words = crate::live::guards::normalized_words("The Save button is top left.");
-    let close = crate::live::guards::normalized_words("The Save button is at top left.");
-    assert!(crate::live::guards::word_overlap(&words, &close) >= 0.8);
+    let words = crate::tts_text::normalized_words("The Save button is top left.");
+    let close = crate::tts_text::normalized_words("The Save button is at top left.");
+    assert!(crate::tts_text::word_overlap(&words, &close) >= 0.8);
 }
 
 #[test]
@@ -486,16 +500,6 @@ fn tool_look_or_photo_requests_screen() {
 }
 
 #[test]
-fn voice_stop_dismisses_the_prompt_so_no_reply_is_spoken() {
-    let mut guard = TurnGuard::new();
-    guard.user_spoke();
-    guard.dismiss();
-    assert!(!guard.begin_model_turn(), "a stopped spoken command must not prompt a model reply");
-    guard.turn_complete();
-    assert!(!guard.begin_model_turn(), "the prompt does not come back after the turn");
-}
-
-#[test]
 fn spoken_steps_run_clear_commands_quickly() {
     assert_eq!(
         fast_spoken_steps("Open Notepad and write something about yourself", false),
@@ -521,6 +525,79 @@ fn spoken_steps_run_clear_commands_quickly() {
     );
     assert!(fast_spoken_steps("what is on my screen", true).is_empty());
     assert!(fast_spoken_steps("write something about yourself", true).is_empty(), "generation is left to the live model");
+    assert!(fast_spoken_steps("type hello", false).is_empty(), "partial type waits until settled");
+    assert!(fast_spoken_steps("save", false).is_empty(), "partial shortcut waits until settled");
+    assert!(is_browser_process("brave.exe"));
+    assert!(is_browser_process("msedge.exe"));
+    assert!(!is_browser_process("Code.exe"));
+    assert!(fast_spoken_steps_for("reload this page", true, false).is_empty(), "ctrl+r must not fire outside a browser");
+    assert_eq!(fast_spoken_steps_for("reload this page", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
+    assert_eq!(fast_spoken_steps_for("next tab", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
+    assert_eq!(fast_spoken_steps_for("snap left", true, false), vec![json!({ "action": "snap", "state": "left" })]);
+    assert_eq!(fast_spoken_steps_for("maximize", true, false), vec![json!({ "action": "snap", "state": "maximize" })]);
+    let mut cache = BrowserFrontCache::default();
+    let mut lookups = 0;
+    assert!(cached_browser_front(&mut cache, 42, || {
+        lookups += 1;
+        "chrome.exe".into()
+    }));
+    assert!(cached_browser_front(&mut cache, 42, || {
+        lookups += 1;
+        "notepad.exe".into()
+    }), "same foreground window reuses the cached answer");
+    assert_eq!(lookups, 1);
+    assert!(!cached_browser_front(&mut cache, 43, || {
+        lookups += 1;
+        "notepad.exe".into()
+    }), "a focus change looks the process up again");
+    assert_eq!(lookups, 2);
+}
+
+#[test]
+fn speech_allowed_keeps_warnings_and_conversational_turns_audible() {
+    assert!(speech_allowed("", false), "do not drop audio before transcription arrives");
+    assert!(speech_allowed("make me a joke", false));
+    assert!(speech_allowed("characters in this file?", false));
+    assert!(speech_allowed("open notepad", true), "hard stops and failures must still speak");
+    assert!(speech_allowed("click Save, is it ready?", false));
+    assert!(!speech_allowed("open notepad", false));
+    assert!(!speech_allowed("click Save", false));
+}
+
+#[test]
+fn live_tools_report_failed_and_same_step_match_correctly() {
+    assert!(tools::report_failed("Step 1 failed: target_lost"));
+    assert!(tools::report_failed("Press Alt+F4 was not done: closing or quitting apps by keyboard is blocked."));
+    assert!(tools::report_failed("Stopped for password — your turn."));
+    assert!(!tools::report_failed("Opened Notepad."));
+    assert!(tools::same_step(
+        &json!({ "action": "open", "app": "Notepad" }),
+        &json!({ "action": "open", "app": "notepad" })
+    ));
+    assert!(!tools::same_step(
+        &json!({ "action": "click", "name": "Save" }),
+        &json!({ "action": "click", "name": "Cancel" })
+    ));
+    assert!(should_suppress_post_tool(
+        &[json!({ "name": "act", "args": { "steps": [{ "action": "snap", "window": "Brave", "state": "right" }] } })],
+        "snap brave to the right",
+        false
+    ));
+    assert!(!should_suppress_post_tool(
+        &[json!({ "name": "act", "args": { "steps": [{ "action": "look" }] } })],
+        "what is on screen",
+        false
+    ));
+    assert!(!should_suppress_post_tool(
+        &[json!({ "name": "act", "args": { "steps": [{ "action": "click", "name": "Save" }] } })],
+        "click save",
+        true
+    ));
+    assert!(!should_suppress_post_tool(
+        &[json!({ "name": "act", "args": { "steps": [{ "action": "snap", "state": "left" }] } })],
+        "did that snap?",
+        false
+    ));
 }
 
 #[test]
@@ -578,4 +655,93 @@ fn live_check_tool_schema_valid() {
     let continuous = setup("gemini-4-live", None, true);
     let continuous_tools = continuous["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
     assert!(continuous_tools.iter().any(|tool| tool["name"] == "check"));
+}
+
+#[test]
+fn failure_backoff_clears_when_live_config_changes() {
+    let mut state = FailureState::default();
+    let base = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
+    assert_eq!(state.backoff_remaining(&base), None);
+    assert_eq!(state.record(base.clone(), false), 1);
+    assert!(state.backoff_remaining(&base).is_some(), "same config keeps backing off");
+    let updated_revision = (2, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
+    assert_eq!(state.backoff_remaining(&updated_revision), None, "changed settings revision retries immediately");
+    assert_eq!(state.count, 0);
+}
+
+#[test]
+fn close_frame_includes_code_and_redacts_secret() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let secret = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+    let with_reason = Message::Close(Some(CloseFrame { code: CloseCode::Invalid, reason: format!("bad key {secret}").into() }));
+    let err = frame_of(with_reason).unwrap_err();
+    assert!(err.contains("1007") || err.contains("Invalid"), "{err}");
+    assert!(err.contains("•••"), "secret must be redacted: {err}");
+    assert!(!err.contains(secret));
+    let empty_reason = Message::Close(Some(CloseFrame { code: CloseCode::Policy, reason: "".into() }));
+    let err = frame_of(empty_reason).unwrap_err();
+    assert!(err.contains("1008") || err.contains("Policy"), "{err}");
+}
+
+#[test]
+fn status_update_is_silent_client_content_and_skips_unchanged_text() {
+    let block = "What Charlie can use right now:\n- Memory: local memory only (Hindsight not connected) - use assist recall.";
+    let mut last = None;
+    let update = changed_status(&mut last, block).expect("first status update");
+    assert_eq!(update["clientContent"]["turnComplete"], false);
+    assert_eq!(update["clientContent"]["turns"][0]["role"], "user");
+    let text = update["clientContent"]["turns"][0]["parts"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("[Charlie status update - context only, do not reply] "), "{text}");
+    assert!(text.contains("What Charlie can use right now:"), "{text}");
+    assert!(update.get("realtimeInput").is_none(), "status updates are silent context, not a request");
+    assert!(changed_status(&mut last, block).is_none(), "unchanged text is skipped");
+    assert!(changed_status(&mut last, &format!("{block}\n")).is_none(), "trimming keeps identical blocks deduped");
+    let changed = changed_status(&mut last, "What Charlie can use right now:\n- Hermes: connected").expect("changed text sends");
+    assert!(changed["clientContent"]["turns"][0]["parts"][0]["text"].as_str().unwrap().contains("Hermes: connected"));
+    assert_eq!(STATUS_DEBOUNCE, Duration::from_secs(1));
+}
+
+#[test]
+fn failed_fast_steps_are_given_back_and_others_stay_taken() {
+    let open = json!({ "action": "open", "app": "Notepad" });
+    let save = json!({ "action": "key", "keys": ["ctrl", "s"] });
+    let mut done = vec![open.clone(), save.clone()];
+    forget_steps(&mut done, &[save]);
+    assert_eq!(done, vec![open]);
+}
+
+#[test]
+fn act_log_keeps_typed_text_out() {
+    let entry = super::guards::act_log_entry(&json!([{ "action": "type", "text": "my secret note" }, { "action": "click", "name": "Save" }]), "Typed.", 42);
+    let line = entry.to_string();
+    assert!(!line.contains("secret"), "{line}");
+    assert!(line.contains("<14 chars>") && line.contains("Save") && line.contains("\"act_ms\":42"), "{line}");
+}
+
+
+#[test]
+fn typing_a_reference_is_left_to_gemini() {
+    for spoken in ["type it", "type it?", "type that in", "type the answer", "type this there"] {
+        assert!(fast_spoken_steps(spoken, true).is_empty(), "{spoken}");
+    }
+    assert_eq!(fast_spoken_steps("type hello world", true), vec![json!({ "action": "type", "text": "hello world" })]);
+    assert!(!refers_back("itinerary"));
+}
+
+#[test]
+fn quota_refusals_wait_ten_minutes() {
+    assert!(super::is_quota_error("Gemini Live refused (1011): You exceeded your current quota, please check your plan"));
+    assert!(!super::is_quota_error("Gemini Live refused (1011): This model is currently experiencing high demand"));
+}
+
+#[test]
+fn a_forgotten_resumption_handle_opens_fresh() {
+    assert!(super::stale_resumption("Gemini Live refused (1008): Requested entity was not found."));
+    assert!(super::stale_resumption("Gemini Live refused (1008): REQUESTED ENTITY WAS NOT FOUND"));
+    assert!(super::stale_resumption("setup error: (1008) session handle not found"));
+    assert!(!super::stale_resumption("Gemini Live refused (1011): You exceeded your current quota"));
+    assert!(!super::stale_resumption("Gemini Live refused (1008): policy violation"), "1008 without not-found is not stale");
+    assert!(!super::stale_resumption("Gemini Live refused (1007): entity was not found"), "another code is not stale");
+    assert!(!super::stale_resumption("Gemini Live refused 1008: missing"));
+    assert!(!super::stale_resumption(""));
 }

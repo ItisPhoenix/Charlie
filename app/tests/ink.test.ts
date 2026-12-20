@@ -1,20 +1,17 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { popupFor, sizeFor, type SizeInput } from "../src/island/model";
+import { clockText, popupFor, sizeFor, type SizeInput } from "../src/island/model";
 import { idleView, liveView, popupView } from "../src/island/views";
 import {
   CLOSED_NOTCH_SIZE,
   HAND_SIZE,
-  PLAN_SIZE,
+  LIVE_PILL_WIDTH,
   REWIND_WIDTH,
   SETTINGS_PANEL,
   SETTINGS_SHADOW_PAD,
   SETTINGS_SIZE,
-  NOTCH_SHADOW_PAD,
   SHOULDER,
-  confirmExpired,
-  confirmSecondsLeft,
   micControl,
   notchWindowSize,
   pillOpensSettings,
@@ -28,6 +25,74 @@ import { pillView, rewindCardView, speakingOutputIcon } from "../src/notch/pills
 const appRoot = path.resolve(import.meta.dirname, "..");
 const repoRoot = path.resolve(appRoot, "..");
 const read = (relative: string) => readFileSync(path.join(appRoot, relative), "utf8");
+
+interface CssRule {
+  selectors: string[];
+  declarations: Record<string, string>;
+}
+
+function splitSelectors(text: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === "(" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      out.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  out.push(text.slice(start).trim());
+  return out.filter(Boolean);
+}
+
+/** Flattens top-level CSS rules (and @media contents) into selector groups and declarations. */
+function parseCssRules(css: string): CssRule[] {
+  const source = css.replaceAll(/\/\*[\s\S]*?\*\//g, "");
+  const rules: CssRule[] = [];
+  let index = 0;
+  while (index < source.length) {
+    const open = source.indexOf("{", index);
+    if (open < 0) break;
+    const prelude = source.slice(index, open).trim();
+    let depth = 1;
+    let close = open + 1;
+    while (close < source.length && depth > 0) {
+      const ch = source[close];
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      close += 1;
+    }
+    const body = source.slice(open + 1, close - 1);
+    if (prelude.startsWith("@media")) rules.push(...parseCssRules(body));
+    else if (!prelude.startsWith("@")) {
+      const declarations: Record<string, string> = {};
+      for (const part of body.split(";")) {
+        const colon = part.indexOf(":");
+        if (colon > 0) declarations[part.slice(0, colon).trim().toLowerCase()] = part.slice(colon + 1).trim();
+      }
+      rules.push({ selectors: splitSelectors(prelude), declarations });
+    }
+    index = close;
+  }
+  return rules;
+}
+
+function declarationsFor(rules: readonly CssRule[], selector: string, property: string): string[] {
+  const values: string[] = [];
+  for (const rule of rules) {
+    if (!rule.selectors.includes(selector)) continue;
+    const value = rule.declarations[property];
+    if (value !== undefined) values.push(value);
+  }
+  return values;
+}
+
+function hasMatchingShoulders(rules: readonly CssRule[], expected: readonly [string, string], value: string): boolean {
+  return expected.every((selector) => declarationsFor(rules, selector, "background").some((background) => background === value));
+}
 const tokensJson = JSON.parse(readFileSync(path.join(repoRoot, "docs/design/ink/tokens.json"), "utf8")) as {
   tokens: Record<string, string | number | boolean>;
   colours: Record<string, string>;
@@ -111,11 +176,109 @@ describe("Ink foundation", () => {
     const notchCss = read("src/notch/notch.css");
     expect(notchCss).toContain("border-radius: 0 0 var(--ink-pR) var(--ink-pR)");
     expect(notchCss).toContain("box-shadow: var(--ink-pSh)");
-    expect(notchCss).toContain("animation: cdrop var(--ink-drop) var(--ink-ease) both");
+    expect(notchCss).toContain("animation: cdrop var(--ink-drop) var(--ink-ease) backwards");
     const notchSource = read("src/notch/notch.ts");
     expect(notchSource).toContain("SETTINGS_PANEL.width, SETTINGS_PANEL.height, SETTINGS_SIZE");
     const settingsCss = read("src/settings/settings.css");
     expect(settingsCss).toMatch(/\.settings\s*\{[^}]*grid-template-columns:\s*206px/);
+  });
+
+  it("island_and_notch_shoulders_share_the_body_fill_for_every_state", () => {
+    const islandCss = read("src/island/island.css");
+    const notchCss = read("src/notch/notch.css");
+    const islandRules = parseCssRules(islandCss);
+    const notchRules = parseCssRules(notchCss);
+
+    const islandElement = (selector: string) => /^\.island(?:\[[^\]]+\]|\.[A-Za-z0-9_-]+)*$/.test(selector);
+    const notchElement = (selector: string) => /^\.notch(?:\[[^\]]+\]|\.[A-Za-z0-9_-]+)*$/.test(selector);
+    const notchBody = (selector: string) => {
+      const parts = selector.split(/\s+/).filter(Boolean);
+      return parts.at(-1) === ".notch-surface";
+    };
+    const shouldersFor = (selector: string, kind: "island" | "notch"): [string, string] => {
+      if (kind === "island") return [`${selector}::before`, `${selector}::after`];
+      if (selector === ".notch-surface") return [".notch::before", ".notch::after"];
+      const parts = selector.split(/\s+/).filter(Boolean);
+      const prefix = parts.slice(0, -1).join(" ");
+      return [`${prefix}::before`, `${prefix}::after`];
+    };
+    const bodyBackgrounds = (rules: readonly CssRule[], isBody: (selector: string) => boolean) => {
+      const entries: Array<{ selector: string; property: string; value: string }> = [];
+      for (const rule of rules) {
+        for (const selector of rule.selectors) {
+          if (!isBody(selector)) continue;
+          for (const property of ["background", "background-color", "background-image"]) {
+            const value = rule.declarations[property];
+            if (value !== undefined) entries.push({ selector, property, value });
+          }
+        }
+      }
+      return entries;
+    };
+
+    const islandBackgrounds = bodyBackgrounds(islandRules, islandElement);
+    expect(islandBackgrounds.length).toBeGreaterThan(0);
+    expect(declarationsFor(islandRules, ".island::before", "background")).toContain("var(--island-fill)");
+    expect(declarationsFor(islandRules, ".island::after", "background")).toContain("var(--island-fill)");
+    for (const entry of islandBackgrounds) {
+      if (entry.value.includes("var(--island-fill)")) {
+        expect(hasMatchingShoulders(islandRules, [".island::before", ".island::after"], "var(--island-fill)"), entry.selector).toBe(true);
+      } else {
+        expect(hasMatchingShoulders(islandRules, shouldersFor(entry.selector, "island"), entry.value), entry.selector).toBe(true);
+      }
+    }
+    for (const rule of islandRules) {
+      if (rule.declarations["--island-fill"] === undefined) continue;
+      for (const selector of rule.selectors) expect(islandElement(selector), `--island-fill on ${selector}`).toBe(true);
+    }
+
+    const notchBackgrounds = bodyBackgrounds(notchRules, notchBody);
+    expect(notchBackgrounds.length).toBeGreaterThan(0);
+    expect(declarationsFor(notchRules, ".notch::before", "background")).toContain("var(--notch-fill)");
+    expect(declarationsFor(notchRules, ".notch::after", "background")).toContain("var(--notch-fill)");
+    for (const entry of notchBackgrounds) {
+      if (entry.value.includes("var(--notch-fill)")) {
+        expect(hasMatchingShoulders(notchRules, [".notch::before", ".notch::after"], "var(--notch-fill)"), entry.selector).toBe(true);
+      } else {
+        expect(hasMatchingShoulders(notchRules, shouldersFor(entry.selector, "notch"), entry.value), entry.selector).toBe(true);
+      }
+    }
+    for (const rule of notchRules) {
+      if (rule.declarations["--notch-fill"] === undefined) continue;
+      for (const selector of rule.selectors) expect(notchElement(selector), `--notch-fill on ${selector}`).toBe(true);
+    }
+
+    expect(declarationsFor(islandRules, ".island", "--sh")).toContain("20px");
+    expect(declarationsFor(notchRules, ".notch", "--sh")).toContain("20px");
+    for (const selector of ['.island[data-mode="idle"][data-idle="line"]']) {
+      expect(declarationsFor(islandRules, selector, "--sh")).toEqual(["10px"]);
+    }
+    for (const removed of ['data-idle="pill"', 'data-mode="mini"']) {
+      expect(islandCss).not.toContain(removed);
+    }
+    for (const [rules, selectors] of [
+      [islandRules, [".island::before", ".island::after"]],
+      [notchRules, [".notch::before", ".notch::after"]],
+    ] as const) {
+      for (const selector of selectors) {
+        expect(declarationsFor(rules, selector, "top")).toContain("0");
+        expect(declarationsFor(rules, selector, "width")).toContain("var(--sh)");
+        expect(declarationsFor(rules, selector, "height")).toContain("var(--sh)");
+      }
+    }
+
+    expect(declarationsFor(islandRules, '.island[data-mode="hidden"]::before', "display")).toContain("none");
+    expect(declarationsFor(notchRules, ".notch[hidden]::before", "display")).toContain("none");
+    expect(declarationsFor(notchRules, '.notch[data-float="true"]::before', "display")).toContain("none");
+    expect(declarationsFor(notchRules, ".notch-surface", "border")).toEqual(["0"]);
+    expect(declarationsFor(notchRules, ".notch-surface", "box-shadow")).toEqual(["none"]);
+    expect(declarationsFor(islandRules, ".island", "box-shadow")).toContain("none");
+
+    expect(declarationsFor(islandRules, '.island[data-mode="open"]', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
+    expect(declarationsFor(notchRules, '.notch[data-kind="rewind"] .notch-surface', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
+    expect(declarationsFor(notchRules, '.notch.open[data-kind="settings"] .notch-surface', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
+    expect(islandCss).not.toMatch(/animation:\s*cdrop[^;]*\bboth\b/);
+    expect(notchCss).not.toMatch(/animation:\s*cdrop[^;]*\bboth\b/);
   });
 
   it("settings_stays_open_on_blur", () => {
@@ -155,19 +318,19 @@ describe("Ink foundation", () => {
     const clock = idleView(date, "#5ee6f5", "clock");
     expect(clock).toContain("isl-idle");
     expect(clock).toContain("isl-clock");
-    expect(clock).toContain("isl-mark");
     expect(clock).toContain("isl-time");
+    expect(clock).toContain("isl-date");
+    expect(clock).not.toContain("isl-mark");
+    expect(clock).not.toContain("isl-dot");
+    expect(clock).not.toContain("<svg");
+    const wrapped = document.createElement("div");
+    wrapped.innerHTML = clock;
+    expect(wrapped.textContent).toBe(clockText(date));
+    expect(read("src/island/island.css")).toMatch(/\.isl-idle\s*\{[^}]*justify-content:\s*center/);
     expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
-
-    const pill = idleView(date, "#5ee6f5", "pill");
-    expect(pill).toContain("isl-pill");
-    expect(pill).toContain("isl-dot");
-    expect(pill).not.toContain("<b>");
-    expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 92, height: 24 });
 
     expect(idleView(date, "#5ee6f5", "line")).toBe("");
     expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 112, height: 6 });
-    expect(sizeFor("mini", at)).toEqual({ width: 112, height: 6 });
 
     const music = liveView({ available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 0, durationMs: 1000 }, null, date);
     expect(music).toContain("isl-live");
@@ -203,7 +366,7 @@ describe("Ink foundation", () => {
     }
   });
 
-  it("status_pills_render_all_11_states", () => {
+  it("status_pills_render_all_states", () => {
     const wake = pillView({ kind: "listen", style: "wake", cloud_audio: false })!;
     expect(wake.width).toBe(208);
     expect(wake.html).toContain('Say "Hey Charlie"');
@@ -217,12 +380,28 @@ describe("Ink foundation", () => {
     expect(hold.html).toContain("pill-kbd");
 
     const live = pillView({ kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" })!;
-    expect(live.width).toBe(330);
+    expect(live.width).toBe(LIVE_PILL_WIDTH);
     expect(live.html).toContain("Listening");
     expect(live.html).toContain("To Gemini");
     expect(live.html).toContain("Pause the microphone");
     expect(live.html).toContain("Pause screen sharing");
-    expect(live.html).toContain("Stop");
+    expect(live.html).toContain(">Pause</span>");
+    expect(live.html).toContain('aria-label="Pause listening"');
+    expect(live.html).toContain('aria-label="Stop listening"');
+    const stopped = pillView({ kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: true, screen_paused: true, output: "Earphones" })!;
+    expect(stopped.html).toContain("Paused");
+    expect(stopped.html).toContain("is-paused");
+    expect(stopped.html).toContain(">Resume</span>");
+    expect(stopped.html).toContain('aria-label="Resume listening"');
+    expect(stopped.html).not.toContain('data-action="live-stop"');
+    expect(stopped.html).toContain('data-action="listening-stop"');
+    expect(stopped.html).toContain('aria-label="Stop listening"');
+    const local = pillView({ kind: "listen", continuous: true, style: "wake", cloud_audio: false, paused: false, screen_paused: false })!;
+    expect(local.width).toBe(LIVE_PILL_WIDTH);
+    expect(local.html).toContain('aria-label="Pause listening"');
+    expect(local.html).toContain('aria-label="Stop listening"');
+    expect(local.html).not.toContain('data-action="live-screen"');
+    expect(local.html).not.toContain("To Gemini");
 
     const think = pillView({ kind: "think" })!;
     expect(think.width).toBe(220);
@@ -240,27 +419,6 @@ describe("Ink foundation", () => {
     expect(act.html).toContain("Opening Settings");
     expect(act.html).toContain("2 of 3");
     expect(act.html).toContain("Stop");
-
-    const confirm = pillView({ kind: "confirm", id: 1, prompt: 'Send "See you at 5" to Sam in WhatsApp?', label: "", seconds: 30 })!;
-    expect(confirm.width).toBe(468);
-    expect(confirm.height).toBe(44);
-    expect(confirm.html).toContain('Send "See you at 5" to Sam in WhatsApp?');
-    expect(confirm.html).toContain("confirm-ring");
-    expect(confirm.html).toContain("cring");
-    expect(confirm.html).toContain("Cancel");
-    expect(confirm.html).toContain("Now");
-
-    const plan = pillView({
-      kind: "plan",
-      steps: [{ text: "Open WhatsApp" }, { text: "Search for Sam" }, { text: 'Type "See you at 5"' }, { text: "Press Send", risky: true }],
-    })!;
-    expect(plan.width).toBe(420);
-    expect(plan.html).toContain("Dry run. Nothing is touched yet.");
-    expect(plan.html).toContain("Open WhatsApp");
-    expect(plan.html).toContain("Press Send");
-    expect(plan.html).toContain("Asks you first");
-    expect(plan.html).toContain("Cancel");
-    expect(plan.html).toContain("Go");
 
     const hand = pillView({ kind: "hand", caption: 'Type your password, then say "continue".' })!;
     expect(hand.width).toBe(420);
@@ -282,20 +440,8 @@ describe("Ink foundation", () => {
     expect(statusReconnect.html).toContain("Gemini Live: reconnecting in 3 s");
 
     expect(HAND_SIZE).toEqual({ width: 420, height: 86 });
-    expect(PLAN_SIZE.width).toBe(420);
     expect(REWIND_WIDTH).toBe(368);
-    expect(notchWindowSize({ width: 330, height: 36 }).width).toBe(330 + Math.max(SHOULDER, NOTCH_SHADOW_PAD.x) * 2);
-  });
-
-  it("confirm_ring_cancels_on_timeout", () => {
-    expect(confirmExpired(30, 29_999)).toBe(false);
-    expect(confirmExpired(30, 30_000)).toBe(true);
-    expect(confirmSecondsLeft(30, 30_000)).toBe(0);
-    const source = read("src/notch/notch.ts");
-    expect(source).toContain("if (confirmExpired(state.seconds, elapsed)) answerConfirm(false);");
-    expect(source).toContain("invoke(\"confirm_answer\", { id, accept: ok })");
-    expect(read("src/notch/notch.css")).toMatch(/\.cring\s*\{\s*animation:\s*cring 30s linear infinite;/);
-    expect(tokensJson.motion.confirmRing).toContain("cring 30s linear infinite");
+    expect(notchWindowSize({ width: 330, height: 36 }).width).toBe(330 + SHOULDER * 2);
   });
 
   it("live_pill_shows_pause_state_and_stops_bars", () => {
@@ -310,18 +456,22 @@ describe("Ink foundation", () => {
     expect(paused.html).toContain("Resume screen sharing");
     expect(paused.html).toContain('aria-pressed="true"');
     expect(paused.html).toContain("M4 4l16 16");
+    expect(paused.html).toContain(">Resume</span>");
+    expect(paused.html).toContain('aria-label="Stop listening"');
     expect(micControl(true).pressed).toBe(true);
     expect(micControl(false).aria).toBe("Pause the microphone");
     const css = read("src/notch/notch.css");
     expect(css).toMatch(/\.pill-live\.is-paused \.cb i\s*\{\s*animation:\s*none;/);
     expect(css).toContain(".pill-icon-btn.is-paused");
+    expect(css).toContain(".pill-quiet");
+    expect(css).toContain(".pill-kill");
   });
 
   it("pill_clicks_open_settings_outside_special_actions", () => {
     for (const kind of ["listen", "speak", "think", "act", "status", "paused", "reconnecting"] as const) {
       expect(pillOpensSettings(kind), kind).toBe(true);
     }
-    for (const kind of ["idle", "hand", "confirm", "plan"] as const) {
+    for (const kind of ["idle", "hand"] as const) {
       expect(pillOpensSettings(kind), kind).toBe(false);
     }
     const source = read("src/notch/notch.ts");

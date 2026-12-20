@@ -1,15 +1,13 @@
-//! First-run onboarding helpers: open/finish the window, a short mic level probe, a screen check and a question counter.
+//! First-run onboarding helpers: open/finish the window, a short mic level probe and a screen check.
 
 use base64::Engine;
 use serde::Serialize;
 use std::path::PathBuf;
 use tauri::Emitter;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FILE: &str = "onboarding.json";
-static ASKS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Serialize, serde::Deserialize)]
 struct OnboardingState {
@@ -46,15 +44,6 @@ fn done() -> bool {
 
 fn should_show(is_done: bool) -> bool {
     !is_done
-}
-
-pub(crate) fn note_ask() {
-    ASKS.fetch_add(1, Ordering::Release);
-}
-
-#[tauri::command]
-pub fn onboarding_ask_count() -> u64 {
-    ASKS.load(Ordering::Acquire)
 }
 
 #[cfg(windows)]
@@ -162,7 +151,9 @@ fn mic_peak(_ms: u64) -> Result<f32, String> {
 /// One short microphone level reading (peak 0..1) for the onboarding meter.
 #[tauri::command]
 pub async fn onboarding_mic_level() -> Result<f32, String> {
-    tauri::async_runtime::spawn_blocking(|| mic_peak(300)).await.map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(|| crate::companion::mic::run_on_fresh_mic_thread("charlie-onboarding-mic", || mic_peak(300)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// The default microphone's plain name for the onboarding card.

@@ -1,4 +1,5 @@
 import type { ForegroundState, TaskSnapshot } from "./bridge";
+import type { ClosedStyle, ListenStyle } from "../notch/model";
 
 /** The island's tabs, in strip order. */
 export const TABS = [
@@ -24,22 +25,33 @@ export const POPUP_KINDS = ["volume", "brightness", "audio-device", "caps-lock",
 export type PopupKind = (typeof POPUP_KINDS)[number];
 
 /** Each side of the window reserved for the curved shoulders that blend the hanging notch into the top edge. */
-export const SHOULDER = 14;
+export const SHOULDER = 20;
 
 /** What the closed island shows while nothing else owns it. */
-export type IdleStyle = "clock" | "pill" | "line";
+export type IdleStyle = ClosedStyle;
 
 /** What the island is showing, most important first. */
-export type Mode = "hidden" | "scene" | "popup" | "open" | "live" | "idle" | "mini";
+export type Mode = "hidden" | "scene" | "popup" | "open" | "live" | "idle";
+
+/** Each side of a thin closed form reserves a smaller shoulder (matches --sh in island.css). */
+export const THIN_SHOULDER = 10;
+
+/** Shoulder width per side for an island mode and idle style; mirrors the --sh selectors in island.css. */
+export function shoulderFor(mode: Mode, idle: IdleStyle): number {
+  return mode === "idle" && idle === "line" ? THIN_SHOULDER : SHOULDER;
+}
+
+/** Whether the open Now tab shows Start listening (configured always/wake and the user stopped it). */
+export function showStartListening(listen: ListenStyle | undefined, stopped: boolean): boolean {
+  return Boolean(stopped) && (listen === "always" || listen === "wake");
+}
 
 export interface Size {
   width: number;
   height: number;
 }
 
-const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 176, height: 36 }, pill: { width: 92, height: 24 }, line: { width: 112, height: 6 } };
-/** Minimized: a very thin pill at the top centre, like a quiet notch at rest; hovering it opens Charlie. */
-export const MINI_SIZE: Size = { width: 112, height: 6 };
+const IDLE_SIZES: Record<IdleStyle, Size> = { clock: { width: 176, height: 36 }, line: { width: 112, height: 6 } };
 /** Music playing while closed: art, title and bars. */
 export const LIVE_SIZE: Size = { width: 300, height: 36 };
 /** A popup with a level bar (volume, brightness, charging) and one without. */
@@ -54,7 +66,6 @@ export const OPEN_HEIGHT: Record<Tab, number> = { now: 240, dock: 248, shelf: 30
 const OPEN_HEIGHT_EXPANDED: Record<Tab, number> = { now: 332, dock: 332, shelf: 392, clip: 392, tasks: 488 };
 
 /** How long a shelf drop keeps the island open. */
-export const ANNOUNCE_MS = 4000;
 export const TASK_POLL_MS = 2000;
 export const SHELF_MAX = 10;
 
@@ -96,8 +107,6 @@ export interface SizeInput {
 export function sizeFor(mode: Mode, { tab, viewportWidth, scene, idle, level, expanded = false }: SizeInput): Size {
   const room = Math.max(160, viewportWidth - 16);
   switch (mode) {
-    case "mini":
-      return MINI_SIZE;
     case "open": {
       const width = expanded ? OPEN_WIDTH_EXPANDED : OPEN_WIDTH;
       return { width: Math.min(width, room), height: expanded ? OPEN_HEIGHT_EXPANDED[tab] : OPEN_HEIGHT[tab] };
@@ -246,6 +255,12 @@ export function clock(now: Date): { time: string; date: string } {
     time: new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(now),
     date: new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" }).format(now),
   };
+}
+
+/** The closed island's centered clock line, e.g. "10:24 · Sat 20 Dec" (12/24 hour follows the OS/Intl). */
+export function clockText(now: Date): string {
+  const { time, date } = clock(now);
+  return `${time} · ${date}`;
 }
 
 export function mmss(ms: number): string {

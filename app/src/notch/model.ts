@@ -1,22 +1,26 @@
 /** Beside the cursor, or at the notch. */
 export type Place = "cursor" | "notch";
 export type Theme = "dark" | "light" | "system";
-export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; minimized: boolean; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", minimized: false, expandPlayer: false, debugBoxes: false, glassNotch: false };
+/** Closed island style: the classic clock or the thin minimized line. */
+export type ClosedStyle = "clock" | "line";
+/** Legacy saved closed styles: the old small pill becomes the clock, mini/minimized becomes the line. */
+export function normalizeClosedStyle(value: unknown): ClosedStyle {
+  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return key === "line" || key === "mini" || key === "minimized" ? "line" : "clock";
+}
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean; real3d: boolean; livePillPos: [number, number] | null; listeningStopped: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, debugBoxes: false, glassNotch: false, real3d: true, livePillPos: null, listeningStopped: false };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";
-export type PlanStep = { text?: string; label?: string; note?: string; risky?: boolean };
 export type NotchState =
   | { kind: "idle" }
   | { kind: "listen"; continuous?: boolean; paused?: boolean; output?: string; audio_output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
-  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; output?: string; audio_output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
+  | { kind: "status"; caption: string; error?: boolean; retry_in_s?: number; reconnecting?: boolean; connecting?: boolean; output?: string; audio_output?: string; style?: ListenStyle; cloud_audio?: boolean; screen_paused?: boolean }
   | { kind: "think" }
   | { kind: "speak"; caption: string; output?: string; audio_output?: string }
   | { kind: "act"; caption: string; sub?: string; progress?: string; step?: number; total?: number; output?: string; audio_output?: string }
   | { kind: "hand"; caption: string; resume?: boolean }
-  | { kind: "confirm"; id: number; prompt: string; label: string; seconds: number; action?: string }
-  | { kind: "plan"; steps?: PlanStep[]; plan?: PlanStep[]; title?: string; id?: number }
   | { kind: "paused"; caption?: string }
   | { kind: "reconnecting"; seconds?: number; caption?: string };
 /** A state as an overlay sends it, with the overlay's label so a late "idle" from a monitor that lost the turn is ignored. */
@@ -35,41 +39,65 @@ export function acceptMessage(owner: string | null, message: NotchMessage): { ac
 }
 
 export const PILL_HEIGHT = 36;
-/** Legacy spacing kept for callers that still read it; controls now live inside the pill itself. */
-export const LIVE_CONTROLS_RESERVE = 0;
 /** Shoulder cut-outs beside hanging panels and the notch. */
-export const SHOULDER = 14;
-/** Padding around the shape so the nSh shadow is never clipped by its transparent window. */
-export const NOTCH_SHADOW_PAD = { x: 22, bottom: 32 };
-export const NOTCH_SHADOW_BOTTOM = NOTCH_SHADOW_PAD.bottom;
+/** Width of each curved shoulder (matches the island's). */
+export const SHOULDER = 20;
 export const CLOSED_NOTCH_SIZE: Size = { width: 176, height: 36 };
 export const PAUSED_SIZE: Size = { width: 240, height: 36 };
-export const PLAN_SIZE: Size = { width: 420, height: 184 };
 export const REWIND_CARD_HEIGHT = 96;
+/** Floating always-listening controls: room for Pause/Resume and Stop beside the mic and screen buttons. */
+export const LIVE_PILL_WIDTH = 300;
 
-/** The full OS window around a shape: room for shoulders and shadow. */
+/** The OS window around a shape: the shape plus its shoulders and nothing else, so no transparent margin takes clicks. */
 export function notchWindowSize(shape: Size): Size {
-  const side = Math.max(SHOULDER, NOTCH_SHADOW_PAD.x);
-  return { width: shape.width + side * 2, height: shape.height + NOTCH_SHADOW_PAD.bottom };
+  return { width: shape.width + SHOULDER * 2, height: shape.height };
 }
 
-/** The island's hit rect already covers its shoulders; this adds the remaining shadow room. */
+/** The island's hit rect already covers its shoulders, so the window is exactly that rect. */
 export function islandWindowSize(rect: Size): Size {
-  return {
-    width: rect.width + Math.max(0, NOTCH_SHADOW_PAD.x - SHOULDER) * 2,
-    height: rect.height + NOTCH_SHADOW_PAD.bottom,
-  };
+  return { width: rect.width, height: rect.height };
 }
 
-/** True when the payload is an always-listening Gemini Live pill with its own controls. */
-export function isLiveGeminiListen(state: NotchState): boolean {
-  if (state.kind !== "listen") return false;
-  return Boolean(state.cloud_audio) && (state.continuous !== false || state.style === "always");
+/** True when the payload is active always listening (Gemini Live or a local/wake loop). */
+export function isAlwaysListening(state: NotchState): boolean {
+  if (state.kind !== "listen" || state.continuous !== true) return false;
+  return state.style === "always" || state.style === "wake" || state.style === undefined;
+}
+
+/** Where a state is shown: the floating pill owns listening states/status while visible, everything else stays on the notch. */
+export type StateTarget = "pill" | "notch";
+
+/** True when a state is a listening-session status/error from Gemini Live or the local loop. */
+export function isListeningStatus(state: NotchState & { from?: string }): boolean {
+  if (state.kind === "reconnecting") return state.from === undefined || state.from === "live" || state.from === "listen";
+  if (state.kind !== "status") return false;
+  if (state.from === "live" || state.from === "listen") return true;
+  if (state.from !== undefined) return false;
+  return state.reconnecting === true || state.retry_in_s !== undefined || state.caption.startsWith("Gemini Live:") || state.caption.startsWith("Listening unavailable:");
+}
+
+/** Pure: listening-session states/status go to the floating pill while it is visible, otherwise to the notch. */
+export function stateTarget(state: NotchState & { from?: string }, pillVisible: boolean): StateTarget {
+  if (!pillVisible) return "notch";
+  return isAlwaysListening(state) || isListeningStatus(state) ? "pill" : "notch";
+}
+
+/** The floating notch pill takes the notch for Settings, Rewind and every active state except always listening, which leaves the island reachable. Listening status/errors stay off the notch while the floating pill owns them. */
+export function notchPillShown(state: NotchState & { from?: string }, settingsOpen: boolean, rewindOpen: boolean, pillVisible = false): boolean {
+  if (settingsOpen || rewindOpen) return true;
+  if (isAlwaysListening(state)) return false;
+  if (pillVisible && isListeningStatus(state)) return false;
+  return state.kind !== "idle";
+}
+
+/** The island is visible whenever the floating notch pill does not take the notch. */
+export function islandVisible(state: NotchState & { from?: string }, settingsOpen: boolean, rewindOpen: boolean, pillVisible = false): boolean {
+  return !notchPillShown(state, settingsOpen, rewindOpen, pillVisible);
 }
 
 /** True when a speak/listen/status payload is accompanied by an audio output label. */
 export function outputLabel(state: NotchState): string | undefined {
-  return state.kind === "idle" || state.kind === "think" || state.kind === "hand" || state.kind === "confirm" || state.kind === "plan" || state.kind === "paused" || state.kind === "reconnecting"
+  return state.kind === "idle" || state.kind === "think" || state.kind === "hand" || state.kind === "paused" || state.kind === "reconnecting"
     ? undefined
     : state.output ?? state.audio_output;
 }
@@ -89,14 +117,10 @@ export function pillWidth(state: NotchState, captions: Place, _live = false): nu
       return 290;
     case "paused":
       return PAUSED_SIZE.width;
-    case "plan":
-      return PLAN_SIZE.width;
     case "hand":
       return HAND_SIZE.width;
-    case "confirm":
-      return CONFIRM_SIZE.width;
     case "listen":
-      return isLiveGeminiListen(state) ? 330 : 208;
+      return isAlwaysListening(state) ? LIVE_PILL_WIDTH : 208;
     default:
       return 208;
   }
@@ -142,7 +166,7 @@ export function micControl(paused: boolean): { label: string; aria: string; pres
   return { label, aria: label, pressed: paused };
 }
 
-/** Pill states whose face opens Settings when a click misses every control; hand, rewind, confirm and plan keep their own actions. */
+/** Pill states whose face opens Settings when a click misses every control; hand and rewind keep their own actions. */
 export function pillOpensSettings(kind: NotchState["kind"]): boolean {
   return kind === "listen" || kind === "speak" || kind === "think" || kind === "act" || kind === "status" || kind === "paused" || kind === "reconnecting";
 }
@@ -173,38 +197,60 @@ export function tickerMs(text: string): number {
   return Math.round(2500 + text.length * 70);
 }
 
-/** The confirmation pill: prompt, countdown and Cancel/Now, never an approval card. */
-export const CONFIRM_SIZE = { width: 468, height: 44 };
-
-/** Text naming exactly what is being approved. */
-export function confirmText(state: Extract<NotchState, { kind: "confirm" }>): string {
-  const prompt = state.prompt.trim();
-  const label = state.label.trim();
-  if (!prompt) return label;
-  if (!label || prompt.includes(label)) return prompt;
-  return `${prompt} ${label}`;
-}
-
-/** Whole seconds left on a confirmation countdown, never negative. */
-export function confirmSecondsLeft(seconds: number, elapsedMs: number): number {
-  return Math.max(0, Math.ceil(seconds - elapsedMs / 1000));
-}
-
-/** The confirm timeout cancels: once the ring runs out the pill cancels the action. */
-export function confirmExpired(seconds: number, elapsedMs: number): boolean {
-  return elapsedMs >= Math.max(0, seconds) * 1000 || confirmSecondsLeft(seconds, elapsedMs) <= 0;
-}
-
 /** True when a status payload is the Gemini Live reconnect countdown. */
 export function isReconnectingStatus(state: NotchState): boolean {
   if (state.kind === "reconnecting") return true;
   if (state.kind !== "status") return false;
-  return state.retry_in_s !== undefined || state.caption.startsWith("Gemini Live: reconnecting");
+  return state.reconnecting === true || state.retry_in_s !== undefined || state.caption.startsWith("Gemini Live: reconnecting");
 }
 
 /** Reconnect caption in the exact design wording. */
 export function reconnectCaption(seconds = 3): string {
   return `Gemini Live: reconnecting in ${seconds} s`;
+}
+
+/** A status or reconnecting payload rendered by the floating pill's status row. */
+export type LiveStatusState = Extract<NotchState, { kind: "status" | "reconnecting" }>;
+export type ListeningStatusTone = "retrying" | "failed";
+export interface ListeningStatusSummary {
+  /** Amber while connecting/retrying, red for a failure. */
+  tone: ListeningStatusTone;
+  /** One-line text shown in the pill; the full reason stays in `full`. */
+  short: string;
+  /** Complete reason shown on hover/tap and in the aria label. */
+  full: string;
+}
+
+function shortStatusText(caption: string): string {
+  const text = caption.replace(/^Gemini Live:\s*/i, "").replace(/^Listening unavailable:\s*/i, "").trim();
+  const lower = text.toLowerCase();
+  if (lower.includes("send timed out")) return "Send timed out";
+  if (lower.includes("offline")) return "Offline";
+  if (lower.includes("microphone")) return "Microphone unavailable";
+  if (lower.includes("key") && (lower.includes("reject") || lower.includes("invalid") || lower.includes("not valid") || lower.includes("refused"))) return "Key rejected";
+  if (lower.includes("refused")) return "Gemini Live refused";
+  if (lower.includes("reconnecting")) return "Reconnecting…";
+  if (lower.includes("connecting")) return "Connecting…";
+  if (lower.includes("unavailable")) return "Listening unavailable";
+  const first = text.split(/[.!?]\s/)[0]?.trim() || text || "Listening failed";
+  return first.length > 48 ? `${first.slice(0, 45).trimEnd()}…` : first;
+}
+
+/** Pure: the pill's short status text, tone and full reason for a listening status/reconnecting state. */
+export function listeningStatusSummary(state: LiveStatusState): ListeningStatusSummary {
+  const seconds = state.kind === "reconnecting" ? state.seconds ?? 3 : state.retry_in_s;
+  const raw = state.kind === "reconnecting"
+    ? state.caption ?? reconnectCaption(seconds ?? 3)
+    : state.caption.trim() || (state.connecting ? "Gemini Live: connecting" : reconnectCaption(seconds ?? 3));
+  const full = raw;
+  if (state.kind === "status" && state.error === true) {
+    return { tone: "failed", short: shortStatusText(raw), full };
+  }
+  const connecting = state.kind === "status" && (state.connecting === true || (/connecting/i.test(raw) && !/reconnecting/i.test(raw)));
+  if (connecting) return { tone: "retrying", short: "Connecting…", full };
+  const retry = state.kind === "reconnecting" ? state.seconds : state.retry_in_s;
+  const short = retry !== undefined ? `Reconnecting in ${Math.max(1, Math.ceil(retry))} s` : "Reconnecting…";
+  return { tone: "retrying", short, full };
 }
 
 /** Default paused caption when Charlie hands control back after a mouse touch. */

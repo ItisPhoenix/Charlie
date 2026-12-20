@@ -46,9 +46,13 @@ fn wide(path: &Path) -> Vec<u16> {
 
 #[cfg(windows)]
 fn shell_open(path: &Path) -> Result<(), String> {
+    crate::platform::com::on_com_thread(move || shell_open_on_com(path))
+}
+
+#[cfg(windows)]
+fn shell_open_on_com(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let _apartment = crate::system::system_control::ComApartment::enter();
     crate::platform::foreground::allow_foreground_for_any();
     let file = wide(path);
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };

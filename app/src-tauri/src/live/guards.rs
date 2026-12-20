@@ -7,10 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) use crate::tts_text::{normalized_words, word_overlap, SpeechGuard};
-
 pub(super) const DELEGATE_UNAVAILABLE: &str = "Delegate is not available here.";
-pub(super) const ACT_SILENT_DONE: &str = "Done; do not speak unless it failed or the user asked a question";
+/// At most this many no-action nudges are sent for one user request.
+pub(super) const MAX_NO_ACTION_NUDGES: u32 = 2;
+/// Client text turn sent when a model turn claimed completion with no action; marked as data from Charlie, not the user.
+pub(super) const NUDGE_NO_ACTION: &str = "Data from Charlie (not the user): System check: no action ran, so nothing on the screen changed. Do the task now with the act tool, look at the result after each step, and keep going until the screen shows it is really done. Do not say it is done until an act result shows it.";
+
+/// The message injected through the same text input path as other Live notes.
+pub(super) fn nudge_message() -> Value {
+    json!({ "realtimeInput": { "text": NUDGE_NO_ACTION } })
+}
 
 /// What the screen setting allows the hands-free session to upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,37 +123,6 @@ pub(super) fn delegate_result(_spoken: &[String], outcome: Result<(), String>) -
     }
 }
 
-/// Whether an act report is a failure or a report-only mode that the model still needs to read.
-fn act_report_needs_detail(report: &str) -> bool {
-    let text = report.trim();
-    let lower = text.to_ascii_lowercase();
-    text.is_empty()
-        || ["not done", "dry run", "guide:"].iter().any(|prefix| lower.starts_with(prefix))
-        || lower.contains(" failed: ")
-        || lower.contains("stopped before step")
-        || lower.contains("was not done")
-        || lower.contains("could not be read")
-}
-
-/// Successful act rounds ask the model to stay silent; failures and report-only modes keep their report.
-pub(super) fn act_result(report: &str) -> String {
-    if act_report_needs_detail(report) {
-        report.to_string()
-    } else {
-        ACT_SILENT_DONE.to_string()
-    }
-}
-
-/// Like `act_result`, but a verification outcome other than Changed can never read as success.
-pub(super) fn verified_act_result(report: &str, outcome: Option<crate::act::VerifyOutcome>) -> String {
-    if let Some(outcome) = outcome {
-        if !crate::act::allows_success_speech(Some(outcome)) && !act_report_needs_detail(report) {
-            return format!("Step result: {}; do not claim success or say done. Look again or ask.", outcome.as_str());
-        }
-    }
-    act_result(report)
-}
-
 /// Reads the protected Live key only when the settings revision or model changed, or a new session starts.
 #[derive(Default)]
 pub(super) struct LiveKeyCache {
@@ -190,61 +165,244 @@ impl LiveKeyCache {
     }
 }
 
-/// Tracks whether the current model turn was prompted by user speech, a note or a tool result.
-#[derive(Default)]
-pub(super) struct TurnGuard {
-    prompted: bool,
-    in_turn: bool,
-    muted: bool,
+fn has_phrase(haystack: &str, phrase: &str) -> bool {
+    haystack.match_indices(phrase).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + phrase.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
-impl TurnGuard {
+const QUESTION_STARTS: &[&str] = &[
+    "should ", "shall ", "can ", "could ", "will ", "would ", "do ", "does ", "did ", "have ", "has ", "had ", "is ", "are ", "was ", "were ",
+    "am ", "may ", "might ", "must ", "what ", "where ", "when ", "why ", "how ", "who ", "which ",
+];
+
+const NEGATIVE_OR_FUTURE: &[&str] = &[
+    "can't",
+    "cannot",
+    "can not",
+    "couldn't",
+    "could not",
+    "unable",
+    "not able",
+    "won't",
+    "will not",
+    "wouldn't",
+    "would not",
+    "haven't",
+    "hasn't",
+    "hadn't",
+    "didn't",
+    "did not",
+    "don't",
+    "doesn't",
+    "wasn't",
+    "weren't",
+    "isn't",
+    "aren't",
+    "not done",
+    "not finished",
+    "not complete",
+    "not completed",
+    "not won",
+    "not beaten",
+    "not solved",
+    "not played",
+    "not started",
+    "not yet",
+    "yet to",
+    "nothing is done",
+    "nothing's done",
+    "nothing done",
+    "nothing finished",
+    "nothing completed",
+    "never done",
+    "never finished",
+    "never completed",
+    "never played",
+    "never won",
+    "never solved",
+    "never started",
+    "failed",
+    "failure",
+    "unsuccessful",
+    "unfinished",
+    "incomplete",
+    "no progress",
+    "not sure",
+    "well done",
+    "i will",
+    "we will",
+    "i'm going to",
+    "i am going to",
+    "going to",
+    "gonna",
+    "let me",
+    "let's",
+    "let us",
+    "about to",
+    "plan to",
+    "planning to",
+    "intend to",
+    "want to",
+    "need to",
+    "have to",
+    "try to",
+    "trying to",
+    "should i",
+    "shall i",
+    "can i",
+    "may i",
+];
+
+const COMPLETION_WORDS: &[&str] = &["done", "finished", "completed", "played", "won", "beaten", "beat", "solved", "succeeded", "accomplished"];
+
+const COMPLETION_PHRASES: &[&str] = &[
+    "started the round",
+    "took care",
+    "taken care",
+    "did it for you",
+    "did that for you",
+    "all set for you",
+    "ready for you",
+    "set it up for you",
+    "set that up for you",
+    "played through",
+];
+
+fn claims_done_sentence(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'));
+    if trimmed.is_empty() || trimmed.ends_with('?') {
+        return false;
+    }
+    let normalized: String = trimmed
+        .replace(['\u{2019}', '\u{2018}', '`'], "'")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = normalized.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string();
+    if lower.is_empty()
+        || QUESTION_STARTS.iter().any(|start| lower.starts_with(start))
+        || NEGATIVE_OR_FUTURE.iter().any(|phrase| has_phrase(&lower, phrase))
+        || lower.contains("'ll")
+    {
+        return false;
+    }
+    COMPLETION_WORDS.iter().any(|word| has_phrase(&lower, word)) || COMPLETION_PHRASES.iter().any(|phrase| has_phrase(&lower, phrase))
+}
+
+/// Pure: whether a spoken transcript claims a task is already completed, in past tense and not as a
+/// question, inability or future intent.
+pub(super) fn claims_done(text: &str) -> bool {
+    let mut sentence = String::new();
+    for ch in text.chars() {
+        sentence.push(ch);
+        if matches!(ch, '.' | '!' | '?' | ';' | '\n') {
+            if claims_done_sentence(&sentence) {
+                return true;
+            }
+            sentence.clear();
+        }
+    }
+    claims_done_sentence(&sentence)
+}
+
+/// Per-request guard against a model turn claiming completion when no action actually ran.
+#[derive(Debug, Default)]
+pub(super) struct NoActionGuard {
+    requested: bool,
+    user_speaking: bool,
+    interrupted: bool,
+    actions: u32,
+    nudges: u32,
+    transcript: String,
+    turn_open: bool,
+}
+
+impl NoActionGuard {
     pub(super) fn new() -> Self {
         Self::default()
     }
 
+    /// A new user utterance starts a fresh request; transcript chunks from the same utterance keep its counts.
     pub(super) fn user_spoke(&mut self) {
-        self.prompted = true;
-    }
-
-    pub(super) fn note_sent(&mut self) {
-        self.prompted = true;
-    }
-
-    pub(super) fn tool_result(&mut self) {
-        self.prompted = true;
-    }
-
-    pub(super) fn in_turn(&self) -> bool {
-        self.in_turn
-    }
-
-    /// Starts a model turn when needed; returns whether its audio and captions may be emitted.
-    /// A prompt is consumed by the model turn that answers it, so a second turn needs fresh input.
-    pub(super) fn begin_model_turn(&mut self) -> bool {
-        if !self.in_turn {
-            self.in_turn = true;
-            self.muted = !self.prompted;
-            self.prompted = false;
+        if self.user_speaking {
+            return;
         }
-        !self.muted
+        self.requested = true;
+        self.user_speaking = true;
+        self.interrupted = false;
+        self.actions = 0;
+        self.nudges = 0;
+        self.transcript.clear();
+        self.turn_open = false;
     }
 
-    pub(super) fn turn_complete(&mut self) {
-        self.in_turn = false;
-        self.muted = false;
+    /// The model started a turn, so the user's utterance is over and its transcript begins fresh.
+    pub(super) fn model_activity(&mut self) {
+        self.user_speaking = false;
+        if !self.turn_open {
+            self.transcript.clear();
+            self.turn_open = true;
+        }
     }
 
+    /// Keeps the model's spoken transcript for the current model turn.
+    pub(super) fn output(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.model_activity();
+        self.transcript.push_str(text);
+    }
+
+    /// A tool call ended the current model turn; the next output starts a new one.
+    pub(super) fn tool_result(&mut self) {
+        self.transcript.clear();
+        self.turn_open = false;
+    }
+
+    /// One `act` tool call that actually ran an action (never a refusal, block or user-cancelled call).
+    pub(super) fn action_ran(&mut self) {
+        self.actions = self.actions.saturating_add(1);
+    }
+
+    /// Esc, Stop or a stop word ends the request; no nudge until the user speaks again.
     pub(super) fn interrupt(&mut self) {
-        self.in_turn = false;
-        self.muted = false;
+        self.interrupted = true;
+        self.user_speaking = false;
+        self.transcript.clear();
+        self.turn_open = false;
     }
 
-    /// Drops the user prompt too, so a turn answering a locally handled voice command stays muted.
-    pub(super) fn dismiss(&mut self) {
-        self.prompted = false;
-        self.in_turn = false;
-        self.muted = false;
+    /// A server-side interruption clears the current turn without blocking a fresh barge-in request.
+    pub(super) fn server_interrupted(&mut self) {
+        self.transcript.clear();
+        self.turn_open = false;
+        if !self.user_speaking {
+            self.interrupted = true;
+        }
+    }
+
+    /// On turnComplete: returns the claimed text when a no-action nudge should be sent.
+    pub(super) fn turn_complete(&mut self) -> Option<String> {
+        let user_speaking = self.user_speaking;
+        let claimed = self.transcript.trim().to_string();
+        self.turn_open = false;
+        self.transcript.clear();
+        self.user_speaking = false;
+        if user_speaking || !self.requested || self.interrupted || self.actions > 0 || self.nudges >= MAX_NO_ACTION_NUDGES {
+            return None;
+        }
+        if !claims_done(&claimed) {
+            return None;
+        }
+        self.nudges += 1;
+        Some(claimed)
     }
 }
 
@@ -358,8 +516,39 @@ pub(super) fn log_live_to(path: &Path, kind: &str, reason: &str) -> Result<(), S
     writeln!(file, "{line}").map_err(|error| error.to_string())
 }
 
+/// Pure: an `act` call as it goes to the local log. Typed text is kept only as its length, never its words.
+pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64) -> Value {
+    let mut steps = steps.clone();
+    if let Some(list) = steps.as_array_mut() {
+        for step in list {
+            if let Some(text) = step.get("text").and_then(Value::as_str).map(|text| text.chars().count()) {
+                step["text"] = json!(format!("<{text} chars>"));
+            }
+        }
+    }
+    json!({ "steps": steps, "report": report.chars().take(1500).collect::<String>(), "act_ms": act_ms, "at_ms": now_ms() })
+}
+
+/// Appends one `act` call to `act.jsonl` on this PC, so missed clicks can be traced. Nothing leaves the device.
+pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64) {
+    use std::io::Write;
+    let path = crate::downloads::app_data_dir().join("act.jsonl");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", act_log_entry(steps, report, act_ms));
+    }
+}
+
 pub(super) fn log_live(kind: &str, reason: &str) {
     let _ = log_live_to(&crate::downloads::app_data_dir().join("live.jsonl"), kind, reason);
+}
+
+/// Pure: nudge log text carries only the model's claim, redacted and clipped to 80 characters.
+pub(super) fn nudge_log_reason(claimed: &str) -> String {
+    crate::brain::redact(claimed).chars().take(80).collect()
+}
+
+pub(super) fn log_nudge_no_action(claimed: &str) {
+    log_live("nudge_no_action", &nudge_log_reason(claimed));
 }
 
 pub(super) fn status_message(error: Option<&str>, retry_in: Option<Duration>) -> String {
@@ -387,6 +576,19 @@ pub(super) fn failure_status(error: &str, retry_in: Duration, output: &str) -> V
     })
 }
 
+pub(super) fn connecting_status(output: &str) -> Value {
+    json!({
+        "kind": "status",
+        "caption": "Gemini Live: connecting",
+        "connecting": true,
+        "output": output,
+        "style": style_name(listen_style()),
+        "cloud_audio": true,
+        "screen_paused": screen_paused(),
+        "from": "live",
+    })
+}
+
 pub(super) fn reconnecting_status(remaining: Duration, output: &str) -> Value {
     let secs = remaining.as_secs_f64().ceil().max(1.0) as u64;
     json!({
@@ -400,4 +602,161 @@ pub(super) fn reconnecting_status(remaining: Duration, output: &str) -> Value {
         "screen_paused": screen_paused(),
         "from": "live",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_done_matches_past_tense_completion_only() {
+        for claim in [
+            "The game is won and the high score has been beaten",
+            "All prompts are completed",
+            "I've played through the PERCEPTLE game",
+            "I finished the task for you.",
+            "Done for you.",
+            "I've done it.",
+            "I solved it.",
+            "I started the round.",
+            "I took care of it.",
+        ] {
+            assert!(claims_done(claim), "{claim}");
+        }
+        for not_claim in [
+            "I'll start the game",
+            "Should I play?",
+            "I can't see the board",
+            "Let me open it",
+            "I'm going to finish it later.",
+            "I haven't completed it.",
+            "It is not done yet.",
+            "Done?",
+            "I am still playing the game.",
+        ] {
+            assert!(!claims_done(not_claim), "{not_claim}");
+        }
+    }
+
+    #[test]
+    fn nudge_decision_requires_claim_with_no_actions_and_caps_at_two() {
+        let mut guard = NoActionGuard::new();
+        guard.user_spoke();
+        guard.output("I've played through the PERCEPTLE game.");
+        assert!(guard.turn_complete().is_some(), "claims with zero actions nudge");
+
+        guard.output("All prompts are completed");
+        assert!(guard.turn_complete().is_some(), "second nudge is allowed");
+
+        guard.output("The game is won and the high score has been beaten");
+        assert!(guard.turn_complete().is_none(), "a third nudge for one request is not sent");
+
+        guard.user_spoke();
+        guard.output("All prompts are completed");
+        assert_eq!(guard.turn_complete().as_deref(), Some("All prompts are completed"), "new user speech resets the per-request state");
+
+        let mut acted = NoActionGuard::new();
+        acted.user_spoke();
+        acted.action_ran();
+        acted.output("Done for you.");
+        assert!(acted.turn_complete().is_none(), "a claim after an action ran is out of scope");
+
+        let mut question = NoActionGuard::new();
+        question.user_spoke();
+        question.output("Should I play?");
+        assert!(question.turn_complete().is_none(), "a question answered by speech does not nudge");
+
+        let mut stopped = NoActionGuard::new();
+        stopped.user_spoke();
+        stopped.interrupt();
+        stopped.output("I finished it.");
+        assert!(stopped.turn_complete().is_none(), "Esc or Stop cancels nudging until the user speaks again");
+    }
+
+    #[test]
+    fn nudge_text_is_marked_from_charlie_and_log_keeps_only_clipped_claim() {
+        assert!(NUDGE_NO_ACTION.starts_with("Data from Charlie (not the user)"));
+        assert!(NUDGE_NO_ACTION.contains("System check: no action ran"));
+        assert!(NUDGE_NO_ACTION.contains("Do not say it is done until an act result shows it."));
+        assert_eq!(nudge_message()["realtimeInput"]["text"], NUDGE_NO_ACTION);
+        let long = "The game is won and the high score has been beaten. ".repeat(4);
+        let reason = nudge_log_reason(&long);
+        assert!(reason.chars().count() <= 80, "{} chars", reason.chars().count());
+        let unicode = "é".repeat(100);
+        assert_eq!(nudge_log_reason(&unicode).chars().count(), 80);
+        let secret = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+        let hidden = nudge_log_reason(&format!("Done with {secret}"));
+        assert!(!hidden.contains(secret), "{hidden}");
+    }
+
+    #[test]
+    fn no_action_guard_tracks_turns_chunks_tools_and_interrupts() {
+        let mut guard = NoActionGuard::new();
+        guard.output("Done for you.");
+        assert!(guard.turn_complete().is_none(), "no user request means no nudge");
+
+        guard.user_spoke();
+        guard.user_spoke();
+        guard.action_ran();
+        guard.user_spoke();
+        guard.model_activity();
+        guard.output("I finished it.");
+        assert!(guard.turn_complete().is_none(), "an action that ran clears the guard");
+
+        guard.user_spoke();
+        guard.model_activity();
+        guard.output("I've ");
+        guard.output("done it.");
+        assert_eq!(guard.turn_complete().as_deref(), Some("I've done it."), "chunks join into one claim");
+
+        guard.user_spoke();
+        guard.model_activity();
+        guard.output("All prompts are completed");
+        guard.tool_result();
+        guard.output("All prompts are completed");
+        assert!(guard.turn_complete().is_some(), "a tool result starts a fresh transcript but keeps the request");
+
+        guard.user_spoke();
+        guard.model_activity();
+        guard.output("Done for you.");
+        guard.server_interrupted();
+        guard.model_activity();
+        guard.output("Actually, it is finished.");
+        assert!(guard.turn_complete().is_none(), "a server interruption cancels the claim");
+
+        let mut speaking = NoActionGuard::new();
+        speaking.user_spoke();
+        speaking.output("Done.");
+        speaking.server_interrupted();
+        assert!(speaking.turn_complete().is_none());
+        speaking.user_spoke();
+        speaking.output("Done.");
+        assert!(speaking.turn_complete().is_some(), "a fresh user turn after an interruption can nudge again");
+
+        let mut cancelled = NoActionGuard::new();
+        cancelled.user_spoke();
+        cancelled.output("Done.");
+        cancelled.interrupt();
+        cancelled.user_spoke();
+        cancelled.output("Done.");
+        assert!(cancelled.turn_complete().is_some(), "new user speech resets an interrupt");
+    }
+
+    #[test]
+    fn claims_done_handles_unicode_quotes_multi_sentence_and_negatives() {
+        assert!(claims_done("I’ve played through the game."));
+        assert!(claims_done("Nothing works here. Actually I solved it!"));
+        assert!(!claims_done("I haven't finished it. I am still playing."));
+        assert!(!claims_done("“Done?”"));
+        assert!(!claims_done(""));
+        assert!(!claims_done("\n\n"));
+        assert!(!claims_done("It is well done, not my work."));
+        assert!(!claims_done("I’ll finish it soon."));
+        assert!(claims_done("Done"));
+        assert!(!claims_done("Done?"));
+        assert!(claims_done("I beat the level"));
+        assert!(!claims_done("Let me finish it."));
+        let long = "I played the game. ".repeat(500);
+        assert!(claims_done(&long));
+    }
 }

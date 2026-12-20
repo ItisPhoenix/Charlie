@@ -33,12 +33,6 @@ pub(crate) struct ResolvedTarget {
     pub password: bool,
 }
 
-impl ResolvedTarget {
-    pub(crate) fn describe(&self) -> String {
-        format!("{} \"{}\"", self.role, self.name)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct TargetState {
     pub name: String,
@@ -396,7 +390,7 @@ mod tests {
             bg("button", "Save", "7,42", (10, 10, 90, 50)),
             bg("button", "Save", "7,99", (100, 10, 180, 50)),
         ]);
-        let step = parse_step(json!({"action": "click", "id": 1}));
+        let step = parse_step(json!({"action": "click", "id": 1, "name": "Save"}));
         let target = resolve_target(&step, &snapshot_items, 7, &fake).expect("runtime id target");
         assert_eq!(target.runtime_id, "7,42");
         assert_eq!(target.root, 7);
@@ -410,7 +404,7 @@ mod tests {
     fn background_type_uses_value_pattern() {
         let snapshot_items = vec![snapshot(2, 7, "edit", "Message", "7,9", (100, 100, 300, 140))];
         let fake = FakeUia::new(vec![bg("edit", "Message", "7,9", (100, 100, 300, 140))]);
-        let step = parse_step(json!({"action": "type", "id": 2, "text": "hello"}));
+        let step = parse_step(json!({"action": "type", "id": 2, "name": "Message", "text": "hello"}));
         let target = resolve_target(&step, &snapshot_items, 7, &fake).expect("edit target");
         let line = set_value_target(&step, &target, &fake).expect("typed");
         assert!(line.contains("Typed"), "{line}");
@@ -425,7 +419,7 @@ mod tests {
         element.password = true;
         let snapshot_items = vec![snapshot(3, 7, "edit", "Password", "7,11", (50, 60, 250, 100))];
         let fake = FakeUia::new(vec![element]);
-        let step = parse_step(json!({"action": "type", "id": 3, "text": "hunter2"}));
+        let step = parse_step(json!({"action": "type", "id": 3, "name": "Password", "text": "hunter2"}));
         let target = resolve_target(&step, &snapshot_items, 7, &fake).expect("password target");
         let error = set_value_target(&step, &target, &fake).unwrap_err();
         match error {

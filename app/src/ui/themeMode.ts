@@ -20,6 +20,11 @@ function paint(): void {
 }
 
 /** Applies the theme at once; System follows the OS preference as it changes. */
+/** Glass mode for every Charlie surface in this window: the notch, island, floating pill, chat, captions and on-screen cards. */
+export function applyGlass(on: boolean): void {
+  if (typeof document !== "undefined") document.documentElement.dataset.glass = String(on);
+}
+
 export function applyTheme(setting: ThemeSetting): void {
   current = setting;
   paint();

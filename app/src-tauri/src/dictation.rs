@@ -364,10 +364,14 @@ fn window_title(hwnd: isize) -> String {
 
 #[cfg(windows)]
 fn read_focused_field() -> Result<FocusedField, String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    crate::platform::com::on_com_thread(read_focused_field_on_com)
+}
+
+#[cfg(windows)]
+fn read_focused_field_on_com() -> Result<FocusedField, String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::*;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let automation = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|error| format!("UI Automation unavailable: {error}"))?;
         let element = automation.GetFocusedElement().map_err(|error| format!("No focused field: {error}"))?;
         if element.CurrentIsPassword().ok().is_some_and(|flag| flag.as_bool()) {
@@ -395,11 +399,15 @@ fn read_focused_field() -> Result<FocusedField, String> {
 
 #[cfg(windows)]
 fn set_focused_value(value: &str) -> Result<(), String> {
+    crate::platform::com::on_com_thread(move || set_focused_value_on_com(value))
+}
+
+#[cfg(windows)]
+fn set_focused_value_on_com(value: &str) -> Result<(), String> {
     use windows::core::BSTR;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Accessibility::*;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let automation = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|error| format!("UI Automation unavailable: {error}"))?;
         let element = automation.GetFocusedElement().map_err(|error| format!("No focused field: {error}"))?;
         let pattern = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).map_err(|error| format!("The field does not accept UIA text: {error}"))?;

@@ -52,7 +52,7 @@ pub(crate) fn remember(group_id: &str, raw: &[RawDrawOp], monitor: (i32, i32, u3
     let mut soft = HashSet::new();
     for op in raw {
         for id in [op.id, op.to_id].into_iter().flatten() {
-            if let Some(rect) = crate::act::item_rect(id) {
+            if let Some(rect) = crate::act::refined_item_rect(id, monitor).or_else(|| crate::act::item_rect(id)) {
                 known.insert(id, rect);
             }
             if crate::act::item_soft(id) {
@@ -169,7 +169,7 @@ fn refresh_with_capture(activity_generation: u64, resolve: &dyn Fn(usize) -> Opt
 
 /// Re-resolves every followed group once after input activity or scroll; idle ticks do not capture.
 pub(crate) fn refresh() -> FollowUpdate {
-    refresh_with_capture(crate::platform::input_watch::activity_generation(), &crate::act::resolve_item_rect, &monitor_shift)
+    refresh_with_capture(crate::platform::input_watch::activity_generation(), &crate::act::resolve_highlight_rect, &monitor_shift)
 }
 
 #[cfg(test)]

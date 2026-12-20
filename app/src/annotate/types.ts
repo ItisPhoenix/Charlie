@@ -65,7 +65,39 @@ export type Part3dShape =
   | "torus"
   | "lathe"
   | "extrude"
-  | "tube";
+  | "tube"
+  | "rounded_box"
+  | "capsule"
+  | "gear"
+  | "shape";
+
+export type Material3d = "metal" | "brushed" | "plastic" | "gloss" | "glass" | "rubber" | "matte" | "glow";
+
+export interface Hole3d {
+  x?: number;
+  y?: number;
+  r?: number;
+  points?: Array<[number, number]>;
+}
+
+export interface Bevel3d {
+  size: number;
+  segments: number;
+}
+
+export interface Arc2d {
+  x: number;
+  y: number;
+  r: number;
+  from: number;
+  to: number;
+}
+
+export interface OutlineStep {
+  x?: number;
+  y?: number;
+  arc?: Arc2d;
+}
 
 export interface Part3d {
   shape: Part3dShape;
@@ -74,13 +106,28 @@ export interface Part3d {
   scale: [number, number, number];
   color: string;
   outline: boolean;
+  material?: Material3d;
   profile?: Array<[number, number]>;
   path?: Array<[number, number, number]>;
+  holes?: Hole3d[];
+  bevel?: Bevel3d;
+  depth?: number;
+  radius?: number;
+  teeth?: number;
+  outer_radius?: number;
+  inner_radius?: number;
+  hole_radius?: number;
+  outline2d?: OutlineStep[];
+  lathe?: boolean;
+  parent?: number;
+  subtract?: boolean;
 }
 
 export interface Label3d {
-  pos: [number, number, number];
+  pos?: [number, number, number];
   text: string;
+  part?: number;
+  say?: string;
 }
 
 export interface ProjectedLabel {
@@ -117,11 +164,53 @@ export interface Draw3dPayload {
   drawId?: string;
 }
 
-export interface DrawShiftEvent {
-  groupId?: string;
-  dx?: number;
-  dy?: number;
-  fade?: boolean;
-  confidence?: number;
-  reason?: string;
+/** Live UI kit: the model sends typed ops; local generators render them in one frame. */
+export type UiComponent = "note" | "card" | "chart" | "steps" | "object3d";
+
+export type UiOpKind = "create" | "update" | "append" | "remove" | "focus";
+
+export interface UiNoteData {
+  title?: string;
+  text?: string;
+  bullets?: string[];
+  checklist?: Array<{ text: string; done?: boolean } | string>;
+  pinned?: boolean;
+}
+
+export interface UiCardData {
+  title?: string;
+  text?: string;
+  bullets?: string[];
+  rows?: Array<{ label?: string; value?: string }>;
+  image?: { x: number; y: number; w: number; h: number };
+  sources?: string[];
+}
+
+export interface UiChartData {
+  kind?: "bar" | "line" | "pie" | "donut" | "area";
+  title?: string;
+  labels?: Array<string | { text: string }>;
+  values?: number[];
+  units?: string;
+  sources?: string[];
+}
+
+export interface UiStepsData {
+  title?: string;
+  steps?: Array<string | { text: string; detail?: string }>;
+}
+
+export type UiObject3dData = Partial<Scene3d> & { parts: Part3d[] };
+
+export type UiData = UiNoteData | UiCardData | UiChartData | UiStepsData | UiObject3dData;
+
+export interface UiOp {
+  op: UiOpKind;
+  id: string;
+  component?: UiComponent;
+  data?: UiData | null;
+}
+
+export interface UiPayload {
+  ops: UiOp[];
 }

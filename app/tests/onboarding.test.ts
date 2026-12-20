@@ -19,7 +19,8 @@ describe("welcome card", () => {
     expect(onboardingSource).toContain('<BrainForm variant="welcome" />');
     expect(brainForm).toContain('variant = "settings"');
     expect(brainForm).toContain('variant === "settings"');
-    expect(brainForm).toContain("Codex and Claude Code are in Advanced.");
+    expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
+    expect(brainForm).toContain("Coding apps as the brain");
     expect(brainForm).not.toContain("Skip for now");
     expect(onboardingSource).toContain("Skip for now");
   });
@@ -47,19 +48,17 @@ describe("welcome card", () => {
     expect(onboardingCss).toContain("animation: cpop .5s var(--ink-ease) both");
     expect(onboardingSource).toContain("Keep answers for Rewind");
     expect(onboardingSource).toContain("Hold Ctrl+Win anywhere to dictate.");
-    expect(onboardingSource).toContain("Hermes and long tasks are in Settings, Advanced.");
+    expect(onboardingSource).toContain("Hermes and long tasks are in Settings, Connections.");
   });
 
   it("onboarding_has_no_missing_page_links", () => {
     const pageNames = new Set(PAGES.map((page) => page.name));
     const copy = `${onboardingSource}\n${brainForm}\n${read("src/settings/settingsModel.ts")}\n${settingsShell}`;
-    expect(copy).not.toMatch(/Settings\s*(?:→|,)\s*Connections/i);
-    expect(copy).not.toMatch(/Settings\s*(?:→|,)\s*Downloads/i);
     expect(copy).not.toContain("Connections:");
     for (const match of copy.matchAll(/Settings\s*(?:→|,)\s*([A-Z][A-Za-z]+)/g)) {
       expect(pageNames.has(match[1] ?? ""), match[0]).toBe(true);
     }
-    expect(onboardingSource).toContain("Hermes and long tasks are in Settings, Advanced.");
+    expect(onboardingSource).toContain("Hermes and long tasks are in Settings, Connections.");
   });
 
   it("try_step_follows_listening_style", () => {

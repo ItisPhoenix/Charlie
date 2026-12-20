@@ -40,10 +40,6 @@ pub(crate) struct SpeechGuard {
 }
 
 impl SpeechGuard {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn accepts(&mut self, sentence: &str, now: Instant) -> bool {
         self.spoken.retain(|(_, at)| now.saturating_duration_since(*at) <= SPEECH_WINDOW);
         let words = normalized_words(sentence);
@@ -81,10 +77,6 @@ impl SpokenAnswers {
         }
         self.used = true;
         true
-    }
-
-    pub(crate) fn used(&self) -> bool {
-        self.used
     }
 }
 
@@ -336,7 +328,6 @@ mod tests {
         assert!(answers.allow(), "the first answer is spoken");
         assert!(!answers.allow(), "later speech is captions/chat only");
         assert!(!answers.allow());
-        assert!(answers.used());
         let mut next_request = SpokenAnswers::default();
         assert!(next_request.allow(), "a new request speaks again");
     }
@@ -344,7 +335,7 @@ mod tests {
     #[test]
     fn no_line_repeated_within_20s() {
         let t0 = Instant::now();
-        let mut guard = SpeechGuard::new();
+        let mut guard = SpeechGuard::default();
         assert!(guard.accepts("Opened Notepad just now.", t0));
         assert!(!guard.accepts("opened notepad just now", t0 + Duration::from_secs(5)), "case and punctuation ignored");
         assert!(!guard.accepts("Opened Notepad just now please.", t0 + Duration::from_secs(10)), "overlap >= 0.8 is a repeat");

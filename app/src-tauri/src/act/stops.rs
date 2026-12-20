@@ -31,6 +31,22 @@ const HUMAN_CHECK: [&str; 4] = ["i'm not a robot", "i am not a robot", "verify y
 const CARD_FIELDS: [&str; 6] = ["card number", "cvv", "cvc", "security code", "expiration", "expiry"];
 
 
+/// Pure: hard-stop wording or a block-list action inside a remote approval/clarify request; never answered by the model.
+pub(crate) fn text_needs_owner(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let hard = [
+        "captcha", "recaptcha", "hcaptcha", "i'm not a robot", "i am not a robot", "verify you are human", "are you a robot",
+        "password", "passcode", "passkey", "credential", "credentials", "2fa", "two-factor", "two factor", "recovery code",
+        "card number", "cvv", "cvc", "security code", "expiration", "expiry", "credit card", "card details", "payment details",
+        "uac", "user account control", "administrator", "elevated", "run as admin", "consent.exe",
+    ];
+    if hard.iter().any(|word| lower.contains(word)) {
+        return true;
+    }
+    crate::confirm::blocked("type", None, Some(text), &[], "Windows PowerShell", "powershell.exe").is_some()
+        || crate::confirm::blocked("click", Some(text), None, &[], "", "").is_some()
+}
+
 pub(crate) type Rect = (i32, i32, i32, i32);
 
 #[derive(Debug, Clone)]
@@ -58,6 +74,19 @@ fn human_check(role: &str, name: &str) -> bool {
 
 fn card_field(role: &str, name: &str) -> bool {
     role == "edit" && CARD_FIELDS.iter().any(|w| name.contains(w))
+}
+
+/// Pure: private/incognito windows, password titles and credential dialogs never enter the timeline.
+pub(crate) fn sensitive_window(title: &str, class: &str, password_focused: bool) -> bool {
+    if password_focused {
+        return true;
+    }
+    let lower_title = title.to_lowercase();
+    let lower_class = class.to_lowercase();
+    let private_marks = ["inprivate", "incognito", "private browsing", "private window", "private tab"];
+    private_marks.iter().any(|mark| lower_title.contains(mark))
+        || lower_class == "credential dialog xaml host"
+        || ["password", "passcode"].iter().any(|mark| lower_title.contains(mark))
 }
 
 /// Pure: the hard stop a step calls for in this window. Card fields stop typing; elevated, UAC and credential windows and any human check stop everything; a "protected by reCAPTCHA" footer does not.
@@ -107,6 +136,42 @@ pub(crate) fn read_front((hwnd, title, process, controls): (isize, String, Strin
     }
 }
 
+/// Window metadata only (title, process, class, elevation, rect), with no UI Automation control walk.
+pub(crate) fn meta_front(hwnd: isize, title: String, process: String) -> Front {
+    Front { class: class_of(hwnd), elevated: elevated_above_us(hwnd), process, title, controls: Vec::new(), window: window_rect(hwnd) }
+}
+
+const CONTROL_HINTS: [&str; 31] = [
+    "captcha", "recaptcha", "hcaptcha", "human", "robot", "verify", "challenge", "password", "passcode", "passkey", "credential", "card",
+    "cvv", "cvc", "expiration", "expiry", "payment", "pay", "checkout", "billing", "purchase", "wallet", "bank", "security code", "sign in",
+    "sign-in", "login", "log in", "unlock", "2fa", "two-factor",
+];
+
+/// Pure: whether a per-step hard-stop check needs the full control list. Metadata/target hints decide; typing always
+/// checks controls because card and password fields are only discoverable there.
+pub(crate) fn needs_controls(front: &Front, action: &str, target: Option<&str>) -> bool {
+    if action == "type" {
+        return true;
+    }
+    let meta = format!("{} {} {}", front.title, front.class, front.process).to_ascii_lowercase();
+    if CONTROL_HINTS.iter().any(|hint| meta.contains(hint)) {
+        return true;
+    }
+    target.is_some_and(|target| {
+        let lower = target.trim().to_ascii_lowercase();
+        CONTROL_HINTS.iter().any(|hint| lower.contains(hint))
+    })
+}
+
+/// Pure: whether a listed control name/role hints that a control scan is needed.
+pub(crate) fn control_hint(role: &str, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let role = role.trim().to_ascii_lowercase();
+    human_check(&role, &lower)
+        || card_field(&role, &lower)
+        || ["password", "passcode", "credential", "card number", "security code", "cvv", "cvc", "api key", "recovery code"].iter().any(|hint| lower.contains(hint))
+}
+
 /// Pure/injectable seam: the window a screen point belongs to, found by lookup (point -> root window) and read (root -> Front).
 pub(crate) fn front_under_point(
     point: (i32, i32),
@@ -118,7 +183,7 @@ pub(crate) fn front_under_point(
 
 /// Real read of one root window as the hard-stop checks see it.
 pub(crate) fn window_front(hwnd: isize) -> Front {
-    read_front(super::desktop::window_front_elements(hwnd))
+    super::desktop::window_front_for(hwnd, "type", None)
 }
 
 /// Real seam: the root window under the point, not whichever window happens to be foreground.
@@ -149,11 +214,8 @@ pub(crate) fn take_password_stop() -> Option<(Stop, Option<Rect>)> {
     crate::lock_recovering(&PASSWORD_STOP).take().map(|rect| (Stop::Password, rect))
 }
 
-#[cfg(windows)]
 fn class_of(hwnd: isize) -> String {
-    let mut buffer = [0u16; 256];
-    let length = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd as _, buffer.as_mut_ptr(), buffer.len() as i32) }.max(0) as usize;
-    String::from_utf16_lossy(&buffer[..length])
+    crate::platform::surroundings::class_of(hwnd)
 }
 
 #[cfg(windows)]
@@ -169,30 +231,8 @@ fn window_rect(_hwnd: isize) -> Option<Rect> {
     None
 }
 
-/// Some(rect) when the focused element is a password field (rect when readable).
-#[cfg(windows)]
 fn focused_password_rect() -> Option<Option<Rect>> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let element = automation.GetFocusedElement().ok()?;
-        if !element.CurrentIsPassword().ok()?.as_bool() {
-            return None;
-        }
-        let rect = element
-            .CurrentBoundingRectangle()
-            .ok()
-            .map(|r| (r.left, r.top, r.right, r.bottom))
-            .filter(|r| r.2 > r.0 && r.3 > r.1);
-        Some(rect)
-    }
-}
-
-#[cfg(not(windows))]
-fn focused_password_rect() -> Option<Option<Rect>> {
-    None
+    crate::platform::surroundings::focused_password_rect()
 }
 
 /// An elevated window ignores Charlie's input (Windows blocks it) unless Charlie is elevated too.
@@ -228,11 +268,6 @@ fn process_elevated(pid: u32) -> Option<bool> {
         CloseHandle(token);
         ok.then_some(elevation.TokenIsElevated != 0)
     }
-}
-
-#[cfg(not(windows))]
-fn class_of(_hwnd: isize) -> String {
-    String::new()
 }
 
 #[cfg(not(windows))]
@@ -308,5 +343,39 @@ mod tests {
         let benign = front(&[("edit", "message")]);
         assert_eq!(post_focus_click_stop(&benign, "type", true), Some(Stop::Password));
         assert_eq!(post_focus_click_stop(&benign, "type", false), None);
+    }
+
+    #[test]
+    fn private_or_password_windows_are_skipped_by_the_timeline() {
+        assert!(sensitive_window("InPrivate Browsing", "Chrome_WidgetWin_1", false));
+        assert!(sensitive_window("New Incognito Window", "MozillaWindowClass", false));
+        assert!(sensitive_window("Notes", "Editor", true), "focused password field skips");
+        assert!(sensitive_window("Enter password", "Editor", false));
+        assert!(sensitive_window("Sign in", "Credential Dialog Xaml Host", false));
+        assert!(!sensitive_window("Notes - Editor", "Editor", false));
+        assert!(!sensitive_window("Private sector report", "Editor", false), "only private-window phrases skip");
+    }
+
+    #[test]
+    fn control_walks_only_run_when_hard_stop_hints_exist() {
+        let plain = Front { title: "Notes".into(), process: "notepad.exe".into(), class: "Notepad".into(), ..Front::default() };
+        assert!(!needs_controls(&plain, "click", Some("Save")), "ordinary clicks use metadata only");
+        assert!(!needs_controls(&plain, "scroll", None));
+        assert!(needs_controls(&plain, "type", None), "typing checks card/password fields");
+        let captcha_title = Front { title: "Just a CAPTCHA".into(), ..plain.clone() };
+        assert!(needs_controls(&captcha_title, "click", Some("Send")));
+        let credential_class = Front { class: "Credential Dialog Xaml Host".into(), ..plain.clone() };
+        assert!(needs_controls(&credential_class, "click", None));
+        assert!(needs_controls(&plain, "click", Some("I'm not a robot")));
+        assert!(needs_controls(&plain, "click", Some("Pay now")));
+        let captcha = front(&[("checkbox", "i'm not a robot")]);
+        assert!(!needs_controls(&captcha, "click", None));
+        assert!(!needs_controls(&captcha, "click", Some("Send")), "without a hint the control scan is skipped");
+        assert!(control_hint("checkbox", "I'm not a robot"), "a cached screen item still hints the hard-stop scan");
+        assert!(control_hint("edit", "Card number"));
+        assert!(control_hint("edit", "Password"));
+        assert!(!control_hint("button", "Save"));
+        assert_eq!(classify(&captcha_title, "click", Some("Send")), Some(Stop::Captcha), "title hint still hard-stops without controls");
+        assert_eq!(post_focus_click_stop(&Front { elevated: true, ..Front::default() }, "click", false), Some(Stop::Elevated));
     }
 }

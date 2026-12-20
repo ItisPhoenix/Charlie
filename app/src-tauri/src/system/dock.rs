@@ -125,6 +125,11 @@ pub(crate) fn straight_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
 /// A 64 px icon for an app target (a packaged app id or a file path), as PNG.
 #[cfg(windows)]
 fn icon_png(target: &str) -> Option<Vec<u8>> {
+    crate::platform::com::on_com_thread(move || icon_png_on_com(target))
+}
+
+#[cfg(windows)]
+fn icon_png_on_com(target: &str) -> Option<Vec<u8>> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
@@ -134,7 +139,6 @@ fn icon_png(target: &str) -> Option<Vec<u8>> {
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
     };
-    let _apartment = crate::system::system_control::ComApartment::enter()?;
     let parsing = if target.contains('!') && !target.contains(['\\', '/']) {
         format!("shell:AppsFolder\\{target}")
     } else {

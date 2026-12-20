@@ -439,26 +439,6 @@ pub(crate) fn ort_environment() -> Result<ort::environment::Environment, String>
     Ok(env)
 }
 
-#[derive(Clone, Serialize)]
-pub struct DownloadFileView {
-    pub label: String,
-    pub size: u64,
-}
-
-#[derive(Clone, Serialize)]
-pub struct CatalogView {
-    pub id: String,
-    pub kind: String,
-    pub title: String,
-    pub description: String,
-    pub license: String,
-    pub license_note: String,
-    pub repository: String,
-    pub total_bytes: u64,
-    pub installed: bool,
-    pub files: Vec<DownloadFileView>,
-}
-
 #[derive(Clone, Serialize, Default)]
 pub struct DownloadState {
     pub id: String,
@@ -515,42 +495,6 @@ fn installed(entry: &ModelEntry) -> bool {
         let path = file_path(entry, file);
         path.is_file() && std::fs::metadata(&path).is_ok_and(|meta| meta.len() == file.size)
     })
-}
-
-#[tauri::command]
-pub fn downloads_catalog() -> Vec<CatalogView> {
-    visible_catalog()
-        .map(|entry| CatalogView {
-            id: entry.id.into(),
-            kind: entry.kind.into(),
-            title: entry.title.into(),
-            description: entry.description.into(),
-            license: entry.license.into(),
-            license_note: entry.license_note.into(),
-            repository: entry.repository.into(),
-            total_bytes: entry.files.iter().map(|file| file.size).sum(),
-            installed: installed(entry),
-            files: entry.files.iter().map(|file| DownloadFileView { label: file.relative.into(), size: file.size }).collect(),
-        })
-        .collect()
-}
-
-#[tauri::command]
-pub fn downloads_state(id: String) -> DownloadState {
-    if let Some(state) = crate::lock_recovering(states()).get(&id) {
-        return state.clone();
-    }
-    let Some(entry) = entry(&id) else {
-        return DownloadState { id, state: "missing".into(), error: Some("Unknown download.".into()), ..Default::default() };
-    };
-    let total = entry.files.iter().map(|file| file.size).sum();
-    DownloadState {
-        id,
-        state: if installed(entry) { "installed".into() } else { "idle".into() },
-        downloaded: if installed(entry) { total } else { 0 },
-        total,
-        error: None,
-    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -654,12 +598,6 @@ pub(crate) fn start_download(app: &tauri::AppHandle, id: &str) -> Result<(), Str
         }
     });
     Ok(())
-}
-
-#[tauri::command]
-pub async fn downloads_start(window: tauri::WebviewWindow, app: tauri::AppHandle, id: String) -> Result<(), String> {
-    crate::require_window(&window, &["island"])?;
-    start_download(&app, &id)
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {

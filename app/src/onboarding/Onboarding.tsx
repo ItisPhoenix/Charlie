@@ -9,9 +9,11 @@ import { brainSaveArgs, type BrainSettingsView } from "../settings/brainApi";
 import { BrainForm } from "../settings/ink/BrainForm";
 import { CHECK_ICON } from "../settings/ink/icons";
 import { Group } from "../settings/ink/Group";
+import { ModelRow } from "../settings/ink/ModelRow";
 import { Note } from "../settings/ink/Note";
 import { Segmented } from "../settings/ink/Segmented";
 import { Toggle } from "../settings/ink/Toggle";
+import { useModels } from "../settings/ink/useModels";
 import { LISTEN_OPTIONS, THEME_OPTIONS, tryCopy, WELCOME_STEPS } from "../settings/settingsModel";
 import "./onboarding.css";
 
@@ -131,13 +133,19 @@ function TryStep({ listen }: { listen: ListenStyle }) {
   );
 }
 
+/** The small icon detector downloads here so the installer stays small; it is SHA-256 pinned like every model. */
+const ICON_MODEL_ID = "icons";
+
 function ExtrasStep({ prefs, onPrefs }: { prefs: UiPrefs; onPrefs: (next: UiPrefs) => void }) {
+  const { models, download, stop, activateModel, remove } = useModels();
+  const icons = models.find((model) => model.id === ICON_MODEL_ID);
   return (
     <Group>
+      {icons && <ModelRow model={icons} onDownload={(id) => void download(id)} onStop={(id) => void stop(id)} onUse={(id) => void activateModel(id)} onRemove={(id) => void remove(id)} />}
       <Toggle label="Keep answers for Rewind" hint="Ctrl+Alt+Z steps back through the last 50" checked={prefs.rewind} onChange={(rewind) => onPrefs({ ...prefs, rewind })} />
       <Segmented label="Theme" value={prefs.theme} options={THEME_OPTIONS} onChange={(next) => onPrefs({ ...prefs, theme: next as UiPrefs["theme"] })} />
       <Note>Hold Ctrl+Win anywhere to dictate.</Note>
-      <Note>Hermes and long tasks are in Settings, Advanced.</Note>
+      <Note>Hermes and long tasks are in Settings, Connections.</Note>
     </Group>
   );
 }

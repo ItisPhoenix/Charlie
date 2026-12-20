@@ -475,33 +475,22 @@ export class AnnotationPainter {
         break;
       }
       case "target": {
-        const rx = Math.max(18, size.x * 0.5 + 10);
-        const ry = Math.max(14, size.y * 0.5 + 8);
-        const fractions = [1, 0.62, 0.3];
-        for (let ring = 0; ring < fractions.length; ring++) {
-          const ringProgress = Math.min(1, Math.max(0, progress * fractions.length - ring));
-          if (ringProgress <= 0) continue;
-          const pts: Array<[number, number]> = [];
-          const steps = 36;
-          for (let i = 0; i <= steps; i++) {
-            const angle = (i / steps) * Math.PI * 2.02 - 0.3;
-            const wob = wobbleAt(seed + ring * 3, i, 1.1);
-            pts.push([
-              pos.x + Math.cos(angle) * (rx * fractions[ring] + wob),
-              pos.y + Math.sin(angle) * (ry * fractions[ring] + wob),
-            ]);
-          }
-          ctx.lineWidth = Math.max(1.5, (op.line_width && op.line_width > 0 ? op.line_width : 3.25) * (ring === 0 ? 1 : 0.8));
-          strokeSmoothPath(ctx, pts, ringProgress);
-        }
+        // Tight glow outline hugging the resolved box, plus a small centre mark.
+        const pad = 4;
+        const left = pos.x - size.x / 2 - pad;
+        const top = pos.y - size.y / 2 - pad;
+        const width = size.x + pad * 2;
+        const height = size.y + pad * 2;
+        const perimeter = roundedRectPerimeterPoints(left, top, width, height, Math.min(10, height / 2, width / 2));
+        strokePolyline(ctx, perimeter, progress, true);
         if (progress > 0.75) {
           ctx.beginPath();
-          ctx.arc(pos.x, pos.y, 4.5, 0, Math.PI * 2);
+          ctx.arc(pos.x, pos.y, 4, 0, Math.PI * 2);
           ctx.fillStyle = ink;
           ctx.fill();
         }
         if (op.text && progress > 0.45) {
-          this.drawPillLabel(ctx, pos.x - rx * 0.6, Math.max(14, pos.y - ry - 32), op.text, viewWidth, viewHeight);
+          this.drawPillLabel(ctx, left, Math.max(14, top - 30), op.text, viewWidth, viewHeight);
         }
         break;
       }

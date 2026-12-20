@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 #[cfg(windows)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 #[cfg(windows)]
@@ -157,13 +157,13 @@ impl BatteryWatch {
 
 #[cfg(windows)]
 pub(crate) fn spawn_watch<R: Runtime>(app: AppHandle<R>) {
+    let audio_events = app.clone();
     let _ = EMIT.set(Box::new(move |event, payload| {
         let _ = app.emit_to("island", event, payload);
     }));
     std::thread::Builder::new()
         .name("charlie-system-watch".into())
-        .spawn(|| {
-            let _apartment = crate::system::system_control::ComApartment::enter();
+        .spawn(move || {
             let mut volume = Changes::new();
             let mut device = Changes::new();
             let mut caps = Changes::new();
@@ -171,8 +171,14 @@ pub(crate) fn spawn_watch<R: Runtime>(app: AppHandle<R>) {
             let mut wifi = Changes::new();
             let mut tick: u32 = 0;
             loop {
-                // 50 ms base tick: Caps Lock every 150 ms, volume every 500 ms,
-                // the output device every 2000 ms.
+                // 50 ms base tick: Caps Lock every 150 ms, the detected output every
+                // 200 ms (debounced 300 ms before emitting), volume every 500 ms and
+                // the output device popup every 2000 ms.
+                if tick % 4 == 0 {
+                    if let Some(output) = crate::platform::audio_output::poll_output(Instant::now()) {
+                        let _ = audio_events.emit("audio://output", &output);
+                    }
+                }
                 if tick % 3 == 0 {
                     let on = caps_lock_on();
                     if caps.observe(on) {

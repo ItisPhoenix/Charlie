@@ -18,6 +18,7 @@ export default defineConfig({
       input: {
         overlay: entry("index.html"),
         island: entry("island.html"),
+        livepill: entry("livepill.html"),
         onboarding: entry("onboarding.html"),
       },
     },

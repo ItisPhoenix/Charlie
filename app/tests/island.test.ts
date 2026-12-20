@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
-import { addSample, addToShelf, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, sizeFor, type SizeInput } from "../src/island/model";
+import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, type SizeInput } from "../src/island/model";
 import { idleView, meetingLine, liveView, openView, popupView, type OpenInput } from "../src/island/views";
 
 const quiet = { foreground: "normal", decisionPending: false, scene: false, popup: false, hover: false, visible: true, live: false } as const;
@@ -41,10 +41,10 @@ describe("island mode", () => {
 describe("island size", () => {
   const at: SizeInput = { tab: "now", viewportWidth: 1920, scene: null, idle: "clock", level: false };
 
-  it("rests as a slim pill in each closed style", () => {
+  it("rests as the clock or the thin minimized line", () => {
     expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
-    expect(sizeFor("idle", { ...at, idle: "pill" })).toEqual({ width: 92, height: 24 });
     expect(sizeFor("idle", { ...at, idle: "line" })).toEqual({ width: 112, height: 6 });
+    expect(sizeFor("idle", { ...at, idle: "clock" })).toEqual({ width: 176, height: 36 });
     expect(sizeFor("live", at)).toEqual({ width: 300, height: 36 });
   });
 
@@ -102,8 +102,16 @@ describe("island data", () => {
     expect(meetingLine({ title: "Standup", startMs: 0, endMs: 60_000 }, 30_000)).toBe("Standup · now");
     expect(meetingLine({ title: "Later", startMs: 60 * 60_000, endMs: 90 * 60_000 }, 0)).toBeNull();
     const idle = idleView(new Date(2026, 0, 1, 9), "#fff", "clock", { timer: "4:59", mic: true });
-    expect(idle).toContain("4:59");
-    expect(idle).toContain('data-act="mic-mute"');
+    const date = new Date(2026, 0, 1, 9);
+    expect(idle).not.toContain("isl-dot");
+    expect(idle).not.toContain("isl-mark");
+    expect(idle).not.toContain("<svg");
+    expect(idle).not.toContain('data-act="mic-mute"');
+    const wrapped = document.createElement("div");
+    wrapped.innerHTML = idle;
+    expect(wrapped.textContent).toBe(clockText(date));
+    expect(idle).toContain("isl-time");
+    expect(idle).toContain("isl-date");
     const low = popupView(popupFor("battery", { percent: 5, charging: false })!);
     expect(low).toContain("isl-popup");
     expect(low).toContain("5%");
@@ -135,18 +143,55 @@ describe("island data", () => {
 describe("island views", () => {
   const base: OpenInput = { tab: "now", tabs: ["now", "dock", "shelf", "tasks"], media: noMedia, cover: null, dock: [], icons: {}, shelf: [], clips: [], tasks: null, history: emptyHistory(), volume: null, seek: null, now: new Date(2026, 11, 13, 14, 5) };
 
-  it("shows the face and time at rest, the small pill and the quiet line", () => {
-    const stop = openView({ ...base, tab: "now" });
-    expect(stop).toContain('data-act="live-stop"');
-    expect(stop).toContain('aria-label="Stop Charlie"');
-    const html = idleView(new Date(2026, 11, 13, 14, 5), "#5ee6f5", "clock");
+  it("shows the classic centered clock with time and short date, and the quiet line", () => {
+    const active = openView({ ...base, tab: "now" });
+    expect(active).toContain('data-act="live-quiet-toggle"');
+    expect(active).toContain('aria-label="Pause listening"');
+    expect(active).toContain('data-act="listening-stop"');
+    expect(active).toContain('aria-label="Stop listening"');
+    expect(active).toContain('data-act="listen-mute"');
+    const resumed = openView({ ...base, tab: "now", micPaused: true });
+    expect(resumed).toContain('aria-label="Resume listening"');
+    expect(resumed).toContain('data-act="listening-stop"');
+    const date = new Date(2026, 11, 13, 14, 5);
+    const html = idleView(date, "#5ee6f5", "clock");
     expect(html).toContain("isl-idle");
-    expect(html).toContain("isl-mark");
+    expect(html).toContain("isl-clock");
     expect(html).toContain("isl-time");
-    const pill = idleView(new Date(), "#5ee6f5", "pill");
-    expect(pill).toContain("isl-dot");
-    expect(pill).not.toContain("<b>");
+    expect(html).toContain("isl-date");
+    expect(html).not.toContain("isl-dot");
+    expect(html).not.toContain("isl-mark");
+    expect(html).not.toContain("<svg");
+    const wrapped = document.createElement("div");
+    wrapped.innerHTML = html;
+    expect(wrapped.textContent).toBe(`${clock(date).time} · ${clock(date).date}`);
     expect(idleView(new Date(), "#5ee6f5", "line")).toBe("");
+  });
+
+  it("shows Start listening in the open Now tab only when always/wake listening is configured and stopped", () => {
+    expect(showStartListening("always", true)).toBe(true);
+    expect(showStartListening("wake", true)).toBe(true);
+    expect(showStartListening("hold", true)).toBe(false);
+    expect(showStartListening("always", false)).toBe(false);
+    expect(showStartListening(undefined, true)).toBe(false);
+    for (const configuredListen of ["always", "wake"] as const) {
+      const html = openView({ ...base, tab: "now", configuredListen, listeningStopped: true });
+      expect(html, configuredListen).toContain('data-act="listening-start"');
+      expect(html).toContain("Start listening");
+      expect(html).toContain('aria-label="Start Charlie listening"');
+      expect(html).not.toContain('data-act="live-quiet-toggle"');
+      expect(html).not.toContain('data-act="listening-stop"');
+      expect(html).toContain("Listening stopped");
+    }
+    for (const patch of [
+      { configuredListen: "hold" as const, listeningStopped: true },
+      { configuredListen: "always" as const, listeningStopped: false },
+      { configuredListen: "wake" as const, listeningStopped: false },
+    ]) {
+      const html = openView({ ...base, tab: "now", ...patch });
+      expect(html, JSON.stringify(patch)).not.toContain('data-act="listening-start"');
+      expect(html, JSON.stringify(patch)).not.toContain("Start listening");
+    }
   });
 
   it("draws the volume icon by level and the lock and headphones by meaning", () => {
@@ -167,7 +212,8 @@ describe("island views", () => {
     expect(html).toContain("214 processes");
     expect(html).toContain("1.0 of 2.0 GB");
     expect(html).toContain("No reading yet");
-    expect(html).toContain("isl-perf-bar");
+    expect(html).toContain("isl-perf cpu hot");
+    expect(html).toContain("isl-graph");
   });
 
   it("puts the volume bar in the player once the level is known", () => {
@@ -209,7 +255,10 @@ describe("island views", () => {
     const tasks = { cpu: 12, ramUsedMb: 8192, ramTotalMb: 16384, diskBps: 2048, netDownBps: 3 * 1024 * 1024, netUpBps: 0, processes: 210, uptimeS: 60, gpu: 47, top: [{ name: "chrome", cpu: 9, ramMb: 2048, icon: null }] };
     const history = addSample(addSample(emptyHistory(), tasks), tasks);
     const html = openView({ ...base, tab: "tasks", tasks, history });
-    expect(html.match(/class="isl-perf(?: span)?"/g)).toHaveLength(5);
+    expect(html.match(/class="isl-perf (?:cpu|gpu|ram|disk|net)/g)).toHaveLength(5);
+    expect(html.match(/<polyline/g)).toHaveLength(5);
+    expect(html).toContain("Top apps");
+    expect(html).toContain("chrome");
     for (const label of ["CPU", "GPU", "Memory", "Disk", "Network"]) expect(html).toContain(label);
     expect(html).toContain("12%");
     expect(html).toContain("47%");
@@ -290,9 +339,12 @@ describe("Island", () => {
   it("rests flat and centred, including room for the curved shoulders", () => {
     const { island, el } = make();
     expect(el.dataset.mode).toBe("idle");
-    expect(island.rect()).toEqual({ x: 858, width: 204, height: 36 });
+    expect(el.dataset.idle).toBe("clock");
+    expect(island.rect()).toEqual({ x: 852, width: 216, height: 36 });
     island.update(input({ idle: "line" }));
-    expect(island.rect()).toEqual({ x: 890, width: 140, height: 12 });
+    expect(el.dataset.mode).toBe("idle");
+    expect(el.dataset.idle).toBe("line");
+    expect(island.rect()).toEqual({ x: 894, width: 132, height: 12 });
   });
 
   it("opens on click, stays open when the pointer leaves, and closes only with the close cross", () => {
@@ -385,16 +437,16 @@ describe("Island", () => {
     expect(island.rect()?.height).toBe(240);
   });
 
-  it("shrinks to a very thin empty pill when minimized from Settings, and opens on click", () => {
+  it("renders the thin empty minimized line and opens on click", () => {
     const { island, el } = make();
-    island.update(input({ minimized: true }));
-    expect(el.dataset.mode).toBe("mini");
-    expect(el.dataset.minimized).toBe("true");
+    island.update(input({ idle: "line" }));
+    expect(el.dataset.mode).toBe("idle");
+    expect(el.dataset.idle).toBe("line");
     expect(el.textContent?.trim()).toBe("");
     expect(el.querySelector("button, svg")).toBeNull();
-    expect(island.rect()).toMatchObject({ width: 112 + 28, height: 12 });
+    expect(island.rect()).toMatchObject({ width: 112 + 20, height: 12 });
     island.click(960, 10);
-    island.update(input({ minimized: true }));
+    island.update(input({ idle: "line" }));
     expect(el.dataset.mode).toBe("open");
   });
 

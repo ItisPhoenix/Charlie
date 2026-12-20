@@ -1,19 +1,26 @@
 //! Local memory in SQLite: facts, recent chats and preferences with keyword plus hashed local embeddings; optional Hindsight primary sync with an offline queue.
 
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) mod agent;
+pub(crate) mod hindsight;
+
+pub(crate) use hindsight::{hindsight_bank, recall_context, recall_tool, remember_chat, start_background_flush};
 
 const DB_FILE: &str = "memory.db";
-const HINDSIGHT_FILE: &str = "hindsight.dpapi";
 const EMBED_DIM: usize = 64;
+const KEYWORD_WEIGHT: f32 = 1.2;
+const SEMANTIC_WEIGHT: f32 = 0.6;
+const SEMANTIC_MATCH: f32 = 0.35;
 const MAX_FACTS_RETURNED: usize = 200;
 const MAX_CHATS_KEPT: usize = 200;
 const MAX_UNIQUE_FACTS: usize = 2000;
 
-fn app_data() -> PathBuf {
+pub(crate) fn app_data() -> PathBuf {
     crate::downloads::app_data_dir()
 }
 
@@ -89,6 +96,21 @@ fn keyword_score(query: &str, text: &str) -> f32 {
     terms.iter().filter(|term| hay.contains(**term)).count() as f32 / terms.len() as f32
 }
 
+fn score_text(query: &str, query_vector: &[f32], text: &str, embedding: &[f32]) -> (f32, f32) {
+    (keyword_score(query, text), cosine(query_vector, embedding).max(0.0))
+}
+
+fn blended_score(keyword: f32, semantic: f32) -> f32 {
+    keyword * KEYWORD_WEIGHT + semantic * SEMANTIC_WEIGHT
+}
+
+fn stored_embedding(text: &str, stored: Option<&[u8]>) -> Vec<f32> {
+    stored
+        .map(decode_embedding)
+        .filter(|vector| vector.len() == EMBED_DIM)
+        .unwrap_or_else(|| embed(text))
+}
+
 /// Pure: obvious credentials never enter local or shared memory.
 pub(crate) fn looks_sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -131,6 +153,14 @@ pub struct MemoryHit {
     pub source: String,
     pub text: String,
     pub score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub doc_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +176,40 @@ pub struct MemoryView {
 
 struct Store {
     conn: Connection,
+}
+
+fn prepare_facts_schema(conn: &Connection) -> Result<(), String> {
+    let columns: Vec<String> = {
+        let mut statement = conn.prepare("PRAGMA table_info(facts)").map_err(|error| format!("Memory database could not be prepared: {error}"))?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1)).map_err(|error| format!("Memory database could not be prepared: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|error| format!("Memory database could not be prepared: {error}"))?
+    };
+    if !columns.iter().any(|name| name.eq_ignore_ascii_case("embedding")) {
+        conn.execute("ALTER TABLE facts ADD COLUMN embedding BLOB", [])
+            .map_err(|error| format!("Memory database could not be migrated: {error}"))?;
+    }
+    let pending: Vec<(i64, Vec<u8>)> = {
+        let mut statement = conn
+            .prepare("SELECT id, text FROM facts WHERE embedding IS NULL OR length(embedding) != ?1")
+            .map_err(|error| format!("Memory database could not be prepared: {error}"))?;
+        let rows = statement
+            .query_map([(EMBED_DIM * 4) as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| format!("Memory database could not be prepared: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Memory database could not be prepared: {error}"))?
+            .into_iter()
+            .map(|(id, text)| (id, encode_embedding(&embed(&text))))
+            .collect()
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|error| format!("Memory database could not be migrated: {error}"))?;
+    for (id, embedding) in pending {
+        tx.execute("UPDATE facts SET embedding = ?1 WHERE id = ?2", params![embedding, id])
+            .map_err(|error| format!("Memory database could not be migrated: {error}"))?;
+    }
+    tx.commit().map_err(|error| format!("Memory database could not be migrated: {error}"))
 }
 
 impl Store {
@@ -179,6 +243,8 @@ impl Store {
              );",
         )
         .map_err(|error| format!("Memory database could not be prepared: {error}"))?;
+        prepare_facts_schema(&conn)?;
+        agent::init_schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -226,7 +292,67 @@ impl Store {
                 params![MAX_UNIQUE_FACTS as i64, id],
             )
             .map_err(|error| error.to_string())?;
+        self.record_history(agent::HistoryRecord {
+            at_ms: now,
+            kind: "add",
+            fact_id: Some(id),
+            old_text: None,
+            old_source: None,
+            old_created_at: None,
+            old_updated_at: None,
+            old_tags: None,
+            old_metadata: None,
+            new_text: Some(text),
+            document_id: None,
+        })?;
         Ok(FactView { id, text: text.to_string(), source, updated_at: now })
+    }
+
+    fn fact(&self, id: i64) -> Result<Option<FactView>, String> {
+        let mut statement = self.conn.prepare("SELECT id, text, source, updated_at FROM facts WHERE id = ?1").map_err(|error| error.to_string())?;
+        let mut rows = statement.query([id]).map_err(|error| error.to_string())?;
+        let Some(row) = rows.next().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        Ok(Some(FactView {
+            id: row.get(0).map_err(|error| error.to_string())?,
+            text: row.get(1).map_err(|error| error.to_string())?,
+            source: row.get(2).map_err(|error| error.to_string())?,
+            updated_at: row.get::<_, i64>(3).map_err(|error| error.to_string())?.max(0) as u64,
+        }))
+    }
+
+    fn find_fact(&self, needle: &str) -> Result<Option<FactView>, String> {
+        let needle = needle.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, text, source, updated_at FROM facts ORDER BY id DESC")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(FactView {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                    source: row.get(2)?,
+                    updated_at: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        let mut fallback = None;
+        for row in rows {
+            let fact = row.map_err(|error| error.to_string())?;
+            let text = fact.text.to_lowercase();
+            if text == needle {
+                return Ok(Some(fact));
+            }
+            if fallback.is_none() && text.contains(&needle) {
+                fallback = Some(fact);
+            }
+        }
+        Ok(fallback)
     }
 
     fn update_fact(&self, id: i64, text: &str) -> Result<(), String> {
@@ -237,19 +363,52 @@ impl Store {
         if looks_sensitive(text) {
             return Err("Fact not stored: it appears to contain sensitive material.".into());
         }
+        let now = now_ms();
+        let before = self.fact_snapshot(id)?;
         let embedding = encode_embedding(&embed(text));
         let changed = self
             .conn
-            .execute("UPDATE facts SET text = ?1, embedding = ?2, updated_at = ?3 WHERE id = ?4", params![text, embedding, now_ms() as i64, id])
+            .execute("UPDATE facts SET text = ?1, embedding = ?2, updated_at = ?3 WHERE id = ?4", params![text, embedding, now as i64, id])
             .map_err(|error| error.to_string())?;
         if changed == 0 {
             return Err("That fact no longer exists.".into());
+        }
+        if let Some(old) = before {
+            self.record_history(agent::HistoryRecord {
+                at_ms: now,
+                kind: "edit",
+                fact_id: Some(id),
+                old_text: Some(old.text.as_str()),
+                old_source: Some(old.source.as_str()),
+                old_created_at: Some(old.created_at),
+                old_updated_at: Some(old.updated_at),
+                old_tags: None,
+                old_metadata: None,
+                new_text: Some(text),
+                document_id: None,
+            })?;
         }
         Ok(())
     }
 
     fn delete_fact(&self, id: i64) -> Result<(), String> {
+        let before = self.fact_snapshot(id)?;
         self.conn.execute("DELETE FROM facts WHERE id = ?1", [id]).map_err(|error| error.to_string())?;
+        if let Some(old) = before {
+            self.record_history(agent::HistoryRecord {
+                at_ms: now_ms(),
+                kind: "delete",
+                fact_id: Some(id),
+                old_text: Some(old.text.as_str()),
+                old_source: Some(old.source.as_str()),
+                old_created_at: Some(old.created_at),
+                old_updated_at: Some(old.updated_at),
+                old_tags: None,
+                old_metadata: None,
+                new_text: None,
+                document_id: None,
+            })?;
+        }
         Ok(())
     }
 
@@ -301,9 +460,9 @@ impl Store {
         Ok(())
     }
 
-    fn delete_preference(&self, key: &str) -> Result<(), String> {
-        self.conn.execute("DELETE FROM preferences WHERE key = ?1", [key]).map_err(|error| error.to_string())?;
-        Ok(())
+    fn delete_preference(&self, key: &str) -> Result<bool, String> {
+        let deleted = self.conn.execute("DELETE FROM preferences WHERE key = ?1", [key]).map_err(|error| error.to_string())?;
+        Ok(deleted > 0)
     }
 
     fn search(&self, query: &str, limit: usize) -> Result<Vec<MemoryHit>, String> {
@@ -315,29 +474,105 @@ impl Store {
         let mut hits = Vec::new();
         let mut statement = self.conn.prepare("SELECT text, embedding FROM facts ORDER BY id DESC LIMIT ?1").map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map([MAX_FACTS_RETURNED as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .query_map([MAX_FACTS_RETURNED as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)))
             .map_err(|error| error.to_string())?;
         for row in rows {
             let (text, stored) = row.map_err(|error| error.to_string())?;
-            let keyword = keyword_score(query, &text);
-            let semantic = cosine(&vector, &decode_embedding(&stored)).max(0.0);
-            let score = keyword * 1.2 + semantic * 0.6;
-            if keyword > 0.0 || semantic >= 0.35 {
-                hits.push(MemoryHit { source: "local".into(), text, score });
+            let embedding = stored_embedding(&text, stored.as_deref());
+            let (keyword, semantic) = score_text(query, &vector, &text, &embedding);
+            if keyword > 0.0 || semantic >= SEMANTIC_MATCH {
+                hits.push(MemoryHit { source: "local".into(), text, score: blended_score(keyword, semantic), id: None, doc_type: None, tags: Vec::new(), writer: None });
             }
         }
         for preference in self.preferences()? {
             let text = format!("{}: {}", preference.key, preference.value);
-            let keyword = keyword_score(query, &text);
-            let semantic = cosine(&vector, &embed(&text)).max(0.0);
-            let score = keyword * 1.2 + semantic * 0.6;
-            if keyword > 0.0 || semantic >= 0.35 {
-                hits.push(MemoryHit { source: "local".into(), text, score });
+            let embedding = embed(&text);
+            let (keyword, semantic) = score_text(query, &vector, &text, &embedding);
+            if keyword > 0.0 || semantic >= SEMANTIC_MATCH {
+                hits.push(MemoryHit { source: "local".into(), text, score: blended_score(keyword, semantic), id: None, doc_type: None, tags: Vec::new(), writer: None });
             }
         }
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         hits.truncate(limit.clamp(1, 50));
         Ok(hits)
+    }
+
+    fn ranked_facts_with_ids(&self, query: &str, query_vector: &[f32], limit: usize) -> Result<Vec<(i64, String)>, String> {
+        let mut statement = self.conn.prepare("SELECT id, text, embedding FROM facts ORDER BY id DESC LIMIT ?1").map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([MAX_UNIQUE_FACTS as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)))
+            .map_err(|error| error.to_string())?;
+        let mut scored = Vec::new();
+        for row in rows {
+            let (id, text, stored) = row.map_err(|error| error.to_string())?;
+            let embedding = stored_embedding(&text, stored.as_deref());
+            let (keyword, semantic) = score_text(query, query_vector, &text, &embedding);
+            scored.push((blended_score(keyword, semantic), id, text));
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit.max(1));
+        Ok(scored.into_iter().map(|(_, id, text)| (id, text)).collect())
+    }
+
+    #[cfg(test)]
+    fn ranked_facts(&self, query: &str, query_vector: &[f32], limit: usize) -> Result<Vec<String>, String> {
+        Ok(self.ranked_facts_with_ids(query, query_vector, limit)?.into_iter().map(|(_, text)| text).collect())
+    }
+
+    /// Model-facing context lines include fact ids so recall can feed edit_memory/forget directly.
+    fn context_indexed(&self, query: Option<&str>, limit: usize) -> Result<Vec<String>, String> {
+        let limit = limit.max(1);
+        let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) else {
+            let mut lines: Vec<String> = self.preferences()?.into_iter().take(limit).map(|preference| format!("- Preference {}: {}", preference.key, preference.value)).collect();
+            lines.extend(self.facts()?.into_iter().take(limit).map(|fact| format!("- Fact #{}: {}", fact.id, fact.text)));
+            return Ok(lines);
+        };
+        let vector = embed(query);
+        let mut lines: Vec<String> = self
+            .ranked_preferences(query, &vector, limit)?
+            .into_iter()
+            .map(|preference| format!("- Preference {}: {}", preference.key, preference.value))
+            .collect();
+        lines.extend(
+            self.ranked_facts_with_ids(query, &vector, limit)?
+                .into_iter()
+                .map(|(id, text)| format!("- Fact #{id}: {text}")),
+        );
+        Ok(lines)
+    }
+
+    fn ranked_preferences(&self, query: &str, query_vector: &[f32], limit: usize) -> Result<Vec<PreferenceView>, String> {
+        let mut scored: Vec<(f32, PreferenceView)> = self
+            .preferences()?
+            .into_iter()
+            .map(|preference| {
+                let text = format!("{}: {}", preference.key, preference.value);
+                let embedding = embed(&text);
+                let (keyword, semantic) = score_text(query, query_vector, &text, &embedding);
+                (blended_score(keyword, semantic), preference)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit.max(1));
+        Ok(scored.into_iter().map(|(_, preference)| preference).collect())
+    }
+
+    #[cfg(test)]
+    fn context(&self, query: Option<&str>, limit: usize) -> Result<Vec<String>, String> {
+        let limit = limit.max(1);
+        let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) else {
+            let mut lines: Vec<String> = self.preferences()?.into_iter().take(limit).map(|preference| format!("- Preference {}: {}", preference.key, preference.value)).collect();
+            lines.extend(self.facts()?.into_iter().take(limit).map(|fact| format!("- Fact: {}", fact.text)));
+            return Ok(lines);
+        };
+        let vector = embed(query);
+        let mut lines: Vec<String> = self
+            .ranked_preferences(query, &vector, limit)?
+            .into_iter()
+            .map(|preference| format!("- Preference {}: {}", preference.key, preference.value))
+            .collect();
+        lines.extend(self.ranked_facts(query, &vector, limit)?.into_iter().map(|text| format!("- Fact: {text}")));
+        Ok(lines)
     }
 
     fn queue_add(&self, operation: &str, payload: &Value) -> Result<(), String> {
@@ -366,344 +601,167 @@ impl Store {
         self.conn.execute("DELETE FROM hindsight_queue", []).map_err(|error| error.to_string())?;
         Ok(())
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct HindsightConfig {
-    endpoint: String,
-    bank: String,
-    key: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HindsightStatus {
-    pub connected: bool,
-    pub endpoint: Option<String>,
-    pub bank: Option<String>,
-    pub pending: u64,
-}
-
-fn hindsight_path() -> PathBuf {
-    app_data().join(HINDSIGHT_FILE)
-}
-
-fn load_hindsight() -> Option<HindsightConfig> {
-    let raw = std::fs::read(hindsight_path()).ok()?;
-    let plain = crate::platform::keystore::dpapi_unprotect(&raw).ok()?;
-    serde_json::from_slice(&plain).ok()
-}
-
-fn save_hindsight(config: &HindsightConfig) -> Result<(), String> {
-    use crate::platform::keystore::{atomic_write, dpapi_protect, restrict_file_acl};
-    let plain = serde_json::to_vec(config).map_err(|error| error.to_string())?;
-    let sealed = dpapi_protect(&plain).map_err(|error| error.to_string())?;
-    let path = hindsight_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    fn upload_counts(&self) -> Result<hindsight::UploadCounts, String> {
+        let count = |table: &str| -> Result<u64, String> {
+            self.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))
+                .map(|count| count.max(0) as u64)
+                .map_err(|error| error.to_string())
+        };
+        Ok(hindsight::UploadCounts {
+            facts: count("facts")?,
+            chats: count("chats")?,
+            prefs: count("preferences")?,
+            skills: count("skills")?,
+            timeline: count("timeline")?,
+        })
     }
-    atomic_write(&path, &sealed).map_err(|error| error.to_string())?;
-    restrict_file_acl(&path)?;
-    Ok(())
 }
 
-fn validate_bank(bank: &str) -> Result<String, String> {
-    let bank = bank.trim();
-    if bank.is_empty() || bank.len() > 128 || !bank.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-        return Err("Enter a bank name of letters, numbers, dots, dashes or underscores.".into());
+struct SharedStore(std::sync::Mutex<Option<Store>>);
+
+impl SharedStore {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
     }
-    Ok(bank.to_string())
-}
 
-fn validate_key(key: &str) -> Result<String, String> {
-    let key = key.trim();
-    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("Enter the Hindsight bank key.".into());
-    }
-    Ok(key.to_string())
-}
-
-fn hindsight_client(_config: &HindsightConfig, timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .map_err(|_| "Hindsight connection could not start.".into())
-}
-
-async fn hindsight_request(config: &HindsightConfig, method: reqwest::Method, tail: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
-    let url = format!("{}/v1/default/banks/{}/{tail}", config.endpoint.trim_end_matches('/'), config.bank);
-    let client = hindsight_client(config, timeout)?;
-    let mut call = client.request(method, url).bearer_auth(&config.key);
-    if let Some(body) = body {
-        call = call.json(body);
-    }
-    let response = call.send().await.map_err(|error| format!("Hindsight could not be reached: {}", crate::brain::redact(&error.to_string())))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("Hindsight answered {status}."));
-    }
-    response.json::<Value>().await.map_err(|_| "Hindsight sent an unreadable reply.".to_string())
-}
-
-async fn probe_hindsight(config: &HindsightConfig) -> Result<(), String> {
-    let value = hindsight_request(config, reqwest::Method::GET, "stats", None, Duration::from_secs(8)).await?;
-    if let Some(bank_id) = value.get("bank_id").and_then(Value::as_str) {
-        if bank_id != config.bank {
-            return Err("Hindsight returned a different bank than requested.".into());
+    fn with<T>(&self, open: impl FnOnce() -> Result<Store, String>, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        let mut guard = crate::lock_recovering(&self.0);
+        if guard.is_none() {
+            *guard = Some(open()?);
         }
-    }
-    Ok(())
-}
-
-fn memory_item(content: &str, document_id: &str) -> Value {
-    json!({ "content": content, "document_id": document_id, "context": "Charlie local memory" })
-}
-
-fn retain_body(items: Vec<Value>) -> Value {
-    json!({ "async": true, "operation_id": uuid::Uuid::new_v4().to_string(), "items": items })
-}
-
-fn local_sync_items(store: &Store) -> Result<Vec<(String, String)>, String> {
-    let mut items = Vec::new();
-    for fact in store.facts()? {
-        items.push((format!("charlie-fact-{}", fact.id), fact.text));
-    }
-    for chat in store.chats()? {
-        let content = format!("User: {}\nCharlie: {}", chat.ask, chat.reply);
-        items.push((format!("charlie-chat-{}", chat.id), content));
-    }
-    for preference in store.preferences()? {
-        items.push((format!("charlie-pref-{}", preference.key.replace(' ', "-")), format!("{}: {}", preference.key, preference.value)));
-    }
-    Ok(items)
-}
-
-async fn queue_or_send(config: &HindsightConfig, document_id: String, content: String) {
-    let body = retain_body(vec![memory_item(&content, &document_id)]);
-    if hindsight_request(config, reqwest::Method::POST, "memories", Some(&body), Duration::from_secs(3)).await.is_err() {
-        if let Ok(store) = Store::open() {
-            let _ = store.queue_add("retain", &body);
-        }
+        let store = guard.as_mut().ok_or_else(|| "Memory database could not open.".to_string())?;
+        f(store)
     }
 }
 
-async fn flush_queue(config: &HindsightConfig) -> Result<u64, String> {
-    let entries = Store::open()?.queue_list()?;
-    let mut sent = 0u64;
-    for (id, operation, payload) in entries {
-        if operation != "retain" {
-            continue;
-        }
-        let body: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        match hindsight_request(config, reqwest::Method::POST, "memories", Some(&body), Duration::from_secs(8)).await {
-            Ok(_) => {
-                Store::open()?.queue_remove(id)?;
-                sent += 1;
-            }
-            Err(error) => return Err(format!("Queued write still pending: {error}")),
-        }
-    }
-    Ok(sent)
+static SHARED: SharedStore = SharedStore::new();
+
+/// One SQLite connection and one schema check per process; every recall, remember and command reuses it.
+fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+    SHARED.with(Store::open, f)
 }
 
-async fn recall_hindsight(config: &HindsightConfig, query: &str, limit: usize) -> Result<Vec<MemoryHit>, String> {
-    let body = json!({ "query": query.chars().take(1000).collect::<String>(), "budget": "low", "max_tokens": 384 });
-    let value = hindsight_request(config, reqwest::Method::POST, "memories/recall", Some(&body), Duration::from_secs(5)).await?;
-    let mut hits = Vec::new();
-    if let Some(rows) = value.get("results").and_then(Value::as_array) {
-        for row in rows.iter().take(limit.clamp(1, 50)) {
-            if let Some(text) = row.get("text").and_then(Value::as_str) {
-                if !text.trim().is_empty() {
-                    hits.push(MemoryHit { source: "hindsight".into(), text: text.chars().take(2000).collect(), score: 1.0 });
-                }
-            }
-        }
-    }
-    Ok(hits)
-}
-
-/// Local context for prompts when Hindsight is not configured.
-pub(crate) fn local_context(limit: usize) -> String {
-    let Ok(store) = Store::open() else { return String::new() };
-    let mut lines = Vec::new();
-    for preference in store.preferences().unwrap_or_default().into_iter().take(limit) {
-        lines.push(format!("- Preference {}: {}", preference.key, preference.value));
-    }
-    for fact in store.facts().unwrap_or_default().into_iter().take(limit) {
-        lines.push(format!("- Fact: {}", fact.text));
-    }
-    lines.join("\n")
-}
-
-/// Hindsight first when connected, then local memory; never fails the turn.
-pub(crate) async fn recall_context(query: Option<&str>) -> String {
-    if let Some(config) = load_hindsight() {
-        if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
-            if let Ok(hits) = recall_hindsight(&config, query, 8).await {
-                if !hits.is_empty() {
-                    return hits.iter().map(|hit| format!("- {}", hit.text)).collect::<Vec<_>>().join("\n");
-                }
-            }
-        }
-    }
-    local_context(8)
-}
-
-/// Stores one finished chat and mirrors it to Hindsight when connected.
-pub(crate) fn remember_chat(ask: &str, reply: &str) {
-    let ask = ask.trim();
-    let reply = reply.trim();
-    if ask.is_empty() || reply.is_empty() {
-        return;
-    }
-    let Ok(store) = Store::open() else { return };
-    let Ok(id) = store.add_chat(ask, reply) else { return };
-    if let Some(config) = load_hindsight() {
-        let content = format!("User: {ask}\nCharlie: {reply}");
-        let document_id = format!("charlie-chat-{id}");
-        tauri::async_runtime::spawn(async move {
-            queue_or_send(&config, document_id, content).await;
-        });
-    }
-}
-
-fn mirror_in_background(document_id: String, content: String) {
-    if let Some(config) = load_hindsight() {
-        tauri::async_runtime::spawn(async move {
-            queue_or_send(&config, document_id, content).await;
-        });
-    }
+/// Local context for prompts, ranked by query when one is given.
+pub(super) fn local_context(query: Option<&str>, limit: usize) -> String {
+    with_store(|store| store.context_indexed(query, limit)).map(|lines| lines.join("\n")).unwrap_or_default()
 }
 
 fn view_from_store(store: &Store) -> Result<MemoryView, String> {
-    let config = load_hindsight();
+    let config = hindsight::load_hindsight();
     Ok(MemoryView {
         facts: store.facts()?,
         chats: store.chats()?,
         preferences: store.preferences()?,
         pending_queue: store.queue_count(),
         hindsight_connected: config.is_some(),
-        hindsight_bank: config.as_ref().map(|c| c.bank.clone()),
-        hindsight_endpoint: config.as_ref().map(|c| c.endpoint.clone()),
+        hindsight_bank: config.as_ref().map(|config| config.bank_name().to_string()),
+        hindsight_endpoint: config.as_ref().map(|config| config.endpoint().to_string()),
     })
 }
 
 #[tauri::command]
 pub fn memory_view() -> Result<MemoryView, String> {
-    view_from_store(&Store::open()?)
+    with_store(|store| view_from_store(store))
+}
+
+fn add_fact_and_view(text: &str, source: Option<&str>, extra_tags: &[String]) -> Result<MemoryView, String> {
+    let (view, fact) = with_store(|store| {
+        let fact = store.add_fact(text, source.unwrap_or("user"))?;
+        let view = view_from_store(store)?;
+        Ok((view, fact))
+    })?;
+    let mut tags = vec!["kind:fact".to_string()];
+    tags.extend(extra_tags.iter().cloned());
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    hindsight::mirror_retain_in_background(format!("charlie-fact-{}", fact.id), fact.text, &tags);
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn memory_add_fact(text: String, source: Option<String>) -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    let fact = store.add_fact(&text, source.as_deref().unwrap_or("user"))?;
-    mirror_in_background(format!("charlie-fact-{}", fact.id), fact.text);
-    view_from_store(&store)
+    add_fact_and_view(&text, source.as_deref(), &[])
+}
+
+pub(crate) fn add_fact_with_tags(text: &str, extra_tags: &[String]) -> Result<(), String> {
+    add_fact_and_view(text, Some("assistant"), extra_tags).map(|_| ())
 }
 
 #[tauri::command]
 pub fn memory_update_fact(id: i64, text: String) -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    store.update_fact(id, &text)?;
-    mirror_in_background(format!("charlie-fact-{id}"), text.trim().to_string());
-    view_from_store(&store)
+    let view = with_store(|store| {
+        store.update_fact(id, &text)?;
+        view_from_store(store)
+    })?;
+    hindsight::mirror_retain_in_background(format!("charlie-fact-{id}"), text.trim().to_string(), &["kind:fact"]);
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn memory_delete_fact(id: i64) -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    store.delete_fact(id)?;
-    view_from_store(&store)
+    let (view, existed) = with_store(|store| {
+        let existed = store.fact(id)?.is_some();
+        store.delete_fact(id)?;
+        Ok((view_from_store(store)?, existed))
+    })?;
+    if existed {
+        hindsight::mirror_delete_in_background(format!("charlie-fact-{id}"));
+    }
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn memory_set_preference(key: String, value: String) -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    store.set_preference(&key, &value)?;
-    mirror_in_background(format!("charlie-pref-{}", key.trim().replace(' ', "-")), format!("{}: {}", key.trim(), value.trim()));
-    view_from_store(&store)
+    let view = with_store(|store| {
+        store.set_preference(&key, &value)?;
+        view_from_store(store)
+    })?;
+    hindsight::mirror_retain_in_background(
+        format!("charlie-pref-{}", key.trim().replace(' ', "-")),
+        format!("{}: {}", key.trim(), value.trim()),
+        &["kind:pref"],
+    );
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn memory_delete_preference(key: String) -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    store.delete_preference(&key)?;
-    view_from_store(&store)
+    let (view, existed) = with_store(|store| {
+        let existed = store.delete_preference(&key)?;
+        Ok((view_from_store(store)?, existed))
+    })?;
+    if existed {
+        hindsight::mirror_delete_in_background(format!("charlie-pref-{}", key.trim().replace(' ', "-")));
+    }
+    Ok(view)
 }
 
 #[tauri::command]
 pub fn memory_clear_chats() -> Result<MemoryView, String> {
-    let store = Store::open()?;
-    store.clear_chats()?;
-    view_from_store(&store)
+    with_store(|store| {
+        store.clear_chats()?;
+        view_from_store(store)
+    })
 }
 
 #[tauri::command]
 pub async fn memory_search(query: String, limit: Option<usize>) -> Result<Vec<MemoryHit>, String> {
     let limit = limit.unwrap_or(10).clamp(1, 50);
-    if let Some(config) = load_hindsight() {
-        if let Ok(hits) = recall_hindsight(&config, &query, limit).await {
+    if let Some(config) = hindsight::load_hindsight() {
+        if let Ok(hits) = hindsight::recall_hindsight(&config, &query, limit).await {
             if !hits.is_empty() {
                 return Ok(hits);
             }
         }
     }
-    Store::open()?.search(&query, limit)
-}
-
-#[tauri::command]
-pub fn hindsight_status() -> HindsightStatus {
-    let config = load_hindsight();
-    let pending = Store::open().map(|store| store.queue_count()).unwrap_or(0);
-    HindsightStatus {
-        connected: config.is_some(),
-        endpoint: config.as_ref().map(|c| c.endpoint.clone()),
-        bank: config.as_ref().map(|c| c.bank.clone()),
-        pending,
-    }
-}
-
-#[tauri::command]
-pub async fn hindsight_connect(endpoint: String, bank: String, key: String) -> Result<HindsightStatus, String> {
-    let endpoint = crate::brain::endpoint(&endpoint)?;
-    let bank = validate_bank(&bank)?;
-    let key = validate_key(&key)?;
-    let config = HindsightConfig { endpoint, bank, key };
-    probe_hindsight(&config).await?;
-    let items = local_sync_items(&Store::open()?)?;
-    for chunk in items.chunks(20) {
-        let body = retain_body(chunk.iter().map(|(doc, content)| memory_item(content, doc)).collect());
-        hindsight_request(&config, reqwest::Method::POST, "memories", Some(&body), Duration::from_secs(15)).await?;
-    }
-    save_hindsight(&config)?;
-    let _ = flush_queue(&config).await;
-    Ok(hindsight_status())
-}
-
-#[tauri::command]
-pub async fn hindsight_test() -> Result<HindsightStatus, String> {
-    let config = load_hindsight().ok_or("Hindsight is not connected.")?;
-    probe_hindsight(&config).await?;
-    flush_queue(&config).await?;
-    Ok(hindsight_status())
-}
-
-#[tauri::command]
-pub fn hindsight_disconnect() -> Result<HindsightStatus, String> {
-    match std::fs::remove_file(hindsight_path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("Hindsight settings could not be removed.".into()),
-    }
-    if let Ok(store) = Store::open() {
-        let _ = store.clear_queue();
-    }
-    Ok(hindsight_status())
+    with_store(|store| store.search(&query, limit))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn store() -> Store {
         Store::in_memory().expect("memory store")
@@ -793,24 +851,84 @@ mod tests {
     }
 
     #[test]
-    fn bank_and_key_validation_refuses_bad_values() {
-        assert_eq!(validate_bank(" charlie ").unwrap(), "charlie");
-        assert!(validate_bank("").is_err());
-        assert!(validate_bank("bad bank name").is_err());
-        assert_eq!(validate_key("secret-key").unwrap(), "secret-key");
-        assert!(validate_key(" ").is_err());
-        assert!(validate_key("bad\nkey").is_err());
+    fn secret_detection_scans_case_boundaries_and_hex_prefixes() {
+        assert!(looks_sensitive("PASSWORD IS hunter2"));
+        assert!(looks_sensitive("my PRIVATE KEY is here"));
+        assert!(!looks_sensitive("the password hint is blue"));
+        assert!(looks_sensitive("(sk-abcdef1234567890)"), "punctuation is stripped around token prefixes");
+        assert!(!looks_sensitive("sk-short"));
+        assert!(looks_sensitive(&"abcdef0123456789".repeat(2)));
+        assert!(!looks_sensitive(&"a".repeat(31)), "31 chars is below the 32 char token floor");
+        assert!(!looks_sensitive(&"z".repeat(32)), "long non-hex words are not tokens");
+        assert!(!looks_sensitive(&"é".repeat(64)));
     }
 
     #[test]
-    fn sync_items_cover_facts_chats_and_preferences() {
+    fn recall_ranks_a_fact_matching_by_meaning_above_an_unrelated_one() {
         let store = store();
-        let fact = store.add_fact("Likes tea", "user").unwrap();
-        store.add_chat("Hi", "Hello").unwrap();
-        store.set_preference("style", "short").unwrap();
-        let items = local_sync_items(&store).unwrap();
-        assert!(items.iter().any(|(doc, content)| doc == &format!("charlie-fact-{}", fact.id) && content == "Likes tea"));
-        assert!(items.iter().any(|(doc, content)| doc.contains("charlie-chat-") && content.contains("User: Hi")));
-        assert!(items.iter().any(|(doc, _)| doc == "charlie-pref-style"));
+        store.add_fact("The user writes Rust programs", "user").unwrap();
+        store.add_fact("The quarterly budget spreadsheet is ready", "user").unwrap();
+        let query = "programming";
+        let matching = "The user writes Rust programs";
+        assert_eq!(keyword_score(query, matching), 0.0);
+        let vector = embed(query);
+        assert!(cosine(&vector, &embed(matching)) > cosine(&vector, &embed("The quarterly budget spreadsheet is ready")));
+        let ranked = store.ranked_facts(query, &vector, 2).unwrap();
+        assert_eq!(ranked[0], matching);
+        let lines = store.context(Some(query), 1).unwrap();
+        assert!(lines[0].contains("- Fact: The user writes Rust programs"), "{lines:?}");
+    }
+
+    #[test]
+    fn legacy_facts_table_gains_embeddings_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE facts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               text TEXT NOT NULL,
+               source TEXT NOT NULL DEFAULT 'user',
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             INSERT INTO facts (text, source, created_at, updated_at) VALUES ('Legacy fact about blue', 'user', 1, 1);",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let facts = store.facts().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "Legacy fact about blue");
+        let blob: Vec<u8> = store.conn.query_row("SELECT embedding FROM facts WHERE id = ?1", [facts[0].id], |row| row.get(0)).unwrap();
+        assert_eq!(blob.len(), EMBED_DIM * 4);
+        let hits = store.search("blue", 5).unwrap();
+        assert!(hits.iter().any(|hit| hit.text == "Legacy fact about blue"));
+        store.add_fact("New fact about tea", "user").unwrap();
+        assert_eq!(store.facts().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shared_store_opens_once_and_reuses_the_connection() {
+        let shared = SharedStore::new();
+        let opens = std::cell::Cell::new(0);
+        shared
+            .with(
+                || {
+                    opens.set(opens.get() + 1);
+                    Store::in_memory()
+                },
+                |store| store.add_fact("Remember the blue cup", "user").map(|_| ()),
+            )
+            .unwrap();
+        let facts = shared
+            .with(
+                || {
+                    opens.set(opens.get() + 1);
+                    Store::in_memory()
+                },
+                |store| store.facts(),
+            )
+            .unwrap();
+        assert_eq!(opens.get(), 1, "one connection and one schema check for every recall/remember");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "Remember the blue cup");
     }
 }

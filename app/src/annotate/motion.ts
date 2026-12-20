@@ -37,6 +37,10 @@ export function labelIntro(ageMs: number, delayMs: number, introMs: number): { s
   return { scale: 0.85 + 0.15 * easeOutCubic(t), alpha: easeOutCubic(t) };
 }
 
+export function shouldRenderScene3d(activeCount: number, dirty: boolean): boolean {
+  return activeCount > 0 || dirty;
+}
+
 export function floatOffset(seconds: number, phase = 0): number {
   return Math.sin(seconds * 1.35 + phase) * 0.045;
 }

@@ -82,11 +82,6 @@ pub fn select(settings: &BrainSettings) -> Adapter {
     for_kind(settings.brain_kind)
 }
 
-/// The live early lane runs on Live's streamed input transcript.
-pub fn fast_lane_runs_on_live_input(adapter: Adapter) -> bool {
-    adapter.capabilities().streams && adapter.capabilities().hears_audio
-}
-
 /// The transcript companion_ask may hand to the local fast lane before the model; Live voice turns were already streamed and handled by its early lane.
 pub fn local_fast_lane_transcript<'a>(adapter: Adapter, source: &str, streamed: bool, text: Option<&'a str>) -> Option<&'a str> {
     if !matches!(source, "text" | "voice") || (adapter.live_path() && streamed) {
@@ -168,10 +163,6 @@ impl DisconnectNotice {
         Self { announced: false }
     }
 
-    pub const fn announced(self) -> bool {
-        self.announced
-    }
-
     /// Returns the notice once per disconnect period.
     pub fn take<'a>(&mut self, choice: &'a BackupChoice) -> Option<&'a str> {
         if self.announced {
@@ -227,11 +218,8 @@ mod tests {
     #[test]
     fn fast_lane_runs_on_live_transcript() {
         let live = select(&settings(BrainKind::GeminiLive));
-        assert!(fast_lane_runs_on_live_input(live));
-        assert!(!fast_lane_runs_on_live_input(select(&settings(BrainKind::Local))));
         assert_eq!(local_fast_lane_transcript(live, "voice", true, None), None, "streamed Live voice stays with the early lane");
         assert_eq!(local_fast_lane_transcript(live, "text", false, Some("click Save")), Some("click Save"));
-        assert_eq!(crate::local_command::parse_command("click Save").map(|command| command.phrase()), Some("click Save".to_string()));
     }
 
     #[test]
@@ -268,9 +256,7 @@ mod tests {
         let mut notice = DisconnectNotice::new();
         assert_eq!(notice.take(&choice), Some("Gemini Live isn't connected; answering with On this PC."));
         assert_eq!(notice.take(&choice), None);
-        assert!(notice.announced());
         notice.live_worked();
-        assert!(!notice.announced());
         assert_eq!(notice.take(&choice), Some("Gemini Live isn't connected; answering with On this PC."));
 
         let cloud = BrainSettings {

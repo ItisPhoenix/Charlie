@@ -7,10 +7,12 @@ import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
 import { AnnotationPainter, scalePoint } from "../annotate/painter";
 import type { Scene3dPainter } from "../annotate/scene3d";
+import { shouldRenderScene3d } from "../annotate/motion";
 import { groupSteps, parseScript } from "../annotate/script";
-import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d } from "../annotate/types";
+import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d, UiPayload } from "../annotate/types";
+import { UiKit } from "../annotate/uiKit";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
-import { applyTheme } from "../ui/themeMode";
+import { applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 import { debugBoxesEnabled, drawDebugBoxes, type DebugItem, type DebugItemsPayload } from "./debugBoxes";
@@ -43,6 +45,7 @@ button:not(:disabled):hover { filter: brightness(1.07); }
 button:not(:disabled):active { transform: scale(.96); }
 .bubble { position: fixed; max-width: 300px; box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; }
 .bubble.show { opacity: 1; transform: none; }
+.bubble.heard { opacity: .72; font-style: italic; }
 .chat { position: fixed; width: ${CHAT_WIDTH}px; box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
 .chat.show { display: flex; }
 .chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
@@ -136,10 +139,16 @@ export function startOverlay(): void {
   let talking = false;
   let handsFree = false;
   let inside = false;
+  let cursor: Point = { x: innerWidth / 2, y: innerHeight / 2 };
+  let explainedRect: { x: number; y: number; w: number; h: number } | null = null;
+  let lastHeard = "";
   let messageTimer = 0;
   let nextTimer = 0;
   let dirty = true;
   let pointerHeld = false;
+  /** Margin around the chat card and pills that still takes the pointer, in CSS pixels. */
+  const POINTER_PAD = 8;
+  const POINTER_EVERY_MS = 200;
   let frameTimes: number[] = [];
   let prefs: UiPrefs = DEFAULT_PREFS;
   /** The open chat's exchanges; empty when the card is closed. */
@@ -189,6 +198,18 @@ export function startOverlay(): void {
     scene3d?.clear();
   };
 
+  const kit = new UiKit({
+    ensureScene3d,
+    getScene3d: () => scene3d,
+    removeScene3d: (groupId) => scene3d?.remove(groupId),
+    saveNote: (title, text) => invoke<string>("ui_note_save", { title, text }),
+    captureImage: (rect) => invoke<string>("ui_card_image", { x: rect.x, y: rect.y, w: rect.w, h: rect.h }),
+    realModelsEnabled: () => prefs.real3d,
+    onRegionsChanged: () => sendRegions(),
+    viewport: () => ({ width: innerWidth, height: innerHeight }),
+    cursor: () => cursor,
+  });
+
   const followRefresh = new FollowScheduler(
     () =>
       invoke<{ updates: DrawPayload[]; removed: string[] }>("companion_follow_marks").then((result) => {
@@ -205,9 +226,18 @@ export function startOverlay(): void {
     const height = payload.canvasHeight > 0 ? payload.canvasHeight : 720;
     const now = performance.now();
     for (const op of payload.ops) {
-      if (op.kind !== "point") continue;
-      const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
-      comet.flyTo(at.x, at.y, now);
+      if (op.kind === "frame" || op.kind === "target" || op.kind === "circle" || op.kind === "point") {
+        const size = scalePoint(Math.max(12, op.w), Math.max(12, op.h), width, height, innerWidth, innerHeight);
+        if (op.kind === "frame") {
+          const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
+          explainedRect = { x: at.x, y: at.y, w: size.x, h: size.y };
+          comet.flyTo(at.x + size.x / 2, at.y + size.y / 2, now);
+        } else {
+          const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
+          explainedRect = { x: at.x - size.x / 2, y: at.y - size.y / 2, w: size.x, h: size.y };
+          comet.flyTo(at.x, at.y, now);
+        }
+      }
     }
     followRefresh.notify();
     dirty = true;
@@ -218,7 +248,9 @@ export function startOverlay(): void {
     prefs = next;
     comet.showTrail = next.trail;
     applyTheme(next.theme);
+    applyGlass(next.glassNotch);
     if (!debugBoxesEnabled(next)) debugItems = [];
+    kit.realModelsChanged();
     dirty = true;
   };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
@@ -243,18 +275,42 @@ export function startOverlay(): void {
   resize();
   addEventListener("resize", resize);
 
-  const say = (text: string, ms = CAPTION_MS): void => {
+  const say = (text: string, ms = CAPTION_MS, heard = false): void => {
+    bubble.classList.toggle("heard", heard);
     bubble.textContent = text;
     bubble.classList.toggle("show", Boolean(text));
     clearTimeout(messageTimer);
     if (text && ms) messageTimer = window.setTimeout(() => say(""), ms);
   };
 
-  /** The overlay is click-through except while talking or while its own buttons need pointer events. */
+  /** Overlay click-through stays one owner: only its own open chat card, pills and kit item rects take the pointer. */
+  const pointerRegions = (): { x: number; y: number; width: number; height: number }[] => [
+    ...(pointerHeld
+      ? [card, nextBar].flatMap((element) => {
+          if (!element.classList.contains("show")) return [];
+          const rect = element.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return [];
+          return [{ x: rect.left - POINTER_PAD, y: rect.top - POINTER_PAD, width: rect.width + POINTER_PAD * 2, height: rect.height + POINTER_PAD * 2 }];
+        })
+      : []),
+    ...kit.regions().map((rect) => ({ x: rect.x, y: rect.y, width: rect.w, height: rect.h })),
+  ];
+  let sentRegions = "";
+  const sendRegions = (): void => {
+    const regions = pointerRegions();
+    const key = JSON.stringify(regions);
+    if (key === sentRegions) return;
+    sentRegions = key;
+    void invoke("overlay_pointer", { regions }).catch(() => undefined);
+  };
+  // The card grows while a reply streams and moves when reopened, and kit items move/resize, so boxes are re-sent while held.
+  window.setInterval(() => {
+    if (pointerHeld || kit.visibleCount() > 0) sendRegions();
+  }, POINTER_EVERY_MS);
   const holdPointer = (wanted: boolean): void => {
-    if (wanted === pointerHeld) return;
     pointerHeld = wanted;
-    void invoke("overlay_pointer", { capture: wanted }).catch(() => undefined);
+    // Wait one frame so a card just shown or moved reports its final box.
+    requestAnimationFrame(sendRegions);
   };
 
   const clearNext = (): void => {
@@ -313,6 +369,7 @@ export function startOverlay(): void {
     if (!keepMarks) {
       painter.clear();
       clearScene3d();
+      kit.refreshScenes();
     }
   };
 
@@ -489,6 +546,7 @@ export function startOverlay(): void {
   };
 
   void self.listen<Cursor>("companion://cursor", ({ payload }) => {
+    if (payload.inside) cursor = { x: payload.x, y: payload.y };
     if (!payload.inside && !inside) return;
     inside = payload.inside;
     comet.follow(payload.x, payload.y, payload.inside);
@@ -501,12 +559,33 @@ export function startOverlay(): void {
     dirty = true;
   });
 
+  // The user's own words, live, on the monitor where the pointer is; Charlie's reply replaces them.
+  void self.listen<string>("companion://heard", ({ payload }) => {
+    lastHeard = payload;
+    if (inside && prefs.captions === "cursor" && !chatOpen()) {
+      say(payload, CAPTION_MS, true);
+      dirty = true;
+    }
+  });
+
+  void self.listen<UiPayload>("companion://ui", ({ payload }) => {
+    if (kit.applyOps(payload, cursor, explainedRect) > 0) dirty = true;
+  });
+  void self.listen<null>("companion://ui-escape", () => {
+    if (!chatOpen() && kit.closeTop()) dirty = true;
+  });
+
   void self.listen<Say>("companion://say", ({ payload }) => {
     if (!acceptsSay(payload, turn)) return;
+    if (payload.hands_free && payload.say && lastHeard) {
+      kit.newTopic(lastHeard);
+      lastHeard = "";
+    }
     const show = (): void => {
       if (!acceptsSay(payload, turn)) return;
       comet.setState(payload.hands_free ? "listen" : "idle", performance.now());
       if (payload.draw) showDraw(payload.draw);
+      if (payload.say) kit.saySpoken(payload.say);
       for (const scene of payload.scene ?? []) enqueueScene(scene);
       if (payload.next && payload.next.length > 0) showNext(payload.next);
       dirty = true;
@@ -531,6 +610,7 @@ export function startOverlay(): void {
   void self.listen<null>("companion://clear", () => {
     painter.clear();
     clearScene3d();
+    kit.refreshScenes();
     dirty = true;
   });
 
@@ -581,6 +661,9 @@ export function startOverlay(): void {
       talking = false;
       drawingLasso = false;
       say("");
+      const heard = lastHeard;
+      lastHeard = "";
+      if (heard) kit.newTopic(heard);
       if (handsFree) {
         const region = lassoRegion(lasso);
         if (region) void invoke("live_circle", { region });
@@ -608,9 +691,10 @@ export function startOverlay(): void {
   });
 
   addEventListener("pointerdown", (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target && typeof target.closest === "function" && target.closest(".ui-kit-item")) return;
     // While the overlay holds pointer events for its card or pills, a click outside closes them and returns click-through.
     if (card.classList.contains("show") || nextBar.classList.contains("show")) {
-      const target = e.target as Node | null;
       if (target && typeof target.nodeType === "number" && (card.contains(target) || nextBar.contains(target))) return;
       clearNext();
       if (card.classList.contains("show")) closeText();
@@ -632,6 +716,7 @@ export function startOverlay(): void {
   const submit = (): void => {
     const text = input.value.trim();
     if (!text) return;
+    kit.newTopic(text);
     // The card stays open: each answer lands in it and the next question follows on with the chat so far.
     const history = chatHistory(chat);
     input.value = "";
@@ -659,10 +744,13 @@ export function startOverlay(): void {
   });
 
   let lastPerf = performance.now();
+  let raf = 0;
   const frame = (now: number): void => {
-    requestAnimationFrame(frame);
-    scene3d?.render(now, innerWidth, innerHeight);
-    if (!dirty && !comet.animating(now) && !actor.animating(now) && painter.activeCount() === 0 && (scene3d?.activeCount() ?? 0) === 0) return;
+    raf = requestAnimationFrame(frame);
+    if (kit.visibleCount() > 0) kit.render(now);
+    const sceneActive = shouldRenderScene3d(scene3d?.activeCount() ?? 0, false);
+    if (sceneActive) scene3d?.render(now, innerWidth, innerHeight);
+    if (!dirty && !comet.animating(now) && !actor.animating(now) && painter.activeCount() === 0 && !sceneActive && !kit.animating(now)) return;
     const start = performance.now();
     dirty = false;
     comet.update(now);
@@ -685,7 +773,15 @@ export function startOverlay(): void {
       frameTimes = [];
     }
   };
-  requestAnimationFrame(frame);
+  raf = requestAnimationFrame(frame);
+  window.addEventListener(
+    "pagehide",
+    () => {
+      cancelAnimationFrame(raf);
+      scene3d?.dispose();
+    },
+    { once: true },
+  );
 }
 
 function drawLasso(g: CanvasRenderingContext2D, points: readonly Point[]): void {

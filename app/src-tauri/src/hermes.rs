@@ -1,8 +1,9 @@
 //! Hermes Agent connector over its API server (`/v1/runs` plus SSE); URL and API key share one DPAPI file.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,13 +70,15 @@ pub struct Status {
     pub url: Option<String>,
     pub state: &'static str,
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
 #[tauri::command]
 pub fn hermes_status() -> Status {
     let config = load();
     let state = if config.is_some() { crate::lock_recovering(&LINK).0 } else { "unconfigured" };
-    Status { configured: config.is_some(), url: config.map(|c| c.url), state, message: None }
+    Status { configured: config.is_some(), url: config.map(|c| c.url), state, message: None, ms: None }
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -126,7 +129,7 @@ async fn probe(config: &Config) -> Result<(), String> {
 
 /// Saves the Hermes address and key; the Test action checks them with the server.
 #[tauri::command]
-pub fn hermes_save(window: tauri::WebviewWindow, url: String, key: String) -> Result<Status, String> {
+pub fn hermes_save(window: tauri::WebviewWindow, app: tauri::AppHandle, url: String, key: String) -> Result<Status, String> {
     crate::require_window(&window, &["island"])?;
     let url = crate::brain::endpoint(&url)?;
     let key = key.trim().to_owned();
@@ -135,21 +138,26 @@ pub fn hermes_save(window: tauri::WebviewWindow, url: String, key: String) -> Re
     }
     save(&Config { url, key })?;
     note("unverified");
+    crate::capabilities::changed(&app);
     Ok(hermes_status())
 }
 
 #[tauri::command]
-pub async fn hermes_test(window: tauri::WebviewWindow) -> Result<Status, String> {
+pub async fn hermes_test(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Status, String> {
     crate::require_window(&window, &["island"])?;
     let config = load().ok_or_else(|| NOT_CONNECTED.to_string())?;
-    probe(&config).await?;
+    let started = Instant::now();
+    let outcome = probe(&config).await;
+    crate::capabilities::changed(&app);
+    outcome?;
     let mut status = hermes_status();
     status.message = Some("Hermes connected.".into());
+    status.ms = Some(started.elapsed().as_millis() as u64);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn hermes_disconnect(window: tauri::WebviewWindow) -> Result<Status, String> {
+pub fn hermes_disconnect(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Status, String> {
     crate::require_window(&window, &["island"])?;
     match std::fs::remove_file(path()) {
         Ok(()) => {}
@@ -157,6 +165,7 @@ pub fn hermes_disconnect(window: tauri::WebviewWindow) -> Result<Status, String>
         Err(_) => return Err("Hermes settings could not be removed.".into()),
     }
     note("unconfigured");
+    crate::capabilities::changed(&app);
     Ok(hermes_status())
 }
 
@@ -182,6 +191,30 @@ pub enum RunEvent {
     Failed(String),
     Cancelled,
     Control(Control),
+}
+
+/// Pure: a short progress line for tool/interim events on the run stream (not terminal).
+pub(crate) fn progress_line(data: &Value) -> Option<String> {
+    let name = data.get("event").and_then(Value::as_str)?;
+    let clean = |text: &str| {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() > 120 {
+            format!("{}…", line.chars().take(119).collect::<String>())
+        } else {
+            line
+        }
+    };
+    match name {
+        "tool.started" => first_str(data, &["tool"]).map(|tool| clean(&format!("Using {tool}"))),
+        "tool.completed" => first_str(data, &["tool"]).map(|tool| {
+            let bad = data.get("error").is_some_and(|error| !error.is_null());
+            clean(&format!("{} {tool}", if bad { "Failed" } else { "Finished" }))
+        }),
+        "message.interim" => first_str(data, &["text"]).map(clean).filter(|line| !line.is_empty()),
+        "subagent.start" => Some("Started a helper task".into()),
+        "subagent.complete" => Some("Helper task finished".into()),
+        _ => None,
+    }
 }
 
 fn first_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -249,7 +282,155 @@ async fn start_run(config: &Config, text: &str, nonce: &str) -> Result<String, S
     first_str(&body, &["run_id", "id"]).map(str::to_owned).ok_or_else(|| "Hermes did not return a run id.".into())
 }
 
-async fn wait_for_run(config: &Config, run_id: &str) -> Result<String, String> {
+/// Pure: trim and validate a `delegate_reply` call's job id and answer.
+pub(crate) fn validate_delegate_reply(job_id: &str, answer: &str) -> Result<(String, String), String> {
+    let job_id = job_id.trim();
+    let answer = answer.trim();
+    if job_id.is_empty() || job_id.len() > 128 || job_id.chars().any(char::is_control) {
+        return Err("delegate_reply needs a job_id.".into());
+    }
+    if answer.is_empty() || answer.chars().count() > 2000 {
+        return Err("delegate_reply needs an answer of 1 to 2000 characters.".into());
+    }
+    Ok((job_id.to_string(), answer.to_string()))
+}
+
+/// Pure: map a spoken/typed answer onto the Hermes control choice (clarify passes text through).
+pub(crate) fn resolve_control_answer(kind: &ControlKind, choices: &[String], answer: &str) -> Result<String, String> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Err("delegate_reply needs an answer.".into());
+    }
+    if answer.chars().count() > 2000 {
+        return Err("That answer is too long for Hermes.".into());
+    }
+    if *kind == ControlKind::Clarify || choices.is_empty() {
+        return Ok(answer.to_string());
+    }
+    if let Some(choice) = choices.iter().find(|choice| choice.trim().eq_ignore_ascii_case(answer)) {
+        return Ok(choice.clone());
+    }
+    let lower = answer.to_lowercase();
+    let yes = ["yes", "y", "ok", "okay", "allow", "approve", "approved", "go ahead", "do it", "once", "sure"];
+    let no = ["no", "n", "deny", "denied", "reject", "block", "cancel", "stop", "don't", "do not", "never"];
+    let wanted: &[&str] = if yes.contains(&lower.as_str()) {
+        &["once", "allow", "approve", "yes", "accept", "confirm"]
+    } else if no.contains(&lower.as_str()) {
+        &["deny", "reject", "no", "block", "cancel", "decline"]
+    } else {
+        return Err(format!("Answer with one of: {}.", choices.join(", ")));
+    };
+    choices
+        .iter()
+        .find(|choice| {
+            let choice = choice.trim().to_lowercase();
+            wanted.iter().any(|word| choice == *word || choice.starts_with(word) || choice.contains(word))
+        })
+        .cloned()
+        .ok_or_else(|| format!("Answer with one of: {}.", choices.join(", ")))
+}
+
+struct PendingControl {
+    control: Control,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+}
+
+static PENDING_CONTROLS: Mutex<Option<HashMap<String, PendingControl>>> = Mutex::new(None);
+
+fn with_pending<R>(f: impl FnOnce(&mut HashMap<String, PendingControl>) -> R) -> R {
+    let mut slot = crate::lock_recovering(&PENDING_CONTROLS);
+    f(slot.get_or_insert_with(HashMap::new))
+}
+
+/// Answers a pending Hermes approval/clarify question for a delegated job; never resolves an owner-only stop.
+pub(crate) fn reply_pending(job_id: &str, answer: &str) -> Result<String, String> {
+    let (job_id, answer) = validate_delegate_reply(job_id, answer)?;
+    with_pending(|pending| {
+        let Some(entry) = pending.get(&job_id) else {
+            return Err("No Hermes question is waiting for that job.".into());
+        };
+        if crate::act::stops::text_needs_owner(&entry.control.text) {
+            return Err("needs the owner".into());
+        }
+        let resolved = resolve_control_answer(&entry.control.kind, &entry.control.choices, &answer)?;
+        let Some(entry) = pending.remove(&job_id) else {
+            return Err("No Hermes question is waiting for that job.".into());
+        };
+        entry.tx.send(Ok(resolved)).map_err(|_| "Hermes stopped waiting for that answer.".to_string())?;
+        Ok("Sent to Hermes.".into())
+    })
+}
+
+/// Wakes a job waiting on a Hermes question when the job is cancelled.
+pub(crate) fn cancel_pending(job_id: &str) {
+    let entry = with_pending(|pending| pending.remove(job_id));
+    if let Some(entry) = entry {
+        let _ = entry.tx.send(Err("Cancelled.".into()));
+    }
+}
+
+async fn wait_for_answer(control: &Control, job_id: &str, session: u64) -> Result<String, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    with_pending(|pending| {
+        if let Some(old) = pending.remove(job_id) {
+            let _ = old.tx.send(Err("Hermes asked a new question.".into()));
+        }
+        pending.insert(job_id.to_string(), PendingControl { control: control.clone(), tx });
+    });
+    if !crate::live::send_delegate_question(session, job_id, &control.text, &control.choices) {
+        with_pending(|pending| pending.remove(job_id));
+        return Err(format!("Hermes needs input: {}", control.text));
+    }
+    let answer = match tokio::time::timeout(Duration::from_secs(300), rx.recv()).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err("Hermes stopped waiting for that answer.".into()),
+        Err(_) => Err("Hermes question went unanswered.".into()),
+    };
+    with_pending(|pending| pending.remove(job_id));
+    answer
+}
+
+async fn respond_control(config: &Config, run_id: &str, control: &Control, answer: &str) -> Result<(), String> {
+    let (path, mut body) = match control.kind {
+        ControlKind::Approval => (format!("/v1/runs/{run_id}/approval"), json!({ "request_id": control.request_id, "choice": answer })),
+        ControlKind::Clarify => (format!("/v1/runs/{run_id}/clarify"), json!({ "request_id": control.request_id, "answer": answer })),
+    };
+    if let Some(generation) = control.generation {
+        body["execution_generation"] = json!(generation);
+    }
+    let response = request(config, reqwest::Method::POST, &path)?
+        .timeout(CALL_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| reach_error(&error))?;
+    if !response.status().is_success() {
+        return Err(http_error(response.status()));
+    }
+    note("connected");
+    Ok(())
+}
+
+async fn stop_run(config: &Config, run_id: &str) -> Result<(), String> {
+    let response = request(config, reqwest::Method::POST, &format!("/v1/runs/{run_id}/stop"))?
+        .timeout(CALL_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| reach_error(&error))?;
+    if !response.status().is_success() {
+        return Err(http_error(response.status()));
+    }
+    note("connected");
+    Ok(())
+}
+
+async fn wait_for_run<P: FnMut(String)>(
+    config: &Config,
+    run_id: &str,
+    job_id: Option<&str>,
+    session: Option<u64>,
+    on_progress: &mut P,
+) -> Result<String, String> {
     let mut response = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}/events"))?
         .header("accept", "text/event-stream")
         .send()
@@ -260,7 +441,6 @@ async fn wait_for_run(config: &Config, run_id: &str) -> Result<String, String> {
     }
     let mut sse = Sse::default();
     let mut tail = Vec::new();
-    let mut settled: Option<RunEvent> = None;
     while let Some(chunk) = response.chunk().await.map_err(|error| reach_error(&error))? {
         tail.extend_from_slice(&chunk);
         let valid = match std::str::from_utf8(&tail) {
@@ -271,32 +451,47 @@ async fn wait_for_run(config: &Config, run_id: &str) -> Result<String, String> {
         tail.drain(..valid);
         for value in sse.push(&text) {
             match parse_event(&value) {
-                Some(RunEvent::Delta(_)) | None => {}
-                Some(event) => {
-                    settled = Some(event);
-                    break;
+                None | Some(RunEvent::Delta(_)) => {
+                    if let Some(line) = progress_line(&value) {
+                        on_progress(line.chars().take(160).collect());
+                    }
+                }
+                Some(RunEvent::Completed(output)) => return Ok(output),
+                Some(RunEvent::Failed(error)) => return Err(format!("Hermes run failed: {error}")),
+                Some(RunEvent::Cancelled) => return Err("Hermes run was cancelled.".into()),
+                Some(RunEvent::Control(control)) => {
+                    if crate::act::stops::text_needs_owner(&control.text) {
+                        let _ = stop_run(config, run_id).await;
+                        return Err("needs the owner".into());
+                    }
+                    let (Some(job_id), Some(session)) = (job_id, session) else {
+                        return Err(format!("Hermes needs input: {}", control.text));
+                    };
+                    let answer = wait_for_answer(&control, job_id, session).await?;
+                    respond_control(config, run_id, &control, &answer).await?;
                 }
             }
         }
-        if settled.is_some() {
-            break;
-        }
     }
-    match settled {
-        Some(RunEvent::Completed(output)) => Ok(output),
-        Some(RunEvent::Failed(error)) => Err(format!("Hermes run failed: {error}")),
-        Some(RunEvent::Cancelled) => Err("Hermes run was cancelled.".into()),
-        Some(RunEvent::Control(control)) => Err(format!("Hermes needs input: {}", control.text)),
-        _ => Err("Hermes closed the run stream before finishing.".into()),
-    }
+    Err("Hermes closed the run stream before finishing.".into())
 }
 
 /// Runs one long task in Hermes and returns its completed output.
 pub(crate) async fn run_task(task: &str) -> Result<String, String> {
+    run_task_with(task, None, None, |_| {}).await
+}
+
+/// Same as `run_task`, relaying approval/clarify questions into a Live session for `job_id` and reporting progress lines.
+pub(crate) async fn run_task_with<P: FnMut(String) + Send>(
+    task: &str,
+    job_id: Option<&str>,
+    session: Option<u64>,
+    mut on_progress: P,
+) -> Result<String, String> {
     let config = require()?;
     let nonce = uuid::Uuid::new_v4().to_string();
     let run_id = start_run(&config, task, &nonce).await?;
-    wait_for_run(&config, &run_id).await
+    wait_for_run(&config, &run_id, job_id, session, &mut on_progress).await
 }
 
 #[cfg(test)]
@@ -317,6 +512,74 @@ mod tests {
     fn tool_chatter_is_not_an_event() {
         assert_eq!(parse_event(&json!({ "event": "tool.started", "tool": "x" })), None);
         assert_eq!(parse_event(&json!({ "event": "approval.responded", "choice": "once" })), None);
+        assert_eq!(progress_line(&json!({ "event": "tool.started", "tool": "terminal" })).as_deref(), Some("Using terminal"));
+        assert_eq!(progress_line(&json!({ "event": "tool.completed", "tool": "terminal", "error": true })).as_deref(), Some("Failed terminal"));
+        assert_eq!(progress_line(&json!({ "event": "message.interim", "text": "Checking the files now" })).as_deref(), Some("Checking the files now"));
+        let long = progress_line(&json!({ "event": "message.interim", "text": "word ".repeat(60) })).unwrap();
+        assert!(long.chars().count() <= 121, "{}", long.chars().count());
+    }
+
+    #[test]
+    fn delegate_reply_validates_args_and_maps_choices() {
+        assert!(validate_delegate_reply("", "yes").is_err());
+        assert!(validate_delegate_reply("   ", "yes").is_err());
+        assert!(validate_delegate_reply("job", "").is_err());
+        assert!(validate_delegate_reply("job", "   ").is_err());
+        assert!(validate_delegate_reply("job", &"x".repeat(2001)).is_err());
+        assert!(validate_delegate_reply("job\nnext", "yes").is_err());
+        assert!(validate_delegate_reply("job\0", "yes").is_err());
+        assert!(validate_delegate_reply(&"j".repeat(129), "yes").is_err());
+        assert!(validate_delegate_reply(&"j".repeat(128), "yes").is_ok());
+        assert!(validate_delegate_reply("job", &"é".repeat(2000)).is_ok());
+        assert!(validate_delegate_reply("job", &"é".repeat(2001)).is_err(), "answer limit counts characters, not bytes");
+        assert_eq!(validate_delegate_reply(" job ", " once ").unwrap(), ("job".into(), "once".into()));
+        assert_eq!(validate_delegate_reply("job", "  é  ").unwrap().1, "é");
+        let choices = vec!["once".to_string(), "deny".to_string()];
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, "yes").unwrap(), "once");
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, "YES").unwrap(), "once");
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, "no").unwrap(), "deny");
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, "n").unwrap(), "deny");
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, "deny").unwrap(), "deny");
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &choices, " do it ").unwrap(), "once");
+        assert!(resolve_control_answer(&ControlKind::Approval, &choices, "maybe").is_err());
+        assert!(resolve_control_answer(&ControlKind::Approval, &choices, "").is_err());
+        assert!(resolve_control_answer(&ControlKind::Approval, &choices, &"x".repeat(2001)).is_err());
+        assert_eq!(resolve_control_answer(&ControlKind::Approval, &[], "whatever").unwrap(), "whatever");
+        assert_eq!(resolve_control_answer(&ControlKind::Clarify, &choices, "the blue one").unwrap(), "the blue one");
+        assert!(crate::act::stops::text_needs_owner("Enter your password to continue"));
+        assert!(crate::act::stops::text_needs_owner("Complete the CAPTCHA"));
+        assert!(crate::act::stops::text_needs_owner("Type your card number"));
+        assert!(crate::act::stops::text_needs_owner("UAC administrator elevation"));
+        assert!(crate::act::stops::text_needs_owner("rm -rf /"));
+        assert!(!crate::act::stops::text_needs_owner("Run the project tests"));
+        assert_eq!(reply_pending("missing-job", "yes").unwrap_err(), "No Hermes question is waiting for that job.");
+        assert_eq!(reply_pending("", "yes").unwrap_err(), "delegate_reply needs a job_id.");
+    }
+
+    #[test]
+    fn pending_owner_only_question_never_accepts_a_delegate_reply() {
+        let job_id = format!("owner-only-{}", uuid::Uuid::new_v4());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        with_pending(|pending| {
+            pending.insert(
+                job_id.clone(),
+                PendingControl {
+                    control: Control {
+                        request_id: "r1".into(),
+                        generation: None,
+                        kind: ControlKind::Approval,
+                        text: "Type your password to continue".into(),
+                        choices: vec!["once".into(), "deny".into()],
+                    },
+                    tx,
+                },
+            );
+        });
+        assert_eq!(reply_pending(&job_id, "yes").unwrap_err(), "needs the owner");
+        assert!(rx.try_recv().is_err(), "no answer is sent to Hermes");
+        cancel_pending(&job_id);
+        assert!(matches!(rx.try_recv(), Ok(Err(error)) if error == "Cancelled."));
+        assert_eq!(reply_pending(&job_id, "yes").unwrap_err(), "No Hermes question is waiting for that job.");
     }
 
     #[test]

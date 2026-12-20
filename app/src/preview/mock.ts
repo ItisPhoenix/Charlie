@@ -89,12 +89,16 @@ export function installMock(params: URLSearchParams): void {
     chat: "notch",
     trail: true,
     rewind: true,
-    theme: "dark",
-    minimized: false,
+    theme: params.get("theme") ?? "dark",
+    closedStyle: "clock",
     expandPlayer: true,
     debugBoxes: false,
-    glassNotch: false,
+    glassNotch: params.get("glass") === "true",
+    real3d: true,
+    livePillPos: null as [number, number] | null,
+    listeningStopped: false,
   };
+  let autostart = true;
   let voice = {
     stt_model: "stt",
     stt_clean: true,
@@ -130,11 +134,6 @@ export function installMock(params: URLSearchParams): void {
   };
   let behavior = {
     mode: "drive",
-    dry_run: false,
-    confirm_send: true,
-    confirm_delete: true,
-    confirm_pay: true,
-    confirm_shell: true,
     judge_enabled: true,
   };
   const dictation = {
@@ -178,10 +177,44 @@ export function installMock(params: URLSearchParams): void {
   const callbacks = new Map<number, unknown>();
   const internals = {
     invoke: (cmd: string, args: Record<string, unknown> = {}) => {
+      const mockHindsightSettings = {
+        memory_mode: "hybrid",
+        auto_retain: true,
+        auto_recall: true,
+        recall_sync: false,
+        retain_tags: ["charlie"],
+        retain_context: "conversation between Charlie and the user",
+        recall_tags: [],
+        recall_tags_match: "any",
+        recall_exclude_tags: ["private"],
+        recall_types: ["observation", "world", "experience"],
+        recall_budget: "low",
+        recall_max_tokens: 1024,
+        recall_max_items: 8,
+        upload_on_connect: "ask",
+        timeline_sync: true,
+      };
+      const mockHindsightCounts = { facts: 12, chats: 4, prefs: 3, skills: 2, timeline: 8 };
+      let mockHindsight: Record<string, unknown> = {
+        connected: false,
+        endpoint: null,
+        bank: null,
+        pending: 0,
+        saved: false,
+        key_saved: false,
+        upload_prompt: false,
+        upload_counts: mockHindsightCounts,
+        settings: mockHindsightSettings,
+      };
       const handlers: Record<string, Handler> = {
         "plugin:app|version": () => "0.2.0",
         "plugin:event|listen": () => nextCallback++,
         "plugin:event|unlisten": () => null,
+        autostart_get: () => autostart,
+        autostart_set: (input) => {
+          autostart = Boolean(input.enabled);
+          return autostart;
+        },
         brain_providers: () => providers,
         brain_settings: () => brain,
         brain_save: (input) => {
@@ -189,6 +222,8 @@ export function installMock(params: URLSearchParams): void {
           return null;
         },
         brain_models: () => ["LFM3 Omni 2B"],
+        brain_ping: () => ({ ok: true, ms: 840 }),
+        cli_ping: () => ({ ok: true, ms: 840 }),
         live_models: () => ["Gemini 2.5 Flash Live"],
         brain_cli_account: () => ({ installed: false, signed_in: false, connected: false, who: "" }),
         brain_cli_connect: () => ({ installed: true, signed_in: true, connected: true, who: "Codex" }),
@@ -242,11 +277,6 @@ export function installMock(params: URLSearchParams): void {
         behavior_save: (input) => {
           behavior = {
             mode: String(input.mode ?? "drive"),
-            dry_run: Boolean(input.dryRun),
-            confirm_send: Boolean(input.confirmSend),
-            confirm_delete: Boolean(input.confirmDelete),
-            confirm_pay: Boolean(input.confirmPay),
-            confirm_shell: Boolean(input.confirmShell),
             judge_enabled: input.judgeEnabled === undefined ? behavior.judge_enabled : Boolean(input.judgeEnabled),
           };
           return behavior;
@@ -256,6 +286,8 @@ export function installMock(params: URLSearchParams): void {
           prefs = { ...prefs, ...(input.prefs as typeof prefs) };
           return null;
         },
+        models3d_find: () => ({ status: "none" }),
+        models3d_file: () => new ArrayBuffer(0),
         dock_get: () => dock,
         dock_set: (input) => {
           dock = (input.apps as string[]) ?? [];
@@ -272,12 +304,65 @@ export function installMock(params: URLSearchParams): void {
         onboarding_mic_level: () => 0.2,
         onboarding_mic_name: () => "Headset Microphone (USB)",
         onboarding_screen_check: () => ({ width: 1920, height: 1080, ms: 42, image: "" }),
-        onboarding_ask_count: () => 0,
+        tinyfish_status: () => ({ connected: false }),
+        tinyfish_save: () => ({ connected: true }),
+        tinyfish_test: () => ({ ok: true, ms: 840 }),
+        tinyfish_disconnect: () => ({ connected: false }),
         hermes_status: () => ({ configured: false, url: null, state: "unconfigured", message: null }),
+        hermes_save: () => ({ configured: true, url: "http://127.0.0.1:8080", state: "unverified", message: null }),
+        hermes_test: () => ({ configured: true, url: "http://127.0.0.1:8080", state: "connected", message: null, ms: 840 }),
+        hermes_disconnect: () => ({ configured: false, url: null, state: "unconfigured", message: null }),
+        hindsight_status: () => mockHindsight,
+        hindsight_connect: () => {
+          mockHindsight = {
+            ...mockHindsight,
+            connected: true,
+            endpoint: "https://your-hindsight-server",
+            bank: "my-bank",
+            pending: 0,
+            saved: true,
+            key_saved: true,
+            upload_prompt: true,
+          };
+          return mockHindsight;
+        },
+        hindsight_test: () => ({ ...mockHindsight, connected: true, endpoint: "https://your-hindsight-server", bank: "my-bank", pending: 0, ms: 840 }),
+        hindsight_disconnect: () => {
+          mockHindsight = { ...mockHindsight, connected: false, endpoint: null, bank: null, pending: 0, saved: false, key_saved: false, upload_prompt: false };
+          return mockHindsight;
+        },
+        hindsight_remove_key: () => {
+          mockHindsight = { ...mockHindsight, key_saved: false };
+          return mockHindsight;
+        },
+        hindsight_save_settings: (input) => {
+          const patch = typeof input.settings === "object" && input.settings !== null ? input.settings : {};
+          mockHindsight = { ...mockHindsight, settings: { ...mockHindsightSettings, ...patch } };
+          return mockHindsight;
+        },
+        hindsight_upload: (input) => {
+          mockHindsight = { ...mockHindsight, upload_prompt: false, settings: { ...mockHindsightSettings, upload_on_connect: input.choice } };
+          return mockHindsight;
+        },
         routines_list: () => [],
         routines_add: () => [],
         routines_toggle: () => [],
         routines_remove: () => [],
+        jobs_list: () => [],
+        jobs_cancel: () => [],
+        live_pill_state: () => ({ visible: false, state: null }),
+        live_pill_moved: () => null,
+        live_set_paused: () => true,
+        live_set_screen_paused: () => true,
+        live_stop_now: () => null,
+        listening_stop: () => {
+          prefs = { ...prefs, listeningStopped: true };
+          return null;
+        },
+        listening_start: () => {
+          prefs = { ...prefs, listeningStopped: false };
+          return null;
+        },
       };
       const handler = handlers[cmd];
       if (!handler) return Promise.reject(new Error(`Unavailable in preview: ${cmd}`));

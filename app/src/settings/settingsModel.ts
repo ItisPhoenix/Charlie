@@ -1,6 +1,7 @@
 import type { ListenStyle } from "../notch/model";
+import type { BrainKind } from "./brainUrl";
 
-export type PageId = "brain" | "voice" | "control" | "island" | "downloads" | "shortcuts" | "advanced" | "diagnostics" | "about";
+export type PageId = "brain" | "voice" | "control" | "island" | "downloads" | "shortcuts" | "connections" | "advanced" | "diagnostics" | "about";
 
 export interface PageDef {
   id: PageId;
@@ -9,7 +10,7 @@ export interface PageDef {
   icon: string;
 }
 
-/** The nine Settings pages in the approved Ink order, with the mockup's exact names, lines and icons. */
+/** The ten Settings pages in the approved Ink order, with exact names, lines and icons. */
 export const PAGES: readonly PageDef[] = [
   { id: "brain", name: "Brain", line: "Which AI thinks and answers for Charlie.", icon: "M9 4a3 3 0 0 0-3 3v.5A3 3 0 0 0 4 10.4 3 3 0 0 0 5 16a3 3 0 0 0 4 3V4zM15 4a3 3 0 0 1 3 3v.5a3 3 0 0 1 2 2.9 3 3 0 0 1-1 5.6 3 3 0 0 1-4 3V4z" },
   { id: "voice", name: "Voice", line: "How Charlie hears you and how it sounds. Models run on this PC.", icon: "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3" },
@@ -17,7 +18,8 @@ export const PAGES: readonly PageDef[] = [
   { id: "island", name: "Island", line: "The notch, the island and where text shows.", icon: "M3 5h18v14H3zM9 5v2.5a1.5 1.5 0 0 0 1.5 1.5h3A1.5 1.5 0 0 0 15 7.5V5" },
   { id: "downloads", name: "Downloads", line: "Other models Charlie runs on this PC.", icon: "M12 4v11M7 10l5 5 5-5M5 20h14" },
   { id: "shortcuts", name: "Shortcuts", line: "Keys that work anywhere.", icon: "M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8" },
-  { id: "advanced", name: "Advanced", line: "Long tasks, coding apps and the click check.", icon: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" },
+  { id: "connections", name: "Connections", line: "Web search, Hermes and Hindsight memory.", icon: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" },
+  { id: "advanced", name: "Advanced", line: "Click check and routines.", icon: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" },
   { id: "diagnostics", name: "Diagnostics", line: "Help when something is not working.", icon: "M3 12h4l2-5 4 10 2-5h6" },
   { id: "about", name: "About", line: "Version, updates and the welcome tour.", icon: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01" },
 ];
@@ -33,6 +35,17 @@ export const BRAIN_HINTS: Record<string, string> = {
   cloud: "Pick from 26 services. You need a key from that service.",
   gemini_live: "Talks back fast and sees your screen. Needs a Gemini key.",
 };
+
+/** The provider saved with the brain: a Gemini Live coding-app backup reuses cliProvider. */
+export function brainProvider(kind: BrainKind, backupBrain: string | null | undefined, cliProvider: "codex" | "claude"): "compatible" | "codex" | "claude" {
+  return kind === "cli" || (kind === "gemini_live" && backupBrain === "cli") ? cliProvider : "compatible";
+}
+
+/** The Classic endpoint kind whose URL/model/key a brain saves; Gemini Live borrows them for a local or cloud backup. */
+export function brainEndpointKind(kind: BrainKind, backupBrain: string | null | undefined): BrainKind {
+  if (kind !== "gemini_live") return kind;
+  return backupBrain === "local" || backupBrain === "cloud" ? backupBrain : kind;
+}
 
 export const LOCAL_APPS = [
   { value: "lmstudio", label: "LM Studio" },
@@ -81,10 +94,6 @@ export const BACKUP_BRAIN_OPTIONS = [
   { value: "cli", label: "Coding app" },
 ] as const;
 
-export function backupBrainLabel(value: string | null | undefined): string {
-  return BACKUP_BRAIN_OPTIONS.find((option) => option.value === (value ?? "none"))?.label ?? "None";
-}
-
 export const LISTEN_OPTIONS: ReadonlyArray<{ value: ListenStyle; label: string }> = [
   { value: "hold", label: "Hold key only" },
   { value: "wake", label: "Wake word" },
@@ -116,6 +125,26 @@ export const AUDIO_OUTPUT_OPTIONS = [
   { value: "earphones", label: "Earphones" },
   { value: "speakers", label: "Speakers" },
 ] as const;
+
+/** The Windows default output detected for the Auto choice; matches `audio://output` and `audio_output_state`. */
+export type DetectedOutput = {
+  kind: "earphones" | "speakers";
+  name: string;
+  bluetooth: boolean;
+};
+
+/** Saved audio_output values: Auto is the default, legacy earphones/speakers stay selected. */
+export function audioOutputSetting(value: string | null | undefined): string {
+  const normalized = (value ?? "").trim().toLowerCase();
+  return normalized === "earphones" || normalized === "speakers" ? normalized : "auto";
+}
+
+/** Small line under Play through on Auto: names the detected output and Bluetooth. */
+export function audioOutputNote(setting: string, detected: DetectedOutput | null): string | null {
+  if (audioOutputSetting(setting) !== "auto" || !detected) return null;
+  const kind = detected.kind === "earphones" ? "Earphones" : "Speakers";
+  return detected.bluetooth ? `Auto · ${kind} (Bluetooth)` : `Auto · ${kind}`;
+}
 
 export const DICTATION_LANGUAGES = [
   { value: "auto", label: "Auto-detect" },
@@ -157,6 +186,11 @@ export const THEME_OPTIONS = [
   { value: "system", label: "System" },
 ] as const;
 
+export const CLOSED_STYLE_OPTIONS = [
+  { value: "clock", label: "Clock" },
+  { value: "line", label: "Minimized line" },
+] as const;
+
 export const CONTROL_MODE_OPTIONS = [
   { value: "drive", label: "Hands on" },
   { value: "background", label: "Background" },
@@ -168,10 +202,49 @@ export function controlModeNote(mode: string): string {
     : "Charlie moves your mouse and types. Touch the mouse to pause it, press Esc to stop.";
 }
 
+export const HINDSIGHT_MEMORY_MODE_OPTIONS = [
+  { value: "hybrid", label: "Hybrid" },
+  { value: "context", label: "Context" },
+  { value: "tools", label: "Tools" },
+] as const;
+
+export const HINDSIGHT_BUDGET_OPTIONS = [
+  { value: "low", label: "Low" },
+  { value: "mid", label: "Mid" },
+  { value: "high", label: "High" },
+] as const;
+
+/** Comma-separated tags for the Hindsight advanced fields. */
+export function splitTags(value: string): string[] {
+  return value
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0);
+}
+
+export function joinTags(tags: readonly string[] | undefined): string {
+  return (tags ?? []).join(", ");
+}
+
+/** Status line for the Hindsight connection row: connected state, bank and pending queue count. */
+export function hindsightStatusLine(connected: boolean | undefined, bank: string | null | undefined, pending: number | undefined): string {
+  if (!connected) return "Not connected";
+  const parts = ["Connected"];
+  if (bank) parts.push(bank);
+  if (pending !== undefined) parts.push(`${pending} pending`);
+  return parts.join(" · ");
+}
+
 export const CLI_APP_OPTIONS = [
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude Code" },
 ] as const;
+
+/** Formats a Test round trip: milliseconds under a second, one-decimal seconds at 1000 ms and above. */
+export function formatLatency(ms: number): string {
+  const value = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value} ms`;
+}
 
 export function cliAppName(provider: string): string {
   return provider === "claude" ? "Claude Code" : "Codex";

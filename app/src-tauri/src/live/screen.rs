@@ -145,10 +145,17 @@ fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: In
     LiveCapture { jpeg, items: text, screen, pixels }
 }
 
-/// Even on a still picture, refresh items every so often so accessibility-only changes are still noticed.
-const UNCHANGED_FULL_EVERY: u32 = 10;
-
 #[allow(clippy::too_many_arguments)]
+/// Forced looks bypass the 1 s upload throttle; changed frames wait for the next upload tick instead of being dropped.
+fn upload_due(now: Instant, last_upload: Instant, forced: bool) -> bool {
+    forced || now.duration_since(last_upload) >= UPLOAD_EVERY
+}
+
+async fn send_jpeg(sink: &Sink, jpeg: &[u8]) -> bool {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    send_out(sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_ok()
+}
+
 pub(super) async fn screen_loop(
     sink: Sink,
     stop: Arc<AtomicBool>,
@@ -156,14 +163,14 @@ pub(super) async fn screen_loop(
     view: Arc<StdMutex<SessionView>>,
     owner: Arc<StdMutex<OwnerState>>,
     mut gate: crate::frame_gate::FrameGate,
-    _activity: Arc<Activity>,
+    activity: Arc<Activity>,
     share: ScreenShare,
 ) {
     let mut forced_pending = false;
-    let mut unchanged_ticks = 0u32;
     let mut last_full = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut last_upload = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut requests = ScreenRequests::default();
+    let mut pending: Option<(Monitor, crate::platform::capture_dxgi::CapturedFrame, crate::frame_gate::PixelSignature)> = None;
     loop {
         let mut monitor_override: Option<Monitor> = None;
         let mut focus = crate::act::Focus::default();
@@ -181,7 +188,7 @@ pub(super) async fn screen_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if screen_paused() {
+        if screen_paused() || activity.paused_for_screen() {
             continue;
         }
         if SCREEN_REQUESTED.swap(false, Ordering::AcqRel) {
@@ -200,61 +207,149 @@ pub(super) async fn screen_loop(
             latest.monitor = Some(monitor);
             continue;
         }
-        let observed = tauri::async_runtime::spawn_blocking(move || {
-            crate::platform::screen_capture::capture_monitor_observation(monitor).map(|frame| {
-                let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
-                (frame, pixels)
+        if pending.as_ref().is_some_and(|(pending_monitor, _, _)| *pending_monitor != monitor) {
+            pending = None;
+        }
+        if forced || last_full.elapsed() >= FULL_CAPTURE_EVERY || pending.is_none() {
+            last_full = Instant::now();
+            let observed = tauri::async_runtime::spawn_blocking(move || {
+                crate::platform::screen_capture::capture_monitor_observation_if_new(monitor).map(|frame| {
+                    frame.map(|frame| {
+                        let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+                        (frame, pixels)
+                    })
+                })
             })
-        })
-        .await;
-        let capture = match observed {
-            Ok(Some((frame, pixels))) => {
-                if !forced && last_full.elapsed() < FULL_CAPTURE_EVERY {
+            .await;
+            match observed {
+                Ok(Ok(Some((frame, pixels)))) => {
+                    if forced || !gate.pixels_unchanged(&pixels) {
+                        pending = Some((monitor, frame, pixels));
+                    } else {
+                        pending = None;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    if forced && pending.is_none() {
+                        let captured = tauri::async_runtime::spawn_blocking(move || {
+                            crate::platform::screen_capture::capture_monitor_observation(monitor).map(|frame| {
+                                let pixels = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+                                (frame, pixels)
+                            })
+                        })
+                        .await;
+                        if let Ok(Some((frame, pixels))) = captured {
+                            pending = Some((monitor, frame, pixels));
+                        }
+                    }
+                }
+                Ok(Err(_)) => {
+                    if forced {
+                        let started = Instant::now();
+                        let capture = tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await;
+                        if let Ok(capture) = capture {
+                            if let Some(jpeg) = &capture.jpeg {
+                                let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
+                                if step.send_image {
+                                    if !send_jpeg(&sink, jpeg).await {
+                                        break;
+                                    }
+                                    gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
+                                    last_upload = Instant::now();
+                                    let mut latest = crate::lock_recovering(&view);
+                                    latest.monitor = Some(monitor);
+                                    latest.jpeg = Some(jpeg.clone());
+                                    if let Some(items) = &capture.items {
+                                        latest.items = Some(items.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                if !forced && gate.pixels_unchanged(&pixels) && unchanged_ticks < UNCHANGED_FULL_EVERY {
-                    unchanged_ticks += 1;
-                    let _ = gate.observe(crate::frame_gate::GateMode::Live, Some(&pixels), None, false, 0);
-                    continue;
-                }
-                unchanged_ticks = 0;
-                last_full = Instant::now();
-                let started = Instant::now();
-                let want_jpeg = last_upload.elapsed() >= UPLOAD_EVERY;
-                tauri::async_runtime::spawn_blocking(move || capture_live_frame(monitor, frame, pixels, focus, started, want_jpeg)).await
+                Err(_) => continue,
             }
-            Ok(None) => {
-                unchanged_ticks = 0;
-                let started = Instant::now();
-                tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await
-            }
-            Err(_) => continue,
-        };
+        }
+        if !upload_due(Instant::now(), last_upload, forced) {
+            continue;
+        }
+        let Some((pending_monitor, frame, pixels)) = pending.take() else { continue };
+        let started = Instant::now();
+        let capture = tauri::async_runtime::spawn_blocking(move || capture_live_frame(pending_monitor, frame, pixels, focus, started, true)).await;
         let capture = match capture {
             Ok(capture) => capture,
             Err(_) => continue,
         };
-        let bytes = capture.jpeg.as_ref().map_or(0, Vec::len);
-        let step = gate.observe(crate::frame_gate::GateMode::Live, capture.pixels.as_ref(), capture.screen.as_ref(), forced, bytes);
-        if step.forced || step.pixels_changed || step.items_changed {
-            let mut latest = crate::lock_recovering(&view);
-            latest.monitor = Some(monitor);
-            if let Some(jpeg) = &capture.jpeg {
-                latest.jpeg = Some(jpeg.clone());
-            }
-            if let Some(items) = &capture.items {
-                latest.items = Some(items.clone());
-            }
+        let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
+        if !step.send_image {
+            continue;
         }
-        let should_upload = last_upload.elapsed() >= UPLOAD_EVERY;
-        if step.send_image && should_upload {
-            last_upload = Instant::now();
-            if let Some(jpeg) = &capture.jpeg {
-                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                if send_out(&sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_err() {
-                    break;
-                }
-            }
+        let Some(jpeg) = &capture.jpeg else { continue };
+        if !send_jpeg(&sink, jpeg).await {
+            break;
         }
+        gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
+        last_upload = Instant::now();
+        let mut latest = crate::lock_recovering(&view);
+        latest.monitor = Some(pending_monitor);
+        latest.jpeg = Some(jpeg.clone());
+        if let Some(items) = &capture.items {
+            latest.items = Some(items.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_throttle_waits_one_second_but_forced_looks_bypass_it() {
+        let last = Instant::now();
+        let after_200ms = last + Duration::from_millis(200);
+        let after_1000ms = last + UPLOAD_EVERY;
+        assert!(!upload_due(after_200ms, last, false), "a changed frame inside the throttle waits for the next tick instead of being dropped");
+        assert!(upload_due(after_1000ms, last, false));
+        assert!(upload_due(after_200ms, last, true), "forced looks bypass the 1 s upload throttle");
+    }
+
+    #[test]
+    fn change_after_upload_survives_a_static_screen_and_forced_look_sends_within_a_second() {
+        let path = std::env::temp_dir().join(format!("charlie-live-gate-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut gate = crate::frame_gate::FrameGate::with_log_path(2.0, path.clone());
+        let (width, height) = (64u32, 36u32);
+        let first_pixels = crate::frame_gate::pixel_signature(&vec![90u8; (width * height * 4) as usize], width, height);
+        let screen = crate::act::ScreenSummary {
+            generation: 1,
+            items: vec![crate::act::ItemSnapshot { id: 1, source: "uia", role: "button", name: "Save".into(), value: String::new(), rect: (0, 0, 80, 32) }],
+            focused: String::new(),
+            foreground: 1,
+        };
+        let first = gate.preview_live(Some(&first_pixels), Some(&screen), true);
+        gate.commit_live_send(Some(&first_pixels), Some(&screen), &first, 600);
+        let last_upload = Instant::now();
+        let mut changed_frame = vec![90u8; (width * height * 4) as usize];
+        for pixel in changed_frame[..400].chunks_exact_mut(4) {
+            pixel[0] = 240;
+            pixel[1] = 240;
+            pixel[2] = 240;
+        }
+        let changed = crate::frame_gate::pixel_signature(&changed_frame, width, height);
+        // 200 ms after the upload the change must wait, not move the baseline; the screen is static afterwards.
+        assert!(!upload_due(last_upload + Duration::from_millis(200), last_upload, false));
+        let waiting = gate.preview_live(Some(&changed), Some(&screen), false);
+        assert!(waiting.send_image);
+        assert!(gate.preview_live(Some(&changed), Some(&screen), false).send_image, "baseline stayed on the last sent frame");
+        assert!(upload_due(last_upload + UPLOAD_EVERY, last_upload, false));
+        let sent = gate.preview_live(Some(&changed), Some(&screen), false);
+        assert!(sent.send_image);
+        gate.commit_live_send(Some(&changed), Some(&screen), &sent, 700);
+        assert!(!gate.preview_live(Some(&changed), Some(&screen), false).send_image, "once sent, a still screen is unchanged");
+        // A forced look within 1 s of the upload still encodes and sends the same screen.
+        let forced = gate.preview_live(Some(&changed), Some(&screen), true);
+        assert!(forced.send_image && forced.forced);
+        assert!(upload_due(last_upload + Duration::from_millis(300), last_upload, true));
+        let _ = std::fs::remove_file(path);
     }
 }

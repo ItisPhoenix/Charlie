@@ -206,30 +206,6 @@ impl Drop for MapGuard<'_> {
     }
 }
 
-/// Balances one `CoInitializeEx` call. `S_OK` and `S_FALSE` both count
-/// as a successful initialization and need a matching `CoUninitialize`;
-/// a failed/mismatched-mode call must not be balanced.
-#[cfg(windows)]
-struct ComInitGuard(bool);
-
-#[cfg(windows)]
-impl ComInitGuard {
-    fn new() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 #[cfg(windows)]
 static SESSION: std::sync::Mutex<Option<DxgiSession>> = std::sync::Mutex::new(None);
 
@@ -542,7 +518,32 @@ fn capture_inner(
     monitor: Option<(i32, i32, u32, u32)>,
     fresh_timeout: Option<u32>,
 ) -> Result<CapturedFrame, String> {
-    let _com = ComInitGuard::new();
+    capture_inner_mode(monitor, fresh_timeout, true)?.ok_or_else(|| "DXGI capture failed".to_string())
+}
+
+/// Non-blocking acquire for the live screen loop: `Ok(None)` means DXGI had no new desktop frame (cached frame not cloned).
+#[cfg(windows)]
+fn capture_inner_if_new(monitor: Option<(i32, i32, u32, u32)>) -> Result<Option<CapturedFrame>, String> {
+    capture_inner_mode(monitor, None, false)
+}
+
+#[cfg(windows)]
+fn capture_inner_mode(
+    monitor: Option<(i32, i32, u32, u32)>,
+    fresh_timeout: Option<u32>,
+    allow_cached: bool,
+) -> Result<Option<CapturedFrame>, String> {
+    crate::platform::com::on_com_thread(move || {
+        capture_inner_mode_on_com(monitor, fresh_timeout, allow_cached)
+    })
+}
+
+#[cfg(windows)]
+fn capture_inner_mode_on_com(
+    monitor: Option<(i32, i32, u32, u32)>,
+    fresh_timeout: Option<u32>,
+    allow_cached: bool,
+) -> Result<Option<CapturedFrame>, String> {
     let mut guard = crate::lock_recovering(&SESSION);
     // Idle teardown happens here, on the next capture call, so no
     // sleeping thread is needed. The cached frame survives teardown.
@@ -563,7 +564,7 @@ fn capture_inner(
             *guard = None;
             match unsafe { create_session(monitor) } {
                 Ok(session) => *guard = Some(session),
-                Err(error) => return gdi_fallback(monitor, &error),
+                Err(error) => return gdi_fallback(monitor, &error).map(Some),
             }
         }
         let session = guard.as_mut().ok_or("DXGI session unavailable")?;
@@ -575,7 +576,7 @@ fn capture_inner(
         match unsafe { acquire_frame(session, first_timeout) } {
             Ok(frame) => {
                 store_cached_frame(&frame);
-                return Ok(frame);
+                return Ok(Some(frame));
             }
             Err(AcquireError::Timeout) => {
                 if fresh_timeout.is_some() {
@@ -585,11 +586,34 @@ fn capture_inner(
                     return gdi_fallback(
                         monitor.or(Some(session_monitor)),
                         "no fresh DXGI frame after overlay hide",
-                    );
+                    )
+                    .map(Some);
+                }
+                if !allow_cached {
+                    if !recreated_this_call {
+                        return Ok(None);
+                    }
+                    // A freshly created session waits once for its first live frame; a static desktop
+                    // still needs that one baseline frame, so GDI reads the live screen.
+                    return match unsafe { acquire_frame(session, INITIAL_FRAME_TIMEOUT_MS) } {
+                        Ok(frame) => {
+                            store_cached_frame(&frame);
+                            Ok(Some(frame))
+                        }
+                        Err(AcquireError::Timeout) => gdi_fallback(
+                            monitor.or(Some(session_monitor)),
+                            "desktop did not produce a frame before timeout",
+                        )
+                        .map(Some),
+                        Err(AcquireError::Other(error)) => {
+                            *guard = None;
+                            gdi_fallback(monitor.or(Some(session_monitor)), &error).map(Some)
+                        }
+                    };
                 }
                 if !recreated_this_call {
                     if let Some(frame) = cached_frame_for(session_monitor) {
-                        return Ok(frame);
+                        return Ok(Some(frame));
                     }
                 }
                 // A freshly recreated session must not reuse a pre-teardown
@@ -598,18 +622,20 @@ fn capture_inner(
                 match unsafe { acquire_frame(session, INITIAL_FRAME_TIMEOUT_MS) } {
                     Ok(frame) => {
                         store_cached_frame(&frame);
-                        return Ok(frame);
+                        return Ok(Some(frame));
                     }
                     Err(AcquireError::Timeout) => {
                         return gdi_fallback(
                             monitor.or(Some(session_monitor)),
                             "desktop did not produce a frame before timeout",
-                        );
+                        )
+                        .map(Some);
                     }
                     Err(AcquireError::Other(error)) => {
                         *guard = None;
                         if attempt == 1 {
-                            return gdi_fallback(monitor.or(Some(session_monitor)), &error);
+                            return gdi_fallback(monitor.or(Some(session_monitor)), &error)
+                                .map(Some);
                         }
                     }
                 }
@@ -617,7 +643,7 @@ fn capture_inner(
             Err(AcquireError::Other(error)) => {
                 *guard = None;
                 if attempt == 1 {
-                    return gdi_fallback(monitor.or(Some(session_monitor)), &error);
+                    return gdi_fallback(monitor.or(Some(session_monitor)), &error).map(Some);
                 }
             }
         }
@@ -633,6 +659,17 @@ pub(crate) fn windows_capture_monitor_bgra(
         return windows_capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS);
     }
     capture_inner(monitor, None)
+}
+
+/// Returns `Ok(None)` when DXGI delivered no new desktop frame, so static-screen ticks skip capture work.
+#[cfg(windows)]
+pub(crate) fn windows_capture_monitor_bgra_if_new(
+    monitor: Option<(i32, i32, u32, u32)>,
+) -> Result<Option<CapturedFrame>, String> {
+    if OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return windows_capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS).map(Some);
+    }
+    capture_inner_if_new(monitor)
 }
 
 /// Capture waiting up to `timeout_ms` for a genuinely new frame. Never
@@ -675,28 +712,28 @@ pub(crate) fn prewarm_active_monitor() -> Result<(), String> {
     Capture::prewarm(backend())
 }
 
-/// Set WIC JPEG `ImageQuality` to 85 (0.85) on the encoder options bag.
-/// Best-effort: without it WIC uses its default quality.
+/// Set WIC JPEG `ImageQuality` to 0.80 (`VT_R4` in `0.0..=1.0`) on the encoder options bag.
+/// WIC ignores `VT_I4`, so using `VT_R4` keeps text crisp while cutting frame bloat.
 #[cfg(windows)]
 unsafe fn set_jpeg_quality(
     options: &windows::Win32::System::Com::StructuredStorage::IPropertyBag2,
 ) {
     use windows::core::PWSTR;
     use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
-    use windows::Win32::System::Variant::VT_I4;
+    use windows::Win32::System::Variant::VT_R4;
     let mut name: Vec<u16> = "ImageQuality"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let bag = PROPBAG2 {
         dwType: 1, // PROPBAG_TYPE_PROPERTY
-        vt: VT_I4,
+        vt: VT_R4,
         cfType: 0,
         dwHint: 0,
         pstrName: PWSTR(name.as_mut_ptr()),
         clsid: windows::core::GUID::zeroed(),
     };
-    let quality = windows::core::VARIANT::from(85i32);
+    let quality = windows::core::VARIANT::from(0.80f32);
     let _ = options.Write(1, &bag, &quality);
 }
 
@@ -705,6 +742,21 @@ unsafe fn set_jpeg_quality(
 /// is made when the encoder accepts the caller's layout directly.
 #[cfg(windows)]
 unsafe fn jpeg_encode_wic<'a, F>(
+    width: u32,
+    height: u32,
+    requested: windows::core::GUID,
+    prepare: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnOnce(&windows::core::GUID) -> Result<(std::borrow::Cow<'a, [u8]>, u32), String> + Send,
+{
+    crate::platform::com::on_com_thread(move || unsafe {
+        jpeg_encode_wic_on_com(width, height, requested, prepare)
+    })
+}
+
+#[cfg(windows)]
+unsafe fn jpeg_encode_wic_on_com<'a, F>(
     width: u32,
     height: u32,
     requested: windows::core::GUID,
@@ -721,7 +773,6 @@ where
     if width == 0 || height == 0 {
         return Err("JPEG source pixels invalid".into());
     }
-    let _com = ComInitGuard::new();
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("WIC factory failed: {e}"))?;

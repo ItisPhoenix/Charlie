@@ -1,4 +1,4 @@
-import type { DrawOp, DrawOpKind, Part3d, Scene3d } from "./types";
+import type { DrawOp, DrawOpKind, Hole3d, Label3d, Material3d, OutlineStep, Part3d, Scene3d } from "./types";
 
 const MAX_SCRIPT_CHARS = 20_000;
 const MAX_CALLS = 200;
@@ -121,39 +121,176 @@ function pathOp(list: Array<[number, number]>, opts: Value | undefined, kind: Dr
   });
 }
 
-function scenePart(value: Value): Part3d | null {
+const SHAPES = ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube", "rounded_box", "capsule", "gear", "shape"] as const;
+const MATERIALS: readonly Material3d[] = ["metal", "brushed", "plastic", "gloss", "glass", "rubber", "matte", "glow"];
+
+function looseHoles(value: Value | undefined): Hole3d[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 32) return null;
+  const out: Hole3d[] = [];
+  for (const item of value) {
+    const hole = object(item);
+    if (!hole) return null;
+    const points = Array.isArray(hole.points) ? hole.points : null;
+    if (points) {
+      if (points.length < 3 || points.length > 64) return null;
+      const clean: Array<[number, number]> = [];
+      for (const pair of points) {
+        if (!Array.isArray(pair) || pair.length < 2) return null;
+        clean.push([clamp(number(pair[0], 0), -12, 12), clamp(number(pair[1], 0), -12, 12)]);
+      }
+      out.push({ points: clean });
+    } else if (hole.x !== undefined && hole.y !== undefined && hole.r !== undefined) {
+      const r = number(hole.r, 0);
+      if (r <= 0) return null;
+      out.push({ x: clamp(number(hole.x, 0), -12, 12), y: clamp(number(hole.y, 0), -12, 12), r: clamp(r, 0.01, 12) });
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function looseOutline(value: Value | undefined): OutlineStep[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 256) return null;
+  const out: OutlineStep[] = [];
+  for (const item of value) {
+    const step = object(item);
+    if (!step) return null;
+    const arc = object(step.arc);
+    if (arc) {
+      const r = number(arc.r, 0);
+      if (r <= 0) return null;
+      out.push({
+        arc: {
+          x: clamp(number(arc.x, 0), -12, 12),
+          y: clamp(number(arc.y, 0), -12, 12),
+          r: clamp(r, 0.01, 12),
+          from: clamp(number(arc.from, 0), -Math.PI * 2, Math.PI * 2),
+          to: clamp(number(arc.to, 0), -Math.PI * 2, Math.PI * 2),
+        },
+      });
+    } else if (step.x !== undefined && step.y !== undefined) {
+      out.push({ x: clamp(number(step.x, 0), -12, 12), y: clamp(number(step.y, 0), -12, 12) });
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function scenePart(value: Value, index: number): Part3d | null {
   const part = object(value);
   if (!part) return null;
-  const shapes = ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube"] as const;
-  const shape = shapes.find((name) => name === part.shape);
+  const shape = SHAPES.find((name) => name === part.shape);
   if (!shape) return null;
-  const vec3 = (value: Value | undefined, fallback: [number, number, number]): [number, number, number] => {
-    if (!Array.isArray(value) || value.length < 3) return fallback;
-    return [number(value[0], fallback[0]), number(value[1], fallback[1]), number(value[2], fallback[2])];
+  const vec3 = (input: Value | undefined, fallback: [number, number, number], min: number, max: number): [number, number, number] => {
+    if (!Array.isArray(input) || input.length < 3) return fallback;
+    return [clamp(number(input[0], fallback[0]), min, max), clamp(number(input[1], fallback[1]), min, max), clamp(number(input[2], fallback[2]), min, max)];
   };
+  const parentRaw = part.parent;
+  let parent: number | undefined;
+  if (parentRaw !== undefined && parentRaw !== null) {
+    if (typeof parentRaw !== "number" || !Number.isInteger(parentRaw) || parentRaw < 0 || parentRaw >= index) return null;
+    parent = parentRaw;
+  }
   const profile = Array.isArray(part.profile)
-    ? part.profile.filter((pair): pair is Value[] => Array.isArray(pair) && pair.length >= 2).slice(0, 64).map((pair) => [number(pair[0], 0), number(pair[1], 0)] as [number, number])
+    ? part.profile.filter((pair): pair is Value[] => Array.isArray(pair) && pair.length >= 2).slice(0, 64).map((pair) => [clamp(number(pair[0], 0), -12, 12), clamp(number(pair[1], 0), -12, 12)] as [number, number])
     : undefined;
   const path = Array.isArray(part.path)
-    ? part.path.filter((triple): triple is Value[] => Array.isArray(triple) && triple.length >= 3).slice(0, 64).map((triple) => [number(triple[0], 0), number(triple[1], 0), number(triple[2], 0)] as [number, number, number])
+    ? part.path.filter((triple): triple is Value[] => Array.isArray(triple) && triple.length >= 3).slice(0, 64).map((triple) => [clamp(number(triple[0], 0), -12, 12), clamp(number(triple[1], 0), -12, 12), clamp(number(triple[2], 0), -12, 12)] as [number, number, number])
     : undefined;
-  return {
+  const holes = looseHoles(part.holes);
+  if (!holes) return null;
+  if (holes.length > 0 && !["extrude", "lathe", "shape"].includes(shape)) return null;
+  const outline2d = looseOutline(part.outline2d);
+  if (!outline2d) return null;
+  const materialRaw = part.material;
+  const material: Material3d = MATERIALS.find((name) => name === materialRaw) ?? "plastic";
+  const bevelRaw = object(part.bevel);
+  const bevel = bevelRaw
+    ? { size: clamp(number(bevelRaw.size, 0.03), 0, 0.25), segments: Math.round(clamp(number(bevelRaw.segments, 2), 1, 6)) }
+    : undefined;
+  const result: Part3d = {
     shape,
-    pos: vec3(part.pos, [0, 0, 0]),
-    rot: vec3(part.rot, [0, 0, 0]),
-    scale: vec3(part.scale, [1, 1, 1]),
+    pos: vec3(part.pos, [0, 0, 0], -12, 12),
+    rot: vec3(part.rot, [0, 0, 0], -Math.PI * 2, Math.PI * 2),
+    scale: vec3(part.scale, [1, 1, 1], 0.05, 8),
     color: color(part.color, "#7a2cff"),
     outline: part.outline !== false,
+    material,
     profile,
     path,
   };
+  if (holes.length > 0) result.holes = holes;
+  if (bevel) result.bevel = bevel;
+  if (part.depth !== undefined) result.depth = clamp(number(part.depth, 0.45), 0.05, 4);
+  if (part.radius !== undefined) result.radius = clamp(number(part.radius, 0.12), 0.01, 0.5);
+  if (shape === "rounded_box" && result.radius === undefined) result.radius = 0.12;
+  if (shape === "capsule" && result.radius === undefined) result.radius = 0.35;
+  if (shape === "gear") {
+    const teeth = Math.round(number(part.teeth, 12));
+    if (teeth < 4 || teeth > 64) return null;
+    result.teeth = teeth;
+    const outer = clamp(number(part.outer_radius, 0.9), 0.1, 4);
+    const inner = clamp(number(part.inner_radius, outer * 0.78), 0.05, 4);
+    if (inner >= outer) return null;
+    const holeRadius = clamp(number(part.hole_radius, outer * 0.28), 0.01, 4);
+    if (holeRadius >= inner) return null;
+    result.outer_radius = outer;
+    result.inner_radius = inner;
+    result.hole_radius = holeRadius;
+  }
+  if (shape === "shape") {
+    result.lathe = part.lathe === true;
+    if (outline2d.length < (result.lathe ? 2 : 3)) return null;
+    result.outline2d = outline2d;
+  } else if (outline2d.length > 0) {
+    result.outline2d = outline2d;
+  }
+  if (shape === "lathe" && (profile?.length ?? 0) < 2) return null;
+  if (shape === "extrude" && (profile?.length ?? 0) < 3) return null;
+  if (shape === "tube") {
+    if (!path || path.length < 2) return null;
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1];
+      const b = path[i];
+      if (Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) < 1e-6) return null;
+    }
+  }
+  if (parent !== undefined) result.parent = parent;
+  if (part.subtract === true) {
+    if (parent === undefined) return null;
+    if (!["extrude", "shape", "gear"].includes(shape)) return null;
+    result.subtract = true;
+  }
+  return result;
 }
 
 function scene3d(value: Value | undefined): Scene3d | null {
   const recipe = object(value);
   if (!recipe) return null;
   const rawParts = Array.isArray(recipe.parts) ? recipe.parts : [recipe];
-  const parts = rawParts.slice(0, 24).map(scenePart).filter((part): part is Part3d => part !== null);
+  if (rawParts.length > 64) return null;
+  const built = rawParts.map((part, index) => scenePart(part, index));
+  if (built.some((part) => part === null)) return null;
+  const parts = built as Part3d[];
+  const depthByIndex = new Map<number, number>();
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part.parent !== undefined) {
+      const parent = parts[part.parent];
+      if (!parent || parent.subtract) return null;
+      const depth = (depthByIndex.get(part.parent) ?? 0) + 1;
+      if (depth > 4) return null;
+      depthByIndex.set(index, depth);
+      if (part.subtract && !["extrude", "lathe", "shape"].includes(parent.shape)) return null;
+    } else {
+      depthByIndex.set(index, 0);
+      if (part.subtract) return null;
+    }
+  }
   if (parts.length === 0) return null;
   const labels = Array.isArray(recipe.labels)
     ? recipe.labels
@@ -161,10 +298,20 @@ function scene3d(value: Value | undefined): Scene3d | null {
         .filter((item): item is { [key: string]: Value } => item !== null)
         .slice(0, 24)
         .map((item) => {
-          const pos = Array.isArray(item.pos) && item.pos.length >= 3 ? [number(item.pos[0], 0), number(item.pos[1], 0), number(item.pos[2], 0)] as [number, number, number] : [0, 1, 0] as [number, number, number];
-          return { pos, text: text(item.text).slice(0, 80) };
+          const pos = Array.isArray(item.pos) && item.pos.length >= 3 ? [clamp(number(item.pos[0], 0), -12, 12), clamp(number(item.pos[1], 0), -12, 12), clamp(number(item.pos[2], 0), -12, 12)] as [number, number, number] : undefined;
+          const partRaw = item.part;
+          let part: number | undefined;
+          if (partRaw !== undefined && partRaw !== null) {
+            if (typeof partRaw !== "number" || !Number.isInteger(partRaw) || partRaw < 0 || partRaw >= parts.length) return null;
+            part = partRaw;
+          }
+          const say = text(item.say).trim().slice(0, 120);
+          const label: Label3d = { text: text(item.text).slice(0, 80), pos: pos ?? (part !== undefined ? [0, 0, 0] : [0, 1, 0]) };
+          if (part !== undefined) label.part = part;
+          if (say) label.say = say;
+          return label;
         })
-        .filter((item) => item.text.length > 0)
+        .filter((item): item is Label3d => item !== null && item.text.length > 0)
     : undefined;
   const anchor = recipe.anchor;
   let sceneAnchor: Scene3d["anchor"];

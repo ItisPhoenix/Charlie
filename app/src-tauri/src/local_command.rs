@@ -6,16 +6,7 @@ use std::time::Instant;
 pub(crate) enum LocalCommand {
     Open(String),
     Click(String),
-}
-
-impl LocalCommand {
-    /// A canonical phrase the guarded fast lane can execute (used by the Realtime early-action lane).
-    pub(crate) fn phrase(&self) -> String {
-        match self {
-            LocalCommand::Open(name) => format!("open {name}"),
-            LocalCommand::Click(target) => format!("click {target}"),
-        }
-    }
+    Focus(String),
 }
 
 fn strip_suffix(text: &str) -> &str {
@@ -111,7 +102,9 @@ fn usable_target(target: &str) -> bool {
 /// Parses one explicit, single-step local command. Anything else returns None and goes to the Brain/Live.
 pub(crate) fn parse_command(text: &str) -> Option<LocalCommand> {
     let request = strip_suffix(strip_politeness(text.trim()));
-    if request.is_empty() {
+    // Several steps ("open X and type Y") belong to the model, which plans them together.
+    let lower = request.to_ascii_lowercase();
+    if request.is_empty() || [" and ", " then "].iter().any(|joiner| lower.contains(joiner)) {
         return None;
     }
     if let Some(rest) = command_rest(request, "open") {
@@ -120,6 +113,14 @@ pub(crate) fn parse_command(text: &str) -> Option<LocalCommand> {
             return None;
         }
         return Some(LocalCommand::Open(target));
+    }
+    for verb in ["switch to", "focus"] {
+        if let Some(rest) = command_rest(request, verb) {
+            let target = clean_target(rest);
+            if usable_target(&target) && target.chars().count() <= 80 {
+                return Some(LocalCommand::Focus(target));
+            }
+        }
     }
     for verb in ["click", "tap", "press"] {
         if let Some(rest) = command_rest(request, verb) {
@@ -161,9 +162,9 @@ fn open_known_folder(name: &str) -> Option<String> {
     Some(format!("Opened {label}."))
 }
 
-/// Pure: local quick commands only act in Drive mode and never for targets that need a confirmation.
+/// Pure: local quick commands only act in Drive mode and never on a blocked target.
 pub(crate) fn may_run_locally(mode: crate::behavior::ControlMode, target: Option<&str>) -> bool {
-    mode == crate::behavior::ControlMode::Drive && target.is_none_or(|name| crate::confirm::classify("click", Some(name), None, &[], "", "").is_none())
+    mode == crate::behavior::ControlMode::Drive && target.is_none_or(|name| crate::confirm::blocked("click", Some(name), None, &[], "", "").is_none())
 }
 
 /// Click report for the local fast lane: an unverified click never claims a plain "Clicked X.".
@@ -185,6 +186,15 @@ fn run_command(command: LocalCommand, mode: crate::behavior::ControlMode, starte
             let opened = open_known_folder(&target).or_else(|| crate::act::open_app(&target).ok());
             eprintln!("charlie local: open {:?} {} in {} ms", target, if opened.is_some() { "done" } else { "escalated" }, started.elapsed().as_millis());
             opened
+        }
+        LocalCommand::Focus(window) => {
+            if !may_run_locally(mode, None) {
+                return None;
+            }
+            // An open window comes forward; otherwise the app opens, same as "open".
+            let done = crate::act::focus_window(&window).or_else(|_| crate::act::open_app(&window)).ok();
+            eprintln!("charlie local: switch to {:?} {} in {} ms", window, if done.is_some() { "done" } else { "escalated" }, started.elapsed().as_millis());
+            done
         }
         LocalCommand::Click(target) => {
             if crate::act::is_acting() {
@@ -216,9 +226,6 @@ fn run_command(command: LocalCommand, mode: crate::behavior::ControlMode, starte
 /// Runs one explicit local command without a model, or returns None so the Brain or Live handles it.
 pub(crate) fn try_run(text: &str) -> Option<String> {
     let behavior = crate::behavior::load();
-    if behavior.dry_run {
-        return None;
-    }
     let started = Instant::now();
     let command = parse_command(text)?;
     run_command(command, behavior.mode, started)
@@ -230,19 +237,22 @@ mod tests {
     use crate::behavior::ControlMode;
 
     #[test]
-    fn local_commands_only_run_in_drive_and_skip_actions_needing_confirmation() {
+    fn local_commands_only_run_in_drive_and_never_on_blocked_targets() {
         assert!(may_run_locally(ControlMode::Drive, None));
         assert!(may_run_locally(ControlMode::Drive, Some("Save")));
-        assert!(!may_run_locally(ControlMode::Drive, Some("Pay now")));
-        assert!(!may_run_locally(ControlMode::Drive, Some("Delete")));
+        assert!(may_run_locally(ControlMode::Drive, Some("Delete")));
+        assert!(!may_run_locally(ControlMode::Drive, Some("Sign out")));
         assert!(!may_run_locally(ControlMode::Background, None));
-        assert!(!may_run_locally(ControlMode::DryRun, None));
         assert!(!may_run_locally(ControlMode::Guide, None));
     }
 
     #[test]
     fn explicit_click_and_open_phrases_parse_without_grabbing_questions() {
         assert_eq!(parse_command("click Save"), Some(LocalCommand::Click("Save".into())));
+        assert_eq!(parse_command("switch to anti-gravity"), Some(LocalCommand::Focus("anti-gravity".into())));
+        assert_eq!(parse_command("Charlie, switch to Brave please"), Some(LocalCommand::Focus("Brave".into())));
+        assert_eq!(parse_command("go to the next page"), None);
+        assert_eq!(parse_command("open Notepad and type hello"), None);
         assert_eq!(parse_command("Please click the Save button."), Some(LocalCommand::Click("Save".into())));
         assert_eq!(parse_command("Charlie, can you tap on the Cancel link now?"), Some(LocalCommand::Click("Cancel".into())));
         assert_eq!(parse_command("press the Download button, please"), Some(LocalCommand::Click("Download".into())));

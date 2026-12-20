@@ -17,22 +17,6 @@ pub enum Provider {
     Claude,
 }
 
-/// The Claude models Claude Code runs, as (id, name, note); the first is preselected.
-const CLAUDE_MODELS: [(&str, &str, &str); 4] = [
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced speed and smarts"),
-    ("claude-opus-5-5", "Claude Opus 5.5", "Most capable, slower"),
-    ("claude-haiku-5-5", "Claude Haiku 5.5", "Fastest"),
-    ("claude-fable-5-2", "Claude Fable 5.2", "Needs usage credits on your plan"),
-];
-
-/// One model a CLI brain offers, as Settings lists it.
-#[derive(Debug, PartialEq, Serialize)]
-pub struct ModelChoice {
-    pub id: String,
-    pub name: String,
-    pub note: String,
-}
-
 /// Codex features that would let the model run commands, browse, start helpers or pull in the user's skills, hooks and memories; any tool it still uses stops the turn (`text_of`).
 const CODEX_OFF: [&str; 26] = [
     "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "hooks", "memories", "apps", "plugins", "remote_plugin",
@@ -47,10 +31,6 @@ const CODEX_CONFIG: [&str; 2] = ["web_search=\"disabled\"", "project_doc_max_byt
 /// A CLI that never answers is given up on, so a question cannot hang.
 const CLI_LIMIT: Duration = Duration::from_secs(120);
 
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex")))
-}
-
 /// The CLI's executable: on PATH, else where its installer puts it.
 fn find(provider: Provider) -> Option<PathBuf> {
     let (exe, fallback) = match provider {
@@ -60,36 +40,6 @@ fn find(provider: Provider) -> Option<PathBuf> {
     };
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path).chain(fallback).map(|dir| dir.join(exe)).find(|candidate| candidate.is_file())
-}
-
-/// Pure: the image-capable models Codex lists for this account, from its own model cache, in its own order.
-pub(crate) fn codex_models(cache: &Value) -> Vec<ModelChoice> {
-    let mut models: Vec<&Value> = cache["models"].as_array().into_iter().flatten()
-        .filter(|m| m["visibility"] == "list" && m["input_modalities"].as_array().is_some_and(|kinds| kinds.iter().any(|k| k == "image")))
-        .collect();
-    models.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));
-    models
-        .into_iter()
-        .filter_map(|m| {
-            let id = m["slug"].as_str()?.to_string();
-            let name = m["display_name"].as_str().map_or_else(|| id.clone(), |n| n.replace('-', " "));
-            Some(ModelChoice { id, name, note: m["description"].as_str().unwrap_or_default().trim_end_matches('.').to_string() })
-        })
-        .collect()
-}
-
-#[tauri::command]
-pub fn brain_cli_models(provider: Provider) -> Result<Vec<ModelChoice>, String> {
-    find(provider).ok_or_else(|| missing(provider))?;
-    match provider {
-        Provider::Claude => Ok(CLAUDE_MODELS.iter().map(|(id, name, note)| ModelChoice { id: id.to_string(), name: name.to_string(), note: note.to_string() }).collect()),
-        Provider::Codex => {
-            let cache = codex_home().map(|home| home.join("models_cache.json")).and_then(|path| std::fs::read_to_string(path).ok());
-            let cache: Value = cache.and_then(|text| serde_json::from_str(&text).ok()).ok_or("Open Codex once and sign in, so it lists your models.")?;
-            Ok(codex_models(&cache))
-        }
-        Provider::Compatible => Err("That brain lists models through its endpoint.".into()),
-    }
 }
 
 /// Whether a CLI brain is installed and signed in, and as whom, for Settings.
@@ -184,6 +134,24 @@ pub async fn brain_cli_disconnect(app: tauri::AppHandle, provider: Provider) -> 
     settings.connected.retain(|p| *p != provider);
     super::save(&app, &settings, None)?;
     Ok(brain_cli_account(app, provider).await)
+}
+
+/// Measures the existing CLI connection check (`login status` / `auth status`) without starting a model turn.
+#[tauri::command]
+pub async fn cli_ping(provider: Provider) -> super::PingResult {
+    let started = std::time::Instant::now();
+    if provider == Provider::Compatible {
+        return super::PingResult::failed(0, "Choose Codex or Claude Code first.");
+    }
+    let found = account(provider).await;
+    let ms = started.elapsed().as_millis() as u64;
+    if !found.installed {
+        return super::PingResult::failed(ms, missing(provider));
+    }
+    if !found.signed_in {
+        return super::PingResult::failed(ms, if provider == Provider::Claude { "Sign in to Claude Code first." } else { "Sign in to Codex first." });
+    }
+    super::PingResult { ok: true, ms, error: None }
 }
 
 fn missing(provider: Provider) -> String {
@@ -434,19 +402,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_lists_only_listed_image_models() {
-        let cache = json!({ "models": [
-            { "slug": "gpt-old", "visibility": "list", "priority": 4, "display_name": "GPT-Old", "input_modalities": ["text", "image"] },
-            { "slug": "gpt-6-luna", "visibility": "list", "priority": 2, "display_name": "GPT-6-Luna", "description": "Fast model.", "input_modalities": ["text", "image"] },
-            { "slug": "gpt-reserve", "visibility": "hide", "input_modalities": ["text", "image"] },
-            { "slug": "text-only", "visibility": "list", "input_modalities": ["text"] },
-        ] });
-        let models = codex_models(&cache);
-        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gpt-6-luna", "gpt-old"]);
-        assert_eq!((models[0].name.as_str(), models[0].note.as_str()), ("GPT 6 Luna", "Fast model"));
-    }
-
-    #[test]
     fn the_chat_becomes_one_prompt_with_the_latest_screenshot() {
         let jpeg = base64::engine::general_purpose::STANDARD.encode([1u8, 2]);
         let messages = [
@@ -508,7 +463,7 @@ mod tests {
         let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default()))).unwrap();
         let ask = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Name one thing you see on my screen and circle it.".into());
         let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items), pixel_signature: None, screen: None, streamed: false, read_only: false };
-        let messages = super::super::messages(&input, "");
+        let messages = super::super::messages_for(&input, "", "", "", false);
         let data = std::env::temp_dir().join("charlie-cli-smoke");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let (mut text, started) = (String::new(), std::time::Instant::now());

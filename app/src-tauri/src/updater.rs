@@ -113,23 +113,6 @@ pub fn update_get() -> UpdateConfigView {
     view(load())
 }
 
-#[tauri::command]
-pub fn update_save(window: tauri::WebviewWindow, manifest_url: String, public_key: String) -> Result<UpdateConfigView, String> {
-    crate::require_window(&window, &["island"])?;
-    let manifest_url = crate::brain::endpoint(&manifest_url)?;
-    let public_key = public_key.trim().to_string();
-    verify_public_key(&public_key)?;
-    let config = UpdateConfig { manifest_url, public_key };
-    let path = path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
-    std::fs::rename(&temp, &path).map_err(|error| error.to_string())?;
-    Ok(view(config))
-}
-
 async fn fetch_manifest(config: &UpdateConfig) -> Result<UpdateInfo, String> {
     if config.manifest_url.is_empty() {
         return Err("Set an update manifest address in Settings → About first.".into());

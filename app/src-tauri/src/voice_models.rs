@@ -541,7 +541,7 @@ pub fn voice_models_set(stt_model: String, stt_clean: bool, tts_model: String, t
     let remembered = prefs.voice_by_model.get(&tts_model).cloned().unwrap_or_default();
     let requested = if tts_voice.trim().is_empty() && !remembered.is_empty() { remembered } else { tts_voice };
     prefs.stt_model = stt_model;
-    prefs.stt_clean = stt_clean && prefs.stt_model == "stt";
+    prefs.stt_clean = stt_clean;
     prefs.tts_model = tts_model;
     let model_id = prefs.tts_model.clone();
     remember_voice(&mut prefs, &model_id, &requested);
@@ -707,7 +707,6 @@ pub(crate) fn use_model(id: &str) -> Result<(), String> {
             "stt" => {
                 let mut prefs = load();
                 prefs.stt_model = id.into();
-                prefs.stt_clean = prefs.stt_clean && id == "stt";
                 save(&prefs)
             }
             "tts" => {
@@ -786,10 +785,14 @@ pub async fn models_add_user(window: tauri::WebviewWindow, kind: String, path: S
 
 #[cfg(windows)]
 fn choose_path(folder: bool) -> Result<Option<String>, String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    crate::platform::com::on_sta_thread(move || choose_path_on_sta(folder))
+}
+
+#[cfg(windows)]
+fn choose_path_on_sta(folder: bool) -> Result<Option<String>, String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
             .map_err(|error| format!("File picker unavailable: {error}"))?;
         let mut options = dialog.GetOptions().map_err(|error| format!("File picker unavailable: {error}"))?;

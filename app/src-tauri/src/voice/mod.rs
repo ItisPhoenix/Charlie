@@ -631,7 +631,28 @@ pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
         }
         *guard = Some((key, engine));
     }
-    guard.as_mut().expect("engine loaded").1.transcribe(samples)
+    let text = guard.as_mut().expect("engine loaded").1.transcribe(samples)?;
+    // Only the "stt" model has a cleaning variant; for every other model "Tidy my words" tidies the text itself.
+    let tidy = !spec.clean && crate::voice_models::load().stt_clean;
+    Ok(if tidy { tidy_words(&text) } else { text })
+}
+
+/// Pure: drops filler words (um, uh, er, ah, hmm) and a word repeated straight after itself ("the the"), keeping punctuation.
+pub(crate) fn tidy_words(text: &str) -> String {
+    const FILLERS: [&str; 7] = ["um", "umm", "uh", "uhh", "er", "ah", "hmm"];
+    let bare = |word: &str| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let mut kept: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        let core = bare(word);
+        if FILLERS.contains(&core.as_str()) {
+            continue;
+        }
+        if kept.last().is_some_and(|last| !core.is_empty() && bare(last) == core && !last.ends_with(['.', '!', '?', ','])) {
+            kept.pop();
+        }
+        kept.push(word);
+    }
+    kept.join(" ")
 }
 
 pub(crate) fn transcribe_wav(wav: &[u8]) -> Result<String, String> {
@@ -655,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn directml_off_by_default() {
+    fn directml_on_by_default() {
         assert!(directml_opt_in(None), "GPU is tried first on Windows");
         let mut attempted = false;
         let session = open_with_directml_fallback(
@@ -881,5 +902,14 @@ mod tests {
         let text = transcribe_wav(&bytes).expect("transcribe");
         println!("charlie stt: {text:?}");
         assert!(text.to_lowercase().contains("screen"), "expected the spoken question to mention the screen, got {text:?}");
+    }
+}
+
+#[cfg(test)]
+mod tidy_tests {
+    #[test]
+    fn tidy_drops_fillers_and_stutters() {
+        assert_eq!(super::tidy_words("um I want the the blue one, uh please"), "I want the blue one, please");
+        assert_eq!(super::tidy_words("Stop. Stop the music"), "Stop. Stop the music");
     }
 }

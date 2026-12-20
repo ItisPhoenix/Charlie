@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { Comet, flightControl, flightDuration, flightPoint, flightScale, springStep } from "../src/companion/comet";
+import { Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
 import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
 import { Blend, BLEND_MS, HAND, PALETTE, nextIndex } from "../src/companion/palette";
@@ -28,13 +28,6 @@ describe("comet palette", () => {
 });
 
 describe("comet follow", () => {
-  it("springs onto the target without overshooting forever", () => {
-    let pos = 0;
-    let vel = 0;
-    for (let i = 0; i < 120; i++) [pos, vel] = springStep(pos, vel, 100, 1);
-    expect(pos).toBeCloseTo(100, 1);
-  });
-
   it("flies a lifted quadratic Bezier to a point, holds, and respects reduced motion", () => {
     const from = { x: 0, y: 0 };
     const to = { x: 300, y: 100 };
@@ -255,5 +248,17 @@ describe("follow mark refresh scheduling", () => {
     markless.notify();
     await flush();
     expect(marklessCalls).toBe(0);
+  });
+});
+
+describe("comet on the pointer", () => {
+  it("sits exactly on the Windows pointer tip with no spring", () => {
+    const comet = new Comet();
+    comet.follow(100, 100, true);
+    comet.update(16);
+    expect([comet.x, comet.y]).toEqual([100, 100]);
+    comet.follow(400, 250, true);
+    comet.update(32);
+    expect([comet.x, comet.y]).toEqual([400, 250]);
   });
 });

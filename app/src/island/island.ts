@@ -1,5 +1,5 @@
 import type { ClipEntry, ForegroundState, IslandBridge, MediaWidgetState, SystemChange, TaskSnapshot } from "./bridge";
-import { MIN_HIT_HEIGHT, SHOULDER, TASK_POLL_MS, addToShelf, emptyHistory, pickMode, popupFor, sizeFor, type IdleStyle, type Mode, type Popup, type PopupKind, type Size, type Tab } from "./model";
+import { MIN_HIT_HEIGHT, SHOULDER, TASK_POLL_MS, addSample, addToShelf, emptyHistory, emptyPerfScale, nextPerfScale, pickMode, popupFor, shoulderFor, sizeFor, type IdleStyle, type Mode, type Popup, type PopupKind, type Size, type Tab } from "./model";
 import { idleView, liveView, meetingLine, openView, popupView, type VolumeState } from "./views";
 
 /** An assistant scene (captions, a decision, a timer…) the island hosts when one owns it. */
@@ -29,9 +29,10 @@ export interface IslandInput {
   popups: readonly PopupKind[];
   timer?: { remainingMs: number; paused: boolean } | null;
   micLive?: boolean;
-  minimized?: boolean;
   expandPlayer?: boolean;
   listeningStyle?: "hold" | "wake" | "always";
+  configuredListen?: "hold" | "wake" | "always";
+  listeningStopped?: boolean;
   audioOutput?: string;
   micPaused?: boolean;
   screenPaused?: boolean;
@@ -80,6 +81,8 @@ export class Island {
   private stopClips: (() => void) | null = null;
   private pressedFile: { path: string; x: number; y: number } | null = null;
   private tasks: TaskSnapshot | null = null;
+  private history = emptyHistory();
+  private perfScale = emptyPerfScale();
   private taskPoll: Timer | null = null;
   private dragging = false;
   private volume: VolumeState | null = null;
@@ -135,9 +138,8 @@ export class Island {
       visible: input.visible,
       live: Boolean(input.media.available && input.media.playing && input.media.title) && !input.busy,
     });
-    const quiet = picked === "idle" || picked === "live";
-    const next: Mode = input.minimized && quiet ? "mini" : picked;
-    if (next !== this.mode) this.setMode(next);
+    // The closed island line style is the merged minimized form; there is no separate mini mode.
+    if (picked !== this.mode) this.setMode(picked);
     this.render();
   }
 
@@ -148,7 +150,7 @@ export class Island {
   rect(): IslandRect | null {
     if (!this.input || this.mode === "hidden") return null;
     const { width, height } = this.lastSize;
-    const frame = width + SHOULDER * 2;
+    const frame = width + shoulderFor(this.mode, this.input.idle) * 2;
     return { x: Math.round((this.input.viewportWidth - frame) / 2), width: Math.round(frame), height: Math.round(Math.max(MIN_HIT_HEIGHT, height)) };
   }
 
@@ -170,7 +172,7 @@ export class Island {
 
   click(x: number, y: number): boolean {
     if (this.mode !== "open") {
-      if (!(this.mode === "idle" || this.mode === "live" || this.mode === "popup" || this.mode === "mini")) return false;
+      if (!(this.mode === "idle" || this.mode === "live" || this.mode === "popup")) return false;
       if (!this.contains(x, y)) return false;
       this.hover = true;
       this.announced = false;
@@ -454,6 +456,8 @@ export class Island {
     const started = performance.now();
     try {
       this.tasks = await this.host.bridge.taskSnapshot();
+      this.history = addSample(this.history, this.tasks);
+      this.perfScale = nextPerfScale(this.perfScale, this.history);
       if (this.mode === "open" && this.tab === "tasks") this.host.onChange();
     } catch {
       // The tab keeps its last numbers.
@@ -491,12 +495,15 @@ export class Island {
           shelf: this.shelf,
           clips: this.clips,
           tasks: this.tasks,
-          history: emptyHistory(),
+          history: this.history,
+          perfScale: this.perfScale,
           volume: this.volume,
           seek: this.seek,
           now,
           expanded,
           listeningStyle: input.listeningStyle,
+          configuredListen: input.configuredListen,
+          listeningStopped: input.listeningStopped,
           audioOutput: input.audioOutput,
           micPaused: input.micPaused,
           screenPaused: input.screenPaused,
@@ -511,8 +518,6 @@ export class Island {
         });
         return { key: `open:${key}`, html: openView(state) };
       }
-      case "mini":
-        return { key: "mini", html: "" };
       case "live":
         return { key: `live:${input.media.title}:${this.cover?.length ?? 0}:${Math.floor(now.getTime() / 60_000)}`, html: liveView(input.media, this.cover, now) };
       case "idle": {
@@ -537,7 +542,6 @@ export class Island {
     this.el.dataset.surface = input.surface;
     this.el.dataset.shape = "hanging";
     this.el.dataset.expanded = String(expanded);
-    this.el.dataset.minimized = String(this.mode === "mini");
     this.el.style.width = `${size.width}px`;
     this.el.style.height = `${size.height}px`;
     const { key, html } = this.content(input, new Date());

@@ -1,8 +1,10 @@
-//! Pure listening state: listening style, wake gate, voice stop/go on and hands-on pause.
+//! Pure listening state: listening style, wake gate, voice stop/go on and hands-on pause, plus the persisted Stop/Start lifecycle.
 
 use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
 
 use crate::behavior::ControlMode;
+use crate::brain::BrainKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,57 @@ pub(crate) fn effective_style(style: ListenStyle, wake_available: bool) -> Liste
 
 pub(crate) fn hold_key_listens(_style: ListenStyle) -> bool {
     true
+}
+
+/// Which background loop owns always listening for the current brain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundListen {
+    Live,
+    Local,
+}
+
+/// Pure: who should auto-start always listening, or None for Hold or after Stop.
+pub(crate) fn background_listen(brain: BrainKind, style: ListenStyle, stopped: bool) -> Option<BackgroundListen> {
+    if stopped || matches!(style, ListenStyle::Hold) {
+        return None;
+    }
+    Some(if brain == BrainKind::GeminiLive { BackgroundListen::Live } else { BackgroundListen::Local })
+}
+
+/// Whether the user pressed Stop; it stays set across relaunch until Start listening.
+pub(crate) fn listening_stopped(app: &AppHandle) -> bool {
+    crate::notch::load_prefs(app).listening_stopped
+}
+
+/// Stops always listening for every brain and persists the Stop state. PTT and dictation stay available.
+pub(crate) fn stop_listening(app: &AppHandle) -> Result<(), String> {
+    crate::notch::set_listening_stopped(app, true)?;
+    crate::live::stop_listening(app);
+    crate::listen_loop::stop_listening(app);
+    crate::live::clear_pause();
+    crate::listen_loop::reset_paused();
+    crate::live::stop_warm_session();
+    Ok(())
+}
+
+/// Clears the Stop state; the background sync loops start the configured mode.
+pub(crate) fn start_listening(app: &AppHandle) -> Result<(), String> {
+    crate::notch::set_listening_stopped(app, false)?;
+    crate::live::clear_pause();
+    crate::listen_loop::reset_paused();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn listening_stop(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::require_window(&window, &["island", "livepill"])?;
+    stop_listening(&app)
+}
+
+#[tauri::command]
+pub fn listening_start(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::require_window(&window, &["island", "livepill"])?;
+    start_listening(&app)
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +173,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stop_blocks_every_brain_and_hold_never_auto_starts() {
+        for brain in [BrainKind::GeminiLive, BrainKind::Cloud, BrainKind::Local, BrainKind::Cli] {
+            assert_eq!(background_listen(brain, ListenStyle::Wake, true), None, "{brain:?} wake stopped");
+            assert_eq!(background_listen(brain, ListenStyle::Always, true), None, "{brain:?} always stopped");
+            assert_eq!(background_listen(brain, ListenStyle::Hold, false), None, "{brain:?} hold");
+            let expected = if brain == BrainKind::GeminiLive { BackgroundListen::Live } else { BackgroundListen::Local };
+            assert_eq!(background_listen(brain, ListenStyle::Wake, false), Some(expected));
+            assert_eq!(background_listen(brain, ListenStyle::Always, false), Some(expected));
+        }
+    }
+
+    #[test]
     fn listen_default_is_wake_when_model_installed() {
         assert_eq!(default_listen(false, true), ListenStyle::Wake);
         assert_eq!(default_listen(true, true), ListenStyle::Always);
@@ -188,7 +253,7 @@ mod tests {
     fn mouse_touch_pauses_and_go_on_resumes() {
         let active = HandsPause::Active;
         assert_eq!(active.mouse_touch(ControlMode::Drive), HandsPause::Paused);
-        for mode in [ControlMode::DryRun, ControlMode::Background, ControlMode::Guide] {
+        for mode in [ControlMode::Background, ControlMode::Guide] {
             assert_eq!(active.mouse_touch(mode), active);
         }
         assert_eq!(HandsPause::Paused.mouse_touch(ControlMode::Drive), HandsPause::Paused);

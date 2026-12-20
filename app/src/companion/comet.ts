@@ -3,7 +3,6 @@ import { Blend, HAND } from "./palette";
 export type CometState = "idle" | "listen" | "think" | "act" | "done" | "hand";
 
 /** Rest offset from the system cursor, in CSS pixels, so the comet rides beside it. */
-export const OFFSET = { x: 22, y: 24 };
 const TRAIL_MS = 380;
 const REST_ANGLE = -0.75;
 const FLIGHT_LIFT = 0.2;
@@ -46,17 +45,9 @@ export function flightScale(t: number): number {
   return 1 + FLIGHT_GROW * Math.sin(Math.PI * x);
 }
 
-/** One spring step toward the target; returns the new position and velocity. */
-export function springStep(pos: number, vel: number, target: number, dt: number): [number, number] {
-  const v = (vel + (target - pos) * 0.16 * dt) * Math.pow(0.62, dt);
-  return [pos + v * dt, v];
-}
-
 export class Comet {
   x = 0;
   y = 0;
-  private vx = 0;
-  private vy = 0;
   private angle = REST_ANGLE;
   private target = { x: 0, y: 0 };
   private visible = false;
@@ -65,7 +56,6 @@ export class Comet {
   showTrail = true;
   private state: CometState = "idle";
   private stateSince = 0;
-  private last = 0;
   private reducedMotion = false;
   private flight: { from: FlightPoint; control: FlightPoint; to: FlightPoint; start: number; duration: number } | null = null;
   private readonly blend = new Blend();
@@ -75,15 +65,14 @@ export class Comet {
     if (enabled && this.flight) {
       this.x = this.flight.to.x;
       this.y = this.flight.to.y;
-      this.vx = 0;
-      this.vy = 0;
       this.flight = null;
       this.trail = [];
     }
   }
 
+  /** The comet sits on the Windows pointer, tip on tip and pointing the same way, so the two read as one cursor. */
   follow(x: number, y: number, inside: boolean): void {
-    this.target = { x: x + OFFSET.x, y: y + OFFSET.y };
+    this.target = { x, y };
     if (inside && !this.visible) {
       this.x = this.target.x;
       this.y = this.target.y;
@@ -96,8 +85,6 @@ export class Comet {
   /** Flies the comet along a lifted quadratic Bezier to a pointed spot, then holds there until the cursor moves. */
   flyTo(x: number, y: number, now: number): void {
     this.visible = true;
-    this.vx = 0;
-    this.vy = 0;
     this.target = { x, y };
     if (this.reducedMotion) {
       this.x = x;
@@ -122,13 +109,12 @@ export class Comet {
   /** Whether another frame changes anything; idle frames are skipped so the overlay stays cheap. */
   animating(now: number): boolean {
     if (this.flight) return true;
-    const moving = Math.hypot(this.vx, this.vy) > 0.05 || Math.hypot(this.target.x - this.x, this.target.y - this.y) > 0.5;
-    return moving || this.trail.length > 0 || this.state !== "idle" || this.blend.blending(now);
+    const moving = Math.hypot(this.target.x - this.x, this.target.y - this.y) > 0.5;
+    // Listening is the resting state in Realtime mode, so it draws nothing extra and needs no frames.
+    return moving || this.trail.length > 0 || (this.state !== "idle" && this.state !== "listen") || this.blend.blending(now);
   }
 
   update(now: number): void {
-    const dt = this.last ? Math.min(32, now - this.last) / 16.67 : 1;
-    this.last = now;
     if (this.flight) {
       const flight = this.flight;
       const t = Math.min(1, Math.max(0, (now - flight.start) / flight.duration));
@@ -148,14 +134,10 @@ export class Comet {
       this.trail = this.trail.filter((point) => now - point.t < TRAIL_MS);
       return;
     }
-    [this.x, this.vx] = springStep(this.x, this.vx, this.target.x, dt);
-    [this.y, this.vy] = springStep(this.y, this.vy, this.target.y, dt);
-    if (Math.hypot(this.vx, this.vy) > 2.5) {
-      if (this.showTrail) this.trail.push({ x: this.x, y: this.y, t: now });
-      this.angle = Math.atan2(this.vy, this.vx);
-    } else {
-      this.angle += (REST_ANGLE - this.angle) * 0.08;
-    }
+    if (Math.hypot(this.target.x - this.x, this.target.y - this.y) > 1 && this.showTrail) this.trail.push({ x: this.target.x, y: this.target.y, t: now });
+    this.x = this.target.x;
+    this.y = this.target.y;
+    this.angle = REST_ANGLE;
     this.trail = this.trail.filter((p) => now - p.t < TRAIL_MS);
   }
 
@@ -163,24 +145,13 @@ export class Comet {
     if (!this.visible) return;
     const [c1, c2] = this.blend.colors(now);
     const el = (now - this.stateSince) / 1000;
-    const pulse = this.state === "listen" ? 1 + Math.sin(el * 8) * 0.12 : 1;
     this.drawTrail(g, now, c1, c2);
     g.save();
     g.translate(this.x, this.y);
     g.rotate(this.angle + 0.75);
-    if (this.state === "listen") {
-      const k = (el * 1.3) % 1;
-      g.strokeStyle = c2;
-      g.globalAlpha = 0.45 * (1 - k);
-      g.lineWidth = 2;
-      g.beginPath();
-      g.arc(4, 7, 10 + k * 14, 0, Math.PI * 2);
-      g.stroke();
-      g.globalAlpha = 1;
-    }
     g.rotate(-0.12);
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
-    const size = 1.4 * pulse * grow;
+    const size = 1.4 * grow;
     g.scale(size, size);
     const fill = g.createLinearGradient(0, 0, 11, 15);
     fill.addColorStop(0, c1);

@@ -53,10 +53,10 @@ pub(crate) fn overlay_labels(labels: impl Iterator<Item = String>) -> Vec<String
     labels.filter(|label| label.starts_with("overlay-")).collect()
 }
 
-/// Every Charlie window that must stay out of screen captures: overlays, the notch/island and onboarding.
+/// Every Charlie window that must stay out of screen captures: overlays, the notch/island, onboarding and the floating Live pill.
 pub(crate) fn protected_capture_labels(labels: impl Iterator<Item = String>) -> Vec<String> {
     labels
-        .filter(|label| label.starts_with("overlay-") || label == "island" || label == "onboarding")
+        .filter(|label| label.starts_with("overlay-") || label == "island" || label == "onboarding" || label == "livepill")
         .collect()
 }
 
@@ -1440,19 +1440,43 @@ fn capture_monitor_frame_inner(monitor: Option<(i32, i32, u32, u32)>) -> Result<
     capture_with_frame(monitor).map(|(bytes, mime, _)| (bytes, mime))
 }
 
+/// Live upload cap: 960x540 keeps text legible while cutting frame bytes and signature work from 1280x720.
+const LIVE_FRAME_MAX_WIDTH: u32 = 960;
+const LIVE_FRAME_MAX_HEIGHT: u32 = 540;
+
+fn observation_from_frame(frame: crate::platform::capture_dxgi::CapturedFrame) -> Option<crate::platform::capture_dxgi::CapturedFrame> {
+    let (width, height, bgra) = crate::platform::capture_dxgi::downscale_bgra_capped_bgra(
+        frame.width,
+        frame.height,
+        &frame.bgra,
+        LIVE_FRAME_MAX_WIDTH,
+        LIVE_FRAME_MAX_HEIGHT,
+    );
+    (width > 0 && height > 0).then(|| crate::platform::capture_dxgi::CapturedFrame { bgra, width, height, monitor: frame.monitor })
+}
+
 /// Capture the monitor for a live observation at the live size cap without JPEG encoding or OCR.
 pub(crate) fn capture_monitor_observation(monitor: (i32, i32, u32, u32)) -> Option<crate::platform::capture_dxgi::CapturedFrame> {
     with_overlay_protected(|| {
         let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)).ok()?;
-        let (width, height, bgra) = crate::platform::capture_dxgi::downscale_bgra_capped_bgra(
-            frame.width,
-            frame.height,
-            &frame.bgra,
-            FRAME_MAX_WIDTH,
-            FRAME_MAX_HEIGHT,
-        );
-        (width > 0 && height > 0).then(|| crate::platform::capture_dxgi::CapturedFrame { bgra, width, height, monitor: frame.monitor })
+        observation_from_frame(frame)
     })
+}
+
+/// Capture a new live observation only when the platform delivered a new frame; `Ok(None)` skips static-screen work.
+pub(crate) fn capture_monitor_observation_if_new(monitor: (i32, i32, u32, u32)) -> Result<Option<crate::platform::capture_dxgi::CapturedFrame>, String> {
+    #[cfg(windows)]
+    {
+        with_overlay_protected(|| {
+            let frame = crate::platform::capture_dxgi::windows_capture_monitor_bgra_if_new(Some(monitor))?;
+            Ok(frame.and_then(observation_from_frame))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor))?;
+        Ok(observation_from_frame(frame))
+    }
 }
 
 /// Encode an observation as JPEG under the live byte cap, shrinking when needed and keeping it for contrast ink.
@@ -2070,8 +2094,8 @@ mod tests {
         let labels = ["island", "overlay", "overlay-0", "overlay-1", "overlayed"].into_iter().map(str::to_string);
         assert_eq!(overlay_labels(labels), vec!["overlay-0".to_string(), "overlay-1".to_string()]);
         assert!(overlay_labels(["overlay", "island"].into_iter().map(str::to_string)).is_empty());
-        let protected = ["island", "overlay-0", "onboarding", "charlie", "overlayed"].into_iter().map(str::to_string);
-        assert_eq!(protected_capture_labels(protected), vec!["island".to_string(), "overlay-0".to_string(), "onboarding".to_string()]);
+        let protected = ["island", "overlay-0", "onboarding", "charlie", "overlayed", "livepill"].into_iter().map(str::to_string);
+        assert_eq!(protected_capture_labels(protected), vec!["island".to_string(), "overlay-0".to_string(), "onboarding".to_string(), "livepill".to_string()]);
     }
 
     #[test]
@@ -2089,3 +2113,99 @@ mod tests {
         assert_eq!(bgra_to_rgba(&[1, 2, 3, 0, 5, 6, 7, 8]), vec![3, 2, 1, 255, 7, 6, 5, 255]);
     }
 }
+
+/// Side of the square the watcher samples around its point, in physical pixels.
+pub(crate) const WATCH_SIDE: i32 = 24;
+
+/// Captures one small physical screen region from the existing DXGI monitor frame path and crops it
+/// with [`crop_bgra_frame`]. Returns the cropped region's width, height and top-down BGRA pixels.
+pub(crate) fn capture_region_bgra(rect: (i32, i32, i32, i32)) -> Result<(u32, u32, Vec<u8>), String> {
+    let (x, y, width, height) = rect;
+    if width <= 0 || height <= 0 {
+        return Err("screen region has no visible area".into());
+    }
+    let center = (
+        x.saturating_add(width / 2),
+        y.saturating_add(height / 2),
+    );
+    let monitor = crate::platform::monitors::monitor_rect_for_point(center.0, center.1)
+        .or_else(crate::platform::monitors::active_monitor_rect)
+        .ok_or_else(|| "screen capture failed".to_string())?;
+    let frame = with_overlay_protected(|| crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)))?;
+    let bounds = (x, y, x.saturating_add(width), y.saturating_add(height));
+    crop_bgra_frame(&frame, bounds).ok_or_else(|| "screen region is off screen".to_string())
+}
+
+/// Grabs the BGRA pixels of a small square centred on a physical point with plain GDI (about a millisecond).
+/// Charlie's own windows are excluded from capture, so the comet and its trail never count as a change.
+#[cfg(windows)]
+pub(crate) fn sample_square(center: (i32, i32)) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    let side = WATCH_SIDE;
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, side, side);
+        let old = SelectObject(memory, bitmap);
+        let copied = BitBlt(memory, 0, 0, side, side, screen, center.0 - side / 2, center.1 - side / 2, SRCCOPY) != 0;
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: side,
+            biHeight: -side,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut pixels = vec![0u8; (side * side * 4) as usize];
+        let rows = if copied { GetDIBits(memory, bitmap, 0, side as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS) } else { 0 };
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        (rows == side).then_some(pixels)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn sample_square(_center: (i32, i32)) -> Option<Vec<u8>> {
+    None
+}
+
+/// Pure: a watched square changed when at least a quarter of its pixels moved by more than 40 in some colour channel.
+/// Small flicker (a blinking caret, anti-aliasing) stays under that; a colour flip or new content clears it.
+pub(crate) fn square_changed(before: &[u8], after: &[u8]) -> bool {
+    if before.len() != after.len() || before.is_empty() {
+        return false;
+    }
+    let pixels = before.len() / 4;
+    let moved = before
+        .chunks_exact(4)
+        .zip(after.chunks_exact(4))
+        .filter(|(a, b)| (0..3).any(|channel| a[channel].abs_diff(b[channel]) > 40))
+        .count();
+    moved * 4 >= pixels
+}
+
+#[cfg(test)]
+mod watch_tests {
+    #[test]
+    fn a_colour_flip_counts_and_small_flicker_does_not() {
+        let red: Vec<u8> = [0u8, 0, 200, 255].repeat(100);
+        let green: Vec<u8> = [0u8, 200, 0, 255].repeat(100);
+        assert!(super::square_changed(&red, &green));
+        let mut flicker = red.clone();
+        for pixel in flicker.chunks_exact_mut(4).take(10) {
+            pixel[1] = 255;
+        }
+        assert!(!super::square_changed(&red, &flicker), "10% of pixels is flicker");
+        assert!(!super::square_changed(&red, &red));
+    }
+}
+

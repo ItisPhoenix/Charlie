@@ -2,7 +2,6 @@ import type { VoiceGroupView, VoiceView } from "./voiceTypes";
 
 export type { VoiceGroupView, VoiceView };
 
-export type ModelKind = "stt" | "tts" | "listen" | "click";
 
 export interface ModelView {
   id: string;

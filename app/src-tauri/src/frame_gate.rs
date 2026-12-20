@@ -261,6 +261,7 @@ pub(crate) struct GateStep {
     pub items_changed: bool,
     pub changed_box: Option<ChangedBox>,
     pub forced: bool,
+    pub reason: &'static str,
 }
 
 /// JSON line appended for every frame-gate decision; counts only, never image data or screen text.
@@ -359,6 +360,7 @@ impl FrameGate {
         Self::with_optional_log_path(threshold, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_log_path(threshold: f32, log_path: PathBuf) -> Self {
         Self::with_optional_log_path(threshold, Some(log_path))
     }
@@ -393,6 +395,85 @@ impl FrameGate {
         self.last_pixel.as_ref().is_some_and(|before| pixel_changes(before, after, self.threshold).is_none())
     }
 
+    fn compare_pixels(&self, pixels: Option<&PixelSignature>) -> (bool, Option<ChangedBox>) {
+        match pixels {
+            Some(after) => match &self.last_pixel {
+                Some(before) => match pixel_changes(before, after, self.threshold) {
+                    Some(bound) => (true, Some(bound)),
+                    None => (false, None),
+                },
+                None => (true, Some(ChangedBox { left: 0, top: 0, right: after.width as i32, bottom: after.height as i32 })),
+            },
+            None => (false, None),
+        }
+    }
+
+    /// Live decision from the candidate frame without changing baselines or logging; call `commit_live_send` only after the upload succeeds.
+    pub(crate) fn preview_live(&self, pixels: Option<&PixelSignature>, screen: Option<&ScreenSummary>, forced: bool) -> GateStep {
+        let forced = forced || (self.last_pixel.is_none() && self.last_item_sig.is_none());
+        let (pixels_changed, changed_box) = self.compare_pixels(pixels);
+        let item_sig = screen.map(|summary| item_signature(&summary.items, &summary.focused, summary.foreground));
+        let items_changed = match (item_sig, self.last_item_sig) {
+            (Some(current), Some(previous)) => current != previous,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let send_image = forced || pixels_changed || items_changed;
+        let reason = if !send_image {
+            "unchanged"
+        } else if forced {
+            "forced"
+        } else if pixels_changed && items_changed {
+            "pixels+items"
+        } else if pixels_changed {
+            "pixels"
+        } else {
+            "items"
+        };
+        GateStep { send_image, full_list: false, note: None, pixels_changed, items_changed, changed_box, forced, reason }
+    }
+
+    /// Records a Live upload that succeeded: baselines and the log only see frames actually sent, with their real byte count.
+    pub(crate) fn commit_live_send(&mut self, pixels: Option<&PixelSignature>, screen: Option<&ScreenSummary>, step: &GateStep, bytes_sent: usize) {
+        if let Some(summary) = screen {
+            self.generation = summary.generation;
+        }
+        if step.pixels_changed && self.last_pixel.is_some() {
+            crate::act::note_frame_change();
+        }
+        if (step.forced || step.pixels_changed) && pixels.is_some() {
+            self.last_pixel = pixels.cloned();
+        }
+        let item_sig = screen.map(|summary| item_signature(&summary.items, &summary.focused, summary.foreground));
+        if (step.forced || step.items_changed) && item_sig.is_some() {
+            self.last_item_sig = item_sig;
+            if let Some(summary) = screen {
+                self.last_items = summary.items.clone();
+            }
+        }
+        self.last_bytes = bytes_sent as u64;
+        let entry = FrameLogEntry {
+            considered: true,
+            sent: true,
+            skipped: false,
+            bytes_sent: bytes_sent as u64,
+            bytes_not_sent: 0,
+            generation: self.generation,
+            reason: step.reason.to_string(),
+            pixels_changed: step.pixels_changed,
+            items_changed: step.items_changed,
+            forced: step.forced,
+            mode: "live".to_string(),
+            at_ms: now_ms(),
+        };
+        match &self.log_path {
+            Some(path) => {
+                let _ = log_decision_to(path, &entry);
+            }
+            None => log_decision(&entry),
+        }
+    }
+
     /// Decides whether this observation sends an image, a full list or a diff, then logs the decision.
     pub(crate) fn observe(
         &mut self,
@@ -403,16 +484,7 @@ impl FrameGate {
         image_bytes: usize,
     ) -> GateStep {
         let forced = forced || (self.last_pixel.is_none() && self.last_item_sig.is_none());
-        let (pixels_changed, changed_box) = match pixels {
-            Some(after) => match &self.last_pixel {
-                Some(before) => match pixel_changes(before, after, self.threshold) {
-                    Some(bound) => (true, Some(bound)),
-                    None => (false, None),
-                },
-                None => (true, Some(ChangedBox { left: 0, top: 0, right: after.width as i32, bottom: after.height as i32 })),
-            },
-            None => (false, None),
-        };
+        let (pixels_changed, changed_box) = self.compare_pixels(pixels);
         let item_sig = screen.map(|summary| item_signature(&summary.items, &summary.focused, summary.foreground));
         let items_changed = match (item_sig, self.last_item_sig) {
             (Some(current), Some(previous)) => current != previous,
@@ -430,6 +502,7 @@ impl FrameGate {
             items_changed,
             changed_box,
             forced,
+            reason: "unchanged",
         };
         let reason = match mode {
             GateMode::Live => {
@@ -475,6 +548,7 @@ impl FrameGate {
                 }
             }
         };
+        step.reason = reason;
         if pixels_changed && self.last_pixel.is_some() {
             crate::act::note_frame_change();
         }
@@ -614,6 +688,57 @@ mod tests {
         }
         let stats = read_stats(&path);
         assert_eq!((stats.considered, stats.sent, stats.skipped, stats.bytes_not_sent), (4, 1, 3, 3600));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_upload_commits_baseline_and_log_only_after_a_real_send() {
+        let path = temp_log();
+        let mut gate = FrameGate::with_log_path(2.0, path.clone());
+        let width = 64u32;
+        let height = 36u32;
+        let first_pixels = pixel_signature(&bgra_frame(width, height, 80), width, height);
+        let screen = summary(1, vec![item(1, "button", "Save", "", (0, 0, 80, 32))]);
+        let first = gate.preview_live(Some(&first_pixels), Some(&screen), true);
+        assert!(first.send_image && first.forced);
+        assert!(!gate.pixels_unchanged(&first_pixels), "preview must not move the baseline");
+        gate.commit_live_send(Some(&first_pixels), Some(&screen), &first, 1000);
+        assert!(gate.pixels_unchanged(&first_pixels));
+        let repeat = gate.preview_live(Some(&first_pixels), Some(&screen), false);
+        assert!(!repeat.send_image, "unchanged after a commit sends nothing");
+        let mut moved = bgra_frame(width, height, 80);
+        for pixel in moved[..400].chunks_exact_mut(4) {
+            pixel[0] = 255;
+            pixel[1] = 255;
+            pixel[2] = 255;
+        }
+        let changed = pixel_signature(&moved, width, height);
+        let pending = gate.preview_live(Some(&changed), Some(&screen), false);
+        assert!(pending.send_image && pending.pixels_changed && !pending.forced);
+        let again = gate.preview_live(Some(&changed), Some(&screen), false);
+        assert!(again.send_image, "a throttled change that was not sent must still look changed next tick");
+        gate.commit_live_send(Some(&changed), Some(&screen), &pending, 800);
+        let lines: Vec<FrameLogEntry> = std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "previews do not log decisions");
+        assert!(lines.iter().all(|line| line.sent && !line.skipped && line.bytes_not_sent == 0));
+        assert_eq!((lines[0].bytes_sent, lines[1].bytes_sent), (1000, 800));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn forced_live_look_previews_and_sends_even_without_change() {
+        let path = temp_log();
+        let mut gate = FrameGate::with_log_path(2.0, path.clone());
+        let pixels = pixel_signature(&bgra_frame(64, 36, 80), 64, 36);
+        let screen = summary(1, vec![item(1, "button", "Save", "", (0, 0, 80, 32))]);
+        let first = gate.preview_live(Some(&pixels), Some(&screen), true);
+        gate.commit_live_send(Some(&pixels), Some(&screen), &first, 500);
+        let forced = gate.preview_live(Some(&pixels), Some(&screen), true);
+        assert!(forced.send_image && forced.forced && forced.reason == "forced");
+        gate.commit_live_send(Some(&pixels), Some(&screen), &forced, 520);
+        let lines: Vec<FrameLogEntry> = std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[1].forced, lines[1].bytes_sent), (true, 520));
         let _ = std::fs::remove_file(path);
     }
 

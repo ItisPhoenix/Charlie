@@ -12,6 +12,15 @@ pub mod system_control;
 pub mod system_watch;
 pub mod tasks;
 
+use crate::platform::audio_output::{self, OutputState};
+
+/// The detected default output for Settings' Auto row, same shape as `audio://output`.
+#[tauri::command]
+pub(crate) fn audio_output_state(window: tauri::WebviewWindow) -> Result<OutputState, String> {
+    crate::require_window(&window, &["island", "onboarding"])?;
+    Ok(audio_output::current_state())
+}
+
 /// A file in Charlie's data folder; falls back to the working folder only in unit tests, where no app runs.
 pub(crate) fn data_file(name: &str) -> std::path::PathBuf {
     crate::app_handle()

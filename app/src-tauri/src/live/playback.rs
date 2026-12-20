@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 /// Gemini Live speaks 16-bit mono PCM at this rate.
 pub(crate) const RATE: u32 = 24_000;
 /// Audio gathered before speaking again after the queue runs dry (100 ms), so late network chunks do not chop words.
-const REFILL: usize = RATE as usize / 10;
+/// Audio buffered before playback (re)starts: 300 ms rides out the network jitter at the start of a reply.
+const REFILL: usize = RATE as usize * 3 / 10;
 
 /// Converts between the device rate and 24 kHz with a phase accumulator, so long replies never drift.
 #[derive(Default)]
@@ -45,16 +46,6 @@ impl Queue {
     pub(crate) fn clear(&mut self) {
         let pushed = self.pushed;
         *self = Self { pushed, played: pushed, ..Self::default() };
-    }
-
-    /// Drops queued audio from absolute sample mark onward and keeps played/pushed consistent.
-    pub(crate) fn drop_from(&mut self, mark: u64) {
-        let base = self.pushed.saturating_sub(self.samples.len() as u64);
-        let keep = mark.saturating_sub(base).min(self.samples.len() as u64) as usize;
-        if keep < self.samples.len() {
-            self.samples.truncate(keep);
-            self.pushed = base + keep as u64;
-        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -124,8 +115,25 @@ impl Drop for Speaker {
 }
 
 fn play(queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let device = cpal::default_host().default_output_device().ok_or("No speaker was found.")?;
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let default = host.default_output_device().ok_or("No speaker was found.")?;
+    match play_on(&default, queue.clone()) {
+        Ok(stream) => Ok(stream),
+        // The "follow the default" handle activates asynchronously and can fail (seen: RPC_E_CHANGED_MODE after a
+        // device change); opening the same speaker as a listed device takes the direct path instead.
+        Err(error) => {
+            let wanted = default.description().ok();
+            let mut devices: Vec<cpal::Device> = host.output_devices().map_err(|_| error.clone())?.collect();
+            // The listed device with the default speaker's name first, then any other speaker.
+            devices.sort_by_key(|device| device.description().ok() != wanted);
+            devices.iter().find_map(|device| play_on(device, queue.clone()).ok()).ok_or(error)
+        }
+    }
+}
+
+fn play_on(device: &cpal::Device, queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, String> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
     let config = device.default_output_config().map_err(|e| format!("The speaker is unavailable: {e}"))?;
     let channels = usize::from(config.channels().max(1));
     let rate = config.sample_rate();
@@ -174,21 +182,6 @@ mod tests {
         assert_eq!((queue.pushed, queue.played), (REFILL as u64, 2));
         queue.clear();
         assert_eq!(queue.played, queue.pushed, "cleared audio counts as heard");
-    }
-
-    #[test]
-    fn drop_from_trims_only_unplayed_audio_after_the_mark() {
-        let mut queue = Queue::default();
-        queue.push_pcm(&[0x00, 0x40].repeat(10));
-        assert_eq!((queue.pushed, queue.played, queue.len()), (10, 0, 10));
-        queue.drop_from(6);
-        assert_eq!((queue.pushed, queue.played, queue.len()), (6, 0, 6));
-        queue.drop_from(0);
-        assert_eq!((queue.pushed, queue.played, queue.len()), (0, 0, 0));
-        queue.push_pcm(&[0x00, 0x40].repeat(3));
-        assert_eq!((queue.pushed, queue.len()), (3, 3));
-        queue.drop_from(100);
-        assert_eq!(queue.len(), 3);
     }
 
     #[test]

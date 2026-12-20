@@ -1,22 +1,30 @@
-import { useEffect, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "../ui/theme.css";
 import "../island/island.css";
 import "../notch/notch.css";
+import "../livepill/livepill.css";
 import "../preview/preview.css";
 import { emptyHistory, OPEN_HEIGHT, TABS, type Tab } from "../island/model";
 import { idleView, liveView, openView, popupView, type OpenInput } from "../island/views";
 import { rewindCardView, pillView, type PillRender } from "../notch/pills";
 import type { NotchState, RewindEntry } from "../notch/model";
+import { livePillHtml, type Job, type LiveListenState } from "../livepill/model";
 import { Onboarding } from "../onboarding/Onboarding";
 import { Settings } from "../settings/Settings";
 import type { PageId } from "../settings/settingsModel";
+import { applyTheme } from "../ui/themeMode";
 import { installMock } from "./mock";
 
 const params = new URLSearchParams(window.location.search);
 installMock(params);
 
 const scr = params.get("scr") ?? "settings";
+const glass = params.get("glass") === "true";
+const surface = glass ? "glass" : "solid";
+const theme = params.get("theme");
+applyTheme(theme === "light" || theme === "system" ? theme : "dark");
+document.documentElement.dataset.glass = String(glass);
 const page = (params.get("page") ?? "brain") as PageId;
 const step = Number(params.get("step") ?? 0);
 const itab = (params.get("itab") ?? "now") as Tab;
@@ -55,7 +63,7 @@ function SettingsScene() {
     return (
       <Stage minHeight={700}>
         <div className="pv-notch-closed">
-          <div className="island" data-mode="idle" data-idle="clock" style={{ position: "relative", left: "auto", transform: "none", width: 176, height: 36 }}>
+          <div className="island" data-mode="idle" data-idle="clock" data-surface={surface} style={{ position: "relative", left: "auto", transform: "none", width: 176, height: 36 }}>
             <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "#5ee6f5", "clock") }} />
           </div>
           <p>Click the notch to drop Settings down.</p>
@@ -113,7 +121,7 @@ function islandInputs(): OpenInput {
     gpuEngine: "3D",
     diskPercent: 30,
     netPercent: 18,
-    top: [],
+    top: [{ name: "Brave", cpu: 9, ramMb: 1840 }, { name: "Code", cpu: 6, ramMb: 1210 }, { name: "Charlie", cpu: 3, ramMb: 410 }] as never,
   };
   return {
     tab: itab,
@@ -125,7 +133,7 @@ function islandInputs(): OpenInput {
     shelf: ["Downloads/Resume_Abhishek.pdf", "Desktop/notch-ideas.png"],
     clips,
     tasks,
-    history: emptyHistory(),
+    history: Array.from({ length: 40 }, (_, i) => i).reduce((h, i) => ({ cpu: [...h.cpu, 20 + 12 * Math.sin(i / 3)], gpu: [...h.gpu, 8 + 6 * Math.sin(i / 5)], ram: [...h.ram, 58 + 3 * Math.sin(i / 7)], disk: [...h.disk, 600_000 + 500_000 * Math.sin(i / 2)], net: [...h.net, 300_000 + 200_000 * Math.cos(i / 4)] }), emptyHistory()),
     volume: null,
     seek: null,
     now,
@@ -149,29 +157,21 @@ function IdleForms() {
       <div className="pv-idle-grid">
         <figure className="pv-idle-figure">
           <div className="pv-idle-wrap" style={{ width: 176 }}>
-            <div className="island" data-mode="idle" data-idle="clock" style={islandStyle(176, 36)}>
+            <div className="island" data-mode="idle" data-idle="clock" data-surface={surface} style={islandStyle(176, 36)}>
               <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "#5ee6f5", "clock") }} />
             </div>
           </div>
           <figcaption>Clock, the default</figcaption>
         </figure>
         <figure className="pv-idle-figure">
-          <div className="pv-idle-wrap" style={{ width: 92 }}>
-            <div className="island" data-mode="idle" data-idle="pill" style={islandStyle(92, 24)}>
-              <div className="isl-content" dangerouslySetInnerHTML={{ __html: idleView(date, "#5ee6f5", "pill") }} />
-            </div>
-          </div>
-          <figcaption>Small pill</figcaption>
-        </figure>
-        <figure className="pv-idle-figure">
           <div className="pv-idle-wrap" style={{ width: 112 }}>
-            <div className="island" data-mode="mini" style={islandStyle(112, 6)} />
+            <div className="island" data-mode="idle" data-idle="line" data-surface={surface} style={islandStyle(112, 6)} />
           </div>
           <figcaption>Minimized line</figcaption>
         </figure>
         <figure className="pv-idle-figure">
           <div className="pv-idle-wrap" style={{ width: 300 }}>
-            <div className="island" data-mode="live" style={islandStyle(300, 36)}>
+            <div className="island" data-mode="live" data-surface={surface} style={islandStyle(300, 36)}>
               <div className="isl-content" dangerouslySetInnerHTML={{ __html: liveView(media, null, date) }} />
             </div>
           </div>
@@ -188,7 +188,7 @@ function IslandScene() {
   return (
     <Stage minHeight={760}>
       <div className="pv-island-content">
-        <div className="island pv-island-panel" data-mode="open" style={{ width: 480, height }}>
+        <div className="island pv-island-panel" data-mode="open" data-surface={surface} style={{ width: 480, height }}>
           <div className="isl-content" dangerouslySetInnerHTML={{ __html: openView({ ...input, tab: itab }) }} />
         </div>
         <IdleForms />
@@ -215,7 +215,7 @@ function PopupsScene() {
         {POPUPS.map((item) => (
           <figure className="pv-popup-figure" key={item.cap}>
             <div className="pv-popup-wrap" style={{ width: item.w }}>
-              <div className="island" data-mode="popup" style={{ position: "relative", left: "auto", transform: "none", width: item.w, height: item.h }}>
+              <div className="island" data-mode="popup" data-surface={surface} style={{ position: "relative", left: "auto", transform: "none", width: item.w, height: item.h }}>
                 <div className="isl-content" dangerouslySetInnerHTML={{ __html: popupView(item.popup) }} />
               </div>
             </div>
@@ -230,9 +230,7 @@ function PopupsScene() {
 interface PillItem {
   w: number;
   h: number;
-  r: number;
-  bd: string;
-  sh: string;
+  kind: NotchState["kind"];
   render: PillRender;
   cap: string;
   password?: boolean;
@@ -245,55 +243,33 @@ function renderPill(state: NotchState): PillRender {
 }
 
 function pillItems(): PillItem[] {
-  const base = { r: 18, bd: "1px solid transparent", sh: "0 8px 22px rgba(0,0,0,.35)" };
   const live: NotchState = { kind: "listen", style: "always", continuous: true, cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" };
   return [
-    { ...base, w: 208, h: 36, render: renderPill({ kind: "listen", style: "wake", cloud_audio: false }), cap: "Wake word, waiting. The tag says audio stays on this PC." },
-    { ...base, w: 208, h: 36, render: renderPill({ kind: "listen", style: "hold" }), cap: "Holding Ctrl+Alt. Works in every listening style." },
-    { ...base, w: 330, h: 36, render: renderPill(live), cap: "Always listening with Gemini Live. Mic pause, screen pause and Stop sit together." },
-    { ...base, w: 220, h: 36, render: renderPill({ kind: "think" }), cap: "Thinking. Only changed parts of your screen are read again." },
+    { w: 208, h: 36, kind: "listen", render: renderPill({ kind: "listen", style: "wake", cloud_audio: false }), cap: "Wake word, waiting. The tag says audio stays on this PC." },
+    { w: 208, h: 36, kind: "listen", render: renderPill({ kind: "listen", style: "hold" }), cap: "Holding Ctrl+Alt. Works in every listening style." },
+    { w: 300, h: 36, kind: "listen", render: renderPill(live), cap: "Always listening with Gemini Live. Pause is a quiet pause; x is Stop listening." },
+    { w: 220, h: 36, kind: "think", render: renderPill({ kind: "think" }), cap: "Thinking. Only changed parts of your screen are read again." },
     {
-      ...base,
       w: 380,
       h: 36,
+      kind: "speak",
       render: renderPill({ kind: "speak", caption: "Your next meeting is at 4 PM with the design team, and the deck is already open.", output: "Earphones" }),
       cap: "Speaking, captions in the notch. The icon shows Earphones were picked.",
     },
-    { ...base, w: 320, h: 36, render: renderPill({ kind: "act", caption: "Opening Settings", sub: "2 of 3" }), cap: "Acting with Hands on. Touch the mouse to pause, Esc stops." },
+    { w: 320, h: 36, kind: "act", render: renderPill({ kind: "act", caption: "Opening Settings", sub: "2 of 3" }), cap: "Acting with Hands on. Touch the mouse to pause, Esc stops." },
     {
-      ...base,
-      w: 468,
-      h: 44,
-      render: renderPill({ kind: "confirm", id: 1, prompt: 'Send "See you at 5" to Sam in WhatsApp?', label: "", seconds: 30 }),
-      cap: "Confirm. It names exactly what you approve, and sends by itself after 30 seconds.",
-    },
-    {
-      ...base,
-      w: 420,
-      h: 0,
-      r: 28,
-      render: renderPill({
-        kind: "plan",
-        steps: [{ text: "Open WhatsApp" }, { text: "Search for Sam" }, { text: 'Type "See you at 5"' }, { text: "Press Send", risky: true }],
-      }),
-      cap: "Dry run. A numbered plan, with a pointer on each target on screen.",
-    },
-    {
-      ...base,
       w: 420,
       h: 86,
-      r: 28,
-      bd: "2px solid #f5a524",
-      sh: "0 0 24px rgba(245,165,36,.35)",
+      kind: "hand",
       render: renderPill({ kind: "hand", caption: 'Type your password, then say "continue".' }),
       cap: "Hand back. Amber frame around the field, Charlie never types it.",
       password: true,
     },
-    { ...base, w: 240, h: 36, render: renderPill({ kind: "paused" }), cap: "You touched the mouse while Charlie was working." },
+    { w: 240, h: 36, kind: "paused", render: renderPill({ kind: "paused" }), cap: "You touched the mouse while Charlie was working." },
     {
-      ...base,
       w: 290,
       h: 36,
+      kind: "reconnecting",
       render: renderPill({ kind: "reconnecting", seconds: 3 }),
       cap: "If it keeps failing, the backup brain (LFM3 on LM Studio) takes over.",
     },
@@ -302,35 +278,17 @@ function pillItems(): PillItem[] {
 
 function PillsScene() {
   const items = pillItems();
-  const shoulder = "radial-gradient(circle at 0 100%, transparent 13.5px, #000 14px)";
-  const shoulderRight = "radial-gradient(circle at 100% 100%, transparent 13.5px, #000 14px)";
   return (
     <Stage minHeight={600} light>
       <div className="pv-gallery-pills">
         {items.map((item) => (
           <figure className="pv-pill-figure" key={item.cap}>
             <div className="pv-pill-wrap" style={{ width: item.w }}>
-              <span className="pv-pill-shoulder left" style={{ background: shoulder }} aria-hidden="true" />
-              <span className="pv-pill-shoulder right" style={{ background: shoulderRight }} aria-hidden="true" />
-              <div
-                style={{
-                  width: item.w,
-                  minHeight: item.h,
-                  background: "#000",
-                  color: "#f5f5f7",
-                  border: item.bd,
-                  borderTop: 0,
-                  boxSizing: "border-box",
-                  borderRadius: `0 0 ${item.r}px ${item.r}px`,
-                  boxShadow: item.sh,
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "center",
-                  gap: 8,
-                  fontSize: 13,
-                }}
-                dangerouslySetInnerHTML={{ __html: item.render.html }}
-              />
+              <div className="notch pv-pill-notch" data-kind={item.kind} data-surface={surface} style={{ width: item.w, height: item.h }}>
+                <div className="notch-surface">
+                  <div className="notch-pill" dangerouslySetInnerHTML={{ __html: item.render.html }} />
+                </div>
+              </div>
             </div>
             {item.password && (
               <span className="pv-hand-password">
@@ -354,15 +312,15 @@ function ChatScene() {
     { ask: "", reply: "You have one meeting left today, at 4 PM with the design team.", at_ms: at(10, 20) },
   ];
   const card = rewindCardView(entries[1], 1, 3);
-  const shoulder = "radial-gradient(circle at 0 100%, transparent 13.5px, #000 14px)";
-  const shoulderRight = "radial-gradient(circle at 100% 100%, transparent 13.5px, #000 14px)";
   return (
     <Stage minHeight={560}>
       <div className="pv-chat-scene">
         <div className="pv-rewind-wrap">
-          <span className="pv-pill-shoulder left" style={{ background: shoulder }} aria-hidden="true" />
-          <span className="pv-pill-shoulder right" style={{ background: shoulderRight }} aria-hidden="true" />
-          <div className="pv-rewind-surface" dangerouslySetInnerHTML={{ __html: card.html }} />
+          <div className="notch pv-rewind-notch" data-kind="rewind" data-surface={surface} style={{ width: card.width, height: card.height }}>
+            <div className="notch-surface">
+              <div className="notch-pill" dangerouslySetInnerHTML={{ __html: card.html }} />
+            </div>
+          </div>
         </div>
         <div className="pv-chat-row">
           <span className="pv-comet" aria-hidden="true">
@@ -397,12 +355,102 @@ function ChatScene() {
   );
 }
 
+function LivepillScene() {
+  const listen: LiveListenState = { kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" };
+  const now = new Date(2026, 11, 18, 14, 5).getTime();
+  const job: Job = { id: "job-1", task: "Summarize the open browser tabs and draft a reply to the design thread", status: "running", created_at: now - 95_000, runner: "brain" };
+  const rows: Array<{ cap: string; listen: LiveListenState | null; job: Job | null; height: number }> = [
+    { cap: "Listening controls", listen, job: null, height: 52 },
+    { cap: "Listening controls and a running task", listen, job, height: 88 },
+    { cap: "Running task only (Live off)", listen: null, job, height: 46 },
+  ];
+  return (
+    <Stage minHeight={520} light>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 24, padding: 24, justifyContent: "center", alignItems: "flex-start" }}>
+        {rows.map((row) => (
+          <figure key={row.cap} style={{ margin: 0, display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+            <div style={{ width: 300, height: row.height }}>
+              <div
+                className="livepill"
+                data-surface={surface}
+                data-tauri-drag-region="deep"
+                style={{ width: 300, height: row.height }}
+                dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now) }}
+              />
+            </div>
+            <figcaption style={{ fontSize: 12.5, color: "#22303f" }}>{row.cap}</figcaption>
+          </figure>
+        ))}
+      </div>
+    </Stage>
+  );
+}
+
+function Scene3dScene() {
+  const mount = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let cancelled = false;
+    let raf = 0;
+    let dispose = (): void => undefined;
+    void import("../annotate/scene3d").then((module) => {
+      if (cancelled) return;
+      const painter = new module.Scene3dPainter();
+      dispose = () => painter.dispose();
+      painter.enqueue({
+        groupId: "preview-3d",
+        canvasWidth: 1280,
+        canvasHeight: 720,
+        scene: {
+          clear: false,
+          x: 640,
+          y: 360,
+          w: 640,
+          h: 560,
+          spin_y: 0.012,
+          ttl_ms: 120_000,
+          mode: "studio",
+          title: "A + B materials",
+          labels: [{ part: 0, text: "Gear", pos: [0, 0, 0] }],
+          parts: [
+            { shape: "gear", teeth: 14, outer_radius: 0.9, inner_radius: 0.7, hole_radius: 0.25, depth: 0.35, material: "metal", color: "#c9ccd2", pos: [-0.9, 0.9, 0], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
+            { shape: "sphere", material: "gloss", color: "#ff5a36", pos: [1.2, 0.6, 0.4], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
+            { shape: "torus", material: "glass", color: "#9fe1cb", pos: [0.55, 0.75, 1.2], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
+            { shape: "rounded_box", material: "brushed", color: "#8d99ae", radius: 0.16, pos: [-0.2, 0.35, -0.9], rot: [0, 0.5, 0], scale: [0.8, 0.5, 0.8], outline: false },
+            { shape: "capsule", material: "glow", color: "#22d3ee", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
+          ],
+        },
+      });
+      const frame = (now: number): void => {
+        if (cancelled) return;
+        painter.render(now, innerWidth, innerHeight);
+        raf = requestAnimationFrame(frame);
+      };
+      raf = requestAnimationFrame(frame);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      dispose();
+    };
+  }, []);
+  return (
+    <Stage minHeight={700}>
+      <div ref={mount} style={{ padding: 24, color: "#cbd5e1", fontFamily: '"Segoe UI", system-ui, sans-serif' }}>
+        <h2>A + B 3D materials scene</h2>
+        <p>Gear (metal), gloss sphere, glass torus, brushed rounded box and a glowing capsule, lit with PMREM, ACES tone mapping and PCF soft shadows.</p>
+      </div>
+    </Stage>
+  );
+}
+
 function Scene() {
   if (scr === "settings") return <SettingsScene />;
   if (scr === "welcome") return <WelcomeScene />;
   if (scr === "island") return <IslandScene />;
   if (scr === "pop") return <PopupsScene />;
   if (scr === "pill") return <PillsScene />;
+  if (scr === "livepill") return <LivepillScene />;
+  if (scr === "scene3d") return <Scene3dScene />;
   return <ChatScene />;
 }
 

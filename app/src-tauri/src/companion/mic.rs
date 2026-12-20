@@ -9,6 +9,31 @@ use tokio::sync::mpsc::UnboundedSender;
 type Samples = Result<(Vec<f32>, u32), String>;
 /// Chunk size (ms) sent to the live audio stream while the chord is held.
 const STREAM_CHUNK_MS: u64 = 40;
+/// Sparse keepalive while the continuous mic is paused: 100 ms of 16 kHz zeros every 10 s instead of 25 Hz silence.
+pub(crate) const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+pub(crate) const KEEPALIVE_SAMPLES: usize = 1_600;
+
+pub(crate) struct SparseKeepalive {
+    last: std::time::Instant,
+}
+
+impl SparseKeepalive {
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self { last: now }
+    }
+
+    pub(crate) fn due(&self, now: std::time::Instant) -> bool {
+        now.duration_since(self.last) >= KEEPALIVE_EVERY
+    }
+
+    pub(crate) fn sent(&mut self, now: std::time::Instant) {
+        self.last = now;
+    }
+
+    pub(crate) fn zeros() -> Vec<i16> {
+        vec![0i16; KEEPALIVE_SAMPLES]
+    }
+}
 
 /// Converts device-rate mono samples into 16 kHz 16-bit PCM chunks for a live voice session.
 #[derive(Debug)]
@@ -75,13 +100,54 @@ impl Take {
     }
 }
 
+/// Runs a microphone attempt on the current thread, retrying once on a fresh std::thread when the
+/// failure is `RPC_E_CHANGED_MODE` (a thread poisoned by an earlier COM apartment init).
+fn run_with_changed_mode_retry<T: Send>(mut work: impl FnMut() -> Result<T, String> + Send) -> Result<T, String> {
+    match work() {
+        Err(error) if crate::platform::com::is_changed_mode_error(&error) => std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("charlie-mic-retry".into())
+                .spawn_scoped(scope, &mut work)
+                .map_err(|error| format!("The microphone could not start: {error}"))?;
+            match handle.join() {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }),
+        result => result,
+    }
+}
+
+/// Opens the microphone on a fresh dedicated thread (never a runtime/blocking-pool thread), with
+/// the same one-shot `RPC_E_CHANGED_MODE` retry on another fresh thread.
+pub(crate) fn run_on_fresh_mic_thread<T: Send>(name: &'static str, mut work: impl FnMut() -> Result<T, String> + Send) -> Result<T, String> {
+    for attempt in 0..2 {
+        let result = std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, &mut work)
+                .map_err(|error| format!("The microphone could not start: {error}"))?;
+            match handle.join() {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        match result {
+            Err(error) if attempt == 0 && crate::platform::com::is_changed_mode_error(&error) => continue,
+            result => return result,
+        }
+    }
+    unreachable!("microphone open attempts finish on success, failure or retry")
+}
+
 /// Starts recording; when `stream` is given, 16 kHz PCM chunks are also pushed while the chord is held.
 pub(crate) fn start_with_stream(stream: Option<UnboundedSender<Vec<i16>>>) {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let (send, receive) = sync_channel(1);
     let thread = std::thread::Builder::new().name("charlie-mic".into()).spawn(move || {
-        let _ = send.send(record(&flag, stream));
+        let result = run_with_changed_mode_retry(move || record(&flag, stream.clone()));
+        let _ = send.send(result);
     });
     if thread.is_ok() {
         // A recording left over from an interrupted gesture is dropped; its thread ends on the stop flag.
@@ -213,8 +279,12 @@ pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<Atomic
     let thread = std::thread::Builder::new()
         .name("charlie-mic-live".into())
         .spawn(move || {
-            if let Err(error) = stream_continuous(&flag, &paused, tx, ready_tx) {
+            let attempt_tx = tx.clone();
+            let attempt_ready = ready_tx.clone();
+            let result = run_with_changed_mode_retry(move || stream_continuous(&flag, &paused, &attempt_tx, &attempt_ready));
+            if let Err(error) = result {
                 eprintln!("charlie mic live: {error}");
+                let _ = ready_tx.send(Err(error));
             }
         })
         .map_err(|e| e.to_string())?;
@@ -232,7 +302,7 @@ pub(crate) fn start_continuous(tx: UnboundedSender<Vec<i16>>, paused: Arc<Atomic
     }
 }
 
-fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender<Vec<i16>>, ready: std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
+fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: &UnboundedSender<Vec<i16>>, ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
     let (stream, rate, mut echo) = match open_input(mono_push(samples.clone())) {
         Ok((opened, rate)) => {
@@ -240,29 +310,40 @@ fn stream_continuous(stop: &AtomicBool, paused: &AtomicBool, tx: UnboundedSender
             let _ = ready.send(Ok(()));
             (opened, rate, echo)
         }
-        Err(error) => {
-            let _ = ready.send(Err(error.clone()));
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     let mut resampler = StreamResampler::new(rate);
     let mut last_chunk = std::time::Instant::now();
+    let mut keepalive = SparseKeepalive::new(std::time::Instant::now());
+    let mut was_paused = false;
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(10));
         if last_chunk.elapsed() < Duration::from_millis(STREAM_CHUNK_MS) {
             continue;
         }
         let fresh = std::mem::take(&mut *crate::lock_recovering(&samples));
+        let now = std::time::Instant::now();
         if paused.load(Ordering::Acquire) {
-            let _ = resampler.push(&fresh);
+            if !was_paused {
+                was_paused = true;
+                keepalive = SparseKeepalive::new(now);
+            }
+            // Paused: drop captured audio and send 100 ms of zeros every 10 s so Live does not close the session as inactive.
+            if keepalive.due(now) {
+                if tx.send(SparseKeepalive::zeros()).is_err() {
+                    break;
+                }
+                keepalive.sent(now);
+            }
         } else {
+            was_paused = false;
             let raw = resampler.push(&fresh);
             let pcm = if raw.is_empty() { raw } else { echo.process(&raw) };
             if !pcm.is_empty() && tx.send(pcm).is_err() {
                 break;
             }
         }
-        last_chunk = std::time::Instant::now();
+        last_chunk = now;
     }
     drop(stream);
     drop(echo);
@@ -314,6 +395,18 @@ mod tests {
     }
 
     #[test]
+    fn sparse_keepalive_sends_100ms_every_10s() {
+        let t0 = std::time::Instant::now();
+        let mut keep = SparseKeepalive::new(t0);
+        assert!(!keep.due(t0 + Duration::from_secs(9)));
+        assert!(keep.due(t0 + Duration::from_secs(10)));
+        keep.sent(t0 + Duration::from_secs(10));
+        assert!(!keep.due(t0 + Duration::from_secs(19)));
+        assert!(keep.due(t0 + Duration::from_secs(20)));
+        assert_eq!(SparseKeepalive::zeros(), vec![0i16; 1_600], "100 ms at 16 kHz mono");
+    }
+
+    #[test]
     fn stream_resampler_makes_16k_pcm16_chunks_across_boundaries() {
         let mut same = StreamResampler::new(16_000);
         assert_eq!(same.push(&[0.5, -0.5]), vec![16383, -16383]);
@@ -327,5 +420,43 @@ mod tests {
         let out = odd.push(&[0.25; 4410]);
         assert!((out.len() as i32 - 1600).abs() <= 2, "{}", out.len());
         assert!(out.iter().all(|s| s.abs() < 9000));
+    }
+
+    #[test]
+    fn mic_open_retries_changed_mode_once_on_a_fresh_thread() {
+        let caller = std::thread::current().id();
+        let mut threads = Vec::new();
+        let result = run_with_changed_mode_retry(|| {
+            let current = std::thread::current().id();
+            threads.push(current);
+            if threads.len() == 1 {
+                Err("The microphone is unavailable: Failed to get audio client: Cannot change thread mode after it is set. (os error -2147417850)".to_string())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result, Ok(7));
+        assert_eq!(threads.len(), 2, "the retry runs exactly once");
+        assert_eq!(threads[0], caller);
+        assert_ne!(threads[1], caller, "the retry uses a fresh thread");
+    }
+
+    #[test]
+    fn fresh_mic_thread_runs_off_caller_thread_and_retries_changed_mode() {
+        let caller = std::thread::current().id();
+        let mut attempts = 0u8;
+        let (thread, value) = run_on_fresh_mic_thread("charlie-mic-test", || {
+            let current = std::thread::current().id();
+            attempts += 1;
+            if attempts == 1 {
+                Err("RPC_E_CHANGED_MODE".to_string())
+            } else {
+                Ok((current, 9))
+            }
+        })
+        .expect("fresh mic attempt succeeds");
+        assert_ne!(thread, caller);
+        assert_eq!(value, 9);
+        assert_eq!(attempts, 2);
     }
 }

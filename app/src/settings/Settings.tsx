@@ -12,6 +12,7 @@ import { CHECK_ICON } from "./ink/icons";
 import { AdvancedPage } from "./pages/AdvancedPage";
 import { AboutPage } from "./pages/AboutPage";
 import { BrainPage } from "./pages/BrainPage";
+import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { ControlPage } from "./pages/ControlPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { DownloadsPage } from "./pages/DownloadsPage";
@@ -27,6 +28,7 @@ const BODY: Record<PageId, () => ReactNode> = {
   island: IslandPage,
   downloads: DownloadsPage,
   shortcuts: ShortcutsPage,
+  connections: ConnectionsPage,
   advanced: AdvancedPage,
   diagnostics: DiagnosticsPage,
   about: AboutPage,

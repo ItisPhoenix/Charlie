@@ -36,12 +36,20 @@ pub(crate) fn log_summary(dir: &Path) -> String {
     if files.is_empty() {
         return "Charlie logs: no logs yet.".into();
     }
+    use std::io::{Read, Seek, SeekFrom};
     let mut lines = vec!["Charlie logs".to_string()];
     for path in files {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("log");
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        let start = bytes.len().saturating_sub(MAX_LOG_BYTES as usize);
-        let text = String::from_utf8_lossy(&bytes[start..]);
+        let Ok(mut file) = std::fs::File::open(&path) else { continue };
+        let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if len > MAX_LOG_BYTES && file.seek(SeekFrom::Start(len - MAX_LOG_BYTES)).is_err() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let tail: Vec<&str> = text.lines().rev().take(40).collect();
         lines.push(format!("{name}: {} lines shown", tail.len()));
         lines.extend(tail.into_iter().rev().map(str::to_string));
@@ -92,6 +100,13 @@ mod tests {
         assert!(summary.contains("frames.jsonl"));
         assert!(summary.contains("line 999"));
         assert!(!summary.contains("line 0 "));
+        // A sparse multi-megabyte log is read from its tail only, never materialized whole.
+        let sparse = std::fs::File::create(dir.join("act.jsonl")).unwrap();
+        sparse.set_len(512 * 1024 * 1024).unwrap();
+        drop(sparse);
+        let summary = log_summary(&dir);
+        assert!(summary.contains("act.jsonl"));
+        assert!((summary.len() as u64) < 2 * MAX_LOG_BYTES + 1024);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

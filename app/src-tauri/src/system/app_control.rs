@@ -767,6 +767,10 @@ mod imp {
     // Use the Windows shell catalogue directly, without a shell process,
     // guessed executable names, or app-specific rules.
     fn packaged_apps(out: &mut Vec<AppCandidate>) {
+        crate::platform::com::on_com_thread(move || packaged_apps_on_com(out));
+    }
+
+    fn packaged_apps_on_com(out: &mut Vec<AppCandidate>) {
         use windows::core::{w, PWSTR};
         use windows::Win32::System::Com::CoTaskMemFree;
         use windows::Win32::UI::Shell::{
@@ -780,9 +784,6 @@ mod imp {
             }
             result
         }
-        let Some(_apartment) = crate::system::system_control::ComApartment::enter() else {
-            return;
-        };
         unsafe {
             let Ok(folder): windows::core::Result<IShellItem> =
                 SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)
@@ -833,6 +834,10 @@ mod imp {
     }
 
     fn activate_packaged(id: &str) -> Result<Option<u32>, u32> {
+        crate::platform::com::on_com_thread(move || activate_packaged_on_com(id))
+    }
+
+    fn activate_packaged_on_com(id: &str) -> Result<Option<u32>, u32> {
         use windows::core::PCWSTR;
         use windows::Win32::System::Com::{
             CoAllowSetForegroundWindow, CoCreateInstance, CLSCTX_LOCAL_SERVER,
@@ -843,7 +848,6 @@ mod imp {
         if !packaged_id(id) {
             return Err(87);
         }
-        let _apartment = crate::system::system_control::ComApartment::enter().ok_or(0x80004005u32)?;
         let app = wide(OsStr::new(id));
         unsafe {
             let manager: IApplicationActivationManager =

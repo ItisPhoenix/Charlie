@@ -164,6 +164,18 @@ pub fn resolve_monitor(app: &AppHandle, id: &Option<String>) -> Option<MonitorIn
         .or_else(|| monitors.first().cloned())
 }
 
+/// Usable work area of the primary monitor for app-level windows.
+pub(crate) fn primary_work_area(app: &AppHandle) -> Option<(i32, i32, u32, u32)> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    Some(work_area(&monitor))
+}
+
+/// Usable work area of the monitor the window's primary monitor sits on.
+pub(crate) fn primary_work_area_for(window: &tauri::WebviewWindow) -> Option<(i32, i32, u32, u32)> {
+    let monitor = window.primary_monitor().ok().flatten()?;
+    Some(work_area(&monitor))
+}
+
 /// Physical bounds of the monitor under the mouse cursor (where the companion is), falling back to the foreground window's monitor.
 pub(crate) fn active_monitor_rect() -> Option<(i32, i32, u32, u32)> {
     cursor_monitor_rect().or_else(front_monitor_rect)
@@ -179,6 +191,19 @@ fn monitor_rect(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<
     }
     let rect = info.rcMonitor;
     Some((rect.left, rect.top, (rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
+}
+
+/// Physical bounds of the monitor containing `(x, y)`; `None` when unavailable or off-screen.
+#[cfg(windows)]
+pub(crate) fn monitor_rect_for_point(x: i32, y: i32) -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    monitor_rect(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn monitor_rect_for_point(_x: i32, _y: i32) -> Option<(i32, i32, u32, u32)> {
+    None
 }
 
 #[cfg(windows)]

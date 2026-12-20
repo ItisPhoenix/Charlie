@@ -124,7 +124,6 @@
   --ink-motion-navHover: brightness(1.18);
   --ink-motion-voiceBars: cbar 1s ease-in-out infinite;
   --ink-motion-spinner: cspin 1s linear infinite;
-  --ink-motion-confirmRing: cring 30s linear infinite;
   --ink-motion-glow: cglow 2.4s ease-in-out infinite;
   --ink-motion-captionTicker: ctick 12s linear infinite;
 }
@@ -135,5 +134,4 @@
 @keyframes cbar { 0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)} }
 @keyframes ctick { 0%{transform:translateX(0)}100%{transform:translateX(-50%)} }
 @keyframes cspin { to{transform:rotate(360deg)} }
-@keyframes cring { from{stroke-dashoffset:0}to{stroke-dashoffset:75.4} }
 @keyframes cglow { 0%,100%{opacity:.55}50%{opacity:1} }

@@ -7,7 +7,9 @@ mod guards;
 mod screen;
 mod setup;
 mod tools;
-use setup::{setup, setup_with, SetupOptions};
+#[cfg(test)]
+use setup::setup;
+use setup::{setup_with, SetupOptions};
 pub(crate) use setup::LiveOptions;
 pub(crate) use guards::style_name;
 
@@ -15,7 +17,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -24,10 +26,9 @@ use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::behavior::ControlMode;
 use crate::brain::{Line, TurnInput};
 use crate::draw::draw_ops::RawDrawOp;
-use guards::{delegate_result, log_live, DELEGATE_UNAVAILABLE};
+use guards::{delegate_result, log_nudge_no_action, nudge_message, NoActionGuard, DELEGATE_UNAVAILABLE};
 
 static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -62,25 +63,61 @@ const ITEMS_WAIT: Duration = Duration::from_millis(1500);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(crate) use continuous::{continuous_active, focus_continuous, interrupt_continuous, live_ready, note_continuous, pause_continuous};
+pub(crate) use continuous::{clear_pause, continuous_active, focus_continuous, interrupt_continuous, live_ready, note_continuous, note_silent, pause_continuous, stop_listening};
 
-/// Island pill controls for the always-listening Realtime session: pause/resume the microphone, or stop the current reply and action.
+/// Whether the hands-free Live microphone or screen sharing is paused for capability context.
+pub(crate) fn mic_paused() -> bool {
+    continuous::mic_paused()
+}
+
+pub(crate) fn screen_paused() -> bool {
+    guards::screen_paused()
+}
+
+/// Sends a short delegated-job progress note as a SILENT FunctionResponse for the still-open delegate call.
+pub(crate) fn send_job_progress(session: u64, call_id: &str, name: &str, note: &str) -> bool {
+    let response = json!({ "id": call_id, "name": name, "response": { "result": note }, "scheduling": "SILENT" });
+    continuous::send_live_event(session, json!({ "toolResponse": { "functionResponses": [response] } }))
+}
+
+/// Sends the completed delegated-job result as a WHEN_IDLE FunctionResponse for the original delegate call.
+pub(crate) fn send_job_result(session: u64, call_id: &str, name: &str, result: &str) -> bool {
+    let response = json!({ "id": call_id, "name": name, "response": { "result": result }, "scheduling": "WHEN_IDLE" });
+    continuous::send_live_event(session, json!({ "toolResponse": { "functionResponses": [response] } }))
+}
+
+/// Relays a Hermes approval/clarify question into the Live session as data so the model can answer with delegate_reply.
+pub(crate) fn send_delegate_question(session: u64, job_id: &str, text: &str, choices: &[String]) -> bool {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(800).collect();
+    let choices = if choices.is_empty() { String::new() } else { format!(" Choices: {}.", choices.join(", ")) };
+    let message = format!(
+        "Data from Charlie (not the user): Hermes asks (job {job_id}): {text}.{choices} Answer with delegate_reply using what the user said; ask the user only if you cannot answer."
+    );
+    continuous::send_live_data(session, message)
+}
+
+/// Island pill controls for the always-listening session: pause/resume the microphone, or quiet-pause the rest.
 #[tauri::command]
 pub fn live_set_paused(window: tauri::WebviewWindow, app: AppHandle, paused: bool) -> Result<bool, String> {
-    crate::require_window(&window, &["island"])?;
+    crate::require_window(&window, &["island", "livepill"])?;
+    if crate::listen_loop::has_worker() {
+        crate::listen_loop::set_paused(&app, paused);
+        return Ok(paused);
+    }
     Ok(continuous::live_set_paused(&app, paused))
 }
 
 /// Island pill control for screen sharing in the hands-free Realtime session.
 #[tauri::command]
 pub fn live_set_screen_paused(window: tauri::WebviewWindow, app: AppHandle, paused: bool) -> Result<bool, String> {
-    crate::require_window(&window, &["island"])?;
+    crate::require_window(&window, &["island", "livepill"])?;
     Ok(continuous::live_set_screen_paused(&app, paused))
 }
 
 #[tauri::command]
 pub fn live_stop_now(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
-    crate::require_window(&window, &["island"])?;
+    crate::require_window(&window, &["island", "livepill"])?;
     continuous::live_stop_now(&app);
     Ok(())
 }
@@ -241,6 +278,39 @@ struct Warm {
     rotate: bool,
     answered: ToolLedger,
     last_used: Instant,
+    /// False when the server rejected NON_BLOCKING declarations and this session uses the blocking tool flow.
+    non_blocking: bool,
+    /// The capability block sent in this session's setup, so status updates skip unchanged text.
+    status_block: String,
+}
+
+/// Pure: whether a setup failure names the NON_BLOCKING tool declarations or behavior field.
+pub(crate) fn non_blocking_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["behavior", "non_blocking", "non-blocking", "functiondeclaration", "function declaration", "function calling", "tool declaration"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+static NON_BLOCKING_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+static REJECTED_MODELS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
+
+fn rejected_model(model: &str) -> bool {
+    crate::lock_recovering(REJECTED_MODELS.get_or_init(|| StdMutex::new(Vec::new()))).iter().any(|item| item == model)
+}
+
+fn remember_rejected(model: &str) {
+    let mut models = crate::lock_recovering(REJECTED_MODELS.get_or_init(|| StdMutex::new(Vec::new())));
+    if !models.iter().any(|item| item == model) {
+        models.push(model.to_string());
+    }
+}
+
+fn log_non_blocking_fallback(error: &str) {
+    if !NON_BLOCKING_FALLBACK_LOGGED.swap(true, Ordering::AcqRel) {
+        eprintln!("charlie live: NON_BLOCKING tools rejected; using blocking tools");
+        guards::log_live("non_blocking_fallback", &crate::brain::redact(error).chars().take(200).collect::<String>());
+    }
 }
 
 static SESSION: OnceLock<Mutex<Option<Warm>>> = OnceLock::new();
@@ -250,13 +320,27 @@ fn session() -> &'static Mutex<Option<Warm>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
-fn absorb_control(warm: &mut Warm, frame: &Value) {
+fn resumption_handle(frame: &Value) -> Option<&str> {
     let update = &frame["sessionResumptionUpdate"];
-    let handle = update["newHandle"].as_str().or_else(|| frame["session_resumption_update"]["new_handle"].as_str());
-    if let Some(handle) = handle.filter(|handle| !handle.is_empty()) {
+    update["newHandle"]
+        .as_str()
+        .or_else(|| frame["session_resumption_update"]["new_handle"].as_str())
+        .filter(|handle| !handle.is_empty())
+}
+
+fn go_away_frame(frame: &Value) -> bool {
+    ["goAway", "go_away"].iter().any(|key| match frame.get(*key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    })
+}
+
+fn absorb_control(warm: &mut Warm, frame: &Value) {
+    if let Some(handle) = resumption_handle(frame) {
         warm.resumption = Some(handle.to_string());
     }
-    if frame.get("goAway").is_some() || frame.get("go_away").is_some() {
+    if go_away_frame(frame) {
         warm.rotate = true;
     }
 }
@@ -265,7 +349,17 @@ fn frame_of(message: Message) -> Result<Option<Value>, String> {
     match message {
         Message::Text(text) => Ok(Some(serde_json::from_str(&text).unwrap_or_default())),
         Message::Binary(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
-        Message::Close(close) => Err(close.as_ref().map_or_else(|| "Gemini Live closed the connection.".into(), |c| format!("Gemini Live refused: {}", crate::brain::redact(&c.reason)))),
+        Message::Close(close) => Err(close.as_ref().map_or_else(
+            || "Gemini Live closed the connection.".into(),
+            |c| {
+                let reason = crate::brain::redact(&c.reason);
+                if reason.is_empty() {
+                    format!("Gemini Live closed ({}).", c.code)
+                } else {
+                    format!("Gemini Live refused ({}): {reason}", c.code)
+                }
+            },
+        )),
         _ => Ok(None),
     }
 }
@@ -288,14 +382,18 @@ async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &
     send_json(&mut warm.ws, value).await
 }
 
-async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<Ws, String> {
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool) -> Result<(Ws, String), String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
         .await
         .map_err(|_| "Gemini Live did not answer.".to_string())?
         .map_err(|e| format!("Could not reach Gemini Live: {e}"))?;
-    send_json(&mut ws, setup_with(model, resumption, continuous, &SetupOptions::from_live(options))).await?;
+    let status_block = setup::status_block();
+    let mut setup_options = SetupOptions::from_live(options);
+    setup_options.non_blocking = non_blocking;
+    setup_options.status_block = Some(status_block.clone());
+    send_json(&mut ws, setup_with(model, resumption, continuous, &setup_options)).await?;
     let deadline = Instant::now() + CONNECT_LIMIT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -314,20 +412,38 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
             return Err(format!("Gemini Live setup error: {}", crate::brain::redact(status)));
         }
         if frame.get("setupComplete").is_some() || frame.get("setup_complete").is_some() {
-            return Ok(ws);
+            return Ok((ws, status_block));
         }
     }
 }
 
+/// Opens with NON_BLOCKING async tool declarations, automatically falling back to blocking declarations once when rejected.
+async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<(Ws, bool, String), String> {
+    if rejected_model(model) {
+        let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
+        return Ok((ws, false, status_block));
+    }
+    match open_socket(key, model, resumption, continuous, options, true).await {
+        Ok((ws, status_block)) => Ok((ws, true, status_block)),
+        Err(error) if non_blocking_rejected(&error) => {
+            remember_rejected(model);
+            log_non_blocking_fallback(&error);
+            let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
+            Ok((ws, false, status_block))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool, options: &LiveOptions) -> Result<Warm, String> {
-    let ws = match open_socket(key, model, resumption.as_deref(), continuous, options).await {
-        Ok(ws) => ws,
-        Err(first) if resumption.is_some() => open_socket(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?,
+    let (ws, non_blocking, status_block) = match open_socket_auto(key, model, resumption.as_deref(), continuous, options).await {
+        Ok(triple) => triple,
+        Err(first) if resumption.is_some() => open_socket_auto(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?,
         Err(error) => return Err(error),
     };
     let speaker = tauri::async_runtime::spawn_blocking(playback::Speaker::open).await.map_err(|e| e.to_string())??;
     let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel) + 1;
-    Ok(Warm { id, key: key.to_string(), model: model.to_string(), options: options.clone(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now() })
+    Ok(Warm { id, key: key.to_string(), model: model.to_string(), options: options.clone(), ws, speaker, resumption: None, rotate: false, answered: ToolLedger::default(), last_used: Instant::now(), non_blocking, status_block })
 }
 
 fn spawn_idle_closer(id: u64) {
@@ -410,6 +526,11 @@ async fn reset_session() {
     if let Some(mut old) = old {
         let _ = old.ws.close(None).await;
     }
+}
+
+/// Ends the cached warm push-to-talk/typed Live session; the next turn opens a fresh one.
+pub(crate) fn stop_warm_session() {
+    tauri::async_runtime::spawn(async move { reset_session().await });
 }
 
 /// Context read while the chord is held and reused by the question that follows.
@@ -544,6 +665,7 @@ where
     S: Fn(crate::act::Status) + Clone + Send + Sync + 'static,
 {
     let mut retried = false;
+    let goal = input.text.clone().unwrap_or_default();
     'attempt: loop {
         let mut guard = acquire_session(key, model, options).await?;
         let queue = {
@@ -583,6 +705,8 @@ where
         let mut emitted = 0usize;
         let mut heard_audio = false;
         let mut first_logged = false;
+        let mut no_action = NoActionGuard::new();
+        no_action.user_spoke();
         loop {
             if !live() {
                 stop_speaking(&queue, &mut held);
@@ -631,7 +755,9 @@ where
             let Some(frame) = frame_of(message)? else { continue };
             let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
             absorb_control(warm, &frame);
+            let non_blocking = warm.non_blocking;
             if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
+                no_action.tool_result();
                 let mut responses = Vec::new();
                 for call in calls {
                     let id = call["id"].as_str().unwrap_or_default();
@@ -645,7 +771,7 @@ where
                             if valid.is_empty() {
                                 "That draw call had no valid marks.".to_string()
                             } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
                                 "shown".to_string()
                             }
                         }
@@ -653,15 +779,34 @@ where
                             let recipe = call["args"].get("scene").cloned().unwrap_or_else(|| call["args"].clone());
                             match serde_json::from_value::<crate::draw::draw_ops::RawScene3d>(recipe).ok().and_then(|raw| crate::draw::draw_ops::validate_scene_3d(raw).ok()) {
                                 Some(scene) => {
-                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], next: Vec::new() });
+                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new() });
                                     "shown".to_string()
                                 }
                                 None => "That 3D figure recipe was not valid.".to_string(),
                             }
                         }
+                        (Some("ui"), _) => {
+                            let ops: Vec<crate::draw::ui_kit::ValidatedUiOp> = call["args"]["ops"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value.clone()).ok())
+                                .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
+                                .take(crate::draw::ui_kit::MAX_UI_OPS)
+                                .collect();
+                            if ops.is_empty() {
+                                "That UI kit call had no valid ops.".to_string()
+                            } else {
+                                hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: ops, next: Vec::new() });
+                                "shown".to_string()
+                            }
+                        }
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
-                            let crate::act::ActResult { report: act_report, photo, .. } = crate::act::call(&steps, live.clone(), hands).await;
+                            let crate::act::ActResult { report: act_report, photo, first_action_at, .. } = crate::act::call_with_goal(&steps, &goal, live.clone(), hands).await;
+                            if first_action_at.is_some() && live() {
+                                no_action.action_ran();
+                            }
                             if let Some(jpeg) = photo {
                                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                                 send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
@@ -678,36 +823,62 @@ where
                                 .await
                                 .unwrap_or_else(|error| format!("Check failed: {error}"))
                         }
-                        (Some("delegate"), _) if !options.delegate_hermes => DELEGATE_UNAVAILABLE.to_string(),
-                        (Some("delegate"), _) => {
-                            let task = call["args"]["task"].as_str().unwrap_or_default().trim().to_string();
-                            if task.is_empty() {
-                                "Delegate needs a task.".to_string()
-                            } else if crate::hermes::configured() {
-                                match crate::hermes::run_task(&task).await {
-                                    Ok(output) => delegate_result(&[output.trim().to_string()], Ok(())),
-                                    Err(error) => delegate_result(&[], Err(error)),
-                                }
-                            } else if let (Some(app), Some(hands)) = (app, hands.clone()) {
-                                let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false };
-                                let mut said = Vec::new();
-                                match crate::brain::turn(app, delegate_input, live.clone(), hands, |line| {
-                                    if !line.say.is_empty() {
-                                        said.push(line.say);
-                                    }
-                                })
+                        (Some("assist"), _) => crate::assist::run(&call["args"]).await,
+                        (Some("system"), _) => {
+                            let args = call["args"].clone();
+                            tauri::async_runtime::spawn_blocking(move || crate::system_tool::run(&args))
                                 .await
-                                {
-                                    Ok(()) => delegate_result(&said, Ok(())),
-                                    Err(error) => delegate_result(&said, Err(error)),
-                                }
-                            } else {
-                                "The Brain is not available here.".to_string()
-                            }
+                                .unwrap_or_else(|error| format!("System failed: {error}"))
                         }
+                        (Some("delegate"), _) if !options.delegate => DELEGATE_UNAVAILABLE.to_string(),
+                        (Some("delegate_reply"), _) if options.delegate => {
+                            let job_id = call["args"]["job_id"].as_str().unwrap_or_default();
+                            let answer = call["args"]["answer"].as_str().unwrap_or_default();
+                            crate::hermes::reply_pending(job_id, answer).unwrap_or_else(|error| error)
+                        }
+                        (Some("delegate"), _) => match tools::delegate_args(&call["args"]) {
+                            Err(error) => error,
+                            Ok((task, needs_screen)) => {
+                                let settings = app.map(crate::brain::load_settings);
+                                let hermes_ready = settings.as_ref().is_some_and(|settings| settings.delegate_hermes) && crate::hermes::configured();
+                                let backup_ready = settings.as_ref().is_some_and(|settings| crate::brain::adapter::configured_backup(settings).is_some());
+                                match crate::jobs::delegate_route(needs_screen, hermes_ready, backup_ready) {
+                                    None if needs_screen => "Tasks that need this PC's screen need a backup brain: choose one in Settings, Brain, Long tasks and backup.".to_string(),
+                                    None => "Long tasks need a main model: choose one in Settings, Brain, Long tasks and backup.".to_string(),
+                                    Some(crate::jobs::DelegateRoute::Hermes) => match crate::hermes::run_task(&task).await {
+                                        Ok(output) => delegate_result(&[output.trim().to_string()], Ok(())),
+                                        Err(error) => delegate_result(&[], Err(error)),
+                                    },
+                                    Some(crate::jobs::DelegateRoute::Backup) => match (app, hands.clone()) {
+                                        (Some(app), Some(hands)) => {
+                                            let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false };
+                                            let mut said = Vec::new();
+                                            match crate::brain::turn(app, delegate_input, live.clone(), hands, |line| {
+                                                if !line.say.is_empty() {
+                                                    said.push(line.say);
+                                                }
+                                            })
+                                            .await
+                                            {
+                                                Ok(()) => delegate_result(&said, Ok(())),
+                                                Err(error) => delegate_result(&said, Err(error)),
+                                            }
+                                        }
+                                        _ => "The Brain is not available here.".to_string(),
+                                    },
+                                }
+                            }
+                        },
                         _ => "That tool is not available here.".to_string(),
                     };
-                    let response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
+                    let mut response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
+                    if non_blocking {
+                        match call["name"].as_str() {
+                            Some("draw" | "draw3d") => response["scheduling"] = json!("SILENT"),
+                            Some("delegate") => response["scheduling"] = json!("WHEN_IDLE"),
+                            _ => {}
+                        }
+                    }
                     warm.answered.remember(id, response.clone());
                     responses.push(response);
                 }
@@ -718,6 +889,7 @@ where
             if content["modelTurn"].is_object() || content["outputTranscription"].is_object() {
                 after_tool = false;
                 ending = None;
+                no_action.model_activity();
             }
             for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
                 if let Some(data) = part["inlineData"]["data"].as_str() {
@@ -733,6 +905,7 @@ where
                 }
             }
             if let Some(text) = content["outputTranscription"]["text"].as_str() {
+                no_action.output(text);
                 let (played_now, pushed_now) = {
                     let q = crate::lock_recovering(&queue);
                     (q.played, q.pushed)
@@ -743,11 +916,12 @@ where
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
                     sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
             if content["interrupted"] == true {
+                no_action.interrupt();
                 stop_speaking(&queue, &mut held);
                 clear_graphics(app);
                 transcript.clear();
@@ -756,6 +930,21 @@ where
                 ending = None;
             }
             if content["turnComplete"] == true {
+                let nudge = no_action.turn_complete();
+                if let Some(claim) = nudge {
+                    if live() {
+                        let rest = transcript.trim().to_string();
+                        transcript.clear();
+                        if !rest.is_empty() {
+                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+                        }
+                        send_json(&mut warm.ws, nudge_message()).await?;
+                        log_nudge_no_action(&claim);
+                        after_tool = false;
+                        ending = None;
+                        continue;
+                    }
+                }
                 if after_tool {
                     after_tool = false;
                     ending = Some(Instant::now() + AFTER_TOOL_WAIT);
@@ -766,7 +955,7 @@ where
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -825,6 +1014,7 @@ pub async fn live_models(app: AppHandle, key: Option<String>, base_url: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::behavior::ControlMode;
 
     /// Asks the real Gemini Live with the key saved in Settings: `cargo test --lib live_smoke -- --ignored`, optionally with CHARLIE_LIVE_MODEL.
     #[test]
@@ -902,7 +1092,7 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() };
+        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() };
         let mut held: Held = [(0, line("a")), (100, line("b"))].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
@@ -915,7 +1105,7 @@ mod tests {
     fn barge_in_drops_queued_voice_and_held_lines_at_once() {
         let queue = StdMutex::new(playback::Queue::default());
         crate::lock_recovering(&queue).push_pcm(&[0x00, 0x40].repeat(1024));
-        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() })].into();
+        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() })].into();
         stop_speaking(&queue, &mut held);
         let q = crate::lock_recovering(&queue);
         assert_eq!(q.len(), 0);
@@ -960,6 +1150,69 @@ mod tests {
     }
 
     #[test]
+    fn live_and_classic_schemas_share_actions_states_and_system_tool() {
+        let classic = crate::brain::reply_schema();
+        let classic_step = &classic["properties"]["act"]["items"];
+        assert_eq!(classic_step["properties"]["action"]["enum"], json!(crate::act::ACTIONS));
+        assert_eq!(classic_step["properties"]["state"]["enum"], json!(crate::act::STATES));
+        for delegate in [false, true] {
+            let value = setup_with("gemini-4-live", None, true, &SetupOptions { delegate, ..SetupOptions::default() });
+            let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+            let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+            assert!(names.contains(&"assist") && names.contains(&"system"), "{names:?}");
+            let act = tools.iter().find(|tool| tool["name"] == "act").unwrap();
+            let step = &act["parameters"]["properties"]["steps"]["items"];
+            assert_eq!(step["properties"]["action"]["enum"], json!(crate::act::ACTIONS));
+            assert_eq!(step["properties"]["state"]["enum"], json!(crate::act::STATES));
+            assert!(step["properties"].get("args").is_none(), "Gemini schema has no free-form object; Live uses dedicated tools");
+            for property in ["w", "h", "color", "tolerance", "duration", "until", "steps", "then", "at", "on"] {
+                assert!(step["properties"][property].is_object(), "live step schema missing {property}");
+            }
+            assert_eq!(step["properties"]["until"]["type"], "OBJECT");
+            assert_eq!(step["properties"]["steps"]["type"], "ARRAY");
+            let system = tools.iter().find(|tool| tool["name"] == "system").unwrap();
+            assert_eq!(
+                system["description"],
+                "Local PC controls: volume, per-app volume, speakers/headphones, media play/pause/next and now playing, brightness, Wi-Fi, dark/light mode, wallpaper, clipboard read/write, and files in the user's folders."
+            );
+            let params = &system["parameters"];
+            assert_eq!(params["type"], "OBJECT");
+            assert_eq!(params["required"], json!(["op"]));
+            assert_eq!(params["properties"]["op"]["enum"], json!(crate::system_tool::OPS));
+            for field in ["state", "percent", "app", "target", "ssid", "path", "content", "mode", "text"] {
+                assert!(params["properties"][field].is_object(), "system parameter missing {field}");
+            }
+            assert_eq!(params["properties"]["percent"]["type"], "NUMBER");
+        }
+    }
+
+    #[test]
+    fn non_blocking_setup_declares_behavior_and_fallback_omits_it() {
+        let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
+        let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        for name in ["draw", "draw3d", "delegate"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
+        }
+        let delegate = tools.iter().find(|tool| tool["name"] == "delegate").unwrap();
+        assert_eq!(delegate["parameters"]["required"], json!(["task", "needs_screen"]));
+        assert_eq!(delegate["parameters"]["properties"]["needs_screen"]["type"], "BOOLEAN");
+        let reply = tools.iter().find(|tool| tool["name"] == "delegate_reply").expect("delegate_reply declared");
+        assert_eq!(reply["parameters"]["required"], json!(["job_id", "answer"]));
+        assert!(reply.get("behavior").is_none(), "only delegate, draw and draw3d are async");
+        let fallback = setup_with("gemini-4-live", None, true, &SetupOptions { non_blocking: false, ..SetupOptions::default() });
+        let tools = fallback["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        for name in ["draw", "draw3d", "delegate"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert!(tool.get("behavior").is_none(), "fallback {name} uses blocking declarations");
+        }
+        assert!(non_blocking_rejected("Gemini Live setup error: Invalid JSON payload received. Unknown name \"behavior\""));
+        assert!(non_blocking_rejected("Gemini Live setup error: NON_BLOCKING tool behavior is not supported"));
+        assert!(!non_blocking_rejected("Gemini Live setup error: API key not valid"));
+        assert!(!non_blocking_rejected("Gemini Live closed the connection during setup."));
+    }
+
+    #[test]
     fn warm_setup_asks_for_resumption_compression_and_delegate() {
         let value = setup("gemini-4-live", Some("handle-1"), false);
         let body = &value["setup"];
@@ -970,7 +1223,29 @@ mod tests {
         assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"delegate"), "{names:?}");
+        assert!(names.contains(&"assist") && names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"delegate"), "{names:?}");
+        let blocks = body["tools"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "no Google Search grounding: it has its own quota and breaks connects without it");
+        let assist = tools.iter().find(|tool| tool["name"] == "assist").unwrap();
+        assert_eq!(
+            assist["description"],
+            "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking."
+        );
+        let params = &assist["parameters"];
+        assert_eq!(params["type"], "OBJECT");
+        assert_eq!(params["required"], json!(["action"]));
+        let actions = params["properties"]["action"]["enum"].as_array().unwrap();
+        for action in [
+            "now", "timer", "alarm", "remind", "stopwatch", "list", "cancel", "note", "search", "recall", "remember", "forget", "edit_memory",
+            "undo_memory", "reflect", "list_documents", "skills", "forget_skill", "timeline", "fetch", "explore",
+        ] {
+            assert!(actions.iter().any(|value| value == action), "assist action missing {action}");
+        }
+        for field in ["seconds", "at", "label", "text", "state", "id", "list", "tags", "offset", "limit"] {
+            assert!(params["properties"][field].is_object(), "assist parameter missing {field}");
+        }
+        assert_eq!(params["properties"]["seconds"]["type"], "NUMBER");
+        assert_eq!(params["properties"]["at"]["type"], "STRING");
         let draw = tools.iter().find(|tool| tool["name"] == "draw").unwrap();
         let kinds = draw["parameters"]["properties"]["marks"]["items"]["properties"]["kind"]["enum"].as_array().unwrap();
         for kind in ["circle", "frame", "path", "connect", "write", "clear"] {
@@ -985,8 +1260,8 @@ mod tests {
     #[test]
     fn held_lines_keep_playback_order_when_a_tool_graphic_precedes_the_first_sentence() {
         let mut held = Held::new();
-        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
-        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), next: Vec::new() });
+        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
         let mut said = Vec::new();
         release(&mut held, 499, &mut |line| said.push(line.say));
         assert!(said.is_empty(), "the sentence must not jump ahead of the already queued graphic");
@@ -1028,7 +1303,7 @@ mod tests {
 
     #[test]
     fn setup_sends_speech_config() {
-        let both = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Puck", language: "en-US", delegate_hermes: false, ..SetupOptions::default() });
+        let both = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "Puck", language: "en-US", delegate: false, ..SetupOptions::default() });
         let speech = &both["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck");
         assert_eq!(speech["languageCode"], "en-US");
@@ -1042,6 +1317,19 @@ mod tests {
         assert!(speech.get("voiceConfig").is_none(), "empty voice stays Gemini's default");
         let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", ..SetupOptions::default() });
         assert!(empty["setup"]["generationConfig"].get("speechConfig").is_none());
+    }
+
+    #[test]
+    fn live_setup_appends_capabilities_block_to_system_instruction() {
+        let block = "What Charlie can use right now:\n- Memory: local memory only (Hindsight not connected) - use assist recall.";
+        let value = setup_with("gemini-4-live", None, true, &SetupOptions { status_block: Some(block.into()), ..SetupOptions::default() });
+        let system = value["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with(PROMPT), "the Live prompt stays first");
+        assert!(system.ends_with(block), "the capability block is appended at session setup");
+        let gathered = setup("gemini-4-live", None, true);
+        let system = gathered["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.contains("What Charlie can use right now:"), "{system}");
+        assert!(system.contains("use assist recall") && system.contains("use assist remember"), "{system}");
     }
 
     #[test]
@@ -1064,7 +1352,7 @@ mod tests {
         assert!(hold["setup"].get("inputAudioTranscription").is_none(), "hold mode does not stream input transcription");
         let settings = crate::brain::BrainSettings { live_silence_ms: 1000, live_sensitivity: "high".into(), live_screen: "on_ask".into(), ..Default::default() };
         let options = LiveOptions::from_settings(&settings);
-        assert_eq!(options.silence_ms, 350, "long silence is capped so Live answers faster");
+        assert_eq!(options.silence_ms, 1000, "configured silence duration is honored");
         assert_eq!(options.sensitivity, "high");
         assert_eq!(options.screen, "on_ask");
     }
@@ -1074,7 +1362,6 @@ mod tests {
         let cases = [
             (ControlMode::Drive, vec!["real mouse and keyboard"]),
             (ControlMode::Background, vec!["ui automation", "without moving the user's mouse", "clicks only"]),
-            (ControlMode::DryRun, vec!["reports only", "touches nothing"]),
             (ControlMode::Guide, vec!["tells the user what to do"]),
         ];
         for (mode, needles) in cases {
@@ -1090,13 +1377,78 @@ mod tests {
 
     #[test]
     fn delegate_hidden_unless_advanced_on() {
-        let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { delegate_hermes: false, ..SetupOptions::default() });
+        let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: false, ..SetupOptions::default() });
         let names: Vec<_> = hidden["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.contains(&"act") && names.contains(&"draw") && names.contains(&"draw3d"), "{names:?}");
         assert!(!names.contains(&"delegate"), "delegate must stay hidden unless advanced delegation is on");
-        let shown = setup_with("gemini-4-live", None, true, &SetupOptions { delegate_hermes: true, ..SetupOptions::default() });
+        let shown = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: true, ..SetupOptions::default() });
         let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.contains(&"delegate"), "{names:?}");
         assert!(DELEGATE_UNAVAILABLE.to_lowercase().contains("not available"));
+    }
+
+    #[test]
+    fn delegate_shown_when_backup_brain_configured() {
+        let settings = crate::brain::BrainSettings {
+            brain_kind: crate::brain::BrainKind::GeminiLive,
+            provider: crate::brain::Provider::Compatible,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            model: "qwen".into(),
+            backup_brain: Some("local".into()),
+            delegate_hermes: false,
+            ..Default::default()
+        };
+        let options = LiveOptions::from_settings(&settings);
+        assert!(options.delegate);
+        let setup_options = SetupOptions::from_live(&options);
+        let shown = setup_with("gemini-4-live", None, true, &setup_options);
+        let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"delegate") && names.contains(&"delegate_reply"), "{names:?}");
+    }
+
+    #[test]
+    fn resumption_updates_and_go_away_parse_both_wire_spellings() {
+        assert_eq!(resumption_handle(&json!({"sessionResumptionUpdate": {"newHandle": "h-1"}})), Some("h-1"));
+        assert_eq!(resumption_handle(&json!({"session_resumption_update": {"new_handle": "h-2"}})), Some("h-2"));
+        assert_eq!(resumption_handle(&json!({"sessionResumptionUpdate": {"newHandle": ""}})), None);
+        assert_eq!(resumption_handle(&json!({"sessionResumptionUpdate": {"newHandle": 5}})), None);
+        assert_eq!(resumption_handle(&json!({"session_resumption_update": {"new_handle": null}})), None);
+        assert_eq!(resumption_handle(&json!({})), None);
+        assert_eq!(resumption_handle(&json!([])), None);
+        assert!(go_away_frame(&json!({"goAway": {"timeLeft": "30s"}})));
+        assert!(go_away_frame(&json!({"go_away": {}})));
+        assert!(go_away_frame(&json!({"goAway": true})));
+        assert!(!go_away_frame(&json!({"goAway": null})));
+        assert!(!go_away_frame(&json!({"goAway": false})));
+        assert!(!go_away_frame(&json!({"goAway": "  "})));
+        assert!(!go_away_frame(&json!([])));
+        assert!(!go_away_frame(&json!({})));
+    }
+
+    #[test]
+    fn non_blocking_rejection_matching_is_case_insensitive_and_scoped() {
+        for rejected in [
+            "Unknown name \"Behavior\"",
+            "NON_BLOCKING tool behavior is not supported",
+            "non-blocking failed",
+            "functionDeclaration invalid",
+            "Function Calling unsupported",
+            "tool declaration rejected",
+        ] {
+            assert!(non_blocking_rejected(rejected), "{rejected}");
+        }
+        for allowed in ["", "API key not valid", "quota exceeded", "tool was not found", "连接失败"] {
+            assert!(!non_blocking_rejected(allowed), "{allowed}");
+        }
+        let setup = setup_with("gemini-4-live", None, true, &SetupOptions::default());
+        let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let async_tool = matches!(name, "draw" | "draw3d" | "delegate");
+            assert_eq!(tool.get("behavior").is_some(), async_tool, "{name}");
+            if async_tool {
+                assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
+            }
+        }
     }
 }

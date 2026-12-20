@@ -1,7 +1,7 @@
 //! Real mouse and keyboard input through SendInput, ported from Charlie Buddy's executor; every mouse click first checks that the user has not taken the mouse back.
 
 /// One character every 20 ms (about 600 words per minute): fast bursts make editors such as the WinUI Notepad drop and repeat characters.
-pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(8);
+pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(20);
 /// Slower pace for retyping text that did not come out exactly.
 pub(crate) const SLOW_TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(45);
 
@@ -100,6 +100,11 @@ pub(crate) fn send_text_paced(
     Clicking::send_text(backend(), text, pace, real_keys, stop)
 }
 
+/// Pure: whether a key list holds a modifier, so it is one shortcut (ctrl+tab) rather than separate keys.
+pub(crate) fn has_modifier(keys: &[String]) -> bool {
+    keys.iter().any(|key| modifier_vk(key).is_some())
+}
+
 /// Modifier name to virtual-key code (pure). Names follow the Live
 /// key-action vocabulary plus the driver's own aliases.
 fn modifier_vk(name: &str) -> Option<u16> {
@@ -184,38 +189,45 @@ fn chord_vks(keys: &[String]) -> Option<Vec<u16>> {
     Some(vks)
 }
 
+/// Pure: virtual keys that sit on the extended part of a real keyboard (arrows, the navigation block, right-hand
+/// modifiers, Win and Apps keys, numpad divide).
+fn extended_vk(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0xA3 | 0xA5 | 0x90)
+}
+
 /// Send one VK chord (downs in order, ups reversed) as a single batched
 /// `SendInput`. Caller must have verified the target is the foreground
 /// window (SendInput is global input), like `send_text_paced`.
 #[cfg(windows)]
 pub(crate) fn send_chord_native_windows(vks: &[u16]) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
     };
+    // The scan code and extended flag a real keyboard sends: without them browsers report an empty `event.code`
+    // for arrows and similar keys, and web games ignore the press.
     let make_input = |vk: u16, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                wScan: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16,
+                dwFlags: (if up { KEYEVENTF_KEYUP } else { 0 }) | (if extended_vk(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 }),
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     };
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
-    for (index, vk) in vks.iter().chain(vks.iter().rev()).enumerate() {
-        inputs.push(make_input(*vk, index >= vks.len()));
+    // Downs, a short hold, then ups in reverse: a press and release in the same instant is dropped by some games.
+    let downs: Vec<INPUT> = vks.iter().map(|vk| make_input(*vk, false)).collect();
+    let ups: Vec<INPUT> = vks.iter().rev().map(|vk| make_input(*vk, true)).collect();
+    let send = |batch: &[INPUT]| unsafe { SendInput(batch.len() as u32, batch.as_ptr(), std::mem::size_of::<INPUT>() as i32) } as usize;
+    let mut sent = send(&downs);
+    if sent == downs.len() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        sent += send(&ups);
     }
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        )
-    };
-    if sent as usize == inputs.len() {
+    let inputs_len = downs.len() + ups.len();
+    if sent == inputs_len {
         Ok(())
     } else {
         // Compensating key-ups: a partial batch may have pressed a
@@ -335,14 +347,17 @@ pub(crate) fn send_mouse_native_windows(
         Some(MouseButton::Middle) => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         None => (0, 0),
     };
+    // One event per batch, paced like a hand: the move, a short hover, the press, a hold, the release. A
+    // zero-length click is ignored by some apps and games.
     let mut batches: Vec<Vec<INPUT>> = vec![vec![make_mouse(
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
     )]];
     if button.is_some() {
-        batches[0].push(make_mouse(down));
-        batches[0].push(make_mouse(up));
+        batches.push(vec![make_mouse(down)]);
+        batches.push(vec![make_mouse(up)]);
         if double {
-            batches.push(vec![make_mouse(down), make_mouse(up)]);
+            batches.push(vec![make_mouse(down)]);
+            batches.push(vec![make_mouse(up)]);
         }
     }
     let send_batch = |batch: &[INPUT]| -> usize {
@@ -357,13 +372,12 @@ pub(crate) fn send_mouse_native_windows(
     let mut down_inserted = false;
     for (index, batch) in batches.iter().enumerate() {
         if index > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::thread::sleep(std::time::Duration::from_millis(mouse_gap_ms(index)));
         }
         let sent = send_batch(batch);
-        if button.is_some() {
-            // Batch 0 inserts move first (down lands from index 1);
-            // later batches start with the down event itself.
-            down_inserted |= if index == 0 { sent >= 2 } else { sent >= 1 };
+        // Odd batches (1, 3) are the presses.
+        if button.is_some() && index % 2 == 1 {
+            down_inserted |= sent >= 1;
         }
         if sent != batch.len() {
             if down_inserted {
@@ -374,6 +388,15 @@ pub(crate) fn send_mouse_native_windows(
         }
     }
     Ok(())
+}
+
+/// Pure: pause before mouse batch `index` (1 press, 2 release, 3 second press, 4 second release).
+fn mouse_gap_ms(index: usize) -> u64 {
+    match index {
+        1 => 20,
+        3 => 60,
+        _ => 45,
+    }
 }
 
 pub(crate) fn mouse_fraction_valid(fx: f64, fy: f64) -> bool {
@@ -438,22 +461,23 @@ pub(crate) fn mouse_click_pixels_button(
     let (nx, ny) = normalized_absolute(px, py, vs);
     super::take_back::check()?;
     use crate::platform::traits::{backend, Clicking};
-    verified_mouse_send(
-        Clicking::send_mouse(backend(), nx, ny, Some(pointer_button(button)), double),
-        px,
-        py,
-    )
+    let sent = crate::platform::foreground::through_notch((px, py), || Clicking::send_mouse(backend(), nx, ny, Some(pointer_button(button)), double));
+    verified_mouse_send(sent, px, py)
+}
+
+/// Pure: canonical hotkey key names; Windows/Super/Meta aliases all mean "win".
+fn normalize_hotkey_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|key| match key.trim().to_ascii_lowercase().as_str() {
+            "meta" | "windows" | "#" | "super" | "cmd" | "command" | "start" => "win".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect()
 }
 
 /// Global shortcut keys to VK codes (pure): distinct modifiers then one key, or a single key (Win alone opens Start).
 pub(crate) fn global_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, String> {
-    let names: Vec<String> = keys
-        .iter()
-        .map(|key| match key.trim().to_ascii_lowercase().as_str() {
-            "meta" | "windows" => "win".to_owned(),
-            other => other.to_owned(),
-        })
-        .collect();
+    let names = normalize_hotkey_keys(keys);
     if names.is_empty() || names.len() > 4 {
         return Err("a shortcut has 1 to 4 keys".to_owned());
     }
@@ -480,7 +504,8 @@ pub(crate) fn global_hotkey_vks(keys: &[String]) -> Result<Vec<u16>, String> {
 pub(crate) fn send_global_hotkey(keys: &[String]) -> Result<(), String> {
     super::keys_sent();
     use crate::platform::traits::{backend, Clicking};
-    let sent = Clicking::send_chord(backend(), keys);
+    let normalized = normalize_hotkey_keys(keys);
+    let sent = Clicking::send_chord(backend(), &normalized);
     super::keys_sent();
     sent
 }
@@ -528,10 +553,6 @@ impl HeldInputs {
         if !self.controls.contains(&HeldControl::Mouse(button)) {
             self.controls.push(HeldControl::Mouse(button));
         }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.controls.is_empty()
     }
 
     /// Drains every held control in release order (last pressed first).
@@ -833,6 +854,16 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrows_and_navigation_keys_are_extended_like_a_real_keyboard() {
+        for vk in [0x25u16, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23] {
+            assert!(super::extended_vk(vk), "{vk:#x}");
+        }
+        for vk in [0x41u16, 0x0D, 0x20, 0x11, 0x10] {
+            assert!(!super::extended_vk(vk), "{vk:#x}");
+        }
+    }
+
     use super::*;
 
     fn lcg(state: &mut u64) -> u64 {
@@ -865,6 +896,16 @@ mod tests {
         }
         for bad in [&[][..], &["ctrl"], &["d", "win"], &["ctrl", "ctrl", "c"], &["win", "f13"], &["a", "b", "c", "d", "e"]] {
             assert!(global_hotkey_vks(&keys(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn win_aliases_are_normalized_like_win() {
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let expected = global_hotkey_vks(&keys(&["win", "d"]));
+        assert_eq!(global_hotkey_vks(&keys(&["#", "d"])), expected);
+        for alias in ["super", "cmd", "command", "start", "meta", "windows", "SUPER"] {
+            assert_eq!(global_hotkey_vks(&keys(&[alias, "d"])), expected, "{alias}");
         }
     }
 
@@ -1080,7 +1121,7 @@ mod tests {
         assert_eq!(outcome, Err("stopped".into()));
         assert!(elapsed < std::time::Duration::from_millis(100), "stop took {elapsed:?}");
         assert_eq!(sends, 1, "all held controls release in one batch");
-        assert!(held.is_empty(), "no control stays held after stop");
+        assert!(held.controls.is_empty(), "no control stays held after stop");
         for control in [
             HeldControl::Mouse(MouseButton::Left),
             HeldControl::Key(0x11),

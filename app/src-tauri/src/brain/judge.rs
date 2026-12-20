@@ -428,10 +428,17 @@ fn heuristic_pick(goal: &str, candidates: &[Candidate]) -> PickResult {
     PickResult { id, scores, absent, confidence }
 }
 
-fn top_candidates(goal: &str, candidates: &[Candidate], limit: usize) -> Vec<Candidate> {
+fn top_candidate_indices(goal: &str, candidates: &[Candidate], limit: usize) -> Vec<usize> {
     let mut ranked: Vec<(usize, f32)> = candidates.iter().enumerate().map(|(index, candidate)| (index, heuristic_score(goal, candidate))).collect();
     ranked.sort_by(|left, right| right.1.partial_cmp(&left.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| left.0.cmp(&right.0)));
-    ranked.into_iter().take(limit).filter_map(|(index, _)| candidates.get(index).cloned()).collect()
+    ranked.into_iter().take(limit).map(|(index, _)| index).collect()
+}
+
+fn top_candidates(goal: &str, candidates: &[Candidate], limit: usize) -> Vec<Candidate> {
+    top_candidate_indices(goal, candidates, limit)
+        .into_iter()
+        .filter_map(|index| candidates.get(index).cloned())
+        .collect()
 }
 
 fn heuristics_absent(pick: &PickResult, items: &[Candidate]) -> AbsentResult {
@@ -653,17 +660,23 @@ impl Judge for LayaJudge {
                 if !crate::laya::available() {
                     return Err("Laya model files are missing".into());
                 }
-                let fast: Vec<FastCandidate> = request.candidates.iter().map(to_fast_lane).collect();
+                let indices = top_candidate_indices(&request.goal, &request.candidates, MAX_JUDGE_CANDIDATES);
+                let fast: Vec<FastCandidate> = indices.iter().map(|&index| to_fast_lane(&request.candidates[index])).collect();
                 let scored = crate::fast_lane::laya_score_candidates(&request.goal, &fast)?;
-                let (best_index, best_score) = scored
-                    .scores
+                let mut scores = vec![0.0f32; request.candidates.len()];
+                for (slot, &orig_index) in indices.iter().enumerate() {
+                    if let Some(&score) = scored.scores.get(slot) {
+                        scores[orig_index] = score;
+                    }
+                }
+                let (best_index, best_score) = scores
                     .iter()
                     .enumerate()
                     .max_by(|(left_index, left), (right_index, right)| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal).then_with(|| right_index.cmp(left_index)))
                     .map_or((None, 0.0), |(index, score)| (Some(index), *score));
                 let pick = PickResult {
                     id: best_index.filter(|_| best_score > 0.0).map(|index| request.candidates[index].id),
-                    scores: scored.scores,
+                    scores,
                     absent: finite_clamp01(scored.absent),
                     confidence: finite_clamp01(best_score),
                 };
@@ -1562,7 +1575,7 @@ pub(crate) fn pick_configured(window: isize, generation: u64, goal: &str, candid
     cache.get_or_compute(window, generation, goal, || {
         let settings = current_settings();
         if settings.brain_kind == BrainKind::GeminiLive {
-            // Live answers fast: only instant lexical ranking, never a slow local reranker or network judge.
+            // Live answers fast: instant lexical ranking only; an ambiguous pick goes back to Live as a numbered list.
             return Judges::new(vec![Box::new(HeuristicsJudge)], JudgeThresholds::from_behavior(&behavior))
                 .with_log(Some(default_log_path()))
                 .pick(goal, candidates);

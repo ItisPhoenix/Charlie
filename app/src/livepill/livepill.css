@@ -1,0 +1,138 @@
+html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+
+/* The window is sized to this box exactly (live_pill_fit), so no transparent margin blocks clicks around the pill. */
+.livepill {
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 340px;
+  padding: 0;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--ink-pFg);
+  font-family: var(--ink-font);
+  font-size: 13px;
+  line-height: normal;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.livepill-controls,
+.livepill-job,
+.livepill-status-detail {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  border: var(--ink-pBd);
+  border-radius: 999px;
+  background: var(--ink-pBg);
+  overflow: hidden;
+}
+.livepill-controls { height: 36px; }
+.livepill-job { height: 30px; }
+.livepill-status-detail {
+  box-sizing: border-box;
+  padding: 7px 12px;
+  border-radius: 14px;
+  color: var(--ink-pFg);
+  font-size: 12px;
+  line-height: 1.35;
+  max-height: 120px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.livepill[data-surface="glass"] .livepill-controls,
+.livepill[data-surface="glass"] .livepill-job,
+.livepill[data-surface="glass"] .livepill-status-detail {
+  background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
+  border-color: var(--ink-glassBorder);
+  box-shadow: inset 0 1px 0 var(--ink-glassHi);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+
+.livepill-controls .pill-card { width: 100%; height: 100%; min-width: 0; }
+.pill-status .pill-status-icon { flex: none; }
+.pill-status .pill-status-text {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.pill-status .pill-status-text:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+.pill-status.pill-amber, .pill-status.pill-amber .pill-status-text { color: var(--ink-amberFg); }
+.pill-status.pill-failed, .pill-status.pill-failed .pill-status-text { color: var(--ink-colour-danger); }
+
+.pill-job {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 0 6px 0 10px;
+}
+.pill-job-spin { flex: none; color: var(--ink-acc); }
+.pill-job-task {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pill-job-runner {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ink-accSoft);
+  color: var(--ink-accFg);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.pill-job-runner:empty { display: none; }
+.pill-job-elapsed {
+  flex: none;
+  color: var(--ink-pFg2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pill-job-cancel {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink-pillBtn);
+  color: var(--ink-pFg);
+  cursor: pointer;
+}
+.pill-job-cancel svg { width: 12px; height: 12px; }
+.pill-job-cancel:focus-visible,
+.livepill button:focus-visible { outline: 2px solid var(--ink-acc); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pill-job-spin, .pill-orb, .pill-spinner { animation: none !important; }
+}

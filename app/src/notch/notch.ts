@@ -8,11 +8,12 @@ import { Island, type IslandInput } from "../island/island";
 import { islandBridge, type MediaWidgetState, type SystemChange } from "../island/bridge";
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
-import { applyTheme } from "../ui/themeMode";
+import { applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, confirmExpired, handClick, handLifetime, islandWindowSize, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
+import { createLiveControls } from "./liveControls";
 import "./notch.css";
 
 /** Matches the CSS size transition, so the window shrinks only after the shape has. */
@@ -54,10 +55,11 @@ export function startNotch(): void {
   /** While a hand-back shows, a later idle waits for it instead of hiding it. */
   let handUntil = 0;
   let handTimer = 0;
-  let confirmTimer = 0;
   let livePaused = false;
   let liveScreenPaused = false;
   let listeningStyle: ListenStyle = "wake";
+  let configuredListen: ListenStyle = "wake";
+  let listeningPillVisible = false;
   let audioOutput: string | undefined;
   let shownKey = "";
   let tickTimer = 0;
@@ -104,8 +106,8 @@ export function startNotch(): void {
     if (during.width !== next.width || during.height !== next.height) shrinkTimer = window.setTimeout(() => sizeWindow(next), SHRINK_AFTER_MS);
   };
 
-  /** Charlie's own pill holds the notch while it listens, looks or speaks and while Settings is open; otherwise the island does. */
-  const pillShown = (): boolean => state.kind !== "idle" || settings !== null || rewind !== null;
+  /** Settings, Rewind and active states take the notch; Gemini Live listening leaves the island at the top. */
+  const pillShown = (): boolean => notchPillShown(state, settings !== null, rewind !== null, listeningPillVisible);
 
   const resize = (width: number, height: number, windowNext?: Size): void => {
     shape.style.width = `${width}px`;
@@ -118,12 +120,11 @@ export function startNotch(): void {
     foreground: "normal",
     decisionPending: false,
     busy: false,
-    visible: !pillShown(),
+    visible: islandVisible(state, settings !== null, rewind !== null, listeningPillVisible),
     dotColor: "var(--ink-acc)",
     media,
     scene: null,
-    idle: "clock",
-    minimized: prefs.minimized,
+    idle: normalizeClosedStyle(prefs.closedStyle),
     expandPlayer: prefs.expandPlayer,
     tabs: enabledTabs(OPTIONAL_TABS),
     surface: prefs.glassNotch ? "glass" : "solid",
@@ -133,6 +134,8 @@ export function startNotch(): void {
     popupMs: 1800,
     popups: POPUP_KINDS,
     listeningStyle,
+    configuredListen,
+    listeningStopped: prefs.listeningStopped,
     audioOutput,
     micPaused: livePaused,
     screenPaused: liveScreenPaused,
@@ -176,59 +179,17 @@ export function startNotch(): void {
         void invoke("companion_open_chat").catch(() => undefined);
         return;
       }
-      if (action === "live-stop") {
-        void invoke("live_stop_now").catch(() => undefined);
-        return;
-      }
-      if (action === "listen-mute" || action === "screen-pause") {
-        if (action === "listen-mute") toggleLivePause();
-        else toggleLiveScreen();
-        return;
-      }
+      if (liveControls.handle(action)) return;
       const control = /^media-(play|pause|next|previous)$/.exec(action)?.[1];
       if (control) void islandBridge.mediaControl(control).then(refreshMedia, () => undefined);
     },
   });
 
-  const toggleLivePause = (): void => {
-    const next = !(state.kind === "listen" ? Boolean(state.paused ?? livePaused) : livePaused);
-    livePaused = next;
-    if (state.kind === "listen") state = { ...state, paused: next };
-    renderPill();
-    void invoke<boolean>("live_set_paused", { paused: next }).then(
-      (paused) => {
-        livePaused = paused;
-        if (state.kind === "listen") state = { ...state, paused };
-        renderPill();
-      },
-      () => {
-        livePaused = !next;
-        renderPill();
-      },
-    );
-  };
-
-  const toggleLiveScreen = (): void => {
-    const next = !(state.kind === "listen" ? Boolean(state.screen_paused ?? liveScreenPaused) : liveScreenPaused);
-    liveScreenPaused = next;
-    if (state.kind === "listen") state = { ...state, screen_paused: next };
-    renderPill();
-    void invoke<boolean>("live_set_screen_paused", { paused: next }).then(
-      (paused) => {
-        liveScreenPaused = paused;
-        if (state.kind === "listen") state = { ...state, screen_paused: paused };
-        renderPill();
-      },
-      () => {
-        liveScreenPaused = !next;
-        renderPill();
-      },
-    );
-  };
-
   const renderPill = (): void => {
     const kind = settings ? "settings" : rewind ? "rewind" : state.kind;
     shape.dataset.kind = kind;
+    // Always listening floats below the top edge in the separate livepill window; every other state is the notch.
+    shape.dataset.float = String(!settings && !rewind && isAlwaysListening(state));
     shape.classList.toggle("open", settings !== null);
 
     let view: { width: number; height: number; html: string } | null;
@@ -259,6 +220,19 @@ export function startNotch(): void {
     resize(view.width, view.height);
     schedule();
   };
+
+  const liveControls = createLiveControls({
+    state: () => state,
+    setState: (next) => {
+      state = next;
+    },
+    view: () => ({ paused: livePaused, screenPaused: liveScreenPaused }),
+    setView: (next) => {
+      livePaused = next.paused;
+      liveScreenPaused = next.screenPaused;
+    },
+    render: renderPill,
+  });
 
   const armRewindTimer = (): void => {
     clearTimeout(rewindTimer);
@@ -297,21 +271,6 @@ export function startNotch(): void {
     for (let step = 0; step <= extra; step += 1) stepRewind(1);
     armRewindTimer();
     renderPill();
-  };
-
-  const answerConfirm = (ok: boolean): void => {
-    if (state.kind !== "confirm") return;
-    const id = state.id;
-    clearInterval(confirmTimer);
-    confirmTimer = 0;
-    state = { kind: "act", caption: ok ? "Confirmed" : "Cancelled" };
-    renderPill();
-    void invoke("confirm_answer", { id, accept: ok }).catch(() => {
-      if (state.kind === "act") {
-        state = { kind: "idle" };
-        renderPill();
-      }
-    });
   };
 
   const openSettings = (): void => {
@@ -383,60 +342,60 @@ export function startNotch(): void {
     if (action === "hand" || action === "rewind-open") return openSettings();
     if (action === "rewind-prev") return stepRewind(-1);
     if (action === "rewind-next") return stepRewind(1);
-    if (action === "confirm-cancel") return answerConfirm(false);
-    if (action === "confirm-now") return answerConfirm(true);
-    if (action === "live-pause") return toggleLivePause();
-    if (action === "live-screen") return toggleLiveScreen();
-    if (action === "live-stop" || action === "act-stop") {
-      void invoke("live_stop_now").catch(() => undefined);
-      return;
-    }
-    if (action === "plan-cancel") {
-      state = { kind: "idle" };
-      renderPill();
-      void invoke("plan_cancel").catch(() => undefined);
-      return;
-    }
-    if (action === "plan-go") {
-      state = { kind: "act", caption: "Running the plan" };
-      renderPill();
-      void invoke<boolean>("plan_go").then(
-        (started) => {
-          if (!started && state.kind === "act") {
-            state = { kind: "idle" };
-            renderPill();
-          }
-        },
-        () => {
-          if (state.kind === "act") {
-            state = { kind: "idle" };
-            renderPill();
-          }
-        },
-      );
-    }
+    if (liveControls.handle(action)) return;
   });
 
   const applyPrefs = (next: UiPrefs): void => {
-    prefs = next;
+    prefs = { ...next, closedStyle: normalizeClosedStyle(next.closedStyle) };
     shape.dataset.surface = next.glassNotch ? "glass" : "solid";
+    applyGlass(next.glassNotch);
     applyTheme(next.theme);
     renderPill();
   };
+  const refreshConfiguredListen = (): void => {
+    void invoke<{ listen?: ListenStyle }>("brain_settings").then(
+      (view) => {
+        configuredListen = view.listen ?? "hold";
+        if (state.kind === "idle") listeningStyle = configuredListen;
+        schedule();
+      },
+      () => undefined,
+    );
+  };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
   void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
+  void listen<unknown>("capabilities://changed", () => refreshConfiguredListen());
+  refreshConfiguredListen();
   void self.listen<NotchMessage>("notch://state", ({ payload }) => {
     if ((payload as { kind?: string }).kind === "tick") {
       pulseTick();
+      return;
+    }
+    // The floating pill owns listening-session status/errors while it is visible; never duplicate them on the notch.
+    if (stateTarget(payload, listeningPillVisible) === "pill" && isListeningStatus(payload)) {
+      if (!isAlwaysListening(state)) {
+        const style = payload.kind === "status" && payload.style ? payload.style : listeningStyle;
+        state = {
+          kind: "listen",
+          continuous: true,
+          style: style === "hold" ? "always" : style,
+          cloud_audio: payload.kind === "status" ? Boolean(payload.cloud_audio) : true,
+          paused: livePaused,
+          screen_paused: payload.kind === "status" ? Boolean(payload.screen_paused) : liveScreenPaused,
+          output: payload.kind === "status" ? payload.output ?? payload.audio_output ?? audioOutput : audioOutput,
+        };
+        renderPill();
+      }
       return;
     }
     const next = acceptMessage(owner, payload);
     owner = next.owner;
     if (!next.accept) return;
     const { from: _from, ...rest } = payload;
-    if (payload.from === "live" && rest.kind === "idle") {
+    if ((payload.from === "live" || payload.from === "listen") && rest.kind === "idle") {
       livePaused = false;
       liveScreenPaused = false;
+      listeningPillVisible = false;
     }
     if (rest.kind === "listen") {
       if (rest.style) listeningStyle = rest.style;
@@ -444,6 +403,7 @@ export function startNotch(): void {
       if (output) audioOutput = output;
       if (typeof rest.paused === "boolean") livePaused = rest.paused;
       if (typeof rest.screen_paused === "boolean") liveScreenPaused = rest.screen_paused;
+      if (payload.from === "live" || payload.from === "listen") listeningPillVisible = isAlwaysListening(rest);
     }
     if (rest.kind === "speak" || rest.kind === "status") {
       const output = rest.output ?? rest.audio_output;
@@ -468,28 +428,20 @@ export function startNotch(): void {
       clearTimeout(handTimer);
     }
     state = rest;
-    clearInterval(confirmTimer);
-    confirmTimer = 0;
-    if (state.kind === "confirm") {
-      const confirmStart = Date.now();
-      confirmTimer = window.setInterval(() => {
-        if (state.kind !== "confirm") {
-          clearInterval(confirmTimer);
-          confirmTimer = 0;
-          return;
-        }
-        const elapsed = Date.now() - confirmStart;
-        if (confirmExpired(state.seconds, elapsed)) answerConfirm(false);
-      }, 250);
-    }
     // A new question ends Rewind; the asking overlay clears its own marks and the rest are cleared here.
     if (state.kind !== "idle") endRewind(true);
     renderPill();
   });
   void self.listen("notch://settings", () => {
     endRewind(true);
+    if (!settings && state.kind === "hand") {
+      handUntil = 0;
+      clearTimeout(handTimer);
+      state = { kind: "idle" };
+    }
     openSettings();
   });
+  void self.listen("notch://settings-closed", () => closeSettings(true));
   void self.listen("notch://rewind", () => void startRewind());
   void self.listen("notch://rewind-end", () => endRewind(true));
   addEventListener("keydown", (e) => {

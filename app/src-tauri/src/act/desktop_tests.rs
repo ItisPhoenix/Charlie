@@ -26,6 +26,7 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert!(validate(&step("click")).unwrap_err().contains("needs id"));
     let mut click = step("click");
     click.id = Some(3);
+    click.name = Some("Save".into());
     assert!(validate(&click).is_ok());
     let mut pixels = step("click");
     pixels.x = Some(1920.0);
@@ -36,6 +37,29 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     let mut blocked = step("key");
     blocked.keys = vec!["win".into(), "r".into()];
     assert!(validate(&blocked).is_err(), "Win+R stays blocked");
+}
+
+#[test] fn open_step_text_opens_only_http_urls_without_whitespace() {
+    assert_eq!(open_text_url(Some("https://humanbenchmark.com/tests/reactiontime")), Some("https://humanbenchmark.com/tests/reactiontime"));
+    assert_eq!(open_text_url(Some("http://example.test/")), Some("http://example.test/"));
+    assert_eq!(open_text_url(Some("HTTPS://Example.test/Path")), Some("HTTPS://Example.test/Path"));
+    for bad in ["", "Notepad", "ftp://example.test/file", "https://example.test/a b", "https://example.test/\n", "https://example.test/\0", " https://example.test", "javascript:alert(1)"] {
+        assert_eq!(open_text_url(Some(bad)), None, "{bad:?}");
+    }
+    assert_eq!(open_text_url(Some("https://example.test/é")), Some("https://example.test/é"));
+    assert_eq!(open_text_url(None), None);
+    let prefix = format!("https://example.test/{}", "a".repeat(2048 - "https://example.test/".len()));
+    assert_eq!(open_text_url(Some(&prefix)), Some(prefix.as_str()));
+    let too_long = format!("{prefix}a");
+    assert_eq!(open_text_url(Some(&too_long)), None);
+    let unicode_prefix = format!("https://example.test/{}", "é".repeat(2048 - "https://example.test/".len()));
+    assert_eq!(open_text_url(Some(&unicode_prefix)), Some(unicode_prefix.as_str()));
+    let mut open = step("open");
+    open.app = Some("Brave".into());
+    open.text = Some("https://example.test/".into());
+    assert!(validate(&open).is_ok());
+    open.text = Some("not a url".into());
+    assert!(validate(&open).is_ok(), "non-URL text on open stays ignored as before");
 }
 
 #[test] fn roles_skip_unnamed_structure() {
@@ -57,42 +81,16 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert!(render("Game", "game.exe", &[], &[]).contains("use a photo"));
 }
 
-#[test] fn render_bounds_the_list_and_states_omissions() {
-    let elements: Vec<Element> = (0..200)
-        .map(|i| element("button", &format!("Button number {i}"), "", (0, 0, 10, 10)))
-        .collect();
-    let (text, shown) = render_bounded("Busy", "msedge.exe", &elements, &[], 900, MAX_ELEMENTS);
-    assert!(shown > 0 && shown < elements.len());
-    assert!(text.chars().count() <= 900, "{} chars", text.chars().count());
-    assert!(text.contains(&format!("({} more elements not listed", elements.len() - shown)), "{text}");
-    let ids: Vec<usize> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix('[').and_then(|s| s.split(']').next()).and_then(|n| n.parse().ok()))
-        .collect();
-    assert_eq!(ids, (1..=shown).collect::<Vec<_>>());
-    assert!(text.lines().filter(|line| line.starts_with('[')).all(|line| line.ends_with('"')), "{text}");
-
-    let typical: Vec<Element> = (0..MAX_ELEMENTS)
-        .map(|i| element("button", &format!("Button {}", i + 1), "", (0, 0, 1, 1)))
-        .collect();
-    let (full, full_shown) = render_bounded("Busy", "msedge.exe", &typical, &[], MAX_RENDER_CHARS, MAX_ELEMENTS);
-    assert_eq!(full_shown, MAX_ELEMENTS);
-    assert!(!full.contains("more elements not listed"));
-    assert_eq!(full, render("Busy", "msedge.exe", &typical, &[]));
-
-    let (limited, limited_shown) = render_bounded("Big", "app.exe", &elements, &[], MAX_RENDER_CHARS, MAX_ELEMENTS);
-    assert_eq!(limited_shown, MAX_ELEMENTS);
-    assert!(limited.contains(&format!("({} more elements not listed", elements.len() - MAX_ELEMENTS)));
-    assert!(limited.chars().count() <= MAX_RENDER_CHARS);
-}
-
 #[test] fn named_role_and_focus_steps_validate_and_match_exact_names() {
     let mut named = step("click");
     named.name = Some("Run Code".into());
     assert!(validate(&named).is_ok());
-    let mut ambiguous = named.clone();
-    ambiguous.id = Some(2);
-    assert!(validate(&ambiguous).unwrap_err().contains("one target"));
+    let mut with_id = named.clone();
+    with_id.id = Some(2);
+    assert!(validate(&with_id).is_ok(), "an id may carry its name");
+    let mut ambiguous = with_id.clone();
+    (ambiguous.x, ambiguous.y) = (Some(10.0), Some(10.0));
+    assert!(validate(&ambiguous).is_ok(), "an id wins over an extra point");
     let mut role = step("click");
     role.name = Some("Run Code".into());
     role.role = Some("button".into());
@@ -120,7 +118,43 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert_eq!(matching_element_indices(&elements, "save", Some("button")), vec![0]);
     assert_eq!(matching_element_indices(&elements, "SAVE", Some("link")), vec![1]);
     assert!(matching_element_indices(&elements, "Missing", None).is_empty());
-    assert!(matching_element_indices(&elements, " ", None).is_empty());
+    let err = matching_element_indices(&elements, " ", None);
+    assert!(err.is_empty());
+}
+
+#[test]
+fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
+    let elements = vec![
+        element("button", "Polish", "", (200, 200, 300, 240)),
+        element("edit", "Describe your changes", "", (0, 200, 190, 240)),
+        element("button", "Approve", "", (400, 100, 480, 140)),
+        element("button", "Approve", "", (800, 100, 880, 140)),
+    ];
+    let mut both = step("click");
+    both.name = Some("Polish".into());
+    both.x = Some(100.0);
+    both.y = Some(220.0);
+    assert!(validate(&both).is_ok(), "name + x,y is now allowed for checked clicks");
+
+    // On target directly
+    let hit = check_aim_against_elements(&elements, "Polish", None, (250, 220)).expect("hit");
+    assert_eq!(hit.name, "Polish");
+
+    // Aimed 100 px off onto the nearby edit box -> snaps to Polish within 160 px
+    let snapped = check_aim_against_elements(&elements, "Polish", None, (150, 220)).expect("snap near");
+    assert_eq!(snapped.name, "Polish");
+
+    // Aimed far away from a unique match -> snaps to the only Polish button
+    let far = check_aim_against_elements(&elements, "Polish", None, (1000, 800)).expect("unique match");
+    assert_eq!(far.name, "Polish");
+
+    // Wrong element under point and no matching name -> refuses with what is there
+    let missed = check_aim_against_elements(&elements, "Export", None, (100, 220)).unwrap_err();
+    assert!(missed.contains("aim_missed") && missed.contains("Describe your changes"), "{missed}");
+
+    // Duplicate "Approve" aimed near the left one -> picks left (not right)
+    let left = check_aim_against_elements(&elements, "Approve", None, (420, 120)).expect("left approve");
+    assert_eq!(left.rect, (400, 100, 480, 140));
 }
 
 #[test] fn latest_notes_keep_the_newest_per_app() {
@@ -194,9 +228,9 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert_eq!(binding(parsed(json!({"action":"click","x":10.0,"y":20.0}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"double_click","x":10.0,"y":20.0}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"right_click","x":10.0,"y":20.0}))), WindowBinding::None);
-    assert_eq!(binding(parsed(json!({"action":"click","id":3}))), WindowBinding::Listed);
+    assert_eq!(binding(parsed(json!({"action":"click","id":3,"name":"Save"}))), WindowBinding::Listed);
     assert_eq!(binding(parsed(json!({"action":"type","x":10.0,"y":20.0,"text":"hi"}))), WindowBinding::None);
-    assert_eq!(binding(parsed(json!({"action":"type","id":3,"text":"hi"}))), WindowBinding::Listed);
+    assert_eq!(binding(parsed(json!({"action":"type","id":3,"name":"Search","text":"hi"}))), WindowBinding::Listed);
     assert_eq!(binding(parsed(json!({"action":"type","text":"hi"}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"type","y":20.0,"text":"hi"}))), WindowBinding::None);
     assert_eq!(binding(parsed(json!({"action":"drag","x":1.0,"y":2.0,"to_x":3.0,"to_y":4.0}))), WindowBinding::None);
@@ -262,7 +296,10 @@ fn element(role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i3
     assert!(validate(&open).unwrap_err().contains("shell_run"));
     open.app = Some("Notepad".into());
     assert!(validate(&open).is_ok());
-    assert_eq!(run(&[step("wait")], &|| true, &mut |_| Ok(())), Err("stopped".into()));
+    assert_eq!(
+        run_reporting_traced(&[step("wait")], &|| true, &mut |_, _| Ok(()), &mut |_| {}).0,
+        Err("stopped".into())
+    );
 }
 
 #[test] fn multiline_typing_avoids_real_enter_keys_except_in_notepad() {
@@ -512,10 +549,10 @@ fn probe_local_pipeline() {
 #[test]
 fn live_click_canvas_centre_lands_monitor_centre() {
     let vs = crate::act::input::VirtualScreen { x: -1920, y: 0, width: 3840, height: 1080 };
-    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (-1920, 0, 1920, 1080), vs), (250.0, 500.0));
-    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
+    assert_eq!(crate::act::space_to_desktop((500.0, 500.0), (-1920, 0, 1920, 1080), vs), (250.0, 500.0));
+    assert_eq!(crate::act::space_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), vs), (750.0, 500.0));
     let single = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1920, height: 1080 };
-    assert_eq!(crate::act::canvas_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), single), (500.0, 500.0));
+    assert_eq!(crate::act::space_to_desktop((500.0, 500.0), (0, 0, 1920, 1080), single), (500.0, 500.0));
 }
 
 #[test]
@@ -568,8 +605,9 @@ fn snapshot_items_have_generation_and_source() {
     assert!(icon.enabled && !icon.offscreen);
     let later = snapshot_with("app.exe".into(), 7, 1, Vec::new());
     assert!(later.generation > snapshot.generation, "{} > {}", later.generation, snapshot.generation);
+    let generation = snapshot.generation;
     let items = Items { text: rendered.text, snapshot };
-    assert_eq!(items.generation(), items.snapshot.generation);
+    assert_eq!(items.snapshot.generation, generation);
     assert_eq!(items.summary().items, summary.items);
     assert_eq!(ItemSource::Uia.as_str(), "uia");
     assert_eq!(ItemSource::Ocr.as_str(), "ocr");
@@ -677,39 +715,6 @@ fn item_pages_advance_and_wrap_to_first() {
     assert_eq!(look_with_amount.amount, Some(2));
 }
 
-#[test]
-fn raw_xy_outside_items_is_refused() {
-    let elements = vec![element("button", "Save", "", (100, 100, 200, 200))];
-    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
-    let error = resolve_xy_target(&elements, vs, 20.0, 20.0).unwrap_err();
-    assert!(error.contains("target_not_in_list"), "{error}");
-    assert!(error.contains("look again"), "{error}");
-    assert!(resolve_xy_target(&[], vs, 150.0, 150.0).unwrap_err().contains("target_not_in_list"));
-    assert!(resolve_xy_target(&elements, vs, 100.0, 100.0).is_ok(), "the top-left corner is inside");
-    assert!(
-        resolve_xy_target(&elements, vs, 200.0, 150.0).unwrap_err().contains("target_not_in_list"),
-        "the right edge is outside"
-    );
-}
-
-#[test]
-fn raw_xy_inside_item_uses_item_centre() {
-    let elements = vec![
-        element("button", "Other", "", (0, 0, 50, 50)),
-        element("button", "Save", "", (100, 100, 200, 200)),
-    ];
-    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
-    let (hit, point) = resolve_xy_target(&elements, vs, 115.0, 130.0).expect("inside Save");
-    assert_eq!(hit.name, "Save");
-    assert_eq!(point, (150, 150), "acts on the listed item's centre instead of the raw point");
-    assert_ne!(point, (115, 130));
-    let scaled = crate::act::input::VirtualScreen { x: 0, y: 0, width: 2000, height: 1000 };
-    let elements = vec![element("button", "Wide", "", (1000, 500, 1200, 700))];
-    let (hit, point) = resolve_xy_target(&elements, scaled, 550.0, 600.0).expect("scaled hit");
-    assert_eq!(hit.name, "Wide");
-    assert_eq!(point, (1100, 600));
-}
-
 fn snapshot_of(elements: Vec<Element>) -> Snapshot {
     snapshot_with("app.exe".into(), 7, 1, elements)
 }
@@ -796,63 +801,6 @@ fn stale_id_no_match_is_target_lost() {
 }
 
 #[test]
-fn no_click_without_grounded_id() {
-    let elements = vec![
-        element("button", "Other", "", (0, 0, 50, 50)),
-        element("button", "Save", "", (100, 100, 200, 200)),
-    ];
-    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
-    let click = |value: Value| serde_json::from_value::<Step>(value).unwrap();
-    let bare = click(json!({ "action": "click" }));
-    let error = grounded_item_id(&bare, &elements, Some(vs)).unwrap_err();
-    assert!(error.contains("grounded element id") && error.contains("look again"), "{error}");
-    assert!(validate(&bare).unwrap_err().contains("needs id"));
-    assert_eq!(grounded_item_id(&click(json!({ "action": "click", "name": "Save" })), &elements, Some(vs)), Ok(2), "exact name resolves to snapshot id");
-    let missing = grounded_item_id(&click(json!({ "action": "click", "name": "Missing" })), &elements, Some(vs)).unwrap_err();
-    assert!(missing.contains("target_not_in_list") && missing.contains("look again"), "{missing}");
-    let unknown = grounded_item_id(&click(json!({ "action": "click", "id": 9 })), &elements, Some(vs)).unwrap_err();
-    assert!(unknown.contains("look again"), "{unknown}");
-    let outside = grounded_item_id(&click(json!({ "action": "click", "x": 500.0, "y": 500.0 })), &elements, Some(vs)).unwrap_err();
-    assert!(outside.contains("target_not_in_list") && outside.contains("look again"), "{outside}");
-    assert_eq!(
-        grounded_item_id(&click(json!({ "action": "click", "x": 115.0, "y": 130.0 })), &elements, Some(vs)),
-        Ok(2),
-        "raw x,y inside a listed item resolves to that item id"
-    );
-}
-
-#[test]
-fn no_type_without_grounded_id() {
-    let elements = vec![
-        element("edit", "Search", "", (100, 100, 300, 140)),
-        element("edit", "Message", "", (100, 200, 300, 240)),
-    ];
-    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
-    let typed = |value: Value| serde_json::from_value::<Step>(value).unwrap();
-    let bare = typed(json!({ "action": "type", "text": "hello" }));
-    let error = grounded_item_id(&bare, &elements, Some(vs)).unwrap_err();
-    assert!(error.contains("grounded element id") && error.contains("look again"), "{error}");
-    assert!(validate(&bare).is_ok(), "typing into the focused field needs no target");
-    assert_eq!(
-        grounded_item_id(&typed(json!({ "action": "type", "id": 2, "text": "hello" })), &elements, Some(vs)),
-        Ok(2)
-    );
-    assert_eq!(
-        grounded_item_id(&typed(json!({ "action": "type", "name": "Search", "text": "hello" })), &elements, Some(vs)),
-        Ok(1)
-    );
-    let missing = grounded_item_id(&typed(json!({ "action": "type", "name": "Nope", "text": "hello" })), &elements, Some(vs)).unwrap_err();
-    assert!(missing.contains("look again"), "{missing}");
-    let outside = grounded_item_id(&typed(json!({ "action": "type", "x": 900.0, "y": 900.0, "text": "hello" })), &elements, Some(vs)).unwrap_err();
-    assert!(outside.contains("target_not_in_list") && outside.contains("look again"), "{outside}");
-    assert_eq!(
-        grounded_item_id(&typed(json!({ "action": "type", "x": 150.0, "y": 120.0, "text": "hello" })), &elements, Some(vs)),
-        Ok(1),
-        "raw x,y inside a listed field resolves to that field id"
-    );
-}
-
-#[test]
 fn below_gate_asks_instead_of_acting() {
     use crate::brain::judge::{JudgeThresholds, PickDecision, PickGate, PickResult};
     let elements = vec![
@@ -906,7 +854,7 @@ fn phrase_grounding_uses_judge_and_refuses_when_unsure() {
     assert!(refused.contains("target_not_in_list") && refused.contains("look again"), "{refused}");
     let duplicates = vec![element("button", "Save", "", (10, 20, 90, 50)), element("button", "Save", "", (100, 20, 180, 50))];
     let ambiguous = ground_named_with_judge(&duplicates, "Save", None, 2, JudgeThresholds::default(), |_, candidates| PickResult::empty(candidates.len())).unwrap_err();
-    assert!(ambiguous.contains("ambiguous") && ambiguous.contains("look again"), "{ambiguous}");
+    assert!(ambiguous.contains("ambiguous") && ambiguous.contains("Choices: #1 button \"Save\"") && ambiguous.contains("#2 button"), "{ambiguous}");
 }
 
 fn click_step() -> Step {
@@ -928,19 +876,18 @@ fn verify_click_changed_by_event() {
     let step = click_step();
     let before = click_signals();
     let after = click_signals();
-    let mut judge_called = false;
-    let outcome = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |action, label, _b, _a, evidence| {
-        judge_called = true;
-        assert_eq!(action, "click");
-        assert!(label.contains("Save"), "{label}");
-        assert!(evidence.contains("uia_event_target"), "{evidence}");
-        false
+    let outcome = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |_, _, _, _, _| {
+        panic!("judge.done must not run when UI Automation already verified the step");
     });
     assert_eq!(outcome, VerifyOutcome::Changed);
     assert!(outcome.is_changed());
-    assert!(judge_called, "verify_step still asks judge.done with the evidence");
+    assert!(uia_verified(&step, &before, &after, Some("Save"), Some("Save")));
     let clicked = verify_step(&step, Some("Save"), &before, &after, Some("Save"), None, |_, _, _, _, _| false);
     assert_eq!(clicked, VerifyOutcome::Changed);
+    assert!(!uia_verified(&step, &before, &after, Some("Save"), None), "no UIA evidence leaves frame/judge work");
+    assert!(should_settle(true, Some(VerifyOutcome::NoChange)), "a failed click still settles before re-reading");
+    assert!(!should_settle(true, Some(VerifyOutcome::Changed)), "a verified change skips the settle re-read");
+    assert!(!should_settle(false, None));
 }
 
 #[test]
@@ -953,7 +900,6 @@ fn verify_click_no_change() {
         false
     });
     assert_eq!(outcome, VerifyOutcome::NoChange);
-    assert!(outcome.is_no_change());
     assert!(!outcome.is_changed());
     let judged = verify_step(&step, Some("Save"), &before, &after, None, None, |_, _, _, _, _| true);
     assert_eq!(judged, VerifyOutcome::Changed);
@@ -965,13 +911,11 @@ fn change_elsewhere_is_not_success() {
     let before = click_signals();
     let after = click_signals();
     let elsewhere = crate::frame_gate::ChangedBox { left: 300, top: 300, right: 360, bottom: 360 };
-    let outcome = verify_step(&step, Some("Save"), &before, &after, None, Some(elsewhere), |_, _, _, _, evidence| {
-        assert!(evidence.starts_with("changed_elsewhere"), "{evidence}");
-        true
+    let outcome = verify_step(&step, Some("Save"), &before, &after, None, Some(elsewhere), |_, _, _, _, _| {
+        panic!("judge.done must not run when changes are only elsewhere");
     });
     assert_eq!(outcome, VerifyOutcome::ChangedElsewhere);
     assert!(!outcome.is_changed());
-    assert!(outcome.is_no_change());
     let overlapping = crate::frame_gate::ChangedBox { left: 120, top: 110, right: 160, bottom: 130 };
     let changed = verify_step(&step, Some("Save"), &before, &after, None, Some(overlapping), |_, _, _, _, _| false);
     assert_eq!(changed, VerifyOutcome::Changed);
@@ -997,18 +941,15 @@ fn done_spoken_only_after_verify_changed() {
         VerifyOutcome::TargetLost,
     ));
     assert_eq!(crate::act::gate_success_speech("Done.", Some(changed)), "Done.");
-    assert!(crate::act::claims_success("Success!"));
     for outcome in [no_change, changed_elsewhere, target_lost] {
         assert!(!crate::act::allows_success_speech(Some(outcome)));
         for claim in ["Done.", "Success!", "Task completed.", "Clicked Save."] {
             let gated = crate::act::gate_success_speech(claim, Some(outcome));
-            assert!(!crate::act::claims_success(&gated), "{outcome:?} {claim} -> {gated}");
-            assert!(!gated.to_lowercase().contains("done") && !gated.to_lowercase().contains("success"), "{gated}");
+            assert!(!gated.to_lowercase().contains("done") && !gated.to_lowercase().contains("success"), "{outcome:?} {claim} -> {gated}");
             assert!(gated.contains("look again"), "{gated}");
         }
     }
     assert_eq!(crate::act::gate_success_speech("Clicked Save, nothing changed.", Some(no_change)), "Clicked Save, nothing changed.");
-    assert!(!crate::act::claims_success("Clicked Save, nothing changed."));
     assert!(!crate::act::allows_success_speech(None));
 }
 
@@ -1259,53 +1200,22 @@ fn ground_item_uses_id_click_path() {
     *crate::lock_recovering(&LAST) = Some(snapshot);
     assert!(crate::lock_recovering(&LAST).as_ref().is_some_and(|snapshot| snapshot.elements.iter().any(|item| item.id == 2 && item.source == ItemSource::Ground)));
 
-    let click: Step = serde_json::from_value(json!({ "action": "click", "id": 2 })).unwrap();
+    let click: Step = serde_json::from_value(json!({ "action": "click", "id": 2, "name": "Play" })).unwrap();
     let target = resolve_target(&click).expect("ground id resolves").expect("target");
     assert_eq!(target.point, (350, 350));
     assert_eq!(target.name, "Play");
-    assert!(target.ground);
-    let typed: Step = serde_json::from_value(json!({ "action": "type", "id": 2, "text": "hello" })).unwrap();
+    let typed: Step = serde_json::from_value(json!({ "action": "type", "id": 2, "name": "Play", "text": "hello" })).unwrap();
     let typed_target = resolve_target(&typed).expect("ground type id resolves").expect("target");
     assert_eq!(typed_target.point, target.point);
     assert!(validate(&typed).is_ok());
     assert!(step_targets_ground(&click));
     assert!(step_targets_ground(&typed));
-
-    let elements = crate::lock_recovering(&LAST).as_ref().expect("snapshot").elements.clone();
-    let vs = crate::act::input::VirtualScreen { x: 0, y: 0, width: 1000, height: 1000 };
-    assert_eq!(grounded_item_id(&click, &elements, Some(vs)), Ok(2));
-    assert_eq!(grounded_item_id(&typed, &elements, Some(vs)), Ok(2));
     *crate::lock_recovering(&LAST) = None;
 }
 
 #[test]
-fn risky_ground_item_always_confirms() {
-    use crate::behavior::{Behavior, ControlMode};
-    use crate::confirm::{classify, ConfirmKind};
-    let relaxed = Behavior {
-        mode: ControlMode::Drive,
-        confirm_send: false,
-        confirm_delete: false,
-        confirm_pay: false,
-        confirm_shell: false,
-        ..Behavior::default()
-    };
-    for kind in [ConfirmKind::Send, ConfirmKind::Delete, ConfirmKind::Pay, ConfirmKind::Shell, ConfirmKind::Credential, ConfirmKind::CloseQuit] {
-        assert!(crate::act::confirm_required(kind, &Behavior::default(), true), "{kind:?}");
-        assert!(crate::act::confirm_required(kind, &relaxed, true), "{kind:?} on a ground item ignores relaxed toggles");
-    }
-    for kind in [ConfirmKind::Send, ConfirmKind::Delete, ConfirmKind::Pay, ConfirmKind::Shell] {
-        assert!(!crate::act::confirm_required(kind, &relaxed, false), "{kind:?} still relaxes for a normal item");
-    }
-    assert!(crate::act::confirm_required(ConfirmKind::Credential, &relaxed, false));
-    assert!(crate::act::confirm_required(ConfirmKind::CloseQuit, &relaxed, false));
-    assert_eq!(classify("click", Some("Send"), None, &[], "Chat", "app.exe"), Some(ConfirmKind::Send));
-    assert_eq!(classify("click", Some("Delete"), None, &[], "Explorer", "explorer.exe"), Some(ConfirmKind::Delete));
-}
-
-#[test]
 fn ground_verify_checks_box() {
-    let step: Step = serde_json::from_value(json!({ "action": "click", "id": 3 })).unwrap();
+    let step: Step = serde_json::from_value(json!({ "action": "click", "id": 3, "name": "Play" })).unwrap();
     let signals = StepSignals {
         target_present: true,
         target_ground: true,
@@ -1344,4 +1254,543 @@ fn ground_verify_checks_box() {
         verify_step(&step, Some("Play"), &lost, &signals, None, Some(inside), |_, _, _, _, _| false),
         VerifyOutcome::TargetLost
     );
+}
+
+#[test]
+fn phrase_match_finds_one_whole_word_label_only() {
+    let elements = vec![
+        element("button", "Reload this page", "", (0, 0, 40, 40)),
+        element("button", "Reloaded", "", (50, 0, 90, 40)),
+    ];
+    assert_eq!(phrase_matching_indices(&elements, "reload", None), vec![0]);
+    assert_eq!(phrase_matching_indices(&elements, "this page", None), vec![0]);
+    assert!(phrase_matching_indices(&elements, "load", None).is_empty(), "part of a word never matches");
+}
+
+#[test]
+fn ambiguous_choices_list_ids_top_to_bottom() {
+    let lower = element("button", "Approve", "", (0, 300, 80, 340));
+    let upper = element("button", "Approve", "", (0, 100, 80, 140));
+    let other = element("link", "Help", "", (0, 0, 40, 20));
+    let ranked = vec![(4, &lower, 0.9), (2, &upper, 0.9), (0, &other, 0.0)];
+    let text = choice_list(&ranked);
+    assert!(text.starts_with(" Choices: #3 button \"Approve\" (1 of 2"), "{text}");
+    assert!(text.contains("#5 button \"Approve\" (2 of 2"), "{text}");
+    assert!(!text.contains("Help"), "zero-score items are left out: {text}");
+    assert_eq!(choice_list(&[]), "");
+}
+
+#[test]
+fn untargeted_keys_and_scrolls_skip_the_target_check() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(!verifiable_action(&step(json!({ "action": "key", "keys": ["up"] }))), "a game's arrow key has no target to check");
+    assert!(!verifiable_action(&step(json!({ "action": "scroll", "direction": "down" }))));
+    assert!(verifiable_action(&step(json!({ "action": "scroll", "direction": "down", "id": 3 }))));
+    assert!(verifiable_action(&step(json!({ "action": "click", "id": 3, "name": "Save" }))));
+    assert!(verifiable_action(&step(json!({ "action": "type", "text": "hi" }))));
+}
+
+#[test]
+fn a_watch_needs_a_spot_and_marks_the_next_step_as_the_reaction() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    let watch = step(json!({ "action": "wait", "state": "change", "x": 500, "y": 500, "amount": 8000 }));
+    assert!(validate(&watch).is_ok());
+    assert!(validate(&step(json!({ "action": "wait", "state": "change" }))).unwrap_err().contains("needs x and y"));
+    assert!(reacts_to_watch(&watch));
+    assert!(!reacts_to_watch(&step(json!({ "action": "wait", "text": "Done", "state": "appear" }))));
+}
+
+#[test]
+fn wide_tabs_are_clicked_near_their_start() {
+    assert_eq!(aim_point("tab", (0, 100, 240, 132)), (32, 116), "vertical tab: near the icon, not the middle");
+    assert_eq!(aim_point("tab", (0, 0, 80, 32)), (40, 16), "narrow tab keeps its centre");
+    assert_eq!(aim_point("button", (0, 0, 240, 32)), (120, 16));
+}
+
+#[test]
+fn press_repeats_single_keys_within_limits() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(validate(&step(json!({ "action": "press", "keys": ["up", "right", "down", "left"], "amount": 50 }))).is_ok());
+    assert!(validate(&step(json!({ "action": "press", "keys": [] }))).is_err());
+    assert!(validate(&step(json!({ "action": "press", "keys": ["up"], "amount": 0 }))).is_err());
+    assert!(validate(&step(json!({ "action": "press", "keys": ["up"], "amount": 301 }))).is_err());
+}
+
+#[test]
+fn a_plan_ending_on_a_watch_reacts_with_a_click_on_that_spot() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    let plan = vec![step(json!({ "action": "wait", "state": "change", "x": 500, "y": 200, "amount": 5000 }))];
+    let reacted = with_reaction(&plan);
+    assert_eq!(reacted.len(), 2);
+    assert_eq!(reacted[1].action, "click");
+    assert_eq!((reacted[1].x, reacted[1].y, reacted[1].state.as_deref()), (Some(500.0), Some(200.0), None));
+    let clicked = vec![plan[0].clone(), step(json!({ "action": "click", "x": 1, "y": 1 }))];
+    assert_eq!(with_reaction(&clicked).len(), 2, "a plan that already reacts is unchanged");
+}
+
+#[test]
+fn assist_and_system_steps_require_bounded_object_args() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(validate(&step(json!({"action": "assist"}))).unwrap_err().contains("needs args"));
+    assert!(validate(&step(json!({"action": "assist", "args": "timer"}))).unwrap_err().contains("needs args"));
+    assert!(validate(&step(json!({"action": "system", "args": [1, 2]}))).unwrap_err().contains("needs args"));
+    assert!(validate(&step(json!({"action": "system", "args": {"op": "volume", "state": "set", "percent": 30}}))).is_ok());
+    assert!(validate(&step(json!({"action": "assist", "args": {"action": "timer", "seconds": 600, "label": "tea"}}))).is_ok());
+    let huge = json!({"action": "system", "args": {"op": "clipboard_write", "text": "x".repeat(MAX_ARGS_BYTES)}});
+    assert!(validate(&step(huge)).unwrap_err().contains("at most"));
+    assert!(!verifiable_action(&step(json!({"action": "assist", "args": {"action": "now"}}))));
+    assert!(!verifiable_action(&step(json!({"action": "system", "args": {"op": "volume", "state": "mute"}}))));
+    let plan = vec![
+        step(json!({"action": "assist", "args": {"action": "now"}})),
+        step(json!({"action": "system", "args": {"op": "volume", "state": "mute"}})),
+    ];
+    assert!(skips_closing_look(&plan));
+    assert!(skips_closing_look(&[step(json!({"action": "wait", "amount": 10}))]));
+    assert!(!skips_closing_look(&[step(json!({"action": "click", "name": "Save"}))]));
+}
+
+#[test]
+fn assist_and_system_steps_return_their_tool_report_without_screen_verification() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    let now = perform(&step(json!({"action": "assist", "args": {"action": "now"}})), &|| false).unwrap();
+    assert!(now.contains("UTC"), "{now}");
+    let unknown = perform(&step(json!({"action": "system", "args": {"op": "nope"}})), &|| false).unwrap();
+    assert!(unknown.starts_with("Unknown system op"), "{unknown}");
+    let report = run_reporting_traced(
+        &[step(json!({"action": "system", "args": {"op": "nope"}}))],
+        &|| false,
+        &mut |_, _| Ok(()),
+        &mut |_| {},
+    )
+    .0
+    .unwrap();
+    assert!(report.contains("Unknown system op"), "{report}");
+}
+
+#[test]
+fn a_stale_id_is_caught_by_its_name() {
+    assert!(id_matches_name("2048 • Play the Free Online Game", "2048"));
+    assert!(!id_matches_name("What user context does the scheduled task run as?", "2048"));
+    assert!(id_matches_name("Anything", ""), "no name given: trust the id");
+}
+
+#[test]
+fn file_explorer_names_match_case_insensitively() {
+    for name in ["explorer", "Explorer", "explorer.exe", "file explorer", "FILE EXPLORER", "files", "Files", "this pc", "This PC"] {
+        assert!(is_file_explorer(name), "{name}");
+    }
+    for name in ["notepad", "chrome", "", "file", "explorer window"] {
+        assert!(!is_file_explorer(name), "{name}");
+    }
+}
+
+#[test]
+fn cut_off_and_valued_names_still_match_their_id() {
+    let full = "Which part of the assessment brief tells the tester when to stop?";
+    assert!(id_matches_name(full, "Which part of the assessment brief tells the tester when to \u{2026}"));
+    assert!(id_matches_name(full, &format!("{full} = \"stop_after\"")));
+    assert!(!id_matches_name("Check", "Which part of the assessment brief"));
+}
+
+#[test]
+fn press_with_a_modifier_repeats_one_shortcut() {
+    let mut step = step("press");
+    step.keys = vec!["ctrl".into(), "tab".into()];
+    step.amount = Some(3);
+    assert!(validate(&step).is_ok());
+    assert!(crate::act::input::has_modifier(&step.keys));
+}
+
+#[test]
+fn repeat_until_validates_conditions_steps_and_limits() {
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    let plan = |until: serde_json::Value| json!({
+        "action": "repeat",
+        "steps": [{"action": "wait", "amount": 1}],
+        "until": until,
+    });
+    for until in [
+        json!({"text": "Done"}),
+        json!({"gone": "Busy"}),
+        json!({"change": {"x": 10, "y": 20, "w": 30, "h": 40}}),
+        json!({"color": "#00ff00", "x": 500, "y": 500, "tolerance": 30}),
+        json!({"color": "#00ff00", "x": 500, "y": 500, "w": 100, "h": 50}),
+    ] {
+        assert!(validate(&parse(plan(until.clone()))).is_ok(), "{until}");
+    }
+    assert!(validate(&parse(json!({"action": "repeat", "steps": [], "until": {"text": "Done"}})))
+        .unwrap_err()
+        .contains("1 to 8"));
+    let nine: Vec<serde_json::Value> = (0..9).map(|_| json!({"action": "wait", "amount": 1})).collect();
+    assert!(validate(&parse(json!({"action": "repeat", "steps": nine, "until": {"text": "Done"}})))
+        .unwrap_err()
+        .contains("1 to 8"));
+    let nested = json!({
+        "action": "repeat",
+        "steps": [{"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done"}}],
+        "until": {"text": "Done"},
+    });
+    assert!(validate(&parse(nested)).unwrap_err().contains("another repeat"));
+    assert!(validate(&parse(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}]})))
+        .unwrap_err()
+        .contains("needs until"));
+    assert!(validate(&parse(plan(json!({})))).unwrap_err().contains("exactly one"));
+    assert!(validate(&parse(plan(json!({"text": "Done", "gone": "Busy"})))).unwrap_err().contains("exactly one"));
+    assert!(validate(&parse(plan(json!({"change": {"x": 0, "y": 0, "w": 0, "h": 10}})))).is_err());
+    assert!(validate(&parse(plan(json!({"change": {"x": 900, "y": 0, "w": 200, "h": 10}})))).is_err());
+    assert!(validate(&parse(plan(json!({"color": "red", "x": 1, "y": 1})))).unwrap_err().contains("#rrggbb"));
+    assert!(validate(&parse(plan(json!({"color": "#ffffff", "x": 1, "y": 1, "tolerance": 256}))))
+        .unwrap_err()
+        .contains("0 to 255"));
+    assert!(validate(&parse(plan(json!({"text": ""})))).is_err());
+    assert!(validate(&parse(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done"}, "amount": 201})))
+        .unwrap_err()
+        .contains("max rounds"));
+    assert!(validate(&parse(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done"}, "duration": 120001})))
+        .unwrap_err()
+        .contains("max milliseconds"));
+    assert!(validate(&parse(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done"}, "duration": 0}))).is_err());
+}
+
+#[test]
+fn generalized_wait_conditions_validate_and_react_to_watches() {
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(validate(&parse(json!({"action": "wait", "state": "color", "color": "#ff0000", "x": 500, "y": 500, "tolerance": 40, "amount": 1000}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "color", "color": "#ff0000", "x": 100, "y": 100, "w": 50, "h": 50, "amount": 1000}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "color", "color": "nope", "x": 1, "y": 1}))).unwrap_err().contains("#rrggbb"));
+    assert!(validate(&parse(json!({"action": "wait", "state": "color", "color": "#ffffff", "x": 1, "y": 1, "tolerance": 999}))).unwrap_err().contains("0 to 255"));
+    assert!(validate(&parse(json!({"action": "wait", "state": "color", "color": "#ffffff"}))).is_err());
+    assert!(validate(&parse(json!({"action": "wait", "state": "sound", "amount": 5000}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "sound", "amount": 0}))).is_err());
+    assert!(validate(&parse(json!({"action": "wait", "state": "appear", "text": "Done", "amount": 1000}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "appear"}))).unwrap_err().contains("needs text"));
+    assert!(validate(&parse(json!({"action": "wait", "state": "disappear", "text": "Busy"}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "change", "x": 10, "y": 20, "w": 100, "h": 50}))).is_ok());
+    assert!(validate(&parse(json!({"action": "wait", "state": "change", "x": 10, "y": 20, "w": 0, "h": 50}))).is_err());
+    assert!(validate(&parse(json!({"action": "wait", "state": "bogus"}))).unwrap_err().contains("appear, disappear, change, color or sound"));
+    let color_watch = parse(json!({"action": "wait", "state": "color", "color": "#ffffff", "x": 500, "y": 500}));
+    assert!(reacts_to_watch(&color_watch));
+    assert!(!reacts_to_watch(&parse(json!({"action": "wait", "state": "sound", "amount": 1000}))));
+    let reacted = with_reaction(&[color_watch]);
+    assert_eq!(reacted.len(), 2);
+    assert_eq!((reacted[1].x, reacted[1].y), (Some(500.0), Some(500.0)));
+    assert!(validate(&reacted[1]).is_ok(), "the appended reaction click validates");
+    let region = parse(json!({"action": "wait", "state": "color", "color": "#ffffff", "x": 100, "y": 200, "w": 100, "h": 50}));
+    let reacted_region = with_reaction(&[region]);
+    assert_eq!((reacted_region[1].x, reacted_region[1].y), (Some(150.0), Some(225.0)));
+}
+
+#[test]
+fn track_validation_requires_region_then_and_line() {
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "duration": 2000, "then": "report"}))).is_ok());
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "follow"}))).is_ok());
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "click_at_predicted", "at": {"x": 500}}))).is_ok());
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "click_at_predicted", "at": {"y": 500}}))).is_ok());
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "then": "report"})))
+        .unwrap_err()
+        .contains("w and h must be given together"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "then": "report"})))
+        .unwrap_err()
+        .contains("needs x, y, w and h"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "report", "duration": 0}))).is_err());
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "report", "duration": 30001})))
+        .unwrap_err()
+        .contains("1 to 30000"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100})))
+        .unwrap_err()
+        .contains("needs then"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "explode"})))
+        .unwrap_err()
+        .contains("then must be"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "click_at_predicted"})))
+        .unwrap_err()
+        .contains("needs at"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "click_at_predicted", "at": {"x": 500, "y": 500}})))
+        .unwrap_err()
+        .contains("exactly one"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "click_at_predicted", "at": {"x": 1001}})))
+        .unwrap_err()
+        .contains("line"));
+    assert!(validate(&parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "follow", "at": {"x": 500}})))
+        .unwrap_err()
+        .contains("only for click_at_predicted"));
+}
+
+#[test]
+fn press_beat_needs_amount_keys_and_valid_on_flag() {
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(validate(&parse(json!({"action": "press", "on": "beat", "keys": ["space"], "amount": 8, "duration": 15000}))).is_ok());
+    assert!(validate(&parse(json!({"action": "press", "on": "beat", "keys": ["space"]})))
+        .unwrap_err()
+        .contains("needs amount"));
+    assert!(validate(&parse(json!({"action": "press", "on": "tap", "keys": ["space"], "amount": 2})))
+        .unwrap_err()
+        .contains("only"));
+    assert!(validate(&parse(json!({"action": "press", "keys": ["space"], "duration": 1000})))
+        .unwrap_err()
+        .contains("on beat"));
+    assert!(validate(&parse(json!({"action": "press", "on": "beat", "keys": ["space"], "amount": 2, "duration": 0}))).is_err());
+    assert!(validate(&parse(json!({"action": "click", "name": "Save", "on": "beat"})))
+        .unwrap_err()
+        .contains("only for press"));
+}
+
+#[test]
+fn repeat_and_track_skip_or_require_the_closing_look() {
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    let wait_repeat = parse(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done"}}));
+    assert!(skips_closing_look(&[wait_repeat]));
+    let click_repeat = parse(json!({"action": "repeat", "steps": [{"action": "click", "name": "Next"}], "until": {"text": "Done"}}));
+    assert!(!skips_closing_look(std::slice::from_ref(&click_repeat)));
+    assert!(step_navigates(&click_repeat));
+    let track = parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "h": 100, "then": "report"}));
+    assert!(skips_closing_look(&[track]));
+}
+
+#[test]
+fn clicking_a_text_field_counts_as_focus_and_id_wins_over_extra_point() {
+    assert!(is_text_field_role("edit") && !is_text_field_role("button"));
+    let mut click = step("click");
+    click.id = Some(3);
+    click.name = Some("Link".into());
+    click.x = Some(10.0);
+    click.y = Some(10.0);
+    assert!(validate(&click).is_ok());
+}
+
+#[test]
+fn an_id_without_its_name_is_refused() {
+    for action in ["click", "double_click", "right_click", "type"] {
+        let mut with_action = step(action);
+        with_action.id = Some(32);
+        assert!(validate(&with_action).is_err(), "{action} with only id must be refused");
+        with_action.name = Some("   ".into());
+        assert!(validate(&with_action).unwrap_err().contains("name"), "{action} with blank name is refused");
+        with_action.name = None;
+        with_action.x = Some(10.0);
+        with_action.y = Some(20.0);
+        assert!(validate(&with_action).unwrap_err().contains("id needs its name too"), "{action} with id and point");
+        with_action.name = Some("New game".into());
+        if action == "type" {
+            with_action.text = Some("hello".into());
+        }
+        assert!(validate(&with_action).is_ok(), "{action} with id and name is accepted");
+    }
+    let mut click = step("click");
+    click.id = Some(32);
+    click.role = Some("button".into());
+    assert!(validate(&click).unwrap_err().contains("needs name"));
+    let mut type_only = step("type");
+    type_only.text = Some("hello".into());
+    assert!(validate(&type_only).is_ok(), "typing into the focused field needs no target");
+}
+
+#[test]
+fn open_url_resolver_uses_named_exe_or_default_browser_plan() {
+    assert_eq!(url_launch_plan(Some("C:/Apps/Brave.exe"), "https://example.test/"), UrlLaunch {
+        file: "C:/Apps/Brave.exe".into(),
+        parameters: Some("https://example.test/".into()),
+    });
+    assert_eq!(url_launch_plan(None, "https://example.test/"), UrlLaunch {
+        file: "https://example.test/".into(),
+        parameters: None,
+    });
+    let dir = std::env::temp_dir().join(format!("charlie-open-url-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("Browser.EXE");
+    std::fs::write(&exe, b"not run").unwrap();
+    let script = dir.join("browser.bat");
+    std::fs::write(&script, b"not run").unwrap();
+    let folder = dir.join("Folder.exe");
+    std::fs::create_dir_all(&folder).unwrap();
+    assert_eq!(exe_candidate(exe.to_str().unwrap()), Some(exe.to_string_lossy().to_string()));
+    assert_eq!(exe_candidate(script.to_str().unwrap()), None);
+    assert_eq!(exe_candidate(folder.to_str().unwrap()), None, "a folder is not an executable");
+    assert_eq!(exe_candidate(dir.join("missing.exe").to_str().unwrap()), None);
+    assert_eq!(exe_candidate("not a path"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for bad in [
+        "",
+        " https://example.test/",
+        "https://example.test/a b",
+        "https://example.test/\u{2003}",
+        "https://example.test/\u{0000}",
+        "https://example.test/\u{0007}",
+        "https://example.test/\n",
+        "ftp://example.test/",
+        "javascript:alert(1)",
+        "https://example.test/é",
+    ] {
+        let verdict = open_text_url(Some(bad));
+        if bad == "https://example.test/é" {
+            assert_eq!(verdict, Some(bad), "unicode path characters are allowed");
+        } else {
+            assert_eq!(verdict, None, "{bad:?}");
+        }
+    }
+}
+
+#[test]
+fn verification_accepts_text_field_clicks_but_never_target_lost() {
+    assert!(verification_passed(&click_step(), VerifyOutcome::Changed, None));
+    let mut typed = click_step();
+    typed.action = "type".into();
+    assert!(!verification_passed(&typed, VerifyOutcome::NoChange, Some("edit")));
+    let mut click = click_step();
+    click.action = "double_click".into();
+    assert!(!verification_passed(&click, VerifyOutcome::NoChange, Some("edit")));
+    for role in ["edit", "combobox", "combo box", "search", "textbox", "text field", "searchbox", " EDIT "] {
+        assert!(is_text_field_role(role), "{role}");
+        let mut single = click_step();
+        single.action = "click".into();
+        assert!(verification_passed(&single, VerifyOutcome::NoChange, Some(role)), "{role}");
+        assert!(verification_passed(&single, VerifyOutcome::ChangedElsewhere, Some(role)), "{role}");
+        assert!(!verification_passed(&single, VerifyOutcome::TargetLost, Some(role)), "a lost text field is not success");
+    }
+    for role in ["button", "link", "checkbox", "", "custom"] {
+        assert!(!is_text_field_role(role), "{role}");
+        assert!(!verification_passed(&click_step(), VerifyOutcome::NoChange, Some(role)), "{role}");
+    }
+    assert!(!verification_passed(&click_step(), VerifyOutcome::NoChange, None));
+}
+
+#[test]
+fn step_validation_bounds_nan_unicode_and_empty_values() {
+    let valid = |value: Value| serde_json::from_value::<Step>(value).is_ok_and(|parsed| validate(&parsed).is_ok());
+    let invalid = |value: Value| serde_json::from_value::<Step>(value).map_or(true, |parsed| validate(&parsed).is_err());
+
+    for action in ["look", "photo"] {
+        assert!(valid(json!({"action": action})));
+    }
+    assert!(invalid(json!({"action": ""})));
+    assert!(invalid(json!({"action": "LOOK"})));
+    assert!(invalid(json!({"action": "look", "extra": 1})), "unknown fields are refused");
+    let mut nan = step("click");
+    nan.name = Some("Save".into());
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0001, 1000.0001] {
+        let mut step = nan.clone();
+        step.x = Some(bad);
+        step.y = Some(10.0);
+        assert!(validate(&step).is_err(), "x={bad}");
+        let mut step = nan.clone();
+        step.w = Some(bad);
+        step.h = Some(10.0);
+        step.x = Some(10.0);
+        step.y = Some(10.0);
+        assert!(validate(&step).is_err(), "w={bad}");
+        let mut step = nan.clone();
+        step.to_x = Some(bad);
+        step.to_y = Some(10.0);
+        step.action = "drag".into();
+        assert!(validate(&step).is_err(), "to_x={bad}");
+    }
+    assert!(valid(json!({"action": "click", "x": 0, "y": 1000})));
+    assert!(invalid(json!({"action": "click", "x": 10})));
+    assert!(invalid(json!({"action": "click", "name": "Save", "w": 10})));
+    assert!(invalid(json!({"action": "click", "name": "Save", "x": 0, "y": 0, "w": 10, "h": 10})));
+    assert!(invalid(json!({"action": "click", "name": "Save", "x": 999, "y": 0, "w": 2, "h": 1})));
+    assert!(valid(json!({"action": "wait", "state": "change", "x": 0, "y": 0, "w": 1000, "h": 1000})));
+
+    let unicode_name = "é".repeat(120);
+    let mut named = step("click");
+    named.name = Some(unicode_name.clone());
+    assert!(validate(&named).is_ok(), "120 unicode chars are accepted");
+    named.name = Some(format!("{unicode_name}é"));
+    assert!(validate(&named).unwrap_err().contains("120"));
+    named.name = Some("Save\nNext".into());
+    assert!(validate(&named).unwrap_err().contains("visible element label"));
+    assert!(valid(json!({"action": "click", "name": "  Save  "})));
+    assert!(invalid(json!({"action": "click", "name": "   "})));
+    let mut role = step("click");
+    role.name = Some("Save".into());
+    role.role = Some(" BUTTON ".into());
+    assert!(validate(&role).is_ok());
+    role.role = Some("buttón".into());
+    assert!(invalid(json!({"action": "click", "name": "Save", "role": "buttón"})));
+
+    let long = "é".repeat(TYPE_LIMIT);
+    assert!(valid(json!({"action": "type", "text": long})));
+    assert!(invalid(json!({"action": "type", "text": format!("{long}é")})));
+    assert!(invalid(json!({"action": "type", "text": ""})));
+    assert!(valid(json!({"action": "type", "text": "  ", "state": "append"})));
+    assert!(invalid(json!({"action": "type", "text": "hi", "state": "replace"})));
+    assert!(invalid(json!({"action": "type", "id": 1, "name": "Search", "text": "x", "state": "other"})));
+
+    assert!(invalid(json!({"action": "focus", "window": ""})));
+    assert!(invalid(json!({"action": "focus", "window": "a\nb"})));
+    assert!(valid(json!({"action": "focus", "window": "é".repeat(120)})));
+    assert!(valid(json!({"action": "snap", "state": "maximize"})));
+    assert!(invalid(json!({"action": "snap", "state": "MAXIMIZE"})));
+    assert!(invalid(json!({"action": "snap", "state": "flip"})));
+
+    for app in ["cmd", "PowerShell", "Windows Terminal", "wt", "Run", "cmd.exe", "C:\\evil.exe", "a/b", "c:d", ""] {
+        assert!(invalid(json!({"action": "open", "app": app})), "{app}");
+    }
+    assert!(valid(json!({"action": "open", "app": "é".repeat(120)})));
+    assert!(invalid(json!({"action": "open", "app": "é".repeat(121)})));
+
+    assert!(valid(json!({"action": "key", "keys": ["ctrl", "s"]})));
+    assert!(invalid(json!({"action": "key", "keys": []})));
+    assert!(invalid(json!({"action": "key", "keys": ["win", "r"]})));
+    assert!(valid(json!({"action": "key", "keys": ["ctrl", "alt", "delete"]})), "system keys validate; confirm blocks them before acting");
+    assert!(crate::confirm::blocked("key", None, None, &["ctrl".into(), "alt".into(), "delete".into()], "", "").is_some());
+    assert!(valid(json!({"action": "scroll", "direction": "up"})));
+    assert!(invalid(json!({"action": "scroll", "direction": "UP"})));
+    assert!(invalid(json!({"action": "scroll", "direction": "sideways"})));
+    assert!(valid(json!({"action": "drag", "id": 1, "to_id": 2})));
+    assert!(valid(json!({"action": "drag", "x": 0, "y": 0, "to_x": 10, "to_y": 10})));
+    assert!(invalid(json!({"action": "drag", "x": 0, "to_x": 10, "to_y": 10})));
+    assert!(invalid(json!({"action": "drag", "name": "Save"})));
+
+    assert!(valid(json!({"action": "learn", "text": "é".repeat(400)})));
+    assert!(invalid(json!({"action": "learn", "text": format!("{}é", "é".repeat(400))})));
+    assert!(invalid(json!({"action": "learn", "text": "   "})));
+    assert!(valid(json!({"action": "wait", "text": "é".repeat(200), "state": "appear"})));
+    assert!(invalid(json!({"action": "wait", "text": format!("{}é", "é".repeat(200)), "state": "appear"})));
+    assert!(invalid(json!({"action": "wait", "text": "Done\nNow", "state": "appear"})));
+    assert!(invalid(json!({"action": "wait", "text": "Done", "state": "disappear", "x": 1})));
+
+    assert!(valid(json!({"action": "wait", "state": "color", "color": "00FF80", "x": 100, "y": 100, "w": 10, "h": 10, "tolerance": 0})));
+    assert!(valid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": 255})));
+    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": 256})));
+    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff8", "x": 100, "y": 100})));
+    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": -1})));
+    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100.5, "y": 100, "w": 1000, "h": 1})));
+    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "w": 10})));
+    assert!(invalid(json!({"action": "wait", "state": "sound", "amount": -1})));
+    assert!(invalid(json!({"action": "wait", "state": "sound", "amount": 4294967296.0})));
+
+    assert!(valid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"color": "#00ff80", "x": 0, "y": 0, "w": 1000, "h": 1000, "tolerance": 255}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"color": "#00ff80", "x": 0, "y": 0, "w": 1001, "h": 10}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"color": "#00ff80", "x": 0, "y": 0, "w": 10, "h": 10, "tolerance": 256}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": [{"text": "Done"}]})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"text": "Done", "color": "#00ff80"}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "look"}], "until": {"text": "Done"}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "photo"}], "until": {"text": "Done"}})));
+    assert!(invalid(json!({"action": "repeat", "steps": [{"action": "wait", "amount": 1}], "until": {"gone": "Busy", "x": 10}})));
+    let mut track_at = step("track");
+    (track_at.x, track_at.y, track_at.w, track_at.h) = (Some(0.0), Some(0.0), Some(100.0), Some(100.0));
+    track_at.then = Some("click_at_predicted".into());
+    track_at.at = Some(crate::act::conditions::At { x: Some(f64::NAN), y: None });
+    assert!(validate(&track_at).is_err(), "NaN track line is refused");
+
+    assert!(valid(json!({"action": "press", "keys": ["up", "down"], "amount": 1})));
+    assert!(valid(json!({"action": "press", "keys": ["ctrl", "tab"], "amount": 300})));
+    assert!(invalid(json!({"action": "press", "keys": ["up"], "amount": 301})));
+    assert!(invalid(json!({"action": "press", "keys": ["up"], "amount": 0})));
+    let nine: Vec<&str> = vec!["a"; 9];
+    assert!(invalid(json!({"action": "press", "keys": nine})));
+}
+
+
+#[test]
+fn a_click_point_sent_as_at_becomes_the_steps_point() {
+    let step: Step = serde_json::from_value(serde_json::json!({ "action": "click", "at": { "x": 500, "y": 400 } })).unwrap();
+    let step = lift_point(step);
+    assert_eq!((step.x, step.y), (Some(500.0), Some(400.0)));
+    assert!(step.at.is_none());
+    let track: Step = serde_json::from_value(serde_json::json!({ "action": "track", "at": { "x": 500 } })).unwrap();
+    assert!(lift_point(track).at.is_some());
 }

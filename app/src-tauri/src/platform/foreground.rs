@@ -157,3 +157,55 @@ pub fn set_no_activate(hwnd: isize, on: bool) {
 
 #[cfg(windows)]
 pub use win::{allow_foreground_for_any, force_foreground, set_no_activate, verify_foreground};
+
+/// The notch window. It is left out of screen frames, so the model aims at what lies under it.
+static NOTCH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_notch_window(hwnd: isize) {
+    NOTCH.store(hwnd, std::sync::atomic::Ordering::Release);
+}
+
+/// Pure: whether a physical point falls inside a window rectangle (left, top, right, bottom).
+fn inside(rect: (i32, i32, i32, i32), (x, y): (i32, i32)) -> bool {
+    x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
+}
+
+/// Runs `send` with the notch letting mouse input fall through when `point` is under it, so Charlie's click reaches
+/// the app beneath instead of the notch. The user's own clicks on the notch are unaffected outside this moment.
+#[cfg(windows)]
+pub fn through_notch<T>(point: (i32, i32), send: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let hwnd = NOTCH.load(std::sync::atomic::Ordering::Acquire);
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let covered = hwnd != 0
+        && unsafe { IsWindowVisible(hwnd as HWND) } != 0
+        && unsafe { GetWindowRect(hwnd as HWND, &mut rect) } != 0
+        && inside((rect.left, rect.top, rect.right, rect.bottom), point);
+    if !covered {
+        return send();
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE) };
+    unsafe { SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style | (WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize) };
+    let result = send();
+    // Windows hit-tests queued input a moment after SendInput returns; restore only once it has landed.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    unsafe { SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style) };
+    result
+}
+
+#[cfg(not(windows))]
+pub fn through_notch<T>(_point: (i32, i32), send: impl FnOnce() -> T) -> T {
+    send()
+}
+
+#[cfg(test)]
+mod notch_tests {
+    #[test]
+    fn only_points_under_the_notch_pass_through() {
+        let notch = (800, 0, 1120, 40);
+        assert!(super::inside(notch, (960, 20)));
+        assert!(!super::inside(notch, (960, 40)), "the row below the notch is not covered");
+        assert!(!super::inside(notch, (100, 20)));
+    }
+}

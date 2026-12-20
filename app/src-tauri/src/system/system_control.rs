@@ -2,15 +2,13 @@
 //! output switching, brightness, media keys, display lock and screen off,
 //! wallpaper, appearance, Wi-Fi, and the shared COM apartment guard.
 //!
-//! Live registers only `draw`, `draw3d`, `act` and `delegate`; these system
-//! controls are not Live tools. The island's `volume_level` command calls
-//! `set_volume` and `default_render_snapshot`; `system_watch` reads the
-//! snapshot and shares the COM guard with app control, dock and shelf;
-//! `act::desktop` calls `tokenize`. The remaining actions are unit-tested
-//! helpers and Windows implementations with no tool handler yet. Failures
-//! return the fixed `*_ERROR` strings below (an unmatched app volume adds
-//! a bounded list of session names); raw OS errors and stderr never leave
-//! this module.
+//! Live and Classic reach these controls through `system_tool.rs`; the
+//! island's `volume_level` command calls `set_volume` and
+//! `default_render_snapshot`; `system_watch` reads the snapshot and shares
+//! the COM guard with app control, dock and shelf; `act::desktop` calls
+//! `tokenize`. Failures return the fixed `*_ERROR` strings below (an
+//! unmatched app volume adds a bounded list of session names); raw OS
+//! errors and stderr never leave this module.
 
 use std::time::Duration;
 
@@ -624,49 +622,6 @@ fn broadcast_setting_change(_section: &str) {}
 // undocumented IPolicyConfig used to set the default render endpoint.
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-pub(crate) struct ComApartment(bool);
-
-#[cfg(windows)]
-impl ComApartment {
-    pub(crate) fn enter() -> Option<Self> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if result.0 as u32 == 0 || result.0 as u32 == 1 {
-            // S_OK or S_FALSE: initialized on this thread; balance with
-            // CoUninitialize on drop.
-            Some(Self(true))
-        } else if result.0 as u32 == 0x8001_0106 {
-            // RPC_E_CHANGED_MODE: already initialized in another mode on
-            // this thread; COM calls still work, nothing to balance.
-            Some(Self(false))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) struct ComApartment;
-
-#[cfg(not(windows))]
-impl ComApartment {
-    pub(crate) fn enter() -> Option<Self> {
-        None
-    }
-}
-
 /// What the island's volume and device popups read from the default output.
 pub(crate) struct RenderSnapshot {
     pub percent: u32,
@@ -676,9 +631,13 @@ pub(crate) struct RenderSnapshot {
 
 #[cfg(windows)]
 pub(crate) fn default_render_snapshot() -> Option<RenderSnapshot> {
+    crate::platform::com::on_com_thread(default_render_snapshot_on_com)
+}
+
+#[cfg(windows)]
+fn default_render_snapshot_on_com() -> Option<RenderSnapshot> {
     use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-    let _apartment = ComApartment::enter()?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
@@ -713,18 +672,11 @@ pub(crate) fn set_volume(action: &str, percent: Option<u32>) -> Result<String, S
 }
 
 #[cfg(windows)]
-fn default_render_volume() -> Result<
-    (
-        windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
-        ComApartment,
-    ),
-    String,
-> {
+fn default_render_volume() -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-    let apartment = ComApartment::enter().ok_or_else(|| VOLUME_UNSUPPORTED_ERROR.to_string())?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|_| VOLUME_UNSUPPORTED_ERROR.to_string())?;
@@ -736,12 +688,17 @@ fn default_render_volume() -> Result<
         )
     }
     .map_err(|_| VOLUME_UNSUPPORTED_ERROR.to_string())?;
-    Ok((volume, apartment))
+    Ok(volume)
 }
 
 #[cfg(windows)]
 fn set_volume_windows(action: &str, percent: Option<u32>) -> Result<String, String> {
-    let (volume, _apartment) = default_render_volume()?;
+    crate::platform::com::on_com_thread(move || set_volume_windows_on_com(action, percent))
+}
+
+#[cfg(windows)]
+fn set_volume_windows_on_com(action: &str, percent: Option<u32>) -> Result<String, String> {
+    let volume = default_render_volume()?;
     match action {
         "mute" | "unmute" => {
             let want_muted: u8 = if action == "mute" { 1 } else { 0 };
@@ -796,19 +753,22 @@ pub(crate) fn set_app_volume(
 }
 
 /// Per-app volume on the default render endpoint's session manager,
-/// mirroring the master-volume COM path (`ComApartment` STA enter/drop
-/// balance, read-back verification). Enumeration, matching (pure
+/// mirroring the master-volume COM path (dedicated MTA thread through
+/// `platform::com`, read-back verification). Enumeration, matching (pure
 /// `match_app_session`), actuation and read-back all happen inside the
 /// one apartment scope; ambiguous/no matches refuse with bounded lists.
 #[cfg(windows)]
 fn set_app_volume_windows(app: &str, action: &str, percent: Option<u32>) -> Result<String, String> {
+    crate::platform::com::on_com_thread(move || set_app_volume_windows_on_com(app, action, percent))
+}
+
+#[cfg(windows)]
+fn set_app_volume_windows_on_com(app: &str, action: &str, percent: Option<u32>) -> Result<String, String> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2,
         IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-    let _apartment =
-        ComApartment::enter().ok_or_else(|| APP_VOLUME_UNSUPPORTED_ERROR.to_string())?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|_| APP_VOLUME_UNSUPPORTED_ERROR.to_string())?;
@@ -931,12 +891,15 @@ pub(crate) fn switch_audio_output(target: &str) -> Result<String, String> {
 
 #[cfg(windows)]
 fn switch_audio_output_windows(target: &str) -> Result<String, String> {
+    crate::platform::com::on_com_thread(move || switch_audio_output_windows_on_com(target))
+}
+
+#[cfg(windows)]
+fn switch_audio_output_windows_on_com(target: &str) -> Result<String, String> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-    let _apartment =
-        ComApartment::enter().ok_or_else(|| AUDIO_OUTPUT_UNSUPPORTED_ERROR.to_string())?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|_| AUDIO_OUTPUT_UNSUPPORTED_ERROR.to_string())?;

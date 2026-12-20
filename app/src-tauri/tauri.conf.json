@@ -33,12 +33,34 @@
         ]
       },
       {
+        "label": "livepill",
+        "title": "Charlie Live",
+        "url": "livepill.html",
+        "width": 300,
+        "height": 52,
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": false,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
         "label": "onboarding",
         "title": "Welcome to Charlie",
         "url": "onboarding.html",
         "width": 560,
         "height": 700,
         "resizable": false,
+        "skipTaskbar": true,
         "center": true,
         "visible": false,
         "focus": false

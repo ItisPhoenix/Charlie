@@ -2,11 +2,39 @@
 
 use super::Ws;
 use futures_util::stream::SplitSink;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-pub(super) type Sink = Arc<Mutex<SplitSink<Ws, Message>>>;
+/// Every WebSocket write is bounded so a stalled socket ends the session and the supervisor reconnects.
+pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct SinkState {
+    tx: Mutex<SplitSink<Ws, Message>>,
+    failed: AtomicBool,
+}
+
+impl SinkState {
+    pub(super) fn new(tx: SplitSink<Ws, Message>) -> Self {
+        Self { tx: Mutex::new(tx), failed: AtomicBool::new(false) }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn tx(&self) -> &Mutex<SplitSink<Ws, Message>> {
+        &self.tx
+    }
+}
+
+pub(super) type Sink = Arc<SinkState>;
 
 /// Merges delta or cumulative transcription chunks into one partial transcript.
 pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
@@ -36,6 +64,12 @@ pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_send_timeout_is_five_seconds() {
+        assert_eq!(SEND_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(super::super::continuous::SEND_TIMED_OUT, "Gemini Live send timed out.");
+    }
 
     #[test]
     fn transcription_chunks_merge_deltas_and_cumulative_updates() {
