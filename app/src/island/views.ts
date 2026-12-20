@@ -137,7 +137,7 @@ function listeningLine(style?: ListenStyle, output?: string): string {
   const word = style === "always" ? "listening" : "Listening";
   const at = style === "hold" ? -1 : line.indexOf(word);
   const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
-  return `<div class="isl-now-line"><span class="cb isl-bars" aria-hidden="true" style="height:12px"><i></i><i></i><i></i></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
+  return `<div class="isl-now-line"><span class="isl-live-dot" aria-hidden="true"></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
 }
 
 /** A steady hue per track title for the fallback note tile. */
@@ -171,9 +171,9 @@ function trackArt(cover: string | null, title: string): string {
 }
 
 /** While dragged the bar sits where the pointer is; otherwise it runs on its own between refreshes from the current place. */
-function seekFill(percent: number, position: number | null, media: MediaWidgetState, seek: number | null, nowMs: number): string {
+function seekFill(percent: number, position: number | null, media: MediaWidgetState, seek: number | null): string {
   if (seek !== null || position === null) return `<i style="width:${percent.toFixed(2)}%"></i>`;
-  const state = `width:${percent.toFixed(2)}%;--isl-seek-ms:${Math.max(0, Math.round(media.durationMs ?? 0))}ms;--isl-seek-at:-${Math.round(Math.max(0, position))}ms;--isl-seek-run:${media.playing ? "running" : "paused"};--isl-wave-at:-${Math.round(nowMs % 1000)}ms`;
+  const state = `width:${percent.toFixed(2)}%;--isl-seek-ms:${Math.max(0, Math.round(media.durationMs ?? 0))}ms;--isl-seek-at:-${Math.round(Math.max(0, position))}ms;--isl-seek-run:${media.playing ? "running" : "paused"}`;
   return `<i style="${state}"></i>`;
 }
 
@@ -186,7 +186,7 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
   const micPaused = Boolean(input.micPaused);
   const pauseBarsIcon = svg('<path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" stroke="none"></path>', 15, 1.9);
   const playIcon = svg('<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"></path>', 15, 1.9);
-  const stopListeningIcon = svg('<path d="M6 6l12 12M18 6L6 18"></path>', 15, 2.2);
+  const stopListeningIcon = `<span class="isl-stop-mark">${svg('<rect x="6.5" y="6.5" width="11" height="11" rx="1.2" fill="currentColor" stroke="none"></rect>', 15, 1.9)}</span>`;
   const askRow = startListening
     ? `<div class="isl-ask-row">` +
       `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span><svg class="isl-ask-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 7l5 5-5 5"/></svg></button>` +
@@ -217,13 +217,8 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
   const percent = hasTimeline ? Math.min(100, Math.max(0, ((position ?? 0) / duration) * 100)) : 0;
   const playing = Boolean(media.playing);
   const meta =
-    artist || source
-      ? `<span class="isl-meta">` +
-        (artist ? `<span class="isl-artist" title="${attr(artist)}">${esc(artist)}</span>` : "") +
-        (artist && source ? `<span class="isl-dot" aria-hidden="true">·</span>` : "") +
-        (source ? `<span class="isl-source" title="${attr(media.sourceApp ?? source)}">${esc(source)}</span>` : "") +
-        `</span>`
-      : `<span class="isl-meta" aria-hidden="true"></span>`;
+    (artist ? `<span class="isl-artist" title="${attr(artist)}">${esc(artist)}</span>` : "") +
+    (source ? `<span class="isl-meta"><span class="isl-source" title="${attr(media.sourceApp ?? source)}">${esc(source)}</span></span>` : "");
   const coverWrap =
     `<span class="isl-cover-wrap">${trackArt(cover, title)}` +
     (playing ? `<span class="isl-cover-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>` : "") +
@@ -239,22 +234,20 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
     `</span>`;
   const seekHtml =
     duration > 0
-      ? `<div class="isl-seek${playing && seek === null && hasTimeline ? " wave" : ""}${seek !== null ? " held" : ""}" data-slider="seek" role="slider" aria-label="Playback position" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="${Math.round(duration / 1000)}" aria-valuenow="${Math.round((position ?? 0) / 1000)}" aria-valuetext="${attr(`${mmss(position ?? 0)} of ${mmss(duration)}`)}" title="Drag to seek">${seekFill(percent, position, media, seek, now.getTime())}</div>`
+      ? `<div class="isl-seek${seek !== null ? " held" : ""}" data-slider="seek" role="slider" aria-label="Playback position" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="${Math.round(duration / 1000)}" aria-valuenow="${Math.round((position ?? 0) / 1000)}" aria-valuetext="${attr(`${mmss(position ?? 0)} of ${mmss(duration)}`)}" title="Drag to seek">${seekFill(percent, position, media, seek)}</div>`
       : "";
   const footer =
     hasTimeline || volume
-      ? `<div class="isl-times"><small>${hasTimeline ? esc(mmss(position ?? 0)) : ""}</small>${volumeBar(volume)}<small class="isl-remaining">${hasTimeline ? esc(`-${mmss(Math.max(0, duration - (position ?? 0)))}`) : ""}</small></div>`
+      ? `<div class="isl-times"><small>${hasTimeline ? esc(mmss(position ?? 0)) : ""}</small>${volumeBar(volume)}<small class="isl-remaining">${hasTimeline ? esc(mmss(duration)) : ""}</small></div>`
       : "";
   return (
     top +
     `<div class="isl-media-card isl-player-card">` +
     `<div class="isl-player${playing ? "" : " paused"}">` +
     coverWrap +
-    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b>${esc(title)}</b></span>${meta}</span>` +
+    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b>${esc(title)}</b></span>${meta}${seekHtml}${footer}</span>` +
     controls +
     `</div>` +
-    seekHtml +
-    footer +
     `</div>` +
     askRow
   );

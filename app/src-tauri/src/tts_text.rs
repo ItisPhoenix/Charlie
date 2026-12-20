@@ -121,10 +121,51 @@ pub(crate) fn asked_question(text: &str) -> bool {
     )
 }
 
+/// Removes fenced code blocks (an unclosed trailing fence too) and inline action JSON
+/// (`{...}` holding `"action"` or `"steps"`) so they are never spoken or shown as chat text.
+pub fn strip_code(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
+        rest = after.find("```").map_or("", |end| &after[end + 3..]);
+    }
+    out.push_str(rest);
+    let mut cleaned = String::new();
+    let mut rest = out.as_str();
+    while let Some(start) = rest.find('{') {
+        let tail = &rest[start..];
+        let mut depth = 0usize;
+        let mut end = tail.len();
+        for (index, ch) in tail.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let span = &tail[..end];
+        cleaned.push_str(&rest[..start]);
+        if !(span.contains("\"action\"") || span.contains("\"steps\"")) {
+            cleaned.push_str(span);
+        }
+        rest = &tail[end..];
+    }
+    cleaned.push_str(rest);
+    cleaned.trim().to_string()
+}
+
 /// Fold documented experimental tags into natural caption text. The model may
 /// ignore them; captions never expose raw tags.
 pub fn caption_text(text: &str) -> String {
-    let mut cleaned = text.to_string();
+    let mut cleaned = strip_code(text);
     for tag in EXPERIMENTAL_TAGS {
         let label = match tag {
             "<laugh>" => "laughing",
@@ -257,13 +298,14 @@ pub fn split_sentences(paragraph: &str) -> Vec<String> {
 }
 
 /// Speech units are exactly what will be synthesized and captioned, one at a
-/// time. Long units are split on commas then spaces; no text is dropped.
+/// time. Code fences and action JSON are dropped; long units are split on commas then spaces.
 pub fn speech_units(text: &str, lang: &str) -> Vec<String> {
     let max_len = if lang == "ko" || lang == "ja" {
         120
     } else {
         MAX_UNIT_CHARS
     };
+    let text = strip_code(text);
     let mut units = Vec::new();
     for paragraph in text.split("\n\n") {
         let paragraph = paragraph.trim();
@@ -303,6 +345,19 @@ pub fn speech_units(text: &str, lang: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_code_drops_fences_and_action_json_but_keeps_prose() {
+        let leaked = "I'll keep trying.```json\n{\"action\":\"click\",\"at\":{\"x\":500,\"y\":500}}\n```";
+        assert_eq!(strip_code(leaked), "I'll keep trying.");
+        assert_eq!(strip_code("Opening it now. ```json {\"action\":\"clic"), "Opening it now.");
+        assert_eq!(strip_code("Done {\"steps\":[{\"action\":\"key\"}]} there."), "Done  there.");
+        assert_eq!(strip_code("Unclosed {\"action\":\"click\""), "Unclosed");
+        assert_eq!(strip_code("Set {x} to 3."), "Set {x} to 3.");
+        assert_eq!(strip_code("Plain sentence."), "Plain sentence.");
+        assert_eq!(caption_text("Hi.```json\n{}\n```"), "Hi.");
+        assert_eq!(speech_units("Hi. ```json {\"action\":\"x\"}```", "en"), vec!["Hi.".to_string()]);
+    }
 
     #[test]
     fn spoken_step_result_max_25_words() {

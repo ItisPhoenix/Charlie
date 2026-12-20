@@ -236,18 +236,20 @@ describe("island views", () => {
     expect(html).toContain("isl-graph");
   });
 
-  it("puts the wave progress and volume bar in the player once the level is known", () => {
+  it("puts the line progress and volume bar in the player once the level is known", () => {
     const playing = { ...noMedia, available: true, title: "Song", playing: true, positionMs: 1000, durationMs: 60_000 };
     const html = openView({ ...base, media: playing });
     expect(html).toContain('data-slider="seek"');
     expect(html).toContain('aria-label="Playback position"');
-    expect(html).toContain("isl-seek wave");
+    expect(html).toContain("isl-seek");
+    expect(html).not.toContain("wave");
     expect(html).toContain("width:1.67%");
     expect(html).toContain("--isl-seek-ms:60000ms");
     expect(html).toContain("--isl-seek-at:-1000ms");
     expect(html).toContain("--isl-seek-run:running");
     expect(html).toContain("<small>0:01</small>");
-    expect(html).toContain("-0:59");
+    expect(html).toContain(">1:00</small>");
+    expect(html).not.toContain("-0:59");
     expect(html).not.toContain('data-slider="volume"');
     const withVolume = openView({ ...base, media: playing, volume: { percent: 30, muted: false } });
     expect(withVolume).toContain('data-slider="volume"');
@@ -262,7 +264,7 @@ describe("island views", () => {
     expect(half).toContain("isl-seek held");
     expect(half).not.toContain("wave");
     expect(half).toContain("<small>0:30</small>");
-    expect(half).toContain("-0:30");
+    expect(half).toContain(">1:00</small>");
   });
 
   it("shows the quiet vinyl and clock when nothing plays", () => {
@@ -308,7 +310,7 @@ describe("island views", () => {
     const paused = openView({ ...base, media: { ...playing, playing: false, sourceApp: "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic" } });
     expect(paused).toContain("isl-player paused");
     expect(paused).not.toContain("isl-cover-bars");
-    expect(paused).not.toContain("isl-seek wave");
+    expect(paused).not.toContain("wave");
     expect(paused).toContain("--isl-seek-run:paused");
     expect(paused).toContain('aria-label="Play"');
     expect(paused).not.toContain('aria-label="Pause"');

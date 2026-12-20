@@ -26,11 +26,11 @@ describe("livepill view", () => {
     expect(html).toContain('data-action="job-cancel"');
     expect(html).toContain('data-job-id="j1"');
     expect(html).toContain('data-tauri-drag-region="deep"');
-    expect(html).toContain("pill-orb");
+    expect(html).toContain("pill-dot");
     const noJob = livePillHtml(listen, null, 66_000);
     expect(noJob).not.toContain("pill-job");
     expect(noJob).not.toContain("Summarize the open tabs");
-    expect(noJob).toContain("pill-orb");
+    expect(noJob).toContain("pill-dot");
   });
 
   it("shows only the job row when Live controls are off", () => {
@@ -40,7 +40,7 @@ describe("livepill view", () => {
     expect(html).toContain("Run the report");
     expect(html).toContain("hermes");
     expect(html).toContain("0:05");
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     expect(livePillHtml(null, null, 5_000)).toBe("");
   });
 
@@ -53,7 +53,8 @@ describe("livepill view", () => {
     expect(active).toContain("M7 5h3v14H7zM14 5h3v14h-3z");
     expect(active).toContain('data-action="listening-stop"');
     expect(active).toContain('aria-label="Stop listening"');
-    expect(active).toContain("M6 6l12 12M18 6L6 18");
+    expect(active).toContain("stop-mark");
+    expect(active).toContain(">Stop<");
     const paused = livePillHtml({ ...listen, paused: true }, null, 0);
     expect(paused).toContain(">Paused<");
     expect(paused).toContain('aria-label="Resume listening"');
@@ -119,7 +120,7 @@ describe("livepill view", () => {
     const job: Job = { id: "j", task: "Work", status: "running", created_at: 0 };
     const html = livePillHtml(null, job, 1_000);
     expect(html).toContain('aria-label="Running task Work, brain, 0:01"');
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     const idle = { kind: "idle" } as unknown as LiveListenState;
     const controls = livePillHtml(idle, null, 0);
     expect(controls).toBe("");
@@ -136,7 +137,7 @@ describe("livepill view", () => {
     expect(html).toContain('data-action="live-pause"');
     expect(html).toContain('data-action="live-quiet-toggle"');
     expect(html).toContain('data-action="listening-stop"');
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     const expanded = livePillHtml(listen, null, 0, reconnecting, true);
     expect(expanded).toContain("livepill-status-detail");
     expect(expanded).toContain("Gemini Live: reconnecting in 2 s");

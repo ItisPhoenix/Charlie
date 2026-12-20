@@ -256,8 +256,7 @@ pub(super) async fn handle_tool_calls(
                 let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
                 let generation = crate::companion::current_generation();
-                let send_photo = matches!(options.screen.as_str(), "on_ask" | "off");
-                let hands = crate::act::Hands { monitor, generation, status, capture_photo: send_photo, priority: crate::act::ActingPriority::Interactive };
+                let hands = crate::act::Hands { monitor, generation, status, capture_photo: true, priority: crate::act::ActingPriority::Interactive };
                 let task_stats = view.clone();
                 let task_sink = sink.clone();
                 let task_ledger = ledger.clone();
@@ -311,11 +310,7 @@ pub(super) async fn handle_tool_calls(
                     if failed {
                         task_force_speech.store(true, Ordering::Release);
                     }
-                    let directive = if failed {
-                        "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
-                    } else {
-                        "Plan finished. Do not call act again for this request; stay silent unless the user asked a question."
-                    };
+                    let directive = act_directive(failed);
                     let bounded = if report.chars().count() > MAX_REPORT_CHARS {
                         report.chars().take(MAX_REPORT_CHARS).collect::<String>()
                     } else {
@@ -323,14 +318,13 @@ pub(super) async fn handle_tool_calls(
                     };
                     let body = format!("{bounded}\n\n{directive}");
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
-                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
-                    // With periodic screen frames on, the upcoming tick already carries the changed screen; do not duplicate it per action.
-                    if send_photo {
-                        if let Some(jpeg) = photo {
-                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
-                        }
+                    // The screen after the action goes first: the model plans its next step as soon as the result lands,
+                    // and the periodic frame tick (up to 1 s away) would leave it reasoning on the screen from before.
+                    if let Some(jpeg) = photo {
+                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                        let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
                     }
+                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
                     crate::lock_recovering(&task_ledger).remember(&task_id, response);
                     if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
                         crate::notch::emit_state(&task_app, listen_state());
@@ -609,5 +603,27 @@ mod tests {
         assert!(delegate_args(&json!({ "task": "Research" })).is_err(), "needs_screen is required");
         assert!(delegate_args(&json!({ "task": "Research", "needs_screen": "yes" })).is_err(), "needs_screen must be boolean");
         assert!(delegate_args(&json!({ "task": " ", "needs_screen": true })).is_err());
+    }
+}
+
+/// What the model is told after an act result. A finished plan is not a finished task: games, challenges and other
+/// multi-step work go on from the new screen without waiting for the user to say "continue".
+fn act_directive(failed: bool) -> &'static str {
+    if failed {
+        "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
+    } else {
+        "Plan finished. Look at the screen now: if the user's task is not done yet (a game, a challenge, more steps), call act again at once with the next plan and keep going until it is done; never wait for the user to say continue. Do not repeat steps that already worked. When the task is done, stay silent unless the user asked a question."
+    }
+}
+
+#[cfg(test)]
+mod act_directive_tests {
+    #[test]
+    fn a_finished_plan_keeps_going_until_the_task_is_done() {
+        let done = super::act_directive(false);
+        assert!(done.contains("call act again at once"));
+        assert!(done.contains("never wait for the user to say continue"));
+        assert!(!done.contains("Do not call act again"));
+        assert!(super::act_directive(true).contains("failure"));
     }
 }

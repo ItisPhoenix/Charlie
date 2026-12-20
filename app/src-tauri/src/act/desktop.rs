@@ -746,6 +746,10 @@ pub(crate) fn run_reporting_traced(
         }
     }
     let watch = UiaEventWatch::start();
+    // The reaction after a screen watch passes the safety gate before the watch starts, so it fires the moment
+    // the screen changes; `watched` is when the last watch returned.
+    let mut armed: Option<(usize, Result<(), String>)> = None;
+    let mut watched: Option<Instant> = None;
     for (index, step) in steps.iter().enumerate() {
         let step_started = Instant::now();
         cache_resolved_target(None);
@@ -799,8 +803,19 @@ pub(crate) fn run_reporting_traced(
         let before_watch = steps.get(index + 1).is_some_and(reacts_to_watch) && !reacts_to_watch(step);
         if after_watch || before_watch {
             note_first_action(&mut trace);
-            match before(step, false).and_then(|()| perform(step, stop)) {
+            let gate = match armed.take() {
+                Some((armed_index, gate)) if armed_index == index => gate,
+                _ => before(step, false),
+            };
+            let outcome = if after_watch { super::input::without_hover(|| gate.and_then(|()| perform(step, stop))) } else { gate.and_then(|()| perform(step, stop)) };
+            match outcome {
                 Ok(line) => {
+                    let line = match (after_watch, watched, super::input::last_press()) {
+                        (true, Some(changed), Some(pressed)) if pressed >= changed => {
+                            format!("{line} Pressed {} ms after the change.", pressed.duration_since(changed).as_millis())
+                        }
+                        _ => line,
+                    };
                     let line = with_step_ms(line, step_started);
                     on_step(&line);
                     report.push(line);
@@ -833,7 +848,16 @@ pub(crate) fn run_reporting_traced(
             report.push(line);
             break;
         }
-        match perform_verified(step, stop, &watch, &mut trace) {
+        if reacts_to_watch(step) {
+            if let Some(next) = steps.get(index + 1).filter(|next| is_point_click(next)) {
+                armed = Some((index + 1, before(next, false)));
+            }
+        }
+        let outcome = perform_verified(step, stop, &watch, &mut trace);
+        if reacts_to_watch(step) {
+            watched = Some(Instant::now());
+        }
+        match outcome {
             Ok(line) => {
                 let line = with_step_ms(line, step_started);
                 on_step(&line);
@@ -952,9 +976,9 @@ fn app_supports_undo() -> bool {
     front_elements_for_fast_lane().iter().any(|(role, ..)| matches!(role.as_str(), "edit" | "document"))
 }
 
-fn auto_undo_changed_elsewhere(outcome: VerifyOutcome) -> &'static str {
+fn auto_undo_changed_elsewhere(step: &Step, outcome: VerifyOutcome) -> &'static str {
     let mode = crate::behavior::load().mode;
-    if crate::platform::surroundings::focused_password() || !crate::act::safety::should_auto_undo(mode, outcome, app_supports_undo()) {
+    if crate::platform::surroundings::focused_password() || !crate::act::safety::should_auto_undo(mode, outcome, &step.action, app_supports_undo()) {
         return "";
     }
     if super::input::send_global_hotkey(&["ctrl".into(), "z".into()]).is_ok() {
@@ -993,7 +1017,7 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
         return Err("stopped".into());
     }
     let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), watch, trace);
-    let undo_note = if outcome == VerifyOutcome::ChangedElsewhere { auto_undo_changed_elsewhere(outcome) } else { "" };
+    let undo_note = if outcome == VerifyOutcome::ChangedElsewhere { auto_undo_changed_elsewhere(step, outcome) } else { "" };
     let listed_role = listed_target_for(step).map(|item| item.role);
     if verification_passed(step, outcome, listed_role) {
         return Ok(format!("{line}{undo_note}"));
@@ -1058,7 +1082,7 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
                 trace,
             );
             let retry_undo = if retry_outcome == VerifyOutcome::ChangedElsewhere && undo_note.is_empty() {
-                auto_undo_changed_elsewhere(retry_outcome)
+                auto_undo_changed_elsewhere(step, retry_outcome)
             } else {
                 ""
             };
@@ -1176,9 +1200,11 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         "open" => {
             let app = step.app.as_deref().unwrap_or_default().trim();
             if let Some(url) = open_text_url(step.text.as_deref()) {
-                open_url_in(app, url)?;
-                *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
-                return Ok(format!("Opened {url} in {app}."));
+                let browser = url_browser(app, &window_process_name(LAST_USER_WINDOW.load(Ordering::Relaxed)));
+                open_url_in(&browser, url)?;
+                let front = bring_browser_forward(&browser);
+                *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), front, 1, Vec::new()));
+                return Ok(opened_url_report(url, &browser, &title_of_window(front), &window_process_name(front)));
             }
             let focused = focus_or_open(app);
             if focused.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -2164,6 +2190,35 @@ fn judge_pick(goal: &str, candidates: &[crate::brain::judge::Candidate]) -> crat
     crate::brain::judge::pick_configured(foreground(), generation, goal, candidates)
 }
 
+static LAST_AMBIGUOUS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Pure: among exact-name matches, the top-most (then left-most) one with a clickable role, else the top-most.
+fn first_clickable(elements: &[Element], matches: &[usize]) -> usize {
+    const CLICKABLE: &[&str] = &["link", "button", "menuitem", "tab", "checkbox", "radio", "listitem", "treeitem"];
+    *matches
+        .iter()
+        .min_by_key(|&&index| {
+            let element = &elements[index];
+            (!CLICKABLE.iter().any(|role| element.role.eq_ignore_ascii_case(role)), element.rect.1, element.rect.0)
+        })
+        .unwrap_or(&matches[0])
+}
+
+/// A stale id plus a name that now matches several items: ids drift by a few as a live page inserts items, so the
+/// exact match listed nearest the old id (clickable roles first on a tie) is the one the model meant.
+fn nearest_named_id(step: &Step, id: usize) -> Option<usize> {
+    let snapshot = crate::lock_recovering(&LAST).clone()?;
+    let matches = matching_element_indices(&snapshot.elements, step.name.as_deref()?.trim(), step.role.as_deref());
+    nearest_listed(&snapshot.elements, &matches, id).map(|index| index + 1)
+}
+
+/// Pure: of the matched indices, the one whose listed id (index + 1) is nearest `id`; clickable roles win a tie.
+fn nearest_listed(elements: &[Element], matches: &[usize], id: usize) -> Option<usize> {
+    let nearest = matches.iter().map(|&index| (index + 1).abs_diff(id)).min()?;
+    let tied: Vec<usize> = matches.iter().copied().filter(|&index| (index + 1).abs_diff(id) == nearest).collect();
+    Some(first_clickable(elements, &tied))
+}
+
 /// Exact visible label matched against the current snapshot, with the local
 /// judge ranking snapshot items only when the exact name does not uniquely match.
 fn named_target(step: &Step) -> Result<(usize, Element), String> {
@@ -2187,10 +2242,24 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
                 },
             },
         },
-        many => match ground_named_absent(elements, name, role, many.len(), thresholds, judge_pick) {
-            Ok(element) => (element.id, element),
-            Err(error) => return Err(named_grounding_error(name, role, elements, error)),
-        },
+        many => {
+            // Asked for the same ambiguous name again instead of an id: take the top-most clickable one rather than loop.
+            let key = format!("{}|{}", name.to_ascii_lowercase(), role.unwrap_or_default().to_ascii_lowercase());
+            let mut last = crate::lock_recovering(&LAST_AMBIGUOUS);
+            if last.as_deref() == Some(key.as_str()) {
+                *last = None;
+                let index = first_clickable(elements, many);
+                (index + 1, elements[index].clone())
+            } else {
+                match ground_named_absent(elements, name, role, many.len(), thresholds, judge_pick) {
+                    Ok(element) => (element.id, element),
+                    Err(error) => {
+                        *last = Some(key);
+                        return Err(named_grounding_error(name, role, elements, error));
+                    }
+                }
+            }
+        }
     };
     let (id, element) = element;
     let id = if id == 0 {
@@ -2481,6 +2550,11 @@ fn step_needs_read(step: &Step) -> bool {
     }
 }
 
+/// Pure: a click aimed only by x,y, whose gate does not depend on a re-read list.
+fn is_point_click(step: &Step) -> bool {
+    matches!(step.action.as_str(), "click" | "double_click" | "right_click") && step.id.is_none() && step.name.is_none() && step.x.is_some() && step.y.is_some()
+}
+
 /// Pure: whether a step is a screen watch, so the step after it is the reaction.
 fn reacts_to_watch(step: &Step) -> bool {
     step.action == "wait" && matches!(step.state.as_deref(), Some("change" | "color"))
@@ -2545,7 +2619,10 @@ pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, Stri
             (Err(_), Some(_)) => {}
             _ => return grounded.map(|element| Some(ResolvedTarget::from_element(&element))),
         }
-        let (_, element) = named_target(&Step { id: None, ..step.clone() })?;
+        let element = match named_target(&Step { id: None, ..step.clone() }) {
+            Ok((_, element)) => element,
+            Err(error) => ground_id(nearest_named_id(step, id).ok_or(error)?)?,
+        };
         return Ok(Some(ResolvedTarget::from_element(&element)));
     }
     if let (Some(name), Some(x), Some(y)) = (step.name.as_deref(), step.x, step.y) {
@@ -4718,9 +4795,8 @@ fn with_lesson(file: &str, key: &str, text: &str) -> String {
 
 /// Pure: lessons key on the exe; in a browser also on the site in the address bar, so each site gets its own.
 fn lesson_key<'a>(process: &str, elements: impl IntoIterator<Item = &'a Element>) -> String {
-    const BROWSERS: [&str; 7] = ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
     let process = process.to_lowercase();
-    if !BROWSERS.contains(&process.as_str()) {
+    if !is_browser_exe(&process) {
         return process;
     }
     let host = elements
@@ -4811,6 +4887,55 @@ fn url_launch_plan(exe: Option<&str>, url: &str) -> UrlLaunch {
         Some(exe) => UrlLaunch { file: exe.to_string(), parameters: Some(url.to_string()) },
         None => UrlLaunch { file: url.to_string(), parameters: None },
     }
+}
+
+const BROWSER_EXES: [&str; 7] = ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
+
+fn is_browser_exe(process: &str) -> bool {
+    BROWSER_EXES.contains(&process.to_lowercase().as_str())
+}
+
+/// Pure: the browser a URL opens in: the one the user named, else the browser they last had in front,
+/// else "" for the default browser.
+pub(crate) fn url_browser(requested: &str, last_process: &str) -> String {
+    let requested = requested.trim();
+    let generic = matches!(requested.to_lowercase().as_str(), "" | "browser" | "web browser" | "the browser" | "default" | "default browser");
+    if !generic {
+        return requested.to_string();
+    }
+    if is_browser_exe(last_process) {
+        last_process.to_lowercase().trim_end_matches(".exe").to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Pure: an honest report of which window is in front after opening `url`.
+pub(crate) fn opened_url_report(url: &str, browser: &str, front_title: &str, front_process: &str) -> String {
+    let front = front_process.to_lowercase();
+    let wanted = browser.to_lowercase();
+    let reached = if wanted.is_empty() { is_browser_exe(&front) } else { front.trim_end_matches(".exe").contains(wanted.trim_end_matches(".exe")) };
+    let named = if browser.is_empty() { "the default browser" } else { browser };
+    if reached {
+        format!("Opened {url} in {named}; \"{front_title}\" ({front_process}) is in front.")
+    } else {
+        format!("Asked {named} to open {url}, but \"{front_title}\" ({front_process}) is still in front; focus the browser window before acting.")
+    }
+}
+
+/// Waits up to ~3 s for the browser's window and brings it to the front; returns the front window.
+fn bring_browser_forward(browser: &str) -> isize {
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(150));
+        if !browser.is_empty() && !focus_verified(&crate::system::app_control::focus(browser)) {
+            continue;
+        }
+        let front = foreground();
+        if is_browser_exe(&window_process_name(front)) {
+            return front;
+        }
+    }
+    foreground()
 }
 
 /// Opens `url` in the app the owner named, resolved like any other app (its executable gets the URL);

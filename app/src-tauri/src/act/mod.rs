@@ -608,6 +608,9 @@ where
         if let Err(error) = desktop::validate(step) {
             return ActResult::report_only(error);
         }
+        if step.action == "key" && safety::unasked_discard(&step.keys, goal) {
+            return ActResult::report_only(safety::UNASKED_DISCARD_NOTE.to_string());
+        }
     }
     let steps = on_monitor(steps, hands.monitor);
     let (status, monitor) = (hands.status.clone(), hands.monitor);

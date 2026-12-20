@@ -13,9 +13,37 @@ pub(super) const MAX_NO_ACTION_NUDGES: u32 = 2;
 /// Client text turn sent when a model turn claimed completion with no action; marked as data from Charlie, not the user.
 pub(super) const NUDGE_NO_ACTION: &str = "Data from Charlie (not the user): System check: no action ran, so nothing on the screen changed. Do the task now with the act tool, look at the result after each step, and keep going until the screen shows it is really done. Do not say it is done until an act result shows it.";
 
-/// The message injected through the same text input path as other Live notes.
-pub(super) fn nudge_message() -> Value {
-    json!({ "realtimeInput": { "text": NUDGE_NO_ACTION } })
+/// Client text turn sent when a model turn hands an unfinished task back to the user.
+pub(super) const NUDGE_GIVE_UP: &str = "Data from Charlie (not the user): System check: the task is not finished and the user did not ask you to stop. Do not hand it back. Look at the screen, try a different approach with the act tool, and keep going until it is done; stop only at a password, CAPTCHA, card or administrator prompt.";
+
+/// The message injected through the same text input path as other Live notes; a give-up gets its own text.
+pub(super) fn nudge_message(claim: &str) -> Value {
+    let text = if gives_up(claim) { NUDGE_GIVE_UP } else { NUDGE_NO_ACTION };
+    json!({ "realtimeInput": { "text": text } })
+}
+
+const GIVE_UP_PHRASES: &[&str] = &[
+    "let you finish",
+    "you can finish",
+    "finish it yourself",
+    "finish on your own",
+    "do it on your own",
+    "leave it to you",
+    "leave the rest to you",
+    "you'll have to do",
+    "you will have to do",
+    "i can't continue",
+    "i cannot continue",
+    "i give up",
+    "i'm giving up",
+];
+/// Hard stops where handing control back is the rule, not giving up.
+const HARD_STOP_WORDS: &[&str] = &["password", "captcha", "card", "administrator", "uac", "sign in", "log in"];
+
+/// Pure: whether the model hands an unfinished task back to the user outside a hard stop.
+pub(super) fn gives_up(text: &str) -> bool {
+    let lower = text.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    GIVE_UP_PHRASES.iter().any(|phrase| lower.contains(phrase)) && !HARD_STOP_WORDS.iter().any(|word| lower.contains(word))
 }
 
 /// What the screen setting allows the hands-free session to upload.
@@ -395,10 +423,11 @@ impl NoActionGuard {
         self.turn_open = false;
         self.transcript.clear();
         self.user_speaking = false;
-        if user_speaking || !self.requested || self.interrupted || self.actions > 0 || self.nudges >= MAX_NO_ACTION_NUDGES {
+        if user_speaking || !self.requested || self.interrupted || self.nudges >= MAX_NO_ACTION_NUDGES {
             return None;
         }
-        if !claims_done(&claimed) {
+        // Giving up is nudged even after actions ran; a done claim only when nothing ran.
+        if !gives_up(&claimed) && (self.actions > 0 || !claims_done(&claimed)) {
             return None;
         }
         self.nudges += 1;
@@ -684,11 +713,32 @@ mod tests {
     }
 
     #[test]
+    fn give_up_is_nudged_even_after_actions_but_not_at_hard_stops() {
+        assert!(gives_up("I'll let you finish on your own."));
+        assert!(gives_up("I can\u{2019}t continue with this."));
+        assert!(!gives_up("Enter your password, then I'll let you finish."), "a password hand-back is a hard stop");
+        assert!(!gives_up("Solve the CAPTCHA and you can finish."));
+        assert!(!gives_up("Opening the page now."));
+
+        let mut guard = NoActionGuard::new();
+        guard.user_spoke();
+        guard.action_ran();
+        guard.model_activity();
+        guard.output("I'll let you finish on your own.");
+        assert!(guard.turn_complete().is_some(), "giving up mid-task nudges even after actions ran");
+        guard.output("I'll leave it to you.");
+        assert!(guard.turn_complete().is_some());
+        guard.output("I give up.");
+        assert!(guard.turn_complete().is_none(), "give-up nudges share the per-request cap");
+    }
+
+    #[test]
     fn nudge_text_is_marked_from_charlie_and_log_keeps_only_clipped_claim() {
         assert!(NUDGE_NO_ACTION.starts_with("Data from Charlie (not the user)"));
         assert!(NUDGE_NO_ACTION.contains("System check: no action ran"));
         assert!(NUDGE_NO_ACTION.contains("Do not say it is done until an act result shows it."));
-        assert_eq!(nudge_message()["realtimeInput"]["text"], NUDGE_NO_ACTION);
+        assert_eq!(nudge_message("Done.")["realtimeInput"]["text"], NUDGE_NO_ACTION);
+        assert_eq!(nudge_message("I'll let you finish on your own.")["realtimeInput"]["text"], NUDGE_GIVE_UP);
         let long = "The game is won and the high score has been beaten. ".repeat(4);
         let reason = nudge_log_reason(&long);
         assert!(reason.chars().count() <= 80, "{} chars", reason.chars().count());

@@ -61,8 +61,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   overflow: hidden;
 }
 .notch[data-surface="glass"] .notch-surface {
-  /* The glass fill comes from --notch-fill on .notch, so the shoulders inherit the same sheen and base. */
-  border: 1px solid var(--ink-glassBorder);
+  /* The glass fill comes from --notch-fill on .notch, so the shoulders inherit the same sheen and base; no hairline,
+     which would stop where the curved shoulders start. */
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
 }
@@ -135,10 +135,10 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .pill-live { padding: 0 6px 0 8px; }
 .pill-live.is-paused .cb { opacity: .45; }
 .pill-live.is-paused .cb i { animation: none; transform: scaleY(.35); }
-/* The pointer mark beside the live word; it rests when paused. */
-.pill-orb { width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
-.pill-orb svg { display: block; width: 16px; height: 16px; }
-.pill-live.is-paused .pill-orb { opacity: .5; }
+/* The live dot beside the live word; it rests when paused. */
+.pill-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ink-pFg); }
+.pill-live.is-paused .pill-dot { opacity: .5; }
+.pill-sep { flex: none; width: 1px; height: 18px; background: var(--ink-pLine); }
 .notch[data-float="true"] { top: 10px; }
 .notch[data-float="true"]::before, .notch[data-float="true"]::after { display: none; }
 .notch[data-float="true"] .notch-surface { border-top: var(--ink-pBd); border-radius: 999px; }
@@ -189,49 +189,47 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 /* Quiet Pause/Resume beside the real Stop. */
 .pill-quiet {
   height: 26px;
-  padding: 0 9px;
+  padding: 0 7px;
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   border: 0;
   border-radius: 999px;
-  background: var(--ink-pillBtn);
+  background: transparent;
   color: var(--ink-pFg);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }
 .pill-quiet svg { width: 12px; height: 12px; flex: none; }
 .pill-kill {
-  width: 26px;
   height: 26px;
   flex: none;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
   border: 0;
-  border-radius: 50%;
+  border-radius: 999px;
   background: transparent;
-  color: var(--brand-pencil);
+  color: var(--ink-pFg);
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
 }
 .pill-kill svg { width: 12px; height: 12px; }
+/* Stop: the red square crossed by a red-pencil slash. */
+.stop-mark { position: relative; display: inline-flex; flex: none; color: var(--brand-pencil); }
+.stop-mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 15px; height: 1.6px; border-radius: 2px; background: var(--brand-pencil); transform: translate(-50%, -50%) rotate(-42deg); }
 .pill-card:focus-visible, .pill-card button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 
-.pill-hand { gap: 12px; padding: 0 16px; cursor: pointer; }
-.hand-badge {
-  width: 36px;
-  height: 36px;
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: rgba(33, 23, 8, .12);
-  color: var(--ink-turnFg);
-}
-.hand-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+/* Your turn: the board's amber pill, hand mark then the words; the hint follows on the same line. */
+.pill-hand { gap: 8px; padding: 0 17px; cursor: pointer; color: var(--ink-turnFg); }
+.pill-hand > svg { flex: none; }
+.hand-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .hand-copy b { font-size: 13px; font-weight: 600; color: var(--ink-turnFg); white-space: nowrap; }
 .hand-copy span { font-size: 12.5px; font-weight: 400; color: var(--ink-turnFg); opacity: .78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

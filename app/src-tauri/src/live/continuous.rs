@@ -1749,7 +1749,7 @@ async fn receive_loop(
             let nudge = crate::lock_recovering(&no_action).turn_complete();
             if let Some(claim) = nudge {
                 if !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
-                    send_out(sink, nudge_message()).await?;
+                    send_out(sink, nudge_message(&claim)).await?;
                     log_nudge_no_action(&claim);
                 }
             }

@@ -149,5 +149,5 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 .livepill button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .pill-job-spin, .pill-orb, .pill-spinner { animation: none !important; }
+  .pill-job-spin, .pill-dot, .pill-spinner { animation: none !important; }
 }

@@ -1019,7 +1019,7 @@ where
                         if !rest.is_empty() {
                             hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
                         }
-                        send_json(&mut warm.ws, nudge_message()).await?;
+                        send_json(&mut warm.ws, nudge_message(&claim)).await?;
                         log_nudge_no_action(&claim);
                         after_tool = false;
                         ending = None;

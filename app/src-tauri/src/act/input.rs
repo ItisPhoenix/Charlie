@@ -370,12 +370,16 @@ pub(crate) fn send_mouse_native_windows(
     let mut down_inserted = false;
     for (index, batch) in batches.iter().enumerate() {
         if index > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(mouse_gap_ms(index)));
+            let gap = mouse_gap_ms(index, !PRESS_NOW.load(std::sync::atomic::Ordering::Acquire));
+            if gap > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(gap));
+            }
         }
         let sent = send_batch(batch);
         // Odd batches (1, 3) are the presses.
         if button.is_some() && index % 2 == 1 {
             down_inserted |= sent >= 1;
+            *crate::lock_recovering(&LAST_PRESS) = Some(std::time::Instant::now());
         }
         if sent != batch.len() {
             if down_inserted {
@@ -388,9 +392,28 @@ pub(crate) fn send_mouse_native_windows(
     Ok(())
 }
 
-/// Pure: pause before mouse batch `index` (1 press, 2 release, 3 second press, 4 second release).
-fn mouse_gap_ms(index: usize) -> u64 {
+// ponytail: one process-wide flag, fine while one acting lock runs one click at a time.
+static PRESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_PRESS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Runs a click with no hover before the press: a reaction to a screen watch must land at once.
+pub(crate) fn without_hover<T>(click: impl FnOnce() -> T) -> T {
+    PRESS_NOW.store(true, std::sync::atomic::Ordering::Release);
+    let result = click();
+    PRESS_NOW.store(false, std::sync::atomic::Ordering::Release);
+    result
+}
+
+/// When the last mouse button press was sent.
+pub(crate) fn last_press() -> Option<std::time::Instant> {
+    *crate::lock_recovering(&LAST_PRESS)
+}
+
+/// Pure: pause before mouse batch `index` (1 press, 2 release, 3 second press, 4 second release); a reaction
+/// press (`hover` false) follows the move at once.
+fn mouse_gap_ms(index: usize, hover: bool) -> u64 {
     match index {
+        1 if !hover => 0,
         1 => 20,
         3 => 60,
         _ => 45,
@@ -852,6 +875,13 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reaction_press_follows_the_move_at_once_other_clicks_hover() {
+        assert_eq!(super::mouse_gap_ms(1, false), 0);
+        assert_eq!(super::mouse_gap_ms(1, true), 20);
+        assert_eq!(super::mouse_gap_ms(2, false), 45, "the press is still held before release");
+    }
+
     #[test]
     fn arrows_and_navigation_keys_are_extended_like_a_real_keyboard() {
         for vk in [0x25u16, 0x26, 0x27, 0x28, 0x2E, 0x24, 0x23] {

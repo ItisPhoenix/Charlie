@@ -414,6 +414,7 @@ impl Store {
     }
 
     fn add_chat(&self, ask: &str, reply: &str) -> Result<i64, String> {
+        let reply = &crate::tts_text::strip_code(reply);
         let now = now_ms();
         self.conn
             .execute("INSERT INTO chats (ask, reply, at_ms) VALUES (?1, ?2, ?3)", params![ask, reply, now as i64])

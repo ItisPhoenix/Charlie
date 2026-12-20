@@ -3,10 +3,10 @@
 .island {
   --sh: 20px;
   --island-fill: var(--ink-islandBg);
-  --isl-amb-opacity: .48;
-  --isl-amb-scrim: rgba(0, 0, 0, .66);
+  /* Ambience is a faint hint of the playing art: the island stays the board's near-black, never a coloured panel. */
+  --isl-amb-opacity: .2;
+  --isl-amb-scrim: rgba(0, 0, 0, .8);
   --isl-bar: color-mix(in srgb, var(--ink-pFg) 16%, transparent);
-  --isl-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10'%3E%3Cpath d='M0 5 Q5 0.5 10 5 T20 5' fill='none' stroke='%23f4f1ea' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E");
   position: absolute;
   top: 0;
   left: 50%;
@@ -31,9 +31,8 @@
     opacity 160ms ease;
 }
 html[data-theme="light"] .island {
-  --isl-amb-opacity: .48;
-  --isl-amb-scrim: rgba(255, 255, 255, .74);
-  --isl-wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10'%3E%3Cpath d='M0 5 Q5 0.5 10 5 T20 5' fill='none' stroke='%231a1a1a' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E");
+  --isl-amb-opacity: .2;
+  --isl-amb-scrim: rgba(255, 255, 255, .84);
 }
 /* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
    own fill through --island-fill and are cut by one mask, so light and dark always match. */
@@ -74,7 +73,7 @@ html[data-theme="light"] .island {
 .island[data-surface="glass"] {
   /* A fixed-height sheen shared with the shoulders through --island-fill, so body and shoulders meet without a step. */
   --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
-  box-shadow: inset 0 0 0 1px var(--ink-glassBorder);
+  /* No hairline: it could only run along the straight body and would stop at the curved shoulders. */
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
 }
@@ -264,27 +263,10 @@ html[data-theme="light"] .island {
 .isl-amb.on { opacity: 1; }
 .isl-amb-body { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
 .isl-amb-frame { position: absolute; left: calc(-1 * var(--sh)); top: 0; width: calc(100% + 2 * var(--sh)); height: 100%; }
-.isl-amb-sh { position: absolute; left: calc(-1 * var(--sh)); top: 0; width: calc(100% + 2 * var(--sh)); height: 100%; }
-.isl-amb-l {
-  -webkit-mask-image: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask-image: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  -webkit-mask-position: left top;
-  mask-position: left top;
-  -webkit-mask-size: var(--sh) var(--sh);
-  mask-size: var(--sh) var(--sh);
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-}
-.isl-amb-r {
-  -webkit-mask-image: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask-image: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  -webkit-mask-position: right top;
-  mask-position: right top;
-  -webkit-mask-size: var(--sh) var(--sh);
-  mask-size: var(--sh) var(--sh);
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-}
+/* The tint's shoulder copies use the shoulders' own shape and size, so no tinted crescent shows beside the curve. */
+.isl-amb-sh { position: absolute; left: calc(-1 * var(--sh) * var(--ink-shW)); top: 0; width: calc(100% + 2 * var(--sh) * var(--ink-shW)); height: 100%; }
+.isl-amb-l { -webkit-mask: var(--ink-shL); mask: var(--ink-shL); -webkit-mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); -webkit-mask-position: left top; mask-position: left top; }
+.isl-amb-r { -webkit-mask: var(--ink-shR); mask: var(--ink-shR); -webkit-mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); -webkit-mask-position: right top; mask-position: right top; }
 .isl-amb-art {
   position: absolute;
   inset: -120px;
@@ -408,10 +390,10 @@ html[data-theme="light"] .island {
   position: relative;
   z-index: 1;
   width: 100%;
-  height: 4px;
-  margin-top: 2px;
+  height: 2px;
+  margin-top: 8px;
   border-radius: 999px;
-  background: var(--isl-bar);
+  background: var(--isl-track);
   cursor: pointer;
   touch-action: none;
 }
@@ -433,36 +415,16 @@ html[data-theme="light"] .island {
 .isl-seek > i::after {
   content: "";
   position: absolute;
-  right: -2px;
-  top: -4px;
-  width: 4px;
-  height: 12px;
-  border-radius: 999px;
+  right: -3.5px;
+  top: -2.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   background: var(--ink-pFg);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .35);
+  box-shadow: 0 0 0 2px var(--isl-ring);
 }
-.isl-seek.wave > i {
-  height: 10px;
-  margin-top: -3px;
-  border-radius: 0;
-  background-color: transparent;
-  background-image: var(--isl-wave);
-  background-repeat: repeat-x;
-  background-size: 20px 10px;
-  background-position: 0 0;
-  animation-name: isl-seek, isl-wave;
-  animation-duration: var(--isl-seek-ms, 0ms), 1s;
-  animation-delay: var(--isl-seek-at, 0ms), var(--isl-wave-at, 0ms);
-  animation-play-state: var(--isl-seek-run, paused), var(--isl-seek-run, paused);
-  animation-iteration-count: 1, infinite;
-  animation-fill-mode: forwards, none;
-}
-.isl-seek.wave > i::after { top: -2px; height: 14px; }
-.isl-seek.held { height: 6px; }
 .isl-seek.held > i { animation: none; background: var(--ink-pFg); }
-.isl-seek.held > i::after { top: -4px; height: 14px; }
 @keyframes isl-seek { from { width: 0; } to { width: 100%; } }
-@keyframes isl-wave { to { background-position: 20px 0; } }
 .isl-times { position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 18px; color: var(--ink-pFg2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .isl-times small { flex: 0 0 42px; font-size: 11px; font-weight: 500; color: var(--ink-pFg2); white-space: nowrap; }
 .isl-times small.isl-remaining { text-align: right; }
@@ -685,9 +647,10 @@ html[data-theme="light"] .island {
 
 /* Margin notes island (brand board): plain graphite/paper surface, hairline rows, text tabs with the
    swipe on the active one, the player straight on the island, and an "Ask Charlie ->" row with round icon buttons. */
-.island { --isl-row: #323238; --isl-btn-line: #3c3c42; --isl-btn-bg: #19191b; --isl-btn-hover: #28282c; }
-html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; --isl-btn-bg: #fbf9f3; --isl-btn-hover: #efe9dc; }
-.island[data-surface="glass"] { --isl-btn-bg: transparent; }
+.island { --isl-row: #323238; --isl-btn-line: #3c3c42; --isl-btn-bg: #19191b; --isl-btn-hover: #28282c; --isl-track: #3a3a40; --isl-ring: #202023; }
+html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d2ccbf; --isl-btn-bg: #f1ede4; --isl-btn-hover: #e7e1d5; --isl-track: #d7d1c4; --isl-ring: #fbf9f3; }
+.island[data-surface="glass"] { --isl-row: rgba(244,241,234,.18); --isl-btn-line: rgba(244,241,234,.24); --isl-btn-bg: rgba(18,18,20,.34); --isl-btn-hover: rgba(244,241,234,.14); --isl-track: rgba(244,241,234,.24); --isl-ring: rgba(24,24,26,.85); }
+html[data-theme="light"] .island[data-surface="glass"] { --isl-row: rgba(26,26,26,.14); --isl-btn-line: rgba(26,26,26,.16); --isl-btn-bg: rgba(255,255,255,.26); --isl-btn-hover: rgba(255,255,255,.48); --isl-track: rgba(26,26,26,.22); --isl-ring: rgba(246,243,236,.88); }
 
 .isl-header { margin: 0 16px; padding: 14px 0 10px; border-bottom: 1px solid var(--isl-row); }
 .isl-tabs { background: transparent; border: 0; box-shadow: none; padding: 0; border-radius: 0; display: flex !important; gap: 4px; }
@@ -695,25 +658,38 @@ html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; 
 .isl-tab { flex: none; min-height: 26px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: var(--ink-pFg2); overflow: visible; }
 .isl-tab.on { color: var(--brand-highlightInk); font-weight: 500; }
 .isl-tab.on .hl { padding: 4px 9px; margin: -4px -8px; }
-.isl-gear, .isl-head-actions .cbtn { width: 30px; height: 30px; border-radius: 50% !important; border: 1px solid var(--isl-btn-line) !important; background: var(--isl-btn-bg) !important; box-shadow: none; }
+/* Settings and close stay as quiet ghost icons: the board's header is tabs only. */
+.isl-head-actions { gap: 2px; }
+.isl-gear, .isl-head-actions .cbtn { width: 26px; height: 26px; border-radius: 50% !important; border: 0 !important; background: transparent !important; box-shadow: none; color: var(--ink-pFg2); }
+.isl-gear svg { width: 14px; height: 14px; }
 .isl-body { padding: 10px 16px 14px; gap: 12px; }
-.isl-now-line { font-size: 13px; color: var(--ink-pFg); padding: 0 0 12px; border-bottom: 1px solid var(--isl-row); }
-.isl-audio-chip { background: transparent; border: 1px solid var(--isl-btn-line); font-size: 11px; font-weight: 500; padding: 4px 9px; color: var(--ink-pFg2); }
+.isl-now-line { gap: 6px; font-size: 13px; line-height: 1.45; color: var(--ink-pFg); padding: 0 0 12px; border-bottom: 1px solid var(--isl-row); }
+.isl-live-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ink-pFg); }
+.isl-audio-chip { background: transparent; border: 1px solid var(--isl-btn-line); font-size: 11px; line-height: 1.1; font-weight: 500; padding: 4px 9px; color: var(--ink-pFg); }
 .isl-media-card, .isl-panel.expanded .isl-media-card { background: transparent; border: 0; border-radius: 0; box-shadow: none; padding: 2px 0 12px; border-bottom: 1px solid var(--isl-row); overflow: visible; }
 .isl-cover-wrap { isolation: isolate; }
+.isl-cover-wrap, .isl-cover, .isl-panel.expanded .isl-cover-wrap, .isl-panel.expanded .isl-cover { width: 76px; height: 76px; }
 .isl-cover { border-radius: 14px; border: 1px solid var(--isl-row); }
 .isl-cover-glow { position: absolute; inset: 8px; z-index: -1; border-radius: 50%; background: center / cover no-repeat; filter: blur(18px) saturate(1.4); opacity: .32; pointer-events: none; }
 .isl-title { font-size: 15.5px; font-weight: 600; letter-spacing: -.015em; }
-.isl-panel.expanded .isl-title { font-size: 16px; }
-.isl-meta { font-size: 12px; }
-.isl-source { font-size: 10.5px; padding: 3px 8px; border: 1px solid var(--isl-btn-line); border-radius: 999px; }
+.isl-panel.expanded .isl-title { font-size: 15.5px; }
+.isl-panel.expanded .isl-player, .isl-player { gap: 12px; align-items: center; }
+.isl-track { gap: 0; }
+.isl-title { line-height: 1.3; }
+.isl-artist { font-size: 12px; line-height: 1.35; color: var(--ink-pFg2); margin-top: 2px; }
+.isl-meta, .isl-panel.expanded .isl-meta { margin-top: 5px; min-height: 0; }
+.isl-source { font-size: 10.5px; line-height: 1; padding: 4px 8px; border: 1px solid var(--isl-btn-line); border-radius: 999px; }
 .isl-controls { gap: 6px; margin-right: 0; }
 .isl-controls button { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--isl-btn-line); background: var(--isl-btn-bg); }
 .isl-controls button svg { width: 14px; height: 14px; }
 .isl-controls button:not(.isl-play):hover { background: var(--isl-btn-hover); }
 .isl-controls .isl-play { width: 38px; height: 38px; border: 1px solid var(--ink-pFg) !important; background: var(--ink-pFg) !important; color: var(--ink-islandBg); box-shadow: none; }
 .isl-controls .isl-play svg { width: 15px; height: 15px; }
-.isl-times, .isl-times small { font-family: var(--ink-mono, "Geist Mono", ui-monospace, monospace); font-size: 10.5px; color: var(--ink-pFg2); }
+.isl-times { margin-top: 5px; min-height: 0; }
+.isl-times, .isl-times small { font-family: var(--ink-mono, "Geist Mono", ui-monospace, monospace); font-size: 10.5px; line-height: 1.2; color: var(--ink-pFg2); }
+.isl-vol { padding: 0 4px; gap: 5px; }
+.isl-vol svg { width: 12px; height: 12px; }
+.isl-vol-track, .isl-vol:hover .isl-vol-track { height: 2px; width: 64px; flex-basis: 64px; background: var(--isl-track); }
 .isl-ask-row { justify-content: space-between; gap: 6px; }
 .isl-ask-btn { flex: 0 1 auto; justify-content: flex-start; height: 34px; min-height: 34px; padding: 0 2px; border: 0 !important; background: transparent !important; box-shadow: none; color: var(--ink-pFg); font-size: 13.5px; font-weight: 600; }
 .isl-ask-arrow { transition: transform .16s ease; }
@@ -724,6 +700,9 @@ html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; 
 .isl-mic-btn svg, .isl-screen-btn svg, .isl-stop-btn svg, .isl-kill-btn svg { width: 15px; height: 15px; }
 .isl-mic-btn:hover, .isl-screen-btn:hover, .isl-stop-btn:hover { background: var(--isl-btn-hover); }
 .isl-kill-btn { color: var(--brand-pencil); border-color: var(--isl-btn-line); }
+/* Stop: the red square crossed by a red-pencil slash. */
+.isl-stop-mark { position: relative; display: inline-flex; }
+.isl-stop-mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 18px; height: 1.6px; border-radius: 2px; background: var(--brand-pencil); transform: translate(-50%, -50%) rotate(-42deg); }
 .isl-now-text .hl { margin-right: 2px; }
 /* Hover lands on the element itself, in its own shape, instead of the gliding plate. */
 .isl-hl { display: none; }

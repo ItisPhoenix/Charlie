@@ -1826,3 +1826,50 @@ fn a_click_point_sent_as_at_becomes_the_steps_point() {
     let track: Step = serde_json::from_value(serde_json::json!({ "action": "track", "at": { "x": 500 } })).unwrap();
     assert!(lift_point(track).at.is_some());
 }
+
+#[test]
+fn a_repeated_ambiguous_name_takes_the_top_most_clickable_match() {
+    let elements = vec![
+        element("text", "Musa", "", (0, 10, 50, 20)),
+        element("link", "Musa", "", (0, 300, 50, 310)),
+        element("link", "Musa", "", (0, 100, 50, 110)),
+    ];
+    assert_eq!(first_clickable(&elements, &[0, 1, 2]), 2, "the top-most link, not the plain text above it");
+    assert_eq!(first_clickable(&elements, &[0]), 0, "no clickable match falls back to the top-most");
+}
+
+#[test]
+fn url_opens_in_named_or_front_browser_and_report_is_honest() {
+    assert_eq!(url_browser("Chrome", "brave.exe"), "Chrome", "a named browser wins");
+    assert_eq!(url_browser("", "Brave.exe"), "brave", "no name uses the browser in front");
+    assert_eq!(url_browser("browser", "notepad.exe"), "", "no browser in front uses the default");
+    assert_eq!(
+        opened_url_report("https://a.b", "brave", "A - Brave", "brave.exe"),
+        "Opened https://a.b in brave; \"A - Brave\" (brave.exe) is in front."
+    );
+    assert!(opened_url_report("https://a.b", "chrome", "A - Brave", "brave.exe").starts_with("Asked chrome to open https://a.b, but"));
+    assert!(opened_url_report("https://a.b", "", "Doc", "notepad.exe").contains("still in front"));
+    assert!(opened_url_report("https://a.b", "", "A", "msedge.exe").starts_with("Opened https://a.b in the default browser"));
+}
+
+#[test]
+fn reaction_click_is_a_point_click_armed_before_the_watch() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(is_point_click(&step(json!({ "action": "click", "x": 500, "y": 250 }))));
+    assert!(!is_point_click(&step(json!({ "action": "click", "id": 3, "name": "Go" }))));
+    assert!(!is_point_click(&step(json!({ "action": "key", "keys": ["space"] }))));
+}
+
+#[test]
+fn a_stale_id_with_an_ambiguous_name_takes_the_match_listed_nearest_it() {
+    let elements = vec![
+        element("link", "Image", "", (0, 10, 50, 20)),
+        element("button", "Other", "", (0, 30, 50, 40)),
+        element("image", "Image", "", (0, 50, 50, 60)),
+        element("link", "Image", "", (0, 70, 50, 80)),
+    ];
+    assert_eq!(nearest_listed(&elements, &[0, 2, 3], 3), Some(2), "id 3 is listed exactly");
+    assert_eq!(nearest_listed(&elements, &[0, 2, 3], 9), Some(3), "a drifted id takes the closest listing");
+    assert_eq!(nearest_listed(&[element("image", "A", "", (0, 0, 1, 1)), element("link", "A", "", (0, 9, 1, 10))], &[0, 1], 1), Some(0));
+    assert_eq!(nearest_listed(&elements, &[], 3), None);
+}

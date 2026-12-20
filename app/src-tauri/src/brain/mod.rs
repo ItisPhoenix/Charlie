@@ -1382,12 +1382,37 @@ Keep to 1 to 8 steps for the current sub-goal. Optional per-step \"expect\" is t
 Add \"need_data\":[\"field\"] when form fields are still needed. \
 Never plan typing a password, card number or CAPTCHA; return {\"steps\":[],\"needs_manual\":true} instead.";
 
-/// Asks the active text brain (or Gemini Live's configured backup brain) for the next few task steps.
+/// Gemini text model used when the task brain is rate-limited and a Gemini Live key is saved.
+const TASK_FALLBACK_MODEL: &str = "gemini-2.5-flash";
+
+/// Pure: whether a brain error is a rate limit or spent quota, where another brain can still answer.
+pub(crate) fn is_rate_limited(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["429", "too many requests", "rate limit", "quota", "usage limit", "limit reached"].iter().any(|hint| lower.contains(hint))
+}
+
+/// Asks the active text brain (or Gemini Live's configured backup brain) for the next few task steps; when that
+/// brain is rate-limited, Gemini answers with the saved Live key instead of failing the task.
 pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<String, String> {
     let settings = load_settings(app);
+    let error = match plan_with_brain(app, &settings, prompt).await {
+        Err(error) if is_rate_limited(&error) => error,
+        answered => return answered,
+    };
+    let already_gemini = origin(&settings.base_url) == origin(GOOGLE);
+    let Some(key) = load_live_key(app).filter(|_| !already_gemini) else {
+        return Err(error);
+    };
+    let base = format!("{GOOGLE}/v1beta/openai");
+    plan_compatible(&base, TASK_FALLBACK_MODEL, Some(key), false, prompt)
+        .await
+        .map_err(|fallback| format!("{error} Gemini could not take over either: {fallback}"))
+}
+
+async fn plan_with_brain(app: &AppHandle, settings: &BrainSettings, prompt: &str) -> Result<String, String> {
     let mut effective = settings.clone();
     if effective.brain_kind == BrainKind::GeminiLive {
-        let choice = adapter::configured_backup(&settings).ok_or_else(|| {
+        let choice = adapter::configured_backup(settings).ok_or_else(|| {
             "Long tasks need a backup brain: choose one in Settings, Brain, Long tasks and backup.".to_string()
         })?;
         effective.brain_kind = choice.kind;
@@ -1403,37 +1428,7 @@ pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<
             }
             let key = (origin(&effective.base_url) == origin(&base)).then(|| load_key(app)).flatten();
             let local = is_local_endpoint(&base) || effective.brain_kind == BrainKind::Local;
-            let mut body = json!({
-                "model": effective.model,
-                "messages": [
-                    { "role": "system", "content": TASK_PLANNER_SYSTEM },
-                    { "role": "user", "content": prompt },
-                ],
-                "max_tokens": if local { 700 } else { 1200 },
-                "stream": false,
-                "temperature": 0,
-            });
-            if local {
-                body["reasoning_effort"] = json!("none");
-                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-            }
-            let timeout = std::time::Duration::from_secs(if local { 30 } else { 45 });
-            let request = http().post(format!("{base}/chat/completions")).timeout(timeout).json(&body);
-            let response = with_key(request, key, &base)
-                .send()
-                .await
-                .map_err(|error| format!("Could not reach the brain: {}", redact(&error.to_string())))?;
-            let response = checked(response).await?;
-            let reply: Value = response
-                .json()
-                .await
-                .map_err(|error| format!("The brain answered unreadable JSON: {}", redact(&error.to_string())))?;
-            let content = reply
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
-                .ok_or_else(|| "The brain did not answer with a task plan.".to_string())?;
-            Ok(content.to_string())
+            plan_compatible(&base, &effective.model, key, local, prompt).await
         }
         BrainKind::Cli => {
             if effective.provider == Provider::Compatible {
@@ -1446,6 +1441,41 @@ pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<
         }
         BrainKind::GeminiLive => Err("Long tasks need a backup brain: choose one in Settings, Brain, Long tasks and backup.".into()),
     }
+}
+
+/// One task-plan request to an OpenAI-compatible endpoint.
+async fn plan_compatible(base: &str, model: &str, key: Option<String>, local: bool, prompt: &str) -> Result<String, String> {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": TASK_PLANNER_SYSTEM },
+            { "role": "user", "content": prompt },
+        ],
+        "max_tokens": if local { 700 } else { 1200 },
+        "stream": false,
+        "temperature": 0,
+    });
+    if local {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let timeout = std::time::Duration::from_secs(if local { 30 } else { 45 });
+    let request = http().post(format!("{base}/chat/completions")).timeout(timeout).json(&body);
+    let response = with_key(request, key, base)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the brain: {}", redact(&error.to_string())))?;
+    let response = checked(response).await?;
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("The brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .ok_or_else(|| "The brain did not answer with a task plan.".to_string())?;
+    Ok(content.to_string())
 }
 
 /// Classic voice transcript: one local STT pass before any brain request.
@@ -1692,6 +1722,14 @@ mod tests {
         assert_eq!(got[0].say, "Click Save.");
         assert_eq!(got[0].draw.len(), 1);
         assert_eq!(got[1].say, "Then close it.");
+    }
+
+    #[test]
+    fn rate_limits_and_spent_quota_hand_long_tasks_to_gemini() {
+        assert!(is_rate_limited("The brain answered 429 Too Many Requests. OpenCode Go usage limit reached (weekly)."));
+        assert!(is_rate_limited("Quota exceeded for this key"));
+        assert!(!is_rate_limited("Could not reach the brain: connection refused"));
+        assert!(!is_rate_limited("The brain did not answer with a task plan."));
     }
 
     #[test]
@@ -2038,6 +2076,9 @@ mod tests {
                 "When unsure how: look at the screen, recall learned how-tos, explore, try, verify with `check` when available, and learn the working steps (a verified plan is saved as a skill), then do it",
                 "retry another way (different op, act or delegate) up to twice before reporting",
                 "Only the fixed block list and hard stops (password, CAPTCHA, card, UAC) stop you; then say so in one short line and hand over",
+                "hold for the whole task: never take a shortcut that breaks one",
+                "Never hand an unfinished task back to the user",
+                "A new request replaces the old task",
             ] {
                 assert!(prompt.contains(phrase), "prompt missing get-it-done rule: {phrase}");
             }
