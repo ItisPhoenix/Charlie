@@ -13,7 +13,7 @@ pub const MIN_TTL_MS: u32 = 500;
 pub const MAX_TTL_MS: u32 = 120_000;
 pub const MAX_LABEL_CHARS: usize = 80;
 pub const MAX_ELEMENT_CHARS: usize = 120;
-pub const DEFAULT_COLOR: &str = "#ffd84d";
+pub const DEFAULT_COLOR: &str = "#c4b5fd";
 pub const MAX_DELAY_MS: u32 = 5_000;
 pub const MAX_MONITOR_INDEX: u32 = 15;
 
@@ -190,8 +190,9 @@ fn sanitize_color(color: Option<&str>) -> String {
         "black" | "dark" | "graphite" => "#18181a",
         "red" | "crimson" | "pink" | "magenta" | "pencil" => "#e5484d",
         "orange" | "amber" | "gold" | "yellow" => "#f5a524",
-        "highlight" | "cyan" | "aqua" | "teal" => "#ffd84d",
-        "blue" | "sky" | "indigo" | "violet" | "purple" => "#f4f1ea",
+        "highlight" | "indigo" | "violet" | "purple" | "lavender" => "#c4b5fd",
+        "cyan" | "aqua" | "teal" | "mint" => "#a5f3d0",
+        "blue" | "sky" => "#f4f1ea",
         _ => DEFAULT_COLOR,
     }
     .to_string()
@@ -1203,7 +1204,7 @@ mod tests {
             text: Some("  Save button  ".into()),
             element: None,
             to_element: None,
-            color: Some("#FFD84D".into()),
+            color: Some("#c4b5fd".into()),
             fill: None,
             closed: None,
             points: None,
@@ -1216,7 +1217,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].x, CANVAS_WIDTH);
         assert_eq!(ops[0].y, 0.0);
-        assert_eq!(ops[0].color, "#ffd84d");
+        assert_eq!(ops[0].color, "#c4b5fd");
         assert_eq!(ops[0].ttl_ms, MIN_TTL_MS);
         assert_eq!(ops[0].text.as_deref(), Some("Save button"));
     }
@@ -1237,7 +1238,7 @@ mod tests {
             element: None,
             to_element: None,
             color: Some("#E5484D".into()),
-            fill: Some("#FFD84D".into()),
+            fill: Some("#c4b5fd".into()),
             closed: Some(true),
             points: Some(vec![[640.0, 120.0], [680.0, 220.0], [600.0, 220.0]]),
             line_width: Some(4.0),
@@ -1247,7 +1248,7 @@ mod tests {
         .expect("valid closed path");
         assert_eq!(valid[0].points.len(), 3);
         assert!(valid[0].closed);
-        assert_eq!(valid[0].fill.as_deref(), Some("#ffd84d"));
+        assert_eq!(valid[0].fill.as_deref(), Some("#c4b5fd"));
 
         assert!(validate_draw_ops(vec![RawDrawOp {
             kind: DrawOpKind::Path,

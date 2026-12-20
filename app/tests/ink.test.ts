@@ -267,8 +267,8 @@ describe("Ink foundation", () => {
     ] as const) {
       for (const selector of selectors) {
         expect(declarationsFor(rules, selector, "top")).toContain("0");
-        expect(declarationsFor(rules, selector, "width")).toContain("var(--sh)");
-        expect(declarationsFor(rules, selector, "height")).toContain("var(--sh)");
+        expect(declarationsFor(rules, selector, "width")).toContain("calc(var(--sh) * var(--ink-shW))");
+        expect(declarationsFor(rules, selector, "height")).toContain("calc(var(--sh) * var(--ink-shH))");
       }
     }
 
@@ -524,7 +524,7 @@ describe("Ink foundation", () => {
     expect(theme).toContain("outline-offset: 2px;");
     expect(tokens).toContain("--ink-focus: rgba(244,241,234,.6);");
     expect(tokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-focus: rgba\(26,26,26,\.6\);/);
-    if (tokensJson) expect(tokensJson.tokens.acc).toBe("#ffd84d");
+    if (tokensJson) expect(tokensJson.tokens.acc).toBe("#c4b5fd");
     for (const file of walk(path.join(appRoot, "src"), [".css", ".ts", ".tsx"])) {
       expect(readFileSync(file, "utf8"), path.relative(appRoot, file)).not.toContain("#4c9dff");
     }
@@ -535,7 +535,7 @@ describe("Ink foundation", () => {
 
   it("brand_tokens_are_the_single_source_and_old_accents_are_gone", () => {
     const tokens = read("src/ui/ink-tokens.css");
-    expect(tokens).toContain("--brand-highlight: #ffd84d;");
+    expect(tokens).toContain("--brand-highlight: #c4b5fd;");
     expect(tokens).toContain("--brand-pencil: #e5484d;");
     expect(tokens).toContain("--brand-support: #8a877f;");
     expect(tokens).toContain("--brand-ground: #18181a;");
@@ -545,7 +545,9 @@ describe("Ink foundation", () => {
     for (const file of walk(path.join(appRoot, "src"), [".css", ".ts", ".tsx"])) {
       const source = readFileSync(file, "utf8");
       const rel = path.relative(appRoot, file);
-      for (const old of ["#22d3ee", "#5ee6f5", "#4f46e5", "#7a2cff", "#67e8f9", "#c4b5fd"]) {
+      // The comet's pastel drift pairs are the one place these hues belong.
+      if (rel.endsWith(path.join("companion", "palette.ts"))) continue;
+      for (const old of ["#22d3ee", "#5ee6f5", "#4f46e5", "#7a2cff", "#67e8f9"]) {
         expect(source, `${rel} still has ${old}`).not.toContain(old);
       }
     }

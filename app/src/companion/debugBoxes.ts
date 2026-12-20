@@ -13,7 +13,7 @@ export type DebugItem = {
 export type DebugItemsPayload = { items: DebugItem[] };
 
 const SOURCE_COLORS: Record<string, string> = {
-  uia: "#ffd84d",
+  uia: "#c4b5fd",
   ocr: "#f5a524",
   icon: "#8a877f",
   ground: "#f4f1ea",

@@ -43,7 +43,7 @@
               <g>
                 <rect x="584" y="52" width="228" height="136" rx="22" class="surface" stroke="currentColor" stroke-width="2.2"/>
               </g>
-              <rect x="594" y="66" width="94" height="19" rx="5" fill="#ffd84d" transform="rotate(-1.1 641 75.5)"/>
+              <rect x="594" y="66" width="94" height="19" rx="5" fill="#c4b5fd" transform="rotate(-1.1 641 75.5)"/>
               <text class="s13" x="600" y="80">Brain decides</text>
               <text class="s12" x="600" y="104">Gemini Live hears + speaks</text>
               <text class="s11" x="600" y="124">Classic: STT → text brain → TTS</text>

@@ -59,7 +59,7 @@
                 <rect x="420" y="40" width="216" height="236" rx="24" fill="#e5dfd0" stroke="currentColor" stroke-width="2.4"/>
               </g>
               <g class="on-flat">
-                <rect x="434" y="56" width="88" height="19" rx="5" fill="#ffd84d" transform="rotate(-1.1 478 65.5)"/>
+                <rect x="434" y="56" width="88" height="19" rx="5" fill="#c4b5fd" transform="rotate(-1.1 478 65.5)"/>
                 <text class="s13" x="440" y="70">Charlie core</text>
                 <text class="s12" x="440" y="88">Tauri 2 + Rust</text>
                 <path d="M596 68 A14 14 0 0 1 622 72" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>

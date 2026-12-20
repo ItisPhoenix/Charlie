@@ -2,7 +2,7 @@
 /* The notch and island windows are sized to the shape exactly (no transparent margin that would take clicks), so they carry no outer drop shadow. */
 .island {
   --sh: 20px;
-  --island-fill: var(--ink-pBg);
+  --island-fill: var(--ink-islandBg);
   --isl-amb-opacity: .48;
   --isl-amb-scrim: rgba(0, 0, 0, .66);
   --isl-bar: color-mix(in srgb, var(--ink-pFg) 16%, transparent);
@@ -42,21 +42,21 @@ html[data-theme="light"] .island {
   content: "";
   position: absolute;
   top: 0;
-  width: var(--sh);
-  height: var(--sh);
+  width: calc(var(--sh) * var(--ink-shW));
+  height: calc(var(--sh) * var(--ink-shH));
   pointer-events: none;
   background: var(--island-fill);
   z-index: 0;
 }
 .island::before {
-  left: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  left: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shL);
+  mask: var(--ink-shL);
 }
 .island::after {
-  right: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  right: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shR);
+  mask: var(--ink-shR);
 }
 .island[data-mode="hidden"]::before,
 .island[data-mode="hidden"]::after { display: none; }
@@ -682,3 +682,46 @@ html[data-theme="light"] .island {
   .island .isl-cover-bars i { transform: scaleY(.55); }
   .island .isl-title.scroll b { display: inline; }
 }
+
+/* Margin notes island (brand board): plain graphite/paper surface, hairline rows, text tabs with the
+   swipe on the active one, the player straight on the island, and an "Ask Charlie ->" row with round icon buttons. */
+.island { --isl-row: #323238; --isl-btn-line: #3c3c42; --isl-btn-bg: #19191b; --isl-btn-hover: #28282c; }
+html[data-theme="light"] .island { --isl-row: #e0dacd; --isl-btn-line: #d9d2c4; --isl-btn-bg: #fbf9f3; --isl-btn-hover: #efe9dc; }
+.island[data-surface="glass"] { --isl-btn-bg: transparent; }
+.isl-amb { display: none; }
+.isl-header { margin: 0 16px; padding: 14px 0 10px; border-bottom: 1px solid var(--isl-row); }
+.isl-tabs { background: transparent; border: 0; box-shadow: none; padding: 0; border-radius: 0; display: flex !important; gap: 4px; }
+.isl-thumb { display: none; }
+.isl-tab { flex: none; min-height: 26px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: var(--ink-pFg2); overflow: visible; }
+.isl-tab.on { color: var(--brand-highlightInk); font-weight: 500; }
+.isl-tab.on .hl { padding: 4px 9px; margin: -4px -8px; }
+.isl-gear, .isl-head-actions .cbtn { width: 30px; height: 30px; border-radius: 50% !important; border: 1px solid var(--isl-btn-line) !important; background: var(--isl-btn-bg) !important; box-shadow: none; }
+.isl-body { padding: 10px 16px 14px; gap: 12px; }
+.isl-now-line { font-size: 13px; color: var(--ink-pFg); padding: 0 0 12px; border-bottom: 1px solid var(--isl-row); }
+.isl-audio-chip { background: transparent; border: 1px solid var(--isl-btn-line); font-size: 11px; font-weight: 500; padding: 4px 9px; color: var(--ink-pFg2); }
+.isl-media-card, .isl-panel.expanded .isl-media-card { background: transparent; border: 0; border-radius: 0; box-shadow: none; padding: 2px 0 12px; border-bottom: 1px solid var(--isl-row); overflow: visible; }
+.isl-cover-wrap { isolation: isolate; }
+.isl-cover { border-radius: 14px; border: 1px solid var(--isl-row); }
+.isl-cover-glow { position: absolute; inset: 8px; z-index: -1; border-radius: 50%; background: center / cover no-repeat; filter: blur(18px) saturate(1.4); opacity: .32; pointer-events: none; }
+.isl-title { font-size: 15.5px; font-weight: 600; letter-spacing: -.015em; }
+.isl-panel.expanded .isl-title { font-size: 16px; }
+.isl-meta { font-size: 12px; }
+.isl-source { font-size: 10.5px; padding: 3px 8px; border: 1px solid var(--isl-btn-line); border-radius: 999px; }
+.isl-controls { gap: 6px; margin-right: 0; }
+.isl-controls button { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--isl-btn-line); background: var(--isl-btn-bg); }
+.isl-controls button svg { width: 14px; height: 14px; }
+.isl-controls button:not(.isl-play):hover { background: var(--isl-btn-hover); }
+.isl-controls .isl-play { width: 38px; height: 38px; border: 1px solid var(--ink-pFg) !important; background: var(--ink-pFg) !important; color: var(--ink-islandBg); box-shadow: none; }
+.isl-controls .isl-play svg { width: 15px; height: 15px; }
+.isl-times, .isl-times small { font-family: var(--ink-mono, "Geist Mono", ui-monospace, monospace); font-size: 10.5px; color: var(--ink-pFg2); }
+.isl-ask-row { justify-content: space-between; gap: 6px; }
+.isl-ask-btn { flex: 0 1 auto; justify-content: flex-start; height: 34px; min-height: 34px; padding: 0 2px; border: 0 !important; background: transparent !important; box-shadow: none; color: var(--ink-pFg); font-size: 13.5px; font-weight: 600; }
+.isl-ask-arrow { transition: transform .16s ease; }
+.isl-ask-btn:hover .isl-ask-arrow { transform: translateX(3px); }
+.isl-start-btn { height: 34px; min-height: 34px; margin-left: auto; border-radius: 999px; }
+.isl-mic-btn { margin-left: auto; }
+.isl-mic-btn, .isl-screen-btn, .isl-stop-btn, .isl-kill-btn { width: 34px; height: 34px; border-radius: 11px; border: 1px solid var(--isl-btn-line); background: var(--isl-btn-bg); box-shadow: none; }
+.isl-mic-btn svg, .isl-screen-btn svg, .isl-stop-btn svg, .isl-kill-btn svg { width: 15px; height: 15px; }
+.isl-mic-btn:hover, .isl-screen-btn:hover, .isl-stop-btn:hover { background: var(--isl-btn-hover); }
+.isl-kill-btn { color: var(--brand-pencil); border-color: var(--isl-btn-line); }
+.isl-now-text .hl { margin-right: 2px; }

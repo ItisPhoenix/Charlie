@@ -1,4 +1,5 @@
-import { roundedCursor } from "./comet";
+import { cursorFill, roundedCursor } from "./comet";
+import { AURORA } from "./palette";
 
 /** A target rectangle in the overlay's CSS pixels. */
 type ActorRect = { x: number; y: number; width: number; height: number };
@@ -14,7 +15,7 @@ const ACTOR_FADE_MS = 180;
 const ACTOR_TRAIL_MS = 260;
 const CLICK_RING_MS = 560;
 const ACTOR_IDLE_CLEAR_MS = 4500;
-const COLOR_A = "#ffd84d";
+const COLOR_A = "#c4b5fd";
 const COLOR_B = "#8a877f";
 const POINTER_OUTLINE = "#1a1a1a";
 
@@ -151,7 +152,7 @@ export class CharlieCursor {
     g.save();
     g.translate(this.pos.x, this.pos.y);
     g.scale(1.35 * press, 1.35 * press);
-    g.fillStyle = COLOR_A;
+    g.fillStyle = cursorFill(g, AURORA[0], AURORA[1]);
     roundedCursor(g);
     g.fill();
     g.strokeStyle = POINTER_OUTLINE;

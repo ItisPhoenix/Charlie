@@ -34,7 +34,7 @@ const itab = (params.get("itab") ?? "now") as Tab;
 const open = params.get("open") !== "false";
 const SAMPLE_COVER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <rect width="256" height="256" fill="#18181a"/>
-  <circle cx="196" cy="68" r="46" fill="#ffd84d"/>
+  <circle cx="196" cy="68" r="46" fill="#c4b5fd"/>
   <path d="M0 156 L48 115 L94 144 L144 102 L200 148 L256 122 L256 256 L0 256Z" fill="#8a877f" opacity=".65"/>
   <path d="M0 178 L64 148 L120 168 L184 136 L256 170 L256 256 L0 256Z" fill="#202023"/>
   <rect x="36" y="164" width="92" height="54" rx="5" fill="#f4f1ea"/>
@@ -387,14 +387,14 @@ function ChatScene() {
           <span className="pv-comet" aria-hidden="true">
             <span className="pv-comet-tail" />
             <svg viewBox="0 0 24 24" width="26" height="26">
-              <path d={MARK_PATH} fill="#ffd84d" stroke="#1a1a1a" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+              <path d={MARK_PATH} fill="#c4b5fd" stroke="#1a1a1a" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
             </svg>
           </span>
           <div className="pv-chat-card">
             <div className="me">How much free space is on D drive?</div>
             <div className="them">
-              <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                <path d={MARK_PATH} fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+              <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#c4b5fd" /><stop offset="1" stopColor="#a5f3d0" /></linearGradient></defs>
+                <path d={MARK_PATH} fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
               </svg>
               <span>About 212 GB free out of 931 GB. The Charlie models folder uses 2.4 GB of it.</span>
             </div>
@@ -488,7 +488,7 @@ function Scene3dScene() {
             { shape: "sphere", material: "gloss", color: "#ff5a36", pos: [1.2, 0.6, 0.4], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
             { shape: "torus", material: "glass", color: "#9fe1cb", pos: [0.55, 0.75, 1.2], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
             { shape: "rounded_box", material: "brushed", color: "#8d99ae", radius: 0.16, pos: [-0.2, 0.35, -0.9], rot: [0, 0.5, 0], scale: [0.8, 0.5, 0.8], outline: false },
-            { shape: "capsule", material: "glow", color: "#ffd84d", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
+            { shape: "capsule", material: "glow", color: "#c4b5fd", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
           ],
         },
       });
@@ -517,8 +517,8 @@ function Scene3dScene() {
 
 function OverlayScene() {
   const mark = (
-    <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-      <path d={MARK_PATH} fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+    <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#c4b5fd" /><stop offset="1" stopColor="#a5f3d0" /></linearGradient></defs>
+      <path d={MARK_PATH} fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
     </svg>
   );
   return (

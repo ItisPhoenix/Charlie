@@ -1241,7 +1241,7 @@ function elapsed01(now: number, started: number, duration = 760): number {
   return 1 - (1 - t) ** 3;
 }
 
-const CHART_COLORS = ["#ffd84d", "#f4f1ea", "#8a877f", "#e5484d", "#f5a524", "#d8d4ca", "#b9b5ab", "#e6b93f"];
+const CHART_COLORS = ["#c4b5fd", "#f4f1ea", "#8a877f", "#e5484d", "#f5a524", "#d8d4ca", "#b9b5ab", "#e6b93f"];
 
 function chartToken(canvas: HTMLCanvasElement, name: string, fallback: string): string {
   return getComputedStyle(canvas).getPropertyValue(name).trim() || fallback;

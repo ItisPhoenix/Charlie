@@ -16,7 +16,7 @@ describe("drawing script interpreter", () => {
     const underline = program.events.find((event) => event.type === "draw" && event.op.kind === "underline");
     expect(underline && underline.type === "draw" ? underline.op.x : null).toBe(756);
     const curve = program.events.find((event) => event.type === "draw" && event.op.kind === "path");
-    expect(curve && curve.type === "draw" ? curve.op.color : null).toBe("#ffd84d");
+    expect(curve && curve.type === "draw" ? curve.op.color : null).toBe("#c4b5fd");
     expect(curve && curve.type === "draw" ? curve.op.points?.length : 0).toBe(3);
     const scene = program.events.find((event) => event.type === "scene3d");
     expect(scene && scene.type === "scene3d" ? scene.scene.parts[0].shape : null).toBe("box");

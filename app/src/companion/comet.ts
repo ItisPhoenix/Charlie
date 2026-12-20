@@ -151,7 +151,7 @@ export class Comet {
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
     const size = 1.4 * grow;
     g.scale(size, size);
-    g.fillStyle = c1;
+    g.fillStyle = cursorFill(g, c1, c2);
     roundedCursor(g);
     g.fill();
     g.strokeStyle = POINTER_OUTLINE;
@@ -198,6 +198,15 @@ export class Comet {
 }
 
 /** Arrow-cursor silhouette with rounded corners, tip at the origin. */
+/** The pointer's two-colour fill, running from its tip to its tail. */
+export function cursorFill(g: CanvasRenderingContext2D, from: string, to: string): CanvasGradient | string {
+  const fill = g.createLinearGradient?.(0, 0, 11, 15);
+  if (!fill) return from;
+  fill.addColorStop(0, from);
+  fill.addColorStop(1, to);
+  return fill;
+}
+
 export function roundedCursor(g: CanvasRenderingContext2D): void {
   const p = [
     [0, 0],

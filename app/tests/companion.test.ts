@@ -3,7 +3,7 @@ import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/act
 import { Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
 import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
-import { Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
+import { AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
 import { DEFAULT_PREFS } from "../src/notch/model";
 import { sceneRotationY } from "../src/annotate/scene3d";
 
@@ -26,13 +26,13 @@ describe("comet palette", () => {
     expect(blend.colors(BLEND_MS)).toEqual(["rgb(251,191,36)", "rgb(253,230,138)"]);
   });
 
-  it("uses the highlighter pointer with an ink outline and brand state shades", () => {
-    expect(POINTER_FILL).toBe("#ffd84d");
+  it("uses the Aurora pointer with an ink outline and a pastel pair per state", () => {
+    expect(AURORA).toEqual(["#c4b5fd", "#a5f3d0"]);
+    expect(POINTER_FILL).toBe(AURORA[0]);
     expect(POINTER_OUTLINE).toBe("#1a1a1a");
-    expect(STATE_COLORS.idle).toEqual(["#ffd84d", "#ffd84d"]);
-    expect(STATE_COLORS.listen[0]).toBe("#ffd84d");
-    expect(STATE_COLORS.think[0]).toBe("#ffd84d");
-    expect(STATE_COLORS.act[0]).toBe("#ffd84d");
+    expect(STATE_COLORS.idle).toEqual(AURORA);
+    const pairs = new Set((["idle", "listen", "think", "act", "done", "hand"] as const).map((s) => STATE_COLORS[s].join()));
+    expect(pairs.size).toBe(6);
     expect(STATE_COLORS.done).toEqual([SUPPORT, INK]);
     expect(STATE_COLORS.hand).toEqual(["#fbbf24", "#fde68a"]);
   });

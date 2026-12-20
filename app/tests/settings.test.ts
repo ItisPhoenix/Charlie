@@ -496,7 +496,7 @@ describe("Ink settings pages", () => {
     expect(contrast("#8a877f", "#18181a")).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#8a877f", "#202023")).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#67635b", "#f6f3ec")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#1a1a1a", "#ffd84d")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#1a1a1a", "#c4b5fd")).toBeGreaterThanOrEqual(4.5);
     expect(onboardingCss + settingsCss).toContain("var(--ink-pFg2)");
   });
 

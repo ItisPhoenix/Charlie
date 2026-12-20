@@ -1,4 +1,4 @@
-export const DEFAULT_INK = "#ffd84d";
+export const DEFAULT_INK = "#c4b5fd";
 
 export type DrawOpKind =
   | "circle"

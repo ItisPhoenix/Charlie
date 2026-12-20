@@ -73,7 +73,7 @@
               <g>
                 <rect x="260" y="214" width="248" height="86" rx="18" class="surface" stroke="currentColor" stroke-width="2.2"/>
               </g>
-              <rect x="270" y="230" width="98" height="19" rx="5" fill="#ffd84d" transform="rotate(-1.1 319 239.5)"/>
+              <rect x="270" y="230" width="98" height="19" rx="5" fill="#c4b5fd" transform="rotate(-1.1 319 239.5)"/>
               <text class="s13" x="276" y="244">Safety checks</text>
               <text class="s11" x="276" y="266">block list → hard-stop window</text>
               <text class="s11" x="276" y="284">at the root window under target</text>

@@ -73,7 +73,7 @@ export function liveView(media: MediaWidgetState, cover: string | null, _now: Da
     : `<span class="isl-live-art" aria-hidden="true"></span>`;
   const title = media.title ?? "";
   const label = media.artist ? `${title} · ${media.artist}` : title;
-  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b><span class="hl hl-low">${esc(title)}</span></b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
+  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b><span class="hl">${esc(title)}</span></b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
 }
 
 const POPUP_ICONS: Record<string, string> = {
@@ -112,7 +112,7 @@ function tabStrip(active: Tab, shown: readonly Tab[]): string {
   const index = Math.max(0, list.findIndex((tab) => tab.name === active));
   const n = Math.max(1, list.length);
   const buttons = list
-    .map((tab) => `<button type="button" role="tab" aria-selected="${tab.name === active}" class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" data-hl title="${tab.label}">${tab.label}</button>`)
+    .map((tab) => `<button type="button" role="tab" aria-selected="${tab.name === active}" class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" data-hl title="${tab.label}">${tab.name === active ? `<span class="hl">${tab.label}</span>` : tab.label}</button>`)
     .join("");
   return `<div class="isl-tabs" role="tablist" aria-label="Island" style="grid-template-columns:repeat(${n},minmax(0,1fr))"><span class="isl-thumb" aria-hidden="true" style="left:calc(3px + ${index} * (100% - 6px) / ${n});width:calc((100% - 6px) / ${n})"></span>${buttons}</div>`;
 }
@@ -136,7 +136,7 @@ function listeningLine(style?: ListenStyle, output?: string): string {
   const line = listenLine(style);
   const word = style === "always" ? "listening" : "Listening";
   const at = style === "hold" ? -1 : line.indexOf(word);
-  const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl hl-low">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
+  const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
   return `<div class="isl-now-line"><span class="cb isl-bars" aria-hidden="true" style="height:12px"><i></i><i></i><i></i></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
 }
 
@@ -166,7 +166,7 @@ function volumeBar(volume: VolumeState | null): string {
 
 /** Cover art: the track's own picture when Windows has one, else a tinted note tile. */
 function trackArt(cover: string | null, title: string): string {
-  if (cover) return `<span class="isl-cover has-cover" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>`;
+  if (cover) return `<span class="isl-cover-glow" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span><span class="isl-cover has-cover" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>`;
   return `<span class="isl-cover" style="--h:${hue(title)}" aria-hidden="true">${svg(NOTE, 28, 1.8)}</span>`;
 }
 
@@ -189,11 +189,11 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
   const stopListeningIcon = svg('<path d="M6 6l12 12M18 6L6 18"></path>', 15, 2.2);
   const askRow = startListening
     ? `<div class="isl-ask-row">` +
-      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span><svg class="isl-ask-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 7l5 5-5 5"/></svg></button>` +
       `<button type="button" class="isl-start-btn cbtn" data-act="listening-start" aria-label="Start Charlie listening" title="Start Charlie listening"><span>Start listening</span></button>` +
       `</div>`
     : `<div class="isl-ask-row">` +
-      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span><svg class="isl-ask-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 7l5 5-5 5"/></svg></button>` +
       `<button type="button" class="isl-mic-btn cbtn${micPaused ? " on" : ""}" data-act="listen-mute" aria-pressed="${micPaused}" aria-label="${micPaused ? "Resume the microphone" : "Pause the microphone"}" title="${micPaused ? "Resume the microphone" : "Pause the microphone"}">${svg(micPaused ? MIC_OFF : MIC_ON, 17, 1.9)}</button>` +
       `<button type="button" class="isl-screen-btn cbtn" data-act="screen-pause" aria-label="Pause screen sharing" title="Pause screen sharing">${svg(SCREEN, 17, 1.9)}</button>` +
       `<button type="button" class="isl-stop-btn cbtn" data-act="live-quiet-toggle" aria-label="${micPaused ? "Resume listening" : "Pause listening"}" title="${micPaused ? "Resume listening" : "Pause listening"}">${micPaused ? playIcon : pauseBarsIcon}</button>` +
@@ -250,7 +250,7 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
     `<div class="isl-media-card isl-player-card">` +
     `<div class="isl-player${playing ? "" : " paused"}">` +
     coverWrap +
-    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b><span class="hl">${esc(title)}</span></b></span>${meta}</span>` +
+    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b>${esc(title)}</b></span>${meta}</span>` +
     controls +
     `</div>` +
     seekHtml +

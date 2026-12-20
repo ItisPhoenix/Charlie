@@ -4,7 +4,8 @@ const MAX_SCRIPT_CHARS = 20_000;
 const MAX_CALLS = 200;
 const MAX_DEPTH = 8;
 
-const HIGHLIGHT = "#ffd84d";
+const HIGHLIGHT = "#c4b5fd";
+const MINT = "#a5f3d0";
 const PENCIL = "#e5484d";
 const SUPPORT = "#8a877f";
 const INK = "#f4f1ea";
@@ -13,7 +14,7 @@ const AMBER = "#f5a524";
 
 const TONES: Record<string, string> = {
   highlight: HIGHLIGHT,
-  yellow: HIGHLIGHT,
+  yellow: AMBER,
   amber: AMBER,
   gold: AMBER,
   orange: AMBER,
@@ -31,12 +32,12 @@ const TONES: Record<string, string> = {
   ink: INK,
   black: GRAPHITE,
   graphite: GRAPHITE,
-  purple: INK,
-  indigo: INK,
+  purple: HIGHLIGHT,
+  indigo: HIGHLIGHT,
   blue: INK,
   sky: INK,
-  aqua: HIGHLIGHT,
-  teal: HIGHLIGHT,
+  aqua: MINT,
+  teal: MINT,
 };
 
 type ScriptEvent =

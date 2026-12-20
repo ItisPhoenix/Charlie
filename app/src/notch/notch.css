@@ -2,7 +2,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .notch[hidden] { display: none; }
 .notch {
   --sh: 20px;
-  --notch-fill: var(--ink-pBg);
+  --notch-fill: var(--ink-islandBg);
   position: absolute;
   top: 0;
   left: 50%;
@@ -24,21 +24,21 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   content: "";
   position: absolute;
   top: 0;
-  width: var(--sh);
-  height: var(--sh);
+  width: calc(var(--sh) * var(--ink-shW));
+  height: calc(var(--sh) * var(--ink-shH));
   pointer-events: none;
   z-index: 1;
   background: var(--notch-fill);
 }
 .notch::before {
-  left: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  left: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shL);
+  mask: var(--ink-shL);
 }
 .notch::after {
-  right: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  right: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shR);
+  mask: var(--ink-shR);
 }
 .notch[hidden]::before,
 .notch[hidden]::after { display: none; }
@@ -72,21 +72,9 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .notch[data-kind="settings"] .notch-surface { box-shadow: var(--ink-pSh); }
 .notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: var(--ink-glassSh); }
 .notch[data-kind="rewind"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
-.notch[data-kind="hand"] .notch-surface {
-  border-radius: 0 0 var(--ink-pR) var(--ink-pR);
-  filter: drop-shadow(0 0 24px rgba(245, 165, 36, .35));
-}
-/* The amber frame starts below the shoulders so the body edge stays flush with the shoulder fill. */
-.notch[data-kind="hand"] .notch-surface::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border: 2px solid #f5a524;
-  border-top: 0;
-  border-radius: inherit;
-  clip-path: inset(var(--sh) 0 0 0);
-  pointer-events: none;
-}
+/* Your turn: the notch itself turns amber, like the board's pill. */
+.notch[data-kind="hand"] { --notch-fill: var(--ink-turnBg); }
+.notch[data-kind="hand"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
 .notch.open[data-kind="settings"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
 
 .notch-pill { position: absolute; inset: 0; z-index: 1; }
@@ -189,10 +177,10 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   height: 26px;
   padding: 0 10px;
   flex: none;
-  border: 0;
+  border: 1px solid var(--ink-hair);
   border-radius: 999px;
-  background: var(--brand-pencil);
-  color: var(--brand-pencilInk);
+  background: transparent;
+  color: var(--brand-pencil);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -225,8 +213,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--brand-pencil);
-  color: var(--brand-pencilInk);
+  background: transparent;
+  color: var(--brand-pencil);
   cursor: pointer;
 }
 .pill-kill svg { width: 12px; height: 12px; }
@@ -240,12 +228,12 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: rgba(245, 165, 36, .18);
-  color: var(--ink-amberFg);
+  background: rgba(33, 23, 8, .12);
+  color: var(--ink-turnFg);
 }
 .hand-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.hand-copy b { font-size: 14px; font-weight: 700; color: var(--ink-amberFg); white-space: nowrap; }
-.hand-copy span { font-size: 13px; font-weight: 400; color: var(--ink-pFg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hand-copy b { font-size: 13px; font-weight: 600; color: var(--ink-turnFg); white-space: nowrap; }
+.hand-copy span { font-size: 12.5px; font-weight: 400; color: var(--ink-turnFg); opacity: .78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .cspin { animation: cspin 1s linear infinite; }
 

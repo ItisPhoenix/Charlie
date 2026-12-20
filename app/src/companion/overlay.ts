@@ -35,7 +35,7 @@ const ERROR_MS = 7000;
 const BLUR_GRACE_MS = 150;
 const DONE_MS = 900;
 
-const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
+const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"></stop><stop offset="1" stop-color="#a5f3d0"></stop></linearGradient></defs><path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
 
 export const OVERLAY_STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
@@ -47,14 +47,14 @@ button:not(:disabled):active { transform: scale(.96); }
 .bubble { position: fixed; max-width: min(300px, calc(100vw - 16px)); box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .bubble.show { opacity: 1; transform: none; }
 .bubble.heard { opacity: .72; font-style: italic; }
-.chat { position: fixed; width: min(${CHAT_WIDTH}px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
+.chat { position: fixed; width: min(${CHAT_WIDTH}px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: 1px solid var(--ink-hair); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
 .chat.show { display: flex; }
 .chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
 .chat .msgs:empty { display: none; }
 .me, .them { font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: var(--ink-bubR); background: var(--ink-segBg); color: var(--ink-pFg); }
-.them { display: flex; gap: 8px; align-items: flex-start; color: var(--ink-pFg); }
-.them .mark { flex: 0 0 auto; margin-top: 1px; width: 18px; height: 18px; }
+.me { align-self: flex-end; max-width: 80%; padding: 9px 12px; border-radius: 16px 16px 4px 16px; background: var(--ink-meBg); color: var(--ink-meFg); font-weight: 500; }
+.them { align-self: flex-start; max-width: 88%; box-sizing: border-box; display: flex; gap: 7px; align-items: flex-start; padding: 9px 12px; border-radius: 16px 16px 16px 4px; border: 1px solid var(--ink-hair); background: var(--ink-islandBg); color: var(--ink-pFg); }
+.them .mark { flex: 0 0 auto; margin-top: 2px; width: 15px; height: 15px; }
 .them .text { flex: 1 1 auto; min-width: 0; }
 .them.wait .text { color: var(--ink-pFg2); animation: waitpulse 1.2s ease-in-out infinite; }
 @keyframes waitpulse { 50% { opacity: .55; } }
@@ -802,7 +802,7 @@ function drawLasso(g: CanvasRenderingContext2D, points: readonly Point[]): void 
   g.strokeStyle = "#1a1a1a";
   g.lineWidth = 5;
   g.stroke();
-  g.strokeStyle = "#ffd84d";
+  g.strokeStyle = "#c4b5fd";
   g.lineWidth = 3.2;
   g.stroke();
 }

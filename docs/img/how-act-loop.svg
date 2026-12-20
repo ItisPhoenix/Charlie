@@ -52,7 +52,7 @@
               <g>
                 <rect x="728" y="48" width="180" height="128" rx="20" class="surface" stroke="currentColor" stroke-width="2.2"/>
               </g>
-              <rect x="738" y="62" width="36" height="19" rx="5" fill="#ffd84d" transform="rotate(-1.1 756 71.5)"/>
+              <rect x="738" y="62" width="36" height="19" rx="5" fill="#c4b5fd" transform="rotate(-1.1 756 71.5)"/>
               <text class="s13" x="744" y="76">Act</text>
               <text class="s12" x="744" y="100">Hands on: mouse + keys</text>
               <text class="s12" x="744" y="120">Background: UIA</text>
