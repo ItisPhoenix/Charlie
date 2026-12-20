@@ -685,6 +685,12 @@ pub(crate) fn use_items_with_summary(items: Option<desktop::Items>) -> (Option<S
     (use_items(items), summary)
 }
 
+/// Like `use_items_with_summary` for background frame reads: never replaces a list the model holds ids for.
+pub(crate) fn offer_items_with_summary(items: Option<desktop::Items>) -> (Option<String>, Option<ScreenSummary>) {
+    let summary = items.as_ref().map(desktop::Items::summary);
+    (desktop::offer_items(items), summary)
+}
+
 /// Steps that touch the front window, and so pass the hard-stop check first.
 fn touches_window(step: &Step) -> bool {
     matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "type" | "key" | "press" | "drag" | "scroll")

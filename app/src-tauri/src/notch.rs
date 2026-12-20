@@ -271,6 +271,17 @@ pub fn notch_resize(window: tauri::WebviewWindow, width: f64, height: f64) -> Re
     place(&window, width, height).map_err(|e| e.to_string())
 }
 
+/// Frosted glass: the page sends its visible shapes each time they change; an empty list turns acrylic off.
+#[tauri::command]
+pub fn frost_shape(window: tauri::WebviewWindow, shapes: Vec<crate::platform::frost::Shape>) -> Result<(), String> {
+    crate::require_window(&window, &[LABEL, "livepill"])?;
+    if shapes.len() > 4 {
+        return Err("Too many shapes.".into());
+    }
+    crate::platform::frost::apply(&window, &shapes);
+    Ok(())
+}
+
 pub(crate) fn load_prefs(app: &AppHandle) -> UiPrefs {
     crate::brain::data_dir(app)
         .ok()

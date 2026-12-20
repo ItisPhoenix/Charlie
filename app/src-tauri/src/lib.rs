@@ -205,6 +205,7 @@ pub fn run() {
             brain::cli::brain_cli_disconnect,
             brain::cli::cli_ping,
             notch::notch_resize,
+            notch::frost_shape,
             notch::notch_focus,
             livepill::live_pill_state,
             livepill::live_pill_moved,

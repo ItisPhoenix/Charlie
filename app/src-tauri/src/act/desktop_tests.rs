@@ -1873,3 +1873,14 @@ fn a_stale_id_with_an_ambiguous_name_takes_the_match_listed_nearest_it() {
     assert_eq!(nearest_listed(&[element("image", "A", "", (0, 0, 1, 1)), element("link", "A", "", (0, 9, 1, 10))], &[0, 1], 1), Some(0));
     assert_eq!(nearest_listed(&elements, &[], 3), None);
 }
+
+#[test]
+fn a_background_frame_read_never_renumbers_the_list_the_model_holds() {
+    let listed = |name: &str| Items { text: format!("[1] button \"{name}\""), snapshot: snapshot_with("app.exe".into(), 7, 1, vec![element("button", name, "", (0, 0, 10, 10))]) };
+    let mut held = None;
+    assert_eq!(offer_into(&mut held, Some(listed("Play"))).as_deref(), Some("[1] button \"Play\""));
+    assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "with no list held, the frame's list is installed");
+    let text = offer_into(&mut held, Some(listed("Ad")));
+    assert_eq!(text.as_deref(), Some("[1] button \"Ad\""));
+    assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "the model's ids keep pointing at the list it saw");
+}

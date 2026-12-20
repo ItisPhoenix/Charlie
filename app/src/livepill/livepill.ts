@@ -4,6 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { UiPrefs } from "../notch/model";
 import { createLiveControls } from "../notch/liveControls";
 import { applyGlass, applyTheme } from "../ui/themeMode";
+import { startFrost, surfaceShape } from "../ui/frost";
 import "../ui/theme.css";
 import "../notch/notch.css";
 import "./livepill.css";
@@ -18,6 +19,7 @@ export function startLivePill(): void {
   root.dataset.surface = "solid";
   root.setAttribute("data-tauri-drag-region", "deep");
   document.body.append(root);
+  startFrost(() => (root.dataset.surface === "glass" ? Array.from(root.querySelectorAll<HTMLElement>(":scope > *"), (row) => surfaceShape(row)) : []));
 
   let liveState: LiveListenState | null = null;
   let statusState: LivePillStatus | null = null;

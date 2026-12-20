@@ -3,9 +3,9 @@
 .island {
   --sh: 20px;
   --island-fill: var(--ink-islandBg);
-  /* Ambience is a faint hint of the playing art: the island stays the board's near-black, never a coloured panel. */
-  --isl-amb-opacity: .2;
-  --isl-amb-scrim: rgba(0, 0, 0, .8);
+  /* Ambience shows the playing art's colour clearly while the island stays dark ink; glass lets more of it through. */
+  --isl-amb-opacity: .35;
+  --isl-amb-scrim: rgba(0, 0, 0, .72);
   --isl-bar: color-mix(in srgb, var(--ink-pFg) 16%, transparent);
   position: absolute;
   top: 0;
@@ -31,9 +31,11 @@
     opacity 160ms ease;
 }
 html[data-theme="light"] .island {
-  --isl-amb-opacity: .2;
-  --isl-amb-scrim: rgba(255, 255, 255, .84);
+  --isl-amb-opacity: .35;
+  --isl-amb-scrim: rgba(255, 255, 255, .78);
 }
+.island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(0, 0, 0, .5); }
+html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(255, 255, 255, .6); }
 /* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
    own fill through --island-fill and are cut by one mask, so light and dark always match. */
 .island::before,

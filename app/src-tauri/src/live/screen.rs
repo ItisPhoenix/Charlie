@@ -126,7 +126,7 @@ fn capture_live_frame(
     let reading = crate::act::start_items_read();
     let items = reading.finish(monitor, Some(&frame), &focus);
     let count = items.len();
-    let (text, screen) = crate::act::use_items_with_summary(Some(items));
+    let (text, screen) = crate::act::offer_items_with_summary(Some(items));
     let jpeg = want_jpeg.then(|| crate::platform::screen_capture::encode_observation_jpeg(frame)).flatten();
     eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
     LiveCapture { jpeg, items: text, screen, pixels: Some(pixels) }
@@ -140,7 +140,7 @@ fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: In
     let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
     let items = reading.finish(monitor, frame.as_ref(), &focus);
     let count = items.len();
-    let (text, screen) = crate::act::use_items_with_summary(Some(items));
+    let (text, screen) = crate::act::offer_items_with_summary(Some(items));
     eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
     LiveCapture { jpeg, items: text, screen, pixels }
 }

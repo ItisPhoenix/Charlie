@@ -3446,6 +3446,28 @@ pub(crate) fn use_items(items: Option<Items>) -> Option<String> {
     text
 }
 
+/// A background frame read (Live's once-a-second screen upload): it never renumbers a list the model already holds
+/// ids for, since the model only sees the list in its last act result. A held list that goes stale is re-matched per
+/// id on a fresh read (`ground_id`); with no list held yet, the frame's list becomes the one ids resolve against.
+pub(crate) fn offer_items(items: Option<Items>) -> Option<String> {
+    let mut last = crate::lock_recovering(&LAST);
+    let installs = last.is_none();
+    let text = offer_into(&mut last, items);
+    if installs {
+        ITEMS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    text
+}
+
+/// Pure: installs the offered list only into an empty slot; returns its text either way.
+fn offer_into(held: &mut Option<Snapshot>, items: Option<Items>) -> Option<String> {
+    let (text, snapshot) = items.map(|items| (items.text, items.snapshot)).unzip();
+    if held.is_none() {
+        *held = snapshot;
+    }
+    text
+}
+
 /// Current numbered items as fast-lane candidates (used by the fast-lane test fixtures and probes).
 #[cfg(test)]
 pub(crate) fn item_candidates() -> Vec<crate::fast_lane::Candidate> {

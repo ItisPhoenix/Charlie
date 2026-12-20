@@ -9,6 +9,7 @@ import { islandBridge, type MediaWidgetState, type SystemChange } from "../islan
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
+import { startFrost, surfaceShape } from "../ui/frost";
 import "../ui/theme.css";
 import "../island/island.css";
 import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
@@ -343,6 +344,14 @@ export function startNotch(): void {
     if (action === "rewind-prev") return stepRewind(-1);
     if (action === "rewind-next") return stepRewind(1);
     if (liveControls.handle(action)) return;
+  });
+
+  // Glass frosts the notch and the island through native acrylic; Settings and Rewind stay solid and unclipped.
+  startFrost(() => {
+    if (!prefs.glassNotch || settings !== null || rewind !== null) return [];
+    const island = document.querySelector<HTMLElement>(".island");
+    const islandShown = island !== null && island.dataset.mode !== "hidden";
+    return [surfaceShape(shape, shape.querySelector<HTMLElement>(".notch-surface"), true), islandShown ? surfaceShape(island, island, true) : null];
   });
 
   const applyPrefs = (next: UiPrefs): void => {
