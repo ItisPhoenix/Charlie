@@ -215,6 +215,36 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     assert!(typed_appeared("hello world", "hello world hello", "hello"));
 }
 
+#[test] fn every_type_shape_replaces_by_default_and_append_keeps_text() {
+    let focused = step("type");
+    assert_eq!(TypeMode::of(&focused), TypeMode::Replace, "click-then-type with no target replaces");
+    for value in [
+        json!({"action": "type", "id": 2, "name": "Your answer", "text": "new"}),
+        json!({"action": "type", "name": "Your answer", "text": "new"}),
+        json!({"action": "type", "x": 10.0, "y": 20.0, "text": "new"}),
+    ] {
+        let typed: Step = serde_json::from_value(value).unwrap();
+        assert_eq!(TypeMode::of(&typed), TypeMode::Replace);
+        let mut appended = typed.clone();
+        appended.state = Some("append".into());
+        assert_eq!(TypeMode::of(&appended), TypeMode::Append);
+    }
+}
+
+#[test] fn type_verification_requires_exact_replace_and_rejects_accumulated_old_text() {
+    let mut typed = step("type");
+    typed.text = Some("new".into());
+    let before = StepSignals { focused_value: "old".into(), ..Default::default() };
+    let exact = StepSignals { focused_value: "new".into(), ..Default::default() };
+    assert!(uia_evidence(&typed, &before, &exact, "", None).contains(&"typed_readback_matches"));
+    let accumulated = StepSignals { focused_value: "oldnew".into(), ..Default::default() };
+    assert!(!uia_evidence(&typed, &before, &accumulated, "", None).contains(&"typed_readback_matches"));
+    let target_evidence = StepSignals { target_value: "new".into(), ..Default::default() };
+    assert!(uia_evidence(&typed, &before, &target_evidence, "", None).contains(&"typed_readback_matches"));
+    typed.state = Some("append".into());
+    assert!(uia_evidence(&typed, &before, &accumulated, "", None).contains(&"typed_readback_matches"));
+}
+
 #[test] fn a_listed_window_step_acts_only_while_that_window_is_in_front() {
     assert!(same_window_verdict(7, false, Some(7)).is_ok());
     assert!(same_window_verdict(9, false, Some(7)).unwrap_err().contains("look again"));

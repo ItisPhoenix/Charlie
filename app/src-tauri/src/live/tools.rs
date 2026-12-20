@@ -171,7 +171,7 @@ pub(super) async fn handle_tool_calls(
                 } else {
                     let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                     let turn = TURN_ID.fetch_add(1, Ordering::AcqRel);
-                    let line = Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() };
+                    let line = Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
                     let mut index = 0;
                     if emit_line(app, &overlay, monitor, turn, &mut index, &line).is_empty() {
                         "That draw call had no valid marks.".to_string()
@@ -195,7 +195,7 @@ pub(super) async fn handle_tool_calls(
                 } else if let Some(scene) = validated {
                     let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                     let turn = TURN_ID.fetch_add(1, Ordering::AcqRel);
-                    let line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new() };
+                    let line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new(), task: None };
                     let mut index = 0;
                     emit_line(app, &overlay, monitor, turn, &mut index, &line);
                     "shown".to_string()
@@ -377,13 +377,41 @@ pub(super) async fn handle_tool_calls(
                 crate::lock_recovering(ledger).remember(&id, response.clone());
                 responses.push(response);
             }
-            "delegate_reply" if options.delegate => {
+            "task" => {
+                if !crate::lock_recovering(ledger).reserve(&id) {
+                    continue;
+                }
+                let response = match crate::executor::TaskSpec::parse(&args) {
+                    Err(error) => with_scheduling(
+                        json!({ "id": id, "name": name, "response": { "result": error } }),
+                        non_blocking.then_some("WHEN_IDLE"),
+                    ),
+                    Ok(spec) => match crate::jobs::enqueue_local_task(app, spec, Some(session), &id, &name) {
+                        Ok(job) => {
+                            start_after_send.push(job.id.clone());
+                            with_scheduling(
+                                json!({ "id": id, "name": name, "response": { "started": job.id } }),
+                                non_blocking.then_some("SILENT"),
+                            )
+                        }
+                        Err(error) => with_scheduling(
+                            json!({ "id": id, "name": name, "response": { "result": error } }),
+                            non_blocking.then_some("WHEN_IDLE"),
+                        ),
+                    },
+                };
+                crate::lock_recovering(ledger).remember(&id, response.clone());
+                responses.push(response);
+            }
+            "delegate_reply" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
                 }
                 let job_id = args.get("job_id").and_then(Value::as_str).unwrap_or_default();
                 let answer = args.get("answer").and_then(Value::as_str).unwrap_or_default();
-                let result = crate::hermes::reply_pending(job_id, answer).unwrap_or_else(|error| error);
+                let result = crate::hermes::reply_pending(job_id, answer)
+                    .or_else(|error| if error.contains("No Hermes question") { crate::jobs::answer_task(job_id, answer) } else { Err(error) })
+                    .unwrap_or_else(|error| error);
                 let response = json!({ "id": id, "name": name, "response": { "result": result } });
                 crate::lock_recovering(ledger).remember(&id, response.clone());
                 responses.push(response);
@@ -490,7 +518,7 @@ pub(super) async fn handle_tool_calls(
                                     Ok((new_jpeg, new_items, new_pixels, new_screen)) => (new_jpeg.or(jpeg), new_items.or(items), new_pixels, new_screen),
                                     Err(_) => (jpeg, items, None, None),
                                 };
-                                let input = TurnInput { history: Vec::new(), text: Some(task), wav: None, jpeg, circled: None, items, pixel_signature, screen, streamed: false, read_only: false };
+                                let input = TurnInput { history: Vec::new(), text: Some(task), wav: None, jpeg, circled: None, items, pixel_signature, screen, streamed: false, read_only: false, notices: Vec::new() };
                                 let mut said = Vec::new();
                                 match crate::brain::turn(&task_app, input, live, hands, |line| {
                                     if !line.say.is_empty() {

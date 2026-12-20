@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
 
 use crate::tts;
@@ -159,8 +159,7 @@ impl SpeechPlayer {
     /// Open exactly one output stream. Failure is returned; no silent fallback.
     pub fn open(events: Sender<SpeechEvent>) -> Result<Arc<Self>, String> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
+        let device = crate::platform::audio_device::default_output_device(&host)
             .ok_or_else(|| "no Windows output device available".to_string())?;
         let (config, format) = select_output(&device)?;
         let device_rate = config.sample_rate;

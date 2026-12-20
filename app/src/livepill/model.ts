@@ -14,7 +14,13 @@ export interface Job {
   created_at: number;
   updated_at?: number;
   runner?: string;
+  delivered?: boolean;
+  pending_question?: string;
+  progress?: string;
 }
+
+/** How long a finished job's result stays on the floating pill job row. */
+export const JOB_RESULT_MS = 8000;
 
 export interface LivePillState {
   listen: LiveListenState | null;
@@ -34,10 +40,20 @@ const spinnerIcon = `<svg class="cspin pill-job-spin" viewBox="0 0 24 24" width=
 const statusSpinIcon = `<svg class="cspin pill-spinner pill-status-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>`;
 const statusAlertIcon = `<svg class="pill-status-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 16H3zM12 9v5M12 17h.01"></path></svg>`;
 const cancelIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>`;
+const resultIcon = (failed: boolean) => `<svg class="pill-job-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${failed ? "M6 6l12 12M18 6L6 18" : "M5 12l4 4 10-10"}"></path></svg>`;
 
 /** Pure: only the newest running job is shown; queued and finished jobs are ignored. */
 export function activeJob(jobs: readonly Job[]): Job | null {
   return jobs.filter((job) => job.status === "running").sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0)).at(0) ?? null;
+}
+
+/** Pure: the newest running job, else the newest finished job whose result notice is still fresh. */
+export function visibleJob(jobs: readonly Job[], nowMs: number): Job | null {
+  const running = activeJob(jobs);
+  if (running) return running;
+  return jobs
+    .filter((job) => (job.status === "done" || job.status === "failed" || job.status === "cancelled") && Boolean(job.output?.trim()) && (job.updated_at ?? 0) > 0 && nowMs - (job.updated_at ?? 0) <= JOB_RESULT_MS)
+    .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))[0] ?? null;
 }
 
 /** Pure: elapsed task time as m:ss since the job was created. */
@@ -45,15 +61,31 @@ export function jobElapsed(job: Job, nowMs: number): string {
   return mmss(Math.max(0, nowMs - (job.created_at ?? 0)));
 }
 
-/** The long-task row: spinner, task text, runner, elapsed and cancel. */
+/** The long-task row: spinner, task text, runner, elapsed and cancel, or the finished job's result. */
 export function jobRowView(job: Job, nowMs: number): string {
+  if (job.status !== "running") {
+    const result = job.output?.trim() || job.status;
+    const failed = job.status !== "done";
+    const aria = `Task result ${job.task}, ${result}`;
+    return (
+      `<div class="pill-job pill-job-result${failed ? " is-failed" : ""}" role="status" aria-label="${attr(aria)}">` +
+      resultIcon(failed) +
+      `<span class="pill-job-task" title="${attr(`${job.task}: ${result}`)}">${esc(result)}</span>` +
+      `<span class="pill-job-runner">${esc(job.status)}</span>` +
+      `</div>`
+    );
+  }
   const elapsed = jobElapsed(job, nowMs);
   const runner = job.runner ?? "";
-  const aria = `Running task ${job.task}, ${runner || "brain"}, ${elapsed}`;
+  const progress = job.progress?.trim() ?? "";
+  const question = job.pending_question?.trim() ?? "";
+  const shown = question || job.task;
+  const aria = `Running task ${job.task}, ${runner || "brain"}, ${progress ? `${progress}, ` : ""}${elapsed}`;
   return (
     `<div class="pill-job" role="status" aria-label="${attr(aria)}">` +
     spinnerIcon +
-    `<span class="pill-job-task" title="${attr(job.task)}">${esc(job.task)}</span>` +
+    `<span class="pill-job-task${question ? " pill-job-question" : ""}" title="${attr(question || job.task)}">${esc(shown)}</span>` +
+    (progress ? `<span class="pill-job-progress">${esc(progress)}</span>` : "") +
     `<span class="pill-job-runner" title="${attr(runner)}">${esc(runner)}</span>` +
     `<span class="pill-job-elapsed">${esc(elapsed)}</span>` +
     `<button type="button" class="pill-job-cancel cbtn" data-action="job-cancel" data-job-id="${attr(job.id)}" aria-label="Cancel task" title="Cancel task">${cancelIcon}</button>` +

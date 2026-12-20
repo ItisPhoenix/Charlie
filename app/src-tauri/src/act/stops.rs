@@ -201,10 +201,19 @@ pub(crate) fn post_focus_click_stop(front: &Front, action: &str, focused_is_pass
 
 static PASSWORD_STOP: Mutex<Option<Option<Rect>>> = Mutex::new(None);
 
-/// Right before typing, after any click that moved focus: refuse when the focused field is a password.
-pub(crate) fn password_guard() -> Result<(), String> {
+/// True when the focused element is a password field; marks the hand-back spot.
+pub(crate) fn password_focused_guard() -> bool {
     if let Some(rect) = focused_password_rect() {
         *crate::lock_recovering(&PASSWORD_STOP) = Some(rect);
+        true
+    } else {
+        false
+    }
+}
+
+/// Right before typing, after any click that moved focus: refuse when the focused field is a password.
+pub(crate) fn password_guard() -> Result<(), String> {
+    if password_focused_guard() {
         return Err(refusal(Stop::Password));
     }
     Ok(())

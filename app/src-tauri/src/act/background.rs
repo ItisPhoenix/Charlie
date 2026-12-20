@@ -1,6 +1,7 @@
 //! Background mode: grounds targets by snapshot id to a RuntimeId inside the target root window, then acts through UI Automation patterns without touching the user's mouse or keyboard.
 
 use super::stops::{self, Front, Rect, Stop};
+use super::typing::TypeMode;
 use super::Step;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +72,7 @@ pub(crate) trait Uia {
     fn front(&self, root: isize) -> Front;
     fn invoke_supported(&self, root: isize, runtime_id: &str) -> bool;
     fn invoke(&self, root: isize, runtime_id: &str) -> Result<String, String>;
-    fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<String, String>;
+    fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<(), String>;
     fn scroll_once(&self, root: isize, runtime_id: Option<&str>, action: ScrollAction) -> Result<String, String>;
     fn state(&self, root: isize, runtime_id: &str) -> Option<TargetState>;
 }
@@ -224,7 +225,23 @@ pub(crate) fn set_value_target(step: &Step, target: &ResolvedTarget, uia: &dyn U
         return Err(BackgroundFailure::Stop { stop, at });
     }
     let text = step.text.as_deref().unwrap_or_default();
-    uia.set_value(target.root, &target.runtime_id, text).map_err(BackgroundFailure::Failed)
+    let mode = TypeMode::of(step);
+    let before = match mode {
+        TypeMode::Replace => String::new(),
+        TypeMode::Append => uia
+            .state(target.root, &target.runtime_id)
+            .ok_or_else(|| BackgroundFailure::Failed(format!("\"{}\" text could not be read to append; switch to Hands on.", target.name)))?
+            .value,
+    };
+    let value = super::typing::target_value(mode, &before, text);
+    uia.set_value(target.root, &target.runtime_id, &value).map_err(BackgroundFailure::Failed)?;
+    let label = if target.name.trim().is_empty() { target.runtime_id.clone() } else { target.name.clone() };
+    let line = format!("Typed {} characters into {label}.", text.chars().count());
+    match uia.state(target.root, &target.runtime_id) {
+        Some(after) if super::typing::readback_matches(&before, &after.value, text, mode) => Ok(line),
+        Some(_) => Err(BackgroundFailure::Failed(format!("{line} The field did not read back with the exact text; check it before typing again."))),
+        None => Err(BackgroundFailure::Failed(format!("{line} The field could not be read back; check it before typing again."))),
+    }
 }
 
 /// Pure: scroll direction and amount become bounded ScrollPattern actions.
@@ -286,6 +303,7 @@ mod tests {
     struct FakeUia {
         elements: Vec<BgElement>,
         front: Front,
+        current_value: RefCell<String>,
         reads: RefCell<Vec<isize>>,
         fronts: RefCell<Vec<isize>>,
         invocations: RefCell<Vec<(isize, String)>>,
@@ -298,6 +316,7 @@ mod tests {
             Self {
                 elements,
                 front: Front::default(),
+                current_value: RefCell::new(String::new()),
                 reads: RefCell::new(Vec::new()),
                 fronts: RefCell::new(Vec::new()),
                 invocations: RefCell::new(Vec::new()),
@@ -327,9 +346,10 @@ mod tests {
             Ok(format!("Activated {runtime_id}."))
         }
 
-        fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<String, String> {
+        fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<(), String> {
             self.set_values.borrow_mut().push((root, runtime_id.to_string(), text.to_string()));
-            Ok(format!("Typed {} characters.", text.chars().count()))
+            *self.current_value.borrow_mut() = text.to_string();
+            Ok(())
         }
 
         fn scroll_once(&self, root: isize, runtime_id: Option<&str>, action: ScrollAction) -> Result<String, String> {
@@ -338,7 +358,10 @@ mod tests {
         }
 
         fn state(&self, _root: isize, _runtime_id: &str) -> Option<TargetState> {
-            None
+            Some(TargetState {
+                value: self.current_value.borrow().clone(),
+                ..Default::default()
+            })
         }
     }
 
@@ -404,13 +427,26 @@ mod tests {
     fn background_type_uses_value_pattern() {
         let snapshot_items = vec![snapshot(2, 7, "edit", "Message", "7,9", (100, 100, 300, 140))];
         let fake = FakeUia::new(vec![bg("edit", "Message", "7,9", (100, 100, 300, 140))]);
+        *fake.current_value.borrow_mut() = "old answer".into();
         let step = parse_step(json!({"action": "type", "id": 2, "name": "Message", "text": "hello"}));
         let target = resolve_target(&step, &snapshot_items, 7, &fake).expect("edit target");
         let line = set_value_target(&step, &target, &fake).expect("typed");
-        assert!(line.contains("Typed"), "{line}");
-        assert_eq!(fake.set_values.borrow().as_slice(), [(7, "7,9".to_string(), "hello".to_string())]);
+        assert!(line.contains("Typed 5 characters"), "{line}");
+        assert_eq!(fake.set_values.borrow().as_slice(), [(7, "7,9".to_string(), "hello".to_string())], "replace drops the old text");
         assert_eq!(fake.fronts.borrow().as_slice(), [7], "safety checks read the real target root window");
         assert!(fake.invocations.borrow().is_empty());
+    }
+
+    #[test]
+    fn background_append_keeps_existing_text() {
+        let snapshot_items = vec![snapshot(4, 7, "edit", "Message", "7,9", (100, 100, 300, 140))];
+        let fake = FakeUia::new(vec![bg("edit", "Message", "7,9", (100, 100, 300, 140))]);
+        *fake.current_value.borrow_mut() = "old".into();
+        let step = parse_step(json!({"action": "type", "id": 4, "name": "Message", "text": " and new", "state": "append"}));
+        let target = resolve_target(&step, &snapshot_items, 7, &fake).expect("edit target");
+        let line = set_value_target(&step, &target, &fake).expect("appended");
+        assert!(line.contains("Typed 8 characters"), "{line}");
+        assert_eq!(fake.set_values.borrow().as_slice(), [(7, "7,9".to_string(), "old and new".to_string())]);
     }
 
     #[test]

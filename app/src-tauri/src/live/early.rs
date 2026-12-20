@@ -36,8 +36,7 @@ impl SinkState {
 
 pub(super) type Sink = Arc<SinkState>;
 
-/// Merges delta or cumulative transcription chunks into one partial transcript.
-pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
+fn merge_chunk(current: &mut String, chunk: &str) {
     let chunk = chunk.trim();
     if chunk.is_empty() {
         return;
@@ -55,9 +54,23 @@ pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
         }
         current.push_str(chunk);
     }
+}
+
+/// Merges delta or cumulative transcription chunks into one partial transcript.
+pub(crate) fn append_chunk(current: &mut String, chunk: &str) {
+    merge_chunk(current, chunk);
     let count = current.chars().count();
     if count > 600 {
         *current = current.chars().skip(count - 600).collect();
+    }
+}
+
+/// Merges transcription chunks while keeping the beginning of the turn up to `max` characters.
+pub(crate) fn append_chunk_capped(current: &mut String, chunk: &str, max: usize) {
+    merge_chunk(current, chunk);
+    let count = current.chars().count();
+    if count > max {
+        *current = current.chars().take(max).collect();
     }
 }
 

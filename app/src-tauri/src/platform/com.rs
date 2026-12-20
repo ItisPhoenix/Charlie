@@ -1,5 +1,7 @@
 //! COM work on dedicated threads so runtime/blocking-pool threads never get an apartment mode they
-//! later clash with (cpal opens audio devices as STA on the calling thread).
+//! later clash with (cpal opens audio devices as STA on the calling thread). This is the only
+//! module that calls `CoInitializeEx`; callers route MTA work through `on_com_thread` or run it on
+//! their own dedicated thread.
 
 /// Runs `f` on a fresh dedicated thread, with COM initialized as MTA on Windows.
 /// The thread only uninitializes COM when its own `CoInitializeEx` succeeded.
@@ -42,17 +44,12 @@ where
 }
 
 /// Holds a COM apartment open on the current thread for as long as the guard lives.
-pub(crate) struct ApartmentGuard {
+struct ApartmentGuard {
     #[cfg(windows)]
     initialized: bool,
 }
 
 impl ApartmentGuard {
-    /// MTA guard for worker threads doing COM/audio work.
-    pub(crate) fn enter_mta() -> Self {
-        Self::enter(false)
-    }
-
     fn enter(sta: bool) -> Self {
         #[cfg(windows)]
         {
@@ -78,13 +75,12 @@ impl Drop for ApartmentGuard {
     }
 }
 
-/// True when an audio/COM error is `RPC_E_CHANGED_MODE` (0x80010106, signed -2147417850).
-pub(crate) fn is_changed_mode_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("changed_mode")
-        || lower.contains("cannot change thread mode after it is set")
-        || lower.contains("-2147417850")
-        || lower.contains("80010106")
+/// Whether the caller is on the MTA thread owned by `on_com_thread` (test assertion helper).
+#[cfg(all(windows, test))]
+pub(crate) fn current_thread_is_mta() -> bool {
+    use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MTA};
+    let (mut apartment, mut qualifier) = (APTTYPE(0), APTTYPEQUALIFIER(0));
+    unsafe { CoGetApartmentType(&mut apartment, &mut qualifier).is_ok() && apartment == APTTYPE_MTA }
 }
 
 #[cfg(test)]
@@ -108,26 +104,18 @@ mod tests {
         assert!(panicked.is_err());
     }
 
-    #[test]
-    fn changed_mode_error_text_is_recognized() {
-        assert!(is_changed_mode_error(
-            "The microphone is unavailable: Failed to get audio client: Cannot change thread mode after it is set. (os error -2147417850)"
-        ));
-        assert!(is_changed_mode_error("HRESULT 0x80010106"));
-        assert!(is_changed_mode_error("RPC_E_CHANGED_MODE"));
-        assert!(!is_changed_mode_error("The microphone is unavailable: device not found"));
-    }
-
     #[cfg(windows)]
     #[test]
-    fn on_com_thread_avoids_changed_mode_when_caller_is_sta() {
+    fn on_com_thread_worker_is_mta_even_when_caller_is_sta() {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    let worker_is_mta = on_com_thread(current_thread_is_mta);
+                    assert!(worker_is_mta, "helper worker must be MTA");
                     let hr = on_com_thread(|| unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) });
-                    assert!(hr.is_ok(), "helper worker must be MTA, not RPC_E_CHANGED_MODE: {hr:?}");
+                    assert!(hr.is_ok(), "helper worker must accept MTA, not RPC_E_CHANGED_MODE: {hr:?}");
                 })
                 .join()
                 .unwrap();

@@ -314,6 +314,26 @@ pub(super) fn send_live_data(session: u64, text: String) -> bool {
     send_live_event(session, json!({ "realtimeInput": { "text": text } }))
 }
 
+/// Sends a text turn to whichever hands-free session is connected now, regardless of which session asked.
+pub(super) fn send_live_text_current(text: String) -> bool {
+    let out = crate::lock_recovering(&LIVE_OUT);
+    let Some((_, tx)) = out.as_ref().filter(|(_, tx)| !tx.is_closed()) else {
+        return false;
+    };
+    tx.try_send(json!({ "realtimeInput": { "text": text } })).is_ok()
+}
+
+#[cfg(test)]
+pub(super) fn with_test_live_out<R>(session: u64, tx: Option<tokio::sync::mpsc::Sender<Value>>, f: impl FnOnce() -> R) -> R {
+    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
+    let _guard = crate::lock_recovering(&TEST_LOCK);
+    let previous = crate::lock_recovering(&LIVE_OUT).take();
+    *crate::lock_recovering(&LIVE_OUT) = tx.map(|tx| (session, tx));
+    let result = f();
+    *crate::lock_recovering(&LIVE_OUT) = previous;
+    result
+}
+
 /// Sends a SILENT context note (late explore answer, etc.) to the active hands-free session if one is open.
 pub(crate) fn note_silent(text: &str) -> bool {
     let text = text.trim();
@@ -656,13 +676,14 @@ struct Turn {
     id: u32,
     overlay: String,
     monitor: Monitor,
+    ask: String,
     said: Vec<crate::rewind::Said>,
     reply: String,
 }
 
-fn begin_turn(owner: &Arc<StdMutex<OwnerState>>) -> Turn {
+fn begin_turn(owner: &Arc<StdMutex<OwnerState>>, ask: String) -> Turn {
     let (overlay, monitor) = crate::lock_recovering(owner).target();
-    Turn { id: TURN_ID.fetch_add(1, Ordering::AcqRel), overlay, monitor, said: Vec::new(), reply: String::new() }
+    Turn { id: TURN_ID.fetch_add(1, Ordering::AcqRel), overlay, monitor, ask, said: Vec::new(), reply: String::new() }
 }
 
 fn elapsed_between(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
@@ -1024,13 +1045,30 @@ fn append_partial(partial: &mut String, chunk: &str) {
     early::append_chunk(partial, chunk);
 }
 
+const MAX_TURN_ASK_CHARS: usize = 2000;
+
+fn append_ask_chunk(current: &mut String, chunk: &str) {
+    early::append_chunk_capped(current, chunk, MAX_TURN_ASK_CHARS);
+}
+
+/// The stored ask for a hands-free turn: its trimmed input transcription, capped, or the placeholder when no words arrived.
+fn turn_ask(transcript: &str) -> String {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return "Hands-free request".to_string();
+    }
+    let capped: String = trimmed.chars().take(MAX_TURN_ASK_CHARS).collect();
+    let capped = capped.trim();
+    if capped.is_empty() { "Hands-free request".to_string() } else { capped.to_string() }
+}
+
 fn finish_turn(app: &AppHandle, turn: Turn, view: &Arc<StdMutex<SessionView>>) {
     crate::turns::log_turn(&take_live_timing(view));
     let reply = turn.reply.trim().to_string();
     if reply.is_empty() {
         return;
     }
-    let asked = "Hands-free request".to_string();
+    let asked = turn_ask(&turn.ask);
     crate::memory::remember_chat(&asked, &reply);
     let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     crate::rewind::remember(app, crate::rewind::Answer { at_ms, overlay: turn.overlay, ask: asked, lines: turn.said });
@@ -1170,6 +1208,7 @@ async fn run_session(
             let _ = app.emit_to(&label, "companion://live", json!({ "active": true }));
         }
         crate::notch::emit_state(app, listen_state());
+        crate::jobs::deliver_undelivered_live(session);
         eprintln!("charlie live: hands-free listening");
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1369,6 +1408,7 @@ async fn receive_loop(
     let mut held: Held = Held::new();
     let mut transcript = String::new();
     let mut user_text = String::new();
+    let mut pending_ask = String::new();
     let mut partial = String::new();
     let mut sentence_at = 0u64;
     let mut response_open = false;
@@ -1402,6 +1442,7 @@ async fn receive_loop(
             reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
             handled_command = None;
             user_text.clear();
+            pending_ask.clear();
             partial.clear();
             allow_speech = true;
             suppress_post_tool_speech = false;
@@ -1506,6 +1547,7 @@ async fn receive_loop(
                 finish_turn(app, done, &view);
             }
             user_text.clear();
+            pending_ask.clear();
             partial.clear();
             allow_speech = true;
             force_speech.store(false, Ordering::Release);
@@ -1554,6 +1596,10 @@ async fn receive_loop(
                 crate::lock_recovering(&no_action).user_spoke();
                 append_partial(&mut partial, text);
                 early::append_chunk(&mut user_text, text);
+                match (response_open, turn.as_mut()) {
+                    (true, Some(current)) => append_ask_chunk(&mut current.ask, text),
+                    _ => append_ask_chunk(&mut pending_ask, text),
+                }
                 // The user's words as they speak, shown beside the pointer.
                 let _ = app.emit("companion://heard", partial.clone());
                 suppress_post_tool_speech = false;
@@ -1565,9 +1611,11 @@ async fn receive_loop(
                     VoiceCommand::Stop if handled_command != Some(VoiceCommand::Stop) => {
                         handled_command = Some(VoiceCommand::Stop);
                         crate::turns::note_stop_requested();
+                        crate::jobs::cancel_local_tasks();
                         reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
                         crate::lock_recovering(&no_action).interrupt();
                         user_text.clear();
+                        pending_ask.clear();
                         partial.clear();
                         allow_speech = true;
                         suppress_post_tool_speech = false;
@@ -1607,7 +1655,7 @@ async fn receive_loop(
             speaking = true;
             activity.set_speaking(true);
             if turn.is_none() {
-                turn = Some(begin_turn(&owner));
+                turn = Some(begin_turn(&owner, std::mem::take(&mut pending_ask)));
                 turn_active.store(true, Ordering::Release);
             }
             if let Some(parts) = content["modelTurn"]["parts"].as_array() {
@@ -1624,7 +1672,7 @@ async fn receive_loop(
             if let Some(text) = content["outputTranscription"]["text"].as_str() {
                 if turn.is_none() {
                     note_response_started(&view);
-                    turn = Some(begin_turn(&owner));
+                    turn = Some(begin_turn(&owner, std::mem::take(&mut pending_ask)));
                     turn_active.store(true, Ordering::Release);
                 }
                 let (played_now, pushed_now) = {
@@ -1637,7 +1685,7 @@ async fn receive_loop(
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    held.push_back((mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() }));
+                    held.push_back((mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }));
                     sentence_at = crate::lock_recovering(queue).pushed;
                 }
             }
@@ -1647,6 +1695,7 @@ async fn receive_loop(
             reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, false);
             handled_command = None;
             user_text.clear();
+            pending_ask.clear();
             partial.clear();
             allow_speech = true;
             suppress_post_tool_speech = false;
@@ -1661,6 +1710,7 @@ async fn receive_loop(
             handled_command = None;
             response_open = false;
             user_text.clear();
+            pending_ask.clear();
             partial.clear();
             allow_speech = true;
             force_speech.store(false, Ordering::Release);
@@ -1670,7 +1720,7 @@ async fn receive_loop(
             let rest = transcript.trim().to_string();
             transcript.clear();
             if !rest.is_empty() {
-                held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() }));
+                held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }));
             }
             if !speaking {
                 crate::lock_recovering(&owner).release();

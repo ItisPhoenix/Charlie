@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use super::typing::{inserted_keystrokes, readback_matches, typed_appeared, TypeMode};
 use crate::act::conditions::{parse_hex_color, At, Until};
 use crate::frame_gate::ChangedBox;
 use crate::platform::traits::{Snapshot as PlatformSnapshot, SnapshotRequest};
@@ -1226,6 +1227,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
             let text = step.text.as_deref().unwrap_or_default();
             let target = take_cached_target().map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?;
             if let Some(target) = target {
+                let focus_before = focused_descriptor();
                 let (px, py) = target.point;
                 let coordinate_click = step.id.is_none() && step.name.is_none();
                 let before = foreground();
@@ -1238,7 +1240,7 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
                 } else if step.id.is_some() {
                     sync_after_item_action();
                 }
-                std::thread::sleep(Duration::from_millis(60));
+                settle_focus_after_click(&focus_before, Duration::from_millis(60));
                 let clicked_point = Some((px, py));
                 super::stops::password_guard()?;
                 if let Some(point) = clicked_point {
@@ -1247,20 +1249,8 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
                         return Err(super::stops::refusal(stop));
                     }
                 }
-                // Typing into a chosen field replaces what it holds, like a person retyping an answer; "append" keeps it.
-                if step.state.as_deref() != Some("append") {
-                    super::input::send_global_hotkey(&["ctrl".into(), "a".into()])?;
-                    super::input::send_global_hotkey(&["delete".into()])?;
-                    if focused_text().is_some_and(|left| !left.trim().is_empty()) {
-                        super::input::send_global_hotkey(&["ctrl".into(), "end".into()])?;
-                        super::input::send_global_hotkey(&["ctrl".into(), "shift".into(), "home".into()])?;
-                        super::input::send_global_hotkey(&["delete".into()])?;
-                    }
-                }
-            } else {
-                super::stops::password_guard()?;
             }
-            type_verified_inner(text, false, &|| stop() || super::take_back::check().is_err(), false)
+            type_verified_inner(text, TypeMode::of(step), false, &|| stop() || super::take_back::check().is_err(), false)
         }
         "press" => {
             refuse_command_line()?;
@@ -1523,6 +1513,16 @@ fn uia_evidence(step: &Step, before: &StepSignals, after: &StepSignals, target_n
         && (step.action == "type" || !before.focused_value.is_empty() || !after.focused_value.is_empty())
     {
         evidence.push("focused_value_changed");
+    }
+    if step.action == "type" {
+        if let Some(typed) = step.text.as_deref() {
+            let mode = TypeMode::of(step);
+            if readback_matches(&before.focused_value, &after.focused_value, typed, mode)
+                || readback_matches(&before.target_value, &after.target_value, typed, mode)
+            {
+                evidence.push("typed_readback_matches");
+            }
+        }
     }
     if before.focused != after.focused && (names_target(&after.focused, target_name) || names_target(&before.focused, target_name)) {
         evidence.push("focus_changed");
@@ -2601,6 +2601,14 @@ fn ensure_same_window(step: &Step) -> Result<(), String> {
     same_window_verdict(fg, is_charlie(fg), listed).map_err(str::to_owned)
 }
 
+/// After clicking a field, waits only until focus visibly moves (bounded by the same cap as the old fixed pause).
+fn settle_focus_after_click(focus_before: &str, cap: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < cap && focused_descriptor() == focus_before {
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
 /// Terminals and the Run box execute what is typed, so typing there is a shell command.
 pub(crate) fn is_command_line_app(app: &str) -> bool {
     const COMMAND_LINES: [&str; 18] = [
@@ -2644,14 +2652,9 @@ fn refuse_command_line() -> Result<(), String> {
     }
 }
 
-/// Pure: caret positions the last pass added. A line break is one keystroke however the field stores it (\r\n, \n or a lone \r).
-fn inserted_keystrokes(before: &str, after: &str) -> usize {
-    let count = |s: &str| s.replace("\r\n", "\n").chars().count();
-    count(after).saturating_sub(count(before))
-}
-
 fn type_verified_inner(
     text: &str,
+    mode: TypeMode,
     allow_command_line: bool,
     stop: &dyn Fn() -> bool,
     retarget_charlie: bool,
@@ -2667,63 +2670,23 @@ fn type_verified_inner(
     if !allow_command_line {
         refuse_command_line()?;
     }
-    let count = text.chars().filter(|c| *c != '\r').count();
-    let before = focused_text().filter(|t| t.len() <= READ_BACK_LIMIT);
-    let prior_text = before.as_deref().is_some_and(|old| !old.trim().is_empty());
-    let prior_note = if prior_text {
-        " The field already contained text before typing; typing inserted at the cursor and did not clear it, so check the whole field."
-    } else {
-        ""
-    };
+    let password_focused = super::stops::password_focused_guard();
     let unicode_mode = typing_unicode_mode(text, foreground_is_notepad());
-    match super::input::send_text_paced(text, super::input::TYPE_PACE, !unicode_mode, stop) {
-        Ok(_) => {}
-        Err(0) => return Err("typing could not start".into()),
-        Err(_) => return Ok(format!("Typing stopped partway through {count} characters; check the field before typing again.")),
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    let (Some(before), Some(after)) = (before, focused_text()) else {
-        return Ok(format!("Typed {count} characters (the field could not be read back, or is too long to check)."));
+    let mut send_keys = |keys: &[&str]| -> Result<(), String> {
+        let owned: Vec<String> = keys.iter().map(|key| (*key).to_string()).collect();
+        super::input::send_global_hotkey(&owned)
     };
-    if typed_appeared(&before, &after, text) {
-        return Ok(format!("Typed {count} characters; read back and correct.{prior_note}"));
-    }
-    if unicode_mode {
-        return Ok(format!("Typed {count} characters, but the field did not read back with the exact text (the editor may have changed it); check it before typing again."));
-    }
-    // The run just inserted is the growth of the field; select exactly that run and type over it slowly.
-    // Retype only when exactly our keystrokes landed but some came out wrong. Any other change means
-    // someone else edited the field (the owner taking over): never select back and type over their edits.
-    if inserted_keystrokes(&before, &after) != count {
-        return Ok(format!("Typed {count} characters, but the field changed in other ways (perhaps edited by hand), so nothing was retyped; check it before typing again."));
-    }
-    let inserted = count;
-    if inserted > 40 {
-        return Ok(format!("Typed {count} characters; read back and check before typing again."));
-    }
-    for _ in 0..inserted {
-        super::input::send_global_hotkey(&["shift".to_string(), "arrowleft".to_string()])?;
-    }
-    if super::input::send_text_paced(text, super::input::SLOW_TYPE_PACE, true, stop).is_err() {
-        return Ok("The retype stopped partway; check the field before typing again.".into());
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    Ok(if focused_text().is_some_and(|now| typed_appeared(&before, &now, text)) {
-        format!("Typed {count} characters; the first pass came out wrong, so it was retyped slowly and now reads back correct.{prior_note}")
-    } else {
-        format!("Typed {count} characters and retyped once slowly, but the field still differs; check it.")
-    })
+    let mut read = || focused_text().filter(|value| value.len() <= super::typing::READ_BACK_LIMIT);
+    let mut send_text = |text: &str, slow: bool| -> Result<usize, usize> {
+        let (pace, real_keys) = if slow {
+            (super::input::SLOW_TYPE_PACE, true)
+        } else {
+            (super::input::TYPE_PACE, !unicode_mode)
+        };
+        super::input::send_text_paced(text, pace, real_keys, stop)
+    };
+    super::typing::type_verified(text, mode, password_focused, !unicode_mode, stop, &mut send_keys, &mut read, &mut send_text)
 }
-
-/// Pure: the typed text shows up once more than before, so text already in the field cannot pass for it.
-fn typed_appeared(before: &str, after: &str, typed: &str) -> bool {
-    let lines = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
-    let (before, after, typed) = (lines(before), lines(after), lines(typed));
-    !typed.is_empty() && after.matches(&typed).count() > before.matches(&typed).count()
-}
-
-/// Fields longer than this (bytes) are not read back: a long document would make every typing call slow.
-const READ_BACK_LIMIT: usize = 200_000;
 
 /// Multi-line text goes as unicode keystrokes unless the foreground window is WinUI Notepad, which drops unicode
 /// packets: real Enter key presses trigger web code editors' auto-indent and bracket handlers, while unicode inserts
@@ -3093,6 +3056,37 @@ impl Items {
 pub(crate) fn current_summary() -> Option<ScreenSummary> {
     let last = crate::lock_recovering(&LAST);
     last.as_ref().map(Snapshot::summary)
+}
+
+/// UIA state of one listed item, read for the task executor's separate screen check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ItemUiaState {
+    pub value: String,
+    pub selected: Option<bool>,
+    pub toggled: Option<bool>,
+    pub focused: bool,
+}
+
+/// Focused control value for read-back verification; password fields read as empty.
+pub(crate) fn focused_value_text() -> String {
+    crate::platform::com::on_com_thread(|| focused_text().unwrap_or_default())
+}
+
+/// Title of the front window, used to notice window changes in a task observation.
+pub(crate) fn current_window_title() -> String {
+    front_window().map(|window| title_of_window(window as isize)).unwrap_or_default()
+}
+
+/// Live UIA state for one listed item; None when it has no RuntimeId or state cannot be read.
+pub(crate) fn item_uia_state(id: usize) -> Option<ItemUiaState> {
+    let (root, runtime_id) = {
+        let last = crate::lock_recovering(&LAST);
+        let element = last.as_ref()?.elements.get(id.checked_sub(1)?)?;
+        let runtime_id = element.runtime_id.clone().filter(|id| !id.trim().is_empty())?;
+        (root_of(element.window), runtime_id)
+    };
+    let state = crate::platform::com::on_com_thread(move || background_uia().state(root, &runtime_id))?;
+    Some(ItemUiaState { value: state.value, selected: state.selected, toggled: state.toggled, focused: state.focused })
 }
 
 /// Latest diagnostic read for the live debug view; never used for acting.
@@ -4101,7 +4095,7 @@ impl super::background::Uia for SystemBackgroundUia {
         }
     }
 
-    fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<String, String> {
+    fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
             use windows::core::BSTR;
@@ -4123,7 +4117,7 @@ impl super::background::Uia for SystemBackgroundUia {
                     .SetValue(&BSTR::from(text))
                     .map_err(|error| format!("The field refused the text: {error}"))?;
             }
-            Ok(format!("Typed {} characters into {label}.", text.chars().count()))
+            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -4275,11 +4269,16 @@ fn find_runtime_element(root: isize, runtime_id: &str) -> Result<windows::Win32:
 #[cfg(windows)]
 fn uia_element(wanted: &str) -> Result<windows::Win32::UI::Accessibility::IUIAutomationElement, String> {
     use windows::core::VARIANT;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Accessibility::*;
     unsafe {
-        let automation = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|error| format!("UI Automation unavailable: {error}"))?;
-        let root = automation.GetRootElement().map_err(|error| format!("Desktop unavailable: {error}"))?;
+        let automation = automation().map_err(|error| format!("UI Automation unavailable: {error}"))?;
+        // Search under the front window, not the whole desktop: a desktop-wide name lookup costs about a
+        // second per call on a browser, and this runs before and after every verified step.
+        let root = match front_window().and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok()) {
+            Some(root) => root,
+            None => automation.GetRootElement().map_err(|error| format!("Desktop unavailable: {error}"))?,
+        };
         let condition = automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(wanted)).map_err(|error| format!("Control lookup failed: {error}"))?;
         let element = root.FindFirst(TreeScope_Descendants, &condition).map_err(|error| format!("Control lookup failed: {error}"))?;
         if element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true) {

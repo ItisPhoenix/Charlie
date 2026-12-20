@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeJob, jobElapsed, livePillHtml, type Job, type LiveListenState, type LivePillStatus } from "../src/livepill/model";
+import { activeJob, jobElapsed, JOB_RESULT_MS, livePillHtml, visibleJob, type Job, type LiveListenState, type LivePillStatus } from "../src/livepill/model";
 
 const running = (id: string, createdAt: number): Job => ({ id, task: `task ${id}`, status: "running", created_at: createdAt, runner: "brain" });
 const listen: LiveListenState = { kind: "listen", continuous: true, style: "always", cloud_audio: true, paused: false, screen_paused: false, output: "Earphones" };
@@ -106,6 +106,15 @@ describe("livepill view", () => {
     expect(html).toContain('aria-label="Running task &lt;b&gt;&quot;quoted&quot;&lt;/b&gt;, {&quot;r&quot;}, 0:01"');
   });
 
+  it("renders a running task's n/m progress and a pending data question", () => {
+    const job: Job = { id: "j3", task: "Fill the form", status: "running", created_at: 0, runner: "local", progress: "2/4", pending_question: "Please provide: Phone" };
+    const html = livePillHtml(null, job, 3_000);
+    expect(html).toContain("2/4");
+    expect(html).toContain("pill-job-progress");
+    expect(html).toContain("Please provide: Phone");
+    expect(html).toContain('aria-label="Running task Fill the form, local, 2/4, 0:03"');
+  });
+
   it("uses brain as the fallback runner label and hides controls for an inactive listen payload", () => {
     const job: Job = { id: "j", task: "Work", status: "running", created_at: 0 };
     const html = livePillHtml(null, job, 1_000);
@@ -172,5 +181,20 @@ describe("livepill view", () => {
     expect(html).toContain("Reconnecting in 2 s");
     expect(html).toContain("Summarize the open tabs");
     expect(html.indexOf("livepill-controls")).toBeLessThan(html.indexOf("livepill-job"));
+  });
+
+  it("shows a finished job's result briefly on the job row", () => {
+    const finished: Job = { id: "j1", task: "Research the report", status: "done", output: "The report is ready.", created_at: 1_000, updated_at: 5_000, runner: "hermes" };
+    expect(visibleJob([finished], 5_000 + JOB_RESULT_MS)?.id).toBe("j1");
+    expect(visibleJob([finished], 5_000 + JOB_RESULT_MS + 1)).toBeNull();
+    expect(visibleJob([finished, { ...finished, id: "again", status: "running", updated_at: 10_000 }], 10_000)?.id).toBe("again");
+    const html = livePillHtml(null, finished, 6_000);
+    expect(html).toContain("The report is ready.");
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-label="Task result Research the report, The report is ready."');
+    expect(html).not.toContain('data-action="job-cancel"');
+    const failed = livePillHtml(null, { ...finished, status: "failed", output: "network down" }, 6_000);
+    expect(failed).toContain("is-failed");
+    expect(failed).toContain("network down");
   });
 });

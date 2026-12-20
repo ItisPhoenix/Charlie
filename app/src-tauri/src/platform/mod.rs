@@ -1,3 +1,4 @@
+pub mod audio_device;
 pub mod audio_loopback;
 pub mod audio_output;
 pub mod capture_dxgi;

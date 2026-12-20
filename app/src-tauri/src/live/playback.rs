@@ -121,7 +121,7 @@ impl Drop for Speaker {
 fn play(queue: Arc<Mutex<Queue>>) -> Result<cpal::Stream, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
-    let default = host.default_output_device().ok_or("No speaker was found.")?;
+    let default = crate::platform::audio_device::default_output_device(&host).ok_or("No speaker was found.")?;
     match play_on(&default, queue.clone()) {
         Ok(stream) => Ok(stream),
         // The "follow the default" handle activates asynchronously and can fail (seen: RPC_E_CHANGED_MODE after a

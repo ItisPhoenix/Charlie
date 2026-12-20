@@ -220,11 +220,19 @@ fn apply_reposition(window: &tauri::WebviewWindow, size: (u32, u32)) {
     let _ = window.set_position(PhysicalPosition::new(pos.0, pos.1));
 }
 
+/// Hides the finished-job result row once its notice window ends.
+pub(crate) fn expire_notice_later(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(crate::jobs::RESULT_NOTICE_MS + 100)).await;
+        refresh(&app);
+    });
+}
+
 /// Recomputes visibility and rows from the latest Live state and jobs; runs on every state and job change.
 pub(crate) fn refresh(app: &AppHandle) {
     let _guard = crate::lock_recovering(&REFRESH);
     let (controls, was_shown, state, status) = snapshot(app);
-    let job_running = crate::jobs::any_active();
+    let job_running = crate::jobs::pill_job_active();
     let visible = should_show(controls, job_running);
     let rows = (controls, job_running);
     let Some(window) = app.get_webview_window(LABEL) else { return };
@@ -233,6 +241,7 @@ pub(crate) fn refresh(app: &AppHandle) {
         (runtime.rows, runtime.fit)
     };
     let _ = app.emit_to(LABEL, "livepill://state", &json!({ "listen": state, "status": status }));
+    let _ = app.emit_to(LABEL, "livepill://jobs", ());
     if visible && (!was_shown || rows != old_rows) {
         let (width, height) = fit.unwrap_or_else(|| pill_size(controls, job_running));
         let size = apply_size(&window, width, height);

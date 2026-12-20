@@ -390,6 +390,9 @@ fn input_loop(app: AppHandle) {
             crate::turns::note_stop_requested();
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
+        if keys.esc && !esc_was && !crate::act::sent_keys_lately() && crate::jobs::cancel_local_tasks() {
+            crate::turns::note_stop_requested();
+        }
         if keys.esc && !esc_was && crate::live::continuous_active() && !crate::act::sent_keys_lately() {
             crate::live::interrupt_continuous();
         }
@@ -871,7 +874,7 @@ impl TurnSink {
     }
 
     fn announce(&mut self, say: &str) {
-        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
     }
 
     fn spoke(&self) -> bool {
@@ -1049,6 +1052,7 @@ pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> R
 pub(crate) fn stop_locally(app: &AppHandle) {
     crate::turns::note_stop_requested();
     let _ = cancel_generation();
+    crate::jobs::cancel_local_tasks();
     crate::live::interrupt_continuous();
     crate::act::clear_resume();
     crate::live::clear_graphics(Some(app));
@@ -1347,7 +1351,8 @@ pub(crate) async fn ask_inner(
     let mut look_gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     let look_bytes = jpeg.as_ref().map_or(0, Vec::len);
     let _ = look_gate.observe(look_mode, pixel_signature.as_ref(), screen_summary.as_ref(), true, look_bytes);
-    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false };
+    let notices = if using_live { Vec::new() } else { crate::jobs::take_undelivered_for_classic() };
+    let input = crate::brain::TurnInput { history: history.unwrap_or_default(), text, wav, jpeg, circled, items, pixel_signature, screen: screen_summary, streamed, read_only: false, notices };
     let live = move || GENERATION.load(Ordering::Acquire) == generation;
     let mut sink = TurnSink::new(
         app.clone(),
@@ -1419,6 +1424,7 @@ pub(crate) async fn ask_inner(
                         fast_lane_logged = true;
                         Ok(())
                     } else {
+                        fallback.notices = crate::jobs::take_undelivered_for_classic();
                         crate::brain::turn(&app, fallback, live.clone(), hands.clone(), |line| sink.handle(line)).await
                     }
                 } else {

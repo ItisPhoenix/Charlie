@@ -8,6 +8,7 @@ pub(crate) mod refine;
 pub(crate) mod safety;
 pub(crate) mod stops;
 pub(crate) mod track;
+pub(crate) mod typing;
 
 /// Every act step action shared by Gemini Live and Classic, including local `assist` and `system`.
 /// `open` takes an app and, optionally, `text: a URL to open in it`.
@@ -1103,8 +1104,10 @@ fn run_background_steps(
 
 /// Mirrors the acting gate so observers (the fast lane, the comet) never take the lock themselves and race a real run.
 static ACTING_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Longest a step waits for the acting gate before reporting Charlie is busy.
+/// Longest a quick step waits for the acting gate before reporting Charlie is busy.
 const ACTING_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// A background task step yields between steps, so it waits much longer for its turn while the user acts.
+const ACTING_WAIT_BACKGROUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct Waiter {
     id: u64,
@@ -1189,7 +1192,8 @@ fn acting_gate() -> &'static Arc<ActingGate> {
 }
 
 fn acquire_acting(priority: ActingPriority, stop: &dyn Fn() -> bool) -> Result<ActingPermit, String> {
-    acting_gate().acquire(priority, stop, ACTING_WAIT)
+    let wait = if priority == ActingPriority::Background { ACTING_WAIT_BACKGROUND } else { ACTING_WAIT };
+    acting_gate().acquire(priority, stop, wait)
 }
 
 /// True while an action run holds the single acting lock (used to keep the local fast lane from overlapping it).

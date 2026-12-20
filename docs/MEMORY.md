@@ -39,9 +39,9 @@ Each turn's system prompt also carries the current **What Charlie can use right 
 ## What is saved to chats
 Finished conversations are added to local `chats` (`remember_chat`) once each:
 - Classic: each finished answer from every brain (ChatGPT, Claude and any compatible endpoint), stored from `companion_ask` with the asked text and spoken reply.
-- Live: each finished hands-free turn, stored as `Hands-free request` with its reply; Live's `delegate` Brain fallback is covered by delegated jobs below.
+- Live: each finished hands-free turn, stored with its accumulated input transcription as the ask (trimmed, capped at 2000 characters, and Rewind stores the same ask); `Hands-free request` is used only when no transcript arrived. Live's `delegate` Brain fallback is covered by delegated jobs below.
 - Delegated long tasks: Hermes runs and backup-brain jobs are stored once when they reach a terminal state (completion, failure or cancellation), guarded against double terminal transitions. The ask is `[Long task via Hermes] <task>` or `[Long task via backup brain] <task>`; the reply is the final result (trimmed, capped at 4000 characters, `Done.` when empty), `Failed: <short error>` or `Cancelled`. Ordinary local read-only jobs are not stored.
-- Sensitive turns: `remember_chat` runs `looks_sensitive` on both the ask and the reply. A sensitive turn is kept in local `chats` only, never sent to Hindsight, and logs only `skipped: sensitive` (never the text). Delegated jobs still drop sensitive tasks/results before storage as before.
+- Sensitive turns: the Hindsight chat mirror runs `looks_sensitive` on both the ask and the reply. A sensitive turn is kept in local `chats` only, never sent to Hindsight, and logs only `skipped: sensitive` (never the text). Delegated jobs still drop sensitive tasks/results before storage as before.
 
 When Hindsight is connected and `auto_retain` is on (default), each stored chat is retained in the background with `document_id` `charlie-chat-{id}`, `context`, `tags` (`retain_tags`; delegated tasks also get `kind:task`) and metadata (`writer: charlie`, `app_version`), or queued locally if the 3 s request cannot be sent.
 

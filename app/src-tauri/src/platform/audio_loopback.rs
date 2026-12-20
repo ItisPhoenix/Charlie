@@ -109,6 +109,8 @@ impl BeatDetector {
 }
 
 /// Read-only WASAPI loopback of the default playback endpoint (never the microphone).
+/// Callers must run inside `platform::com::on_com_thread` (MTA); the struct and its COM pointers
+/// stay on that thread.
 #[cfg(windows)]
 pub(crate) struct LoopbackStream {
     client: windows::Win32::Media::Audio::IAudioClient,
@@ -118,7 +120,6 @@ pub(crate) struct LoopbackStream {
     block_align: usize,
     bytes_per_sample: usize,
     float_samples: bool,
-    _com: crate::platform::com::ApartmentGuard,
 }
 
 #[cfg(windows)]
@@ -129,7 +130,6 @@ impl LoopbackStream {
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         };
         use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-        let _com = crate::platform::com::ApartmentGuard::enter_mta();
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|error| format!("audio loopback unavailable: {error}"))?;
@@ -177,7 +177,6 @@ impl LoopbackStream {
             block_align,
             bytes_per_sample,
             float_samples,
-            _com,
         })
     }
 
@@ -352,20 +351,22 @@ mod tests {
     #[test]
     #[ignore = "reads the live system playback loopback"]
     fn probe_loopback_open() {
-        let mut stream = LoopbackStream::open().expect("loopback open");
-        let mut mono = Vec::new();
-        let started = std::time::Instant::now();
-        let mut frames = 0usize;
-        while started.elapsed() < std::time::Duration::from_millis(150) {
-            frames += stream.read_mono(&mut mono, 4096).expect("loopback read");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        println!(
-            "loopback open at {} Hz, read {} frame(s) in {} ms",
-            stream.sample_rate(),
-            frames,
-            started.elapsed().as_millis()
-        );
+        crate::platform::com::on_com_thread(|| {
+            let mut stream = LoopbackStream::open().expect("loopback open");
+            let mut mono = Vec::new();
+            let started = std::time::Instant::now();
+            let mut frames = 0usize;
+            while started.elapsed() < std::time::Duration::from_millis(150) {
+                frames += stream.read_mono(&mut mono, 4096).expect("loopback read");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            println!(
+                "loopback open at {} Hz, read {} frame(s) in {} ms",
+                stream.sample_rate(),
+                frames,
+                started.elapsed().as_millis()
+            );
+        });
     }
 
     #[test]

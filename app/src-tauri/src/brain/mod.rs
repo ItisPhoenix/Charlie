@@ -282,6 +282,8 @@ pub(crate) struct TurnInput {
     pub streamed: bool,
     /// Background jobs answer without acting on the PC.
     pub read_only: bool,
+    /// Finished background-job results waiting to be told to the user in this turn.
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +300,8 @@ pub(crate) struct Line {
     pub ui: Vec<crate::draw::ui_kit::ValidatedUiOp>,
     /// Optional short follow-up suggestions.
     pub next: Vec<String>,
+    /// Long-task action: one local-executor job with goal, optional checklist and needed data.
+    pub task: Option<crate::executor::TaskSpec>,
 }
 
 /// Accepts https anywhere and plain http only on this PC or the local network; keeps the path (Gemini's lives under /v1beta/openai).
@@ -571,6 +575,16 @@ pub(crate) fn reply_schema() -> Value {
     }
     let base_step = step.clone();
     step["properties"]["steps"] = json!({ "type": "array", "items": base_step });
+    let task = json!({
+        "type": "object",
+        "properties": {
+            "goal": text,
+            "checklist": { "type": "array", "items": text },
+            "data_needed": { "type": "array", "items": text },
+        },
+        "required": ["goal"],
+        "additionalProperties": false,
+    });
     json!({
         "type": "object",
         "properties": {
@@ -579,6 +593,7 @@ pub(crate) fn reply_schema() -> Value {
             "scene3d": { "type": "array", "items": scene },
             "ui": { "type": "array", "items": ui_op },
             "act": { "type": "array", "items": step },
+            "task": task,
             "next": { "type": "array", "items": text },
         },
         "required": ["say"],
@@ -702,6 +717,17 @@ fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &st
         system.push_str("\n\nWhat Charlie remembers (use only when relevant):\n");
         system.push_str(memory.trim());
     }
+    if !input.notices.is_empty() {
+        system.push_str("\n\nBackground task results the user has not seen yet (mention them briefly in your reply):\n");
+        for notice in &input.notices {
+            let notice = notice.trim();
+            if !notice.is_empty() {
+                system.push_str("- ");
+                system.push_str(notice);
+                system.push('\n');
+            }
+        }
+    }
     let mut messages = vec![json!({ "role": "system", "content": system })];
     let turns = if local { LOCAL_HISTORY_TURNS } else { HISTORY_TURNS };
     for (ask, reply) in recent_within(&input.history, turns) {
@@ -781,6 +807,8 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
         ui: Vec<Value>,
         #[serde(default)]
         next: Vec<String>,
+        #[serde(default)]
+        task: Option<Value>,
     }
     match serde_json::from_str::<Wire>(line) {
         Ok(wire) => {
@@ -807,17 +835,19 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
                 .filter(|item| !item.is_empty())
                 .take(4)
                 .collect();
-            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || !scene.is_empty() || !ui.is_empty()).then(|| Line {
+            let task = wire.task.and_then(|value| crate::executor::TaskSpec::parse(&value).ok());
+            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || !scene.is_empty() || !ui.is_empty() || task.is_some()).then(|| Line {
                 say: wire.say.trim().to_string(),
                 draw,
                 act: wire.act,
                 scene,
                 ui,
                 next,
+                task,
             })
         }
         Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() }),
+        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }),
     }
 }
 
@@ -1191,11 +1221,15 @@ where
     let mut verified: Option<crate::act::VerifyOutcome> = None;
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());
+        let mut tasks: Vec<crate::executor::TaskSpec> = Vec::new();
         let mut said = String::new();
         let current_outcome = verified;
         let mut take = |mut line: Line| {
             if !input.read_only {
                 steps.append(&mut line.act);
+                if let Some(task) = line.task.take() {
+                    tasks.push(task);
+                }
             }
             if has_visible_output(&line) {
                 let outcome = if line.act.is_empty() { current_outcome } else { None };
@@ -1292,6 +1326,13 @@ where
             }
         }
         lines.finish().into_iter().for_each(&mut take);
+        if !tasks.is_empty() {
+            for spec in tasks.drain(..) {
+                let job = crate::jobs::enqueue_local_task(app, spec, None, "", "")?;
+                crate::jobs::start_delegate_job(app, &job.id);
+            }
+            break;
+        }
         if round == ACT_ROUNDS {
             let leftover: Vec<crate::act::Step> = std::mem::take(&mut steps)
                 .iter()
@@ -1303,7 +1344,7 @@ where
                 let done = if said.trim().is_empty() { "did what I could" } else { said.trim() };
                 let report = crate::act::round_cap_report(done, &leftover);
                 spoken += 1;
-                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
             }
             break;
         }
@@ -1331,6 +1372,80 @@ where
         return Err("The brain sent no reply.".into());
     }
     Ok(())
+}
+
+/// Planner prompt shared by every text brain for long-task steps.
+const TASK_PLANNER_SYSTEM: &str = "You plan local desktop steps for one sub-goal of a long task. \
+Reply with one JSON object only, no markdown fences: {\"steps\":[act step objects],\"completes\":true}. \
+Use only ids and exact names from the screen list; never invent coordinates for named controls. \
+Keep to 1 to 8 steps for the current sub-goal. Optional per-step \"expect\" is text that should appear or read back. \
+Add \"need_data\":[\"field\"] when form fields are still needed. \
+Never plan typing a password, card number or CAPTCHA; return {\"steps\":[],\"needs_manual\":true} instead.";
+
+/// Asks the active text brain (or Gemini Live's configured backup brain) for the next few task steps.
+pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<String, String> {
+    let settings = load_settings(app);
+    let mut effective = settings.clone();
+    if effective.brain_kind == BrainKind::GeminiLive {
+        let choice = adapter::configured_backup(&settings).ok_or_else(|| {
+            "Long tasks need a backup brain: choose one in Settings, Brain, Long tasks and backup.".to_string()
+        })?;
+        effective.brain_kind = choice.kind;
+    }
+    match effective.brain_kind {
+        BrainKind::Cloud | BrainKind::Local => {
+            if effective.provider != Provider::Compatible {
+                return Err("Long tasks need an OpenAI-compatible brain or a connected CLI.".into());
+            }
+            let base = endpoint(&effective.base_url)?;
+            if effective.model.trim().is_empty() || base.is_empty() {
+                return Err("Long tasks need a model in Settings, Brain.".into());
+            }
+            let key = (origin(&effective.base_url) == origin(&base)).then(|| load_key(app)).flatten();
+            let local = is_local_endpoint(&base) || effective.brain_kind == BrainKind::Local;
+            let mut body = json!({
+                "model": effective.model,
+                "messages": [
+                    { "role": "system", "content": TASK_PLANNER_SYSTEM },
+                    { "role": "user", "content": prompt },
+                ],
+                "max_tokens": if local { 700 } else { 1200 },
+                "stream": false,
+                "temperature": 0,
+            });
+            if local {
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            let timeout = std::time::Duration::from_secs(if local { 30 } else { 45 });
+            let request = http().post(format!("{base}/chat/completions")).timeout(timeout).json(&body);
+            let response = with_key(request, key, &base)
+                .send()
+                .await
+                .map_err(|error| format!("Could not reach the brain: {}", redact(&error.to_string())))?;
+            let response = checked(response).await?;
+            let reply: Value = response
+                .json()
+                .await
+                .map_err(|error| format!("The brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+            let content = reply
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+                .ok_or_else(|| "The brain did not answer with a task plan.".to_string())?;
+            Ok(content.to_string())
+        }
+        BrainKind::Cli => {
+            if effective.provider == Provider::Compatible {
+                return Err("Long tasks need a connected CLI brain.".into());
+            }
+            let data = data_dir(app)?;
+            let mut feed = String::new();
+            cli::plan(effective.provider, &effective.cli_model, &data, TASK_PLANNER_SYSTEM, prompt, &mut |text| feed.push_str(text)).await?;
+            Ok(feed)
+        }
+        BrainKind::GeminiLive => Err("Long tasks need a backup brain: choose one in Settings, Brain, Long tasks and backup.".into()),
+    }
 }
 
 /// Classic voice transcript: one local STT pass before any brain request.
@@ -1609,9 +1724,9 @@ mod tests {
         assert!(got[0].say.is_empty() && got[0].draw.is_empty());
         assert_eq!(got[0].scene.len(), 1);
         assert!(has_visible_output(&got[0]));
-        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], scene: Vec::new(), ui: Vec::new(), next: Vec::new() };
+        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
         assert!(!has_visible_output(&act_only));
-        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() };
+        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
         assert!(has_visible_output(&marks_only));
     }
 
@@ -1642,7 +1757,7 @@ mod tests {
     #[test]
     fn a_chat_sends_its_latest_exchanges_in_order_and_clipped() {
         let history = (0..12).map(|i| Exchange { ask: format!("q{i}"), reply: if i == 11 { "x".repeat(5000) } else { format!("a{i}") } }).collect();
-        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = TurnInput { history, text: Some("now".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let messages = request_body_for("m", &messages_for(&input, "", "", "", false), false, false)["messages"].as_array().unwrap().clone();
         assert_eq!(messages.len(), 1 + 2 * HISTORY_TURNS + 1);
         assert_eq!(messages[1]["content"], "q2");
@@ -1653,7 +1768,7 @@ mod tests {
 
     #[test]
     fn classic_system_prompt_carries_capabilities_block_next_to_memory() {
-        let input = TurnInput { history: Vec::new(), text: Some("hello".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: Some("hello".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let block = "What Charlie can use right now:\n- Memory: local memory only (Hindsight not connected) - use assist recall.";
         let messages = messages_for(&input, "- Fact: Likes tea", block, "", false);
         let system = messages[0]["content"].as_str().unwrap();
@@ -1668,8 +1783,29 @@ mod tests {
     }
 
     #[test]
+    fn classic_prompt_includes_undelivered_job_results() {
+        let input = TurnInput {
+            history: Vec::new(),
+            text: Some("hello".into()),
+            wav: None,
+            jpeg: None,
+            circled: None,
+            items: None,
+            pixel_signature: None,
+            screen: None,
+            streamed: false,
+            read_only: false,
+            notices: vec!["Background task \"research\" finished. Result: Report ready.".into()],
+        };
+        let messages = messages_for(&input, "", "", "", false);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("Background task results the user has not seen yet"), "{system}");
+        assert!(system.contains("Result: Report ready."), "{system}");
+    }
+
+    #[test]
     fn request_carries_screen_and_circled_area_without_raw_audio() {
-        let input = TurnInput { history: Vec::new(), text: Some("what is this".into()), wav: None, jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: Some("what is this".into()), wav: None, jpeg: Some(vec![3]), circled: Some((10.0, 20.0, 30.0, 40.0)), items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let body = request_body_for("m", &messages_for(&input, "", "", "", false), false, false);
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("x=10 y=20 w=30 h=40"));
@@ -1919,6 +2055,24 @@ mod tests {
     }
 
     #[test]
+    fn classic_task_action_parses_and_schema_exposes_task() {
+        let line = parse_line(r#"{"say":"On it.","task":{"goal":"Fill the form","checklist":["Enter email","Submit"],"data_needed":["email"]}}"#).expect("task line");
+        let task = line.task.expect("task parsed");
+        assert_eq!(task.goal, "Fill the form");
+        assert_eq!(task.checklist, vec!["Enter email", "Submit"]);
+        assert_eq!(task.data_needed, vec!["email"]);
+        let task_only = parse_line(r#"{"task":{"goal":"Fill the form"}}"#).expect("task-only line");
+        assert!(task_only.say.is_empty() && task_only.task.is_some());
+        assert!(parse_line(r#"{"task":{"goal":" "}}"#).is_none(), "invalid task alone is dropped");
+        let schema = reply_schema();
+        let task_schema = &schema["properties"]["task"];
+        assert_eq!(task_schema["required"], json!(["goal"]));
+        assert_eq!(task_schema["properties"]["checklist"]["items"]["type"], "string");
+        assert_eq!(task_schema["properties"]["data_needed"]["items"]["type"], "string");
+        assert_eq!(task_schema["additionalProperties"], false);
+    }
+
+    #[test]
     fn classic_schema_shares_actions_states_and_strict_args() {
         let schema = reply_schema();
         let step = &schema["properties"]["act"]["items"];
@@ -2054,6 +2208,7 @@ mod tests {
             screen: None,
             streamed: false,
             read_only: false,
+            notices: Vec::new(),
         };
         let local = messages_for(&input, "", "", "", true);
         assert_eq!(local.len(), 1 + 2 * 2 + 1, "local keeps only the last two exchanges");

@@ -88,7 +88,8 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   min-width: 0;
   padding: 0 6px 0 10px;
 }
-.pill-job-spin { flex: none; color: var(--ink-acc); }
+.pill-job-spin, .pill-job-check { flex: none; color: var(--ink-acc); }
+.pill-job-result.is-failed .pill-job-check { color: var(--ink-colour-danger); }
 .pill-job-task {
   flex: 1 1 auto;
   min-width: 0;
@@ -112,6 +113,17 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   text-overflow: ellipsis;
 }
 .pill-job-runner:empty { display: none; }
+.pill-job-progress {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ink-accSoft);
+  color: var(--ink-accFg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pill-job-question { color: var(--ink-amberFg); }
 .pill-job-elapsed {
   flex: none;
   color: var(--ink-pFg2);

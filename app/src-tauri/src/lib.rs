@@ -18,6 +18,7 @@ mod dictation;
 mod downloads;
 mod echo;
 mod explore;
+mod executor;
 #[allow(dead_code)] mod fast_lane;
 #[allow(dead_code)] mod hermes;
 mod icon_detect;

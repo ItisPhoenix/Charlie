@@ -235,7 +235,7 @@ fn quiet_dir(data: &std::path::Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn command(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path, image: Option<&std::path::Path>) -> Command {
+fn command(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path, image: Option<&std::path::Path>, system_prompt: &str) -> Command {
     let mut cmd = Command::new(exe);
     cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -247,7 +247,7 @@ fn command(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path,
     match provider {
         Provider::Claude => {
             cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-            cmd.args(["--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence", "--system-prompt", super::PROMPT]);
+            cmd.args(["--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence", "--system-prompt", system_prompt]);
         }
         _ => {
             cmd.args(["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only"]);
@@ -290,16 +290,30 @@ pub(crate) async fn reply(provider: Provider, model: &str, data: &std::path::Pat
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
     }
-    let outcome = run(provider, exe, model, &dir, shot.as_deref(), prompt, image, live, feed).await;
+    let outcome = run(provider, exe, model, &dir, shot.as_deref(), prompt, image, live, feed, super::PROMPT).await;
     if let Some(path) = shot {
         let _ = tauri::async_runtime::spawn_blocking(move || std::fs::remove_file(path)).await;
     }
     outcome
 }
 
+/// One planning round: the CLI runs with a small planner system prompt and returns its JSON text.
+pub(crate) async fn plan(
+    provider: Provider,
+    model: &str,
+    data: &std::path::Path,
+    system_prompt: &str,
+    prompt: &str,
+    feed: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    let exe = find(provider).ok_or_else(|| missing(provider))?;
+    let dir = quiet_dir(data)?;
+    run(provider, exe, model, &dir, None, prompt.to_string(), None, &|| true, feed, system_prompt).await
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path, shot: Option<&std::path::Path>, prompt: String, image: Option<Vec<u8>>, live: &impl Fn() -> bool, feed: &mut impl FnMut(&str)) -> Result<(), String> {
-    let mut child = command(provider, exe, model, dir, shot).spawn().map_err(|e| format!("Could not start the brain: {e}"))?;
+async fn run(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path, shot: Option<&std::path::Path>, prompt: String, image: Option<Vec<u8>>, live: &impl Fn() -> bool, feed: &mut impl FnMut(&str), system_prompt: &str) -> Result<(), String> {
+    let mut child = command(provider, exe, model, dir, shot, system_prompt).spawn().map_err(|e| format!("Could not start the brain: {e}"))?;
     let tree = job::Tree::hold(&child);
     let stdin = match provider {
         Provider::Claude => {
@@ -309,7 +323,7 @@ async fn run(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Pat
             }
             format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }))
         }
-        _ => format!("{}\n\n{prompt}", super::PROMPT),
+        _ => format!("{system_prompt}\n\n{prompt}"),
     };
     let mut pipe = child.stdin.take().ok_or("The brain has no input.")?;
     let stdout = child.stdout.take().ok_or("The brain has no output.")?;
@@ -467,7 +481,7 @@ mod tests {
         let (jpeg, _, frame) = crate::platform::screen_capture::capture_question(monitor).expect("capture");
         let items = crate::act::use_items(Some(crate::act::screen_items(monitor, frame.as_ref(), &crate::act::Focus::default()))).unwrap();
         let ask = std::env::var("CHARLIE_ASK").unwrap_or_else(|_| "Name one thing you see on my screen and circle it.".into());
-        let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items), pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = super::super::TurnInput { history: Vec::new(), text: Some(ask), wav: None, jpeg: Some(jpeg), circled: None, items: Some(items), pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let messages = super::super::messages_for(&input, "", "", "", false);
         let data = std::env::temp_dir().join("charlie-cli-smoke");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();

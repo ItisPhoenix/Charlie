@@ -318,6 +318,19 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
         }),
         json!({
+            "name": "task",
+            "description": "Runs a long multi-step UI job (forms, many clicks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick single actions stay on act.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "goal": { "type": "STRING", "description": "The outcome to achieve, in the user's words." },
+                    "checklist": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional ordered sub-goals." },
+                    "data_needed": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional form field names the task needs; filled from memory, missing ones asked once." },
+                },
+                "required": ["goal"],
+            },
+        }),
+        json!({
             "name": "check",
             "description": "Checks locally whether an action is done and whether a plan is stale before acting again.",
             "parameters": {
@@ -389,22 +402,22 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
                 "required": ["task", "needs_screen"],
             },
         }));
-        tools.push(json!({
-            "name": "delegate_reply",
-            "description": "Answers a pending Hermes question for a delegated job using what the user said; ask the user only if you cannot answer.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "job_id": { "type": "STRING" },
-                    "answer": { "type": "STRING" },
-                },
-                "required": ["job_id", "answer"],
-            },
-        }));
     }
+    tools.push(json!({
+        "name": "delegate_reply",
+        "description": "Answers a pending question for a local task or delegated job using what the user said; ask the user only if you cannot answer.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "job_id": { "type": "STRING" },
+                "answer": { "type": "STRING" },
+            },
+            "required": ["job_id", "answer"],
+        },
+    }));
     if options.non_blocking {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("draw" | "draw3d" | "delegate")) {
+            if matches!(tool["name"].as_str(), Some("draw" | "draw3d" | "delegate" | "task")) {
                 tool["behavior"] = json!("NON_BLOCKING");
             }
         }

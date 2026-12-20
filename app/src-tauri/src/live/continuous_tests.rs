@@ -14,6 +14,7 @@ fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
         scene: Vec::new(),
         ui: Vec::new(),
         next: Vec::new(),
+        task: None,
     };
     let draw = crate::brain::draw_payload(mark.draw.clone(), "live-7-0").expect("valid mark payload");
     let payload = line_payload(7, &mark, Some(draw), Vec::new());
@@ -29,7 +30,7 @@ fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
     let recipe = args.get("scene").cloned().unwrap_or_else(|| args.clone());
     let validated = serde_json::from_value::<RawScene3d>(recipe).ok().and_then(|raw| validate_scene_3d(raw).ok()).expect("valid scene");
     let built = build_draw3d_payload(&validated, "live-7-0-3d-0");
-    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], ui: Vec::new(), next: Vec::new() };
+    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], ui: Vec::new(), next: Vec::new(), task: None };
     let payload = line_payload(7, &scene_line, None, vec![built]);
     assert_eq!(payload["scene"][0]["canvasWidth"], 1280.0);
     assert_eq!(payload["scene"][0]["scene"]["parts"][0]["shape"], "box");
@@ -745,6 +746,28 @@ fn typing_a_reference_is_left_to_gemini() {
 fn quota_refusals_wait_ten_minutes() {
     assert!(super::is_quota_error("Gemini Live refused (1011): You exceeded your current quota, please check your plan"));
     assert!(!super::is_quota_error("Gemini Live refused (1011): This model is currently experiencing high demand"));
+}
+
+#[test]
+fn turn_ask_uses_transcript_chunks_trimmed_capped_and_placeholder_only_when_empty() {
+    assert_eq!(turn_ask("   "), "Hands-free request");
+    let mut ask = String::new();
+    append_ask_chunk(&mut ask, "  open ");
+    append_ask_chunk(&mut ask, "notepad  ");
+    assert_eq!(turn_ask(&ask), "open notepad");
+    assert_eq!(turn_ask("  what is on my screen  "), "what is on my screen");
+    let long = "é".repeat(MAX_TURN_ASK_CHARS + 50);
+    let capped = turn_ask(&long);
+    assert_eq!(capped.chars().count(), MAX_TURN_ASK_CHARS);
+    let mut accumulated = String::new();
+    append_ask_chunk(&mut accumulated, &long);
+    assert_eq!(accumulated.chars().count(), MAX_TURN_ASK_CHARS, "accumulation is capped while keeping the beginning");
+    assert_eq!(turn_ask(&accumulated).chars().count(), MAX_TURN_ASK_CHARS);
+    let mut cumulative = String::new();
+    append_ask_chunk(&mut cumulative, "hello");
+    append_ask_chunk(&mut cumulative, "hello world");
+    assert_eq!(turn_ask(&cumulative), "hello world", "cumulative transcription snapshots replace the partial");
+    assert!(crate::memory::looks_sensitive(&turn_ask("my password is hunter2")), "the stored ask keeps words the sensitive filter checks");
 }
 
 #[test]

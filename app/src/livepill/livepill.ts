@@ -7,7 +7,7 @@ import { applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../notch/notch.css";
 import "./livepill.css";
-import { activeJob, jobElapsed, livePillHtml, type Job, type LiveListenState, type LivePillSnapshot, type LivePillState, type LivePillStatus } from "./model";
+import { jobElapsed, livePillHtml, visibleJob, type Job, type LiveListenState, type LivePillSnapshot, type LivePillState, type LivePillStatus } from "./model";
 
 const JOB_POLL_MS = 1000;
 const MOVE_SAVE_MS = 250;
@@ -30,10 +30,10 @@ export function startLivePill(): void {
   const statusKey = (status: LivePillStatus | null): string => (status ? JSON.stringify(status) : "");
 
   const render = (): void => {
-    const key = `${JSON.stringify(liveState)}\n${statusKey(statusState)}\n${statusOpen ? "1" : "0"}\n${job ? `${job.id}\n${job.task}\n${job.runner ?? ""}` : ""}`;
+    const key = `${JSON.stringify(liveState)}\n${statusKey(statusState)}\n${statusOpen ? "1" : "0"}\n${job ? `${job.id}\n${job.task}\n${job.status}\n${job.output ?? ""}\n${job.runner ?? ""}\n${job.updated_at ?? ""}\n${job.progress ?? ""}\n${job.pending_question ?? ""}` : ""}`;
     if (key === shownKey) {
       const elapsed = root.querySelector<HTMLElement>(".pill-job-elapsed");
-      if (elapsed && job) elapsed.textContent = jobElapsed(job, Date.now());
+      if (elapsed && job?.status === "running") elapsed.textContent = jobElapsed(job, Date.now());
       return;
     }
     shownKey = key;
@@ -72,7 +72,7 @@ export function startLivePill(): void {
     void invoke<Job[]>("jobs_list")
       .then(
         (jobs) => {
-          job = activeJob(jobs);
+          job = visibleJob(jobs, Date.now());
           render();
         },
         () => undefined,
@@ -125,6 +125,7 @@ export function startLivePill(): void {
 
   void listen<LivePillState>("livepill://state", ({ payload }) => applyPillState(payload));
   void listen<boolean>("livepill://visibility", ({ payload }) => setVisible(payload));
+  void listen("livepill://jobs", () => refreshJobs());
   void invoke<LivePillSnapshot>("live_pill_state").then(
     (snapshot) => {
       if (statusKey(snapshot.status) !== statusKey(statusState)) statusOpen = false;
@@ -151,7 +152,7 @@ export function startLivePill(): void {
       if (id) {
         void invoke<Job[]>("jobs_cancel", { id }).then(
           (jobs) => {
-            job = activeJob(jobs);
+            job = visibleJob(jobs, Date.now());
             render();
           },
           () => undefined,

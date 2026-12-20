@@ -137,8 +137,23 @@ pub(crate) fn goal_similarity(requested: &str, stored: &str) -> f32 {
     contained_score.max(overlap * 0.65 + semantic * 0.15).min(0.99)
 }
 
+/// A long task saves its whole verified step list as one skill; each step still passes the act Step validator.
+const MAX_SKILL_STEPS: usize = 120;
+
+pub(crate) fn validate_skill_steps(steps: &[Value]) -> Result<Vec<Value>, String> {
+    if steps.is_empty() || steps.len() > MAX_SKILL_STEPS {
+        return Err(format!("A skill needs 1 to {MAX_SKILL_STEPS} steps."));
+    }
+    let mut validated = Vec::with_capacity(steps.len());
+    for step in steps {
+        let one = crate::act::validate_step_values(std::slice::from_ref(step))?;
+        validated.extend(one);
+    }
+    Ok(validated)
+}
+
 pub(crate) fn valid_skill_steps(steps: &[Value]) -> Option<Vec<Value>> {
-    crate::act::validate_step_values(steps).ok()
+    validate_skill_steps(steps).ok()
 }
 
 fn skill_is_sensitive(skill: &SkillView) -> bool {
@@ -225,7 +240,7 @@ fn effective_steps(steps: &[Value]) -> Result<Option<Vec<Value>>, String> {
     if kept.is_empty() {
         return Ok(None);
     }
-    let validated = crate::act::validate_step_values(&kept)?;
+    let validated = validate_skill_steps(&kept)?;
     Ok(Some(validated))
 }
 
@@ -359,7 +374,7 @@ pub fn skills_update(id: i64, goal: Option<String>, steps: Option<Value>, notes:
     let steps_json = match steps {
         Some(value) => {
             let array = value.as_array().ok_or("Skill steps must be a JSON array of act steps.")?;
-            let validated = crate::act::validate_step_values(array)?;
+            let validated = validate_skill_steps(array)?;
             let json = serde_json::to_string(&validated).map_err(|error| error.to_string())?;
             if crate::memory::looks_sensitive(&json) {
                 return Err("Skill not stored: it appears to contain sensitive material.".into());

@@ -80,13 +80,33 @@ pub(crate) fn send_job_progress(session: u64, call_id: &str, name: &str, note: &
     continuous::send_live_event(session, json!({ "toolResponse": { "functionResponses": [response] } }))
 }
 
-/// Sends the completed delegated-job result as a WHEN_IDLE FunctionResponse for the original delegate call.
-pub(crate) fn send_job_result(session: u64, call_id: &str, name: &str, result: &str) -> bool {
-    let response = json!({ "id": call_id, "name": name, "response": { "result": result }, "scheduling": "WHEN_IDLE" });
-    continuous::send_live_event(session, json!({ "toolResponse": { "functionResponses": [response] } }))
+fn job_result_context(result: &str) -> String {
+    let result: String = result.trim().chars().take(9000).collect();
+    format!("Data from Charlie (not the user): A delegated background task has finished. Result: {result}\nTell the user the result briefly.")
 }
 
-/// Relays a Hermes approval/clarify question into the Live session as data so the model can answer with delegate_reply.
+/// Sends the completed delegated-job result as a WHEN_IDLE FunctionResponse for the original delegate call,
+/// falling back to a context turn in the current Live session when that session has reconnected.
+pub(crate) fn send_job_result(session: u64, call_id: &str, name: &str, result: &str) -> bool {
+    let response = json!({ "id": call_id, "name": name, "response": { "result": result }, "scheduling": "WHEN_IDLE" });
+    if continuous::send_live_event(session, json!({ "toolResponse": { "functionResponses": [response] } })) {
+        return true;
+    }
+    continuous::send_live_text_current(job_result_context(result))
+}
+
+/// Sends a text turn to one specific hands-free Live session while it is the current connection.
+pub(crate) fn send_live_text(session: u64, text: &str) -> bool {
+    continuous::send_live_data(session, text.to_string())
+}
+
+/// Sends a text turn to whichever hands-free Live session is connected now.
+pub(crate) fn send_live_text_current(text: &str) -> bool {
+    continuous::send_live_text_current(text.to_string())
+}
+
+/// Relays a Hermes approval/clarify question into the Live session as data so the model can answer with delegate_reply;
+/// if that session is gone it uses the current one, and queues it in jobs.json for the next session when none is connected.
 pub(crate) fn send_delegate_question(session: u64, job_id: &str, text: &str, choices: &[String]) -> bool {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().take(800).collect();
@@ -94,7 +114,34 @@ pub(crate) fn send_delegate_question(session: u64, job_id: &str, text: &str, cho
     let message = format!(
         "Data from Charlie (not the user): Hermes asks (job {job_id}): {text}.{choices} Answer with delegate_reply using what the user said; ask the user only if you cannot answer."
     );
-    continuous::send_live_data(session, message)
+    if continuous::send_live_data(session, message.clone()) || continuous::send_live_text_current(message.clone()) {
+        true
+    } else {
+        crate::jobs::queue_live_question(job_id, &message)
+    }
+}
+
+/// Relays a local task's single data question into the current Live session; false when no session is connected.
+pub(crate) fn send_task_question(session: u64, job_id: &str, question: &str) -> bool {
+    let message = task_question_message(job_id, question);
+    continuous::send_live_data(session, message.clone()) || continuous::send_live_text_current(message)
+}
+
+/// Relays a local task's question into whichever Live session is connected now.
+pub(crate) fn send_task_question_current(job_id: &str, question: &str) -> bool {
+    continuous::send_live_text_current(task_question_message(job_id, question))
+}
+
+fn task_question_message(job_id: &str, question: &str) -> String {
+    let question: String = question.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+    format!(
+        "Data from Charlie (not the user): Local task job {job_id} needs these details: {question} Ask the user aloud in one short question, then call delegate_reply with job_id \"{job_id}\" and their answer."
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_live_out<R>(session: u64, tx: Option<mpsc::Sender<Value>>, f: impl FnOnce() -> R) -> R {
+    continuous::with_test_live_out(session, tx, f)
 }
 
 /// Island pill controls for the always-listening session: pause/resume the microphone, or quiet-pause the rest.
@@ -774,7 +821,7 @@ where
                             if valid.is_empty() {
                                 "That draw call had no valid marks.".to_string()
                             } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
                                 "shown".to_string()
                             }
                         }
@@ -782,7 +829,7 @@ where
                             let recipe = call["args"].get("scene").cloned().unwrap_or_else(|| call["args"].clone());
                             match serde_json::from_value::<crate::draw::draw_ops::RawScene3d>(recipe).ok().and_then(|raw| crate::draw::draw_ops::validate_scene_3d(raw).ok()) {
                                 Some(scene) => {
-                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new() });
+                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new(), task: None });
                                     "shown".to_string()
                                 }
                                 None => "That 3D figure recipe was not valid.".to_string(),
@@ -800,7 +847,7 @@ where
                             if ops.is_empty() {
                                 "That UI kit call had no valid ops.".to_string()
                             } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: ops, next: Vec::new() });
+                                hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: ops, next: Vec::new(), task: None });
                                 "shown".to_string()
                             }
                         }
@@ -834,10 +881,27 @@ where
                                 .unwrap_or_else(|error| format!("System failed: {error}"))
                         }
                         (Some("delegate"), _) if !options.delegate => DELEGATE_UNAVAILABLE.to_string(),
-                        (Some("delegate_reply"), _) if options.delegate => {
+                        (Some("task"), _) => match crate::executor::TaskSpec::parse(&call["args"]) {
+                            Err(error) => error,
+                            Ok(spec) => match app {
+                                Some(app) => match crate::jobs::enqueue_local_task(app, spec, None, "", "") {
+                                    Ok(job) => {
+                                        crate::jobs::start_delegate_job(app, &job.id);
+                                        json!({ "started": job.id }).to_string()
+                                    }
+                                    Err(error) => error,
+                                },
+                                None => "The Brain is not available here.".to_string(),
+                            },
+                        },
+                        (Some("delegate_reply"), _) => {
                             let job_id = call["args"]["job_id"].as_str().unwrap_or_default();
                             let answer = call["args"]["answer"].as_str().unwrap_or_default();
-                            crate::hermes::reply_pending(job_id, answer).unwrap_or_else(|error| error)
+                            match crate::hermes::reply_pending(job_id, answer) {
+                                Ok(message) => message,
+                                Err(error) if error.contains("No Hermes question") => crate::jobs::answer_task(job_id, answer).unwrap_or(error),
+                                Err(error) => error,
+                            }
                         }
                         (Some("delegate"), _) => match tools::delegate_args(&call["args"]) {
                             Err(error) => error,
@@ -854,7 +918,7 @@ where
                                     },
                                     Some(crate::jobs::DelegateRoute::Backup) => match (app, hands.clone()) {
                                         (Some(app), Some(hands)) => {
-                                            let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false };
+                                            let delegate_input = TurnInput { history: input.history.clone(), text: Some(task), wav: None, jpeg: input.jpeg.clone(), circled: None, items: input.items.clone(), pixel_signature: input.pixel_signature.clone(), screen: input.screen.clone(), streamed: false, read_only: false, notices: Vec::new() };
                                             let mut said = Vec::new();
                                             match crate::brain::turn(app, delegate_input, live.clone(), hands, |line| {
                                                 if !line.say.is_empty() {
@@ -877,7 +941,7 @@ where
                     let mut response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
                     if non_blocking {
                         match call["name"].as_str() {
-                            Some("draw" | "draw3d") => response["scheduling"] = json!("SILENT"),
+                            Some("draw" | "draw3d" | "task") => response["scheduling"] = json!("SILENT"),
                             Some("delegate") => response["scheduling"] = json!("WHEN_IDLE"),
                             _ => {}
                         }
@@ -919,7 +983,7 @@ where
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
                     sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
@@ -939,7 +1003,7 @@ where
                         let rest = transcript.trim().to_string();
                         transcript.clear();
                         if !rest.is_empty() {
-                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
                         }
                         send_json(&mut warm.ws, nudge_message()).await?;
                         log_nudge_no_action(&claim);
@@ -958,7 +1022,7 @@ where
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -1055,7 +1119,7 @@ mod tests {
             lines.clear();
             if streamed_probe {
                 let pcm = self::pcm(wav.as_deref().unwrap()).expect("wav pcm").0.to_vec();
-                let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: true, read_only: false };
+                let input = TurnInput { history: Vec::new(), text: None, wav: None, jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: true, read_only: false, notices: Vec::new() };
                 runtime.block_on(async {
                     let mut guard = acquire_session(&key, &model, &LiveOptions::default()).await.unwrap();
                     send_json(&mut guard.as_mut().unwrap().ws, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": items.as_str() }] }], "turnComplete": false } })).await.unwrap();
@@ -1075,7 +1139,7 @@ mod tests {
                     println!("release to reply {} ms", released.elapsed().as_millis());
                 });
             } else {
-                let input = TurnInput { history: Vec::new(), text: text.clone(), wav: wav.clone(), jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: false, read_only: false };
+                let input = TurnInput { history: Vec::new(), text: text.clone(), wav: wav.clone(), jpeg: Some(jpeg.clone()), circled: None, items: Some(items.clone()), pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
                 runtime.block_on(ask(&key, &model, input, || true, no_hands, |line| lines.push(line))).unwrap();
             }
             println!("run {run}: {} ms to reply", started.elapsed().as_millis());
@@ -1095,7 +1159,7 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() };
+        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
         let mut held: Held = [(0, line("a")), (100, line("b"))].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
@@ -1108,7 +1172,7 @@ mod tests {
     fn barge_in_drops_queued_voice_and_held_lines_at_once() {
         let queue = StdMutex::new(playback::Queue::default());
         crate::lock_recovering(&queue).push_pcm(&[0x00, 0x40].repeat(1024));
-        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() })].into();
+        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None })].into();
         stop_speaking(&queue, &mut held);
         let q = crate::lock_recovering(&queue);
         assert_eq!(q.len(), 0);
@@ -1134,7 +1198,7 @@ mod tests {
     #[test]
     fn a_spoken_question_is_one_bracketed_turn_after_its_context() {
         let wav = crate::companion::mic_wav(&[0.1; 72_000], 48_000);
-        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let out = question(&input);
         assert_eq!(out[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
         assert!(out[1]["realtimeInput"]["activityStart"].is_object());
@@ -1145,7 +1209,7 @@ mod tests {
 
     #[test]
     fn a_typed_question_completes_its_turn() {
-        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false };
+        let input = TurnInput { history: Vec::new(), text: Some("hi".into()), wav: None, jpeg: None, circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let out = question(&input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["clientContent"]["turnComplete"], true);
@@ -1194,19 +1258,23 @@ mod tests {
     fn non_blocking_setup_declares_behavior_and_fallback_omits_it() {
         let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
         let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate"] {
+        for name in ["draw", "draw3d", "delegate", "task"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
         }
+        let task = tools.iter().find(|tool| tool["name"] == "task").unwrap();
+        assert_eq!(task["parameters"]["required"], json!(["goal"]));
+        assert_eq!(task["parameters"]["properties"]["checklist"]["items"]["type"], "STRING");
+        assert_eq!(task["parameters"]["properties"]["data_needed"]["items"]["type"], "STRING");
         let delegate = tools.iter().find(|tool| tool["name"] == "delegate").unwrap();
         assert_eq!(delegate["parameters"]["required"], json!(["task", "needs_screen"]));
         assert_eq!(delegate["parameters"]["properties"]["needs_screen"]["type"], "BOOLEAN");
         let reply = tools.iter().find(|tool| tool["name"] == "delegate_reply").expect("delegate_reply declared");
         assert_eq!(reply["parameters"]["required"], json!(["job_id", "answer"]));
-        assert!(reply.get("behavior").is_none(), "only delegate, draw and draw3d are async");
+        assert!(reply.get("behavior").is_none(), "only delegate, draw, draw3d and task are async");
         let fallback = setup_with("gemini-4-live", None, true, &SetupOptions { non_blocking: false, ..SetupOptions::default() });
         let tools = fallback["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate"] {
+        for name in ["draw", "draw3d", "delegate", "task"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert!(tool.get("behavior").is_none(), "fallback {name} uses blocking declarations");
         }
@@ -1227,7 +1295,7 @@ mod tests {
         assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"assist") && names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"delegate"), "{names:?}");
+        assert!(names.contains(&"assist") && names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"task") && names.contains(&"delegate"), "{names:?}");
         let blocks = body["tools"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "no Google Search grounding: it has its own quota and breaks connects without it");
         let assist = tools.iter().find(|tool| tool["name"] == "assist").unwrap();
@@ -1265,8 +1333,8 @@ mod tests {
     #[test]
     fn held_lines_keep_playback_order_when_a_tool_graphic_precedes_the_first_sentence() {
         let mut held = Held::new();
-        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
-        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new() });
+        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
         let mut said = Vec::new();
         release(&mut held, 499, &mut |line| said.push(line.say));
         assert!(said.is_empty(), "the sentence must not jump ahead of the already queued graphic");
@@ -1449,11 +1517,52 @@ mod tests {
         let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            let async_tool = matches!(name, "draw" | "draw3d" | "delegate");
+            let async_tool = matches!(name, "draw" | "draw3d" | "delegate" | "task");
             assert_eq!(tool.get("behavior").is_some(), async_tool, "{name}");
             if async_tool {
                 assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
             }
         }
+    }
+
+    #[test]
+    fn job_result_uses_original_tool_response_when_the_session_is_alive() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let delivered = with_test_live_out(111, Some(tx), || send_job_result(111, "call-1", "delegate", "All done."));
+        assert!(delivered);
+        let frame = rx.try_recv().expect("tool response");
+        assert_eq!(frame["toolResponse"]["functionResponses"][0]["id"], "call-1");
+        assert_eq!(frame["toolResponse"]["functionResponses"][0]["response"]["result"], "All done.");
+        assert_eq!(frame["toolResponse"]["functionResponses"][0]["scheduling"], "WHEN_IDLE");
+        assert!(frame.get("realtimeInput").is_none());
+    }
+
+    #[test]
+    fn job_result_falls_back_to_the_current_session_after_a_reconnect() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let delivered = with_test_live_out(222, Some(tx), || send_job_result(111, "call-1", "delegate", "All done."));
+        assert!(delivered, "the current session receives the result");
+        let frame = rx.try_recv().expect("context turn");
+        let text = frame["realtimeInput"]["text"].as_str().expect("realtime text");
+        assert!(text.contains("All done."), "{text}");
+        assert!(text.contains("Tell the user"), "{text}");
+        assert!(frame.get("toolResponse").is_none(), "a reconnected session has no pending call to answer");
+    }
+
+    #[test]
+    fn job_result_without_a_live_session_is_undelivered() {
+        assert!(!with_test_live_out(0, None, || send_job_result(111, "call-1", "delegate", "All done.")));
+    }
+
+    #[test]
+    fn delegate_question_uses_the_current_session_when_the_original_is_gone() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let delivered = with_test_live_out(222, Some(tx), || {
+            send_delegate_question(111, "job-1", "Run it?", &["once".into(), "deny".into()])
+        });
+        assert!(delivered);
+        let frame = rx.try_recv().expect("question context turn");
+        let text = frame["realtimeInput"]["text"].as_str().unwrap();
+        assert!(text.contains("Hermes asks (job job-1): Run it?") && text.contains("Choices: once, deny"), "{text}");
     }
 }

@@ -394,6 +394,7 @@ async fn wait_for_answer(control: &Control, job_id: &str, session: u64) -> Resul
         Err(_) => Err("Hermes question went unanswered.".into()),
     };
     with_pending(|pending| pending.remove(job_id));
+    crate::jobs::clear_live_question(job_id);
     answer
 }
 
