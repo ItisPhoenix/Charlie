@@ -63,8 +63,7 @@ One-time setup: add the repository secret `UPDATE_SIGNING_KEY` containing the PE
 
 Update the affected docs in the same change:
 
-- `docs/ARCHITECTURE.md` — behavior, design decisions and measured numbers
-- `docs/SETTINGS-MAP.md` — every setting, where it lives and where it is stored
+- `docs/HOW-IT-WORKS.md` — the visual guide and its diagrams in `docs/img/`
 - `docs/MEMORY.md` — local memory and Hindsight behavior
 - `docs/CONNECTIONS.md` — Hermes and Hindsight connections
 - `README.md`, `RELEASE_NOTES.md`, `THIRD-PARTY-NOTICES.md` — user-facing behavior, release contents, and new optional models or licenses

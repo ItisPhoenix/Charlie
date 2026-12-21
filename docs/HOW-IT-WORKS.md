@@ -71,9 +71,9 @@ The product lives in `app/`: React and TypeScript draw the windows, and Rust in 
 | Path | What lives there |
 |---|---|
 | `app/src/` | React and TypeScript UI: companion overlay and comet, cursor chat, notch, island, livepill, settings, onboarding and shared UI pieces. |
-| `app/src-tauri/src/` | Rust core: one loop and prompts (`brain/`), Gemini Live (`live/`), acting and drawing (`act/`, `draw/`), speech (`voice/`, `tts*`), memory and learning, `executor/`, `jobs.rs`, `system_tool.rs`, `updater.rs` and `platform/`. |
+| `app/src-tauri/src/` | Rust core: one loop and prompts (`brain/`), Gemini Live (`live/`), acting (`act/`), speech (`voice/`, `tts*`), memory and learning, `executor/`, `jobs.rs`, `system_tool.rs`, `updater.rs` and `platform/`. |
 | `app/` and `app/src-tauri/` | Vite and React entry files, `package.json`, Tauri config, capabilities and icons, plus `Cargo.toml` and the build script. |
-| `docs/` | Living design documents: `ARCHITECTURE.md`, `SETTINGS-MAP.md`, `MEMORY.md`, `CONNECTIONS.md` and `COMPARISON.md`, plus this guide and its SVG diagrams in `docs/img/`. |
+| `docs/` | This guide and its SVG diagrams in `docs/img/`, plus `MEMORY.md` and `CONNECTIONS.md`. |
 | `bench/` and `scripts/` | Manual Windows scorecard (`scorecard.md`, `run.ps1`; results stay local and it never runs in CI) and `scripts/sign-update.mjs` for signing update manifests. |
 | `.github/workflows/ci.yml` | Windows frontend build, tests, lint and `cargo audit`, plus Rust unit tests (`--locked --lib`) on Windows, Ubuntu and macOS. |
 

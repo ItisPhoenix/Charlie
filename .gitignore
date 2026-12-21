@@ -66,13 +66,9 @@ model-config.*
 
 # Documentation: keep only the current guides (the interactive HTML explainer stays local)
 /docs/*
-!/docs/ARCHITECTURE.md
-!/docs/COMPARISON.md
 !/docs/CONNECTIONS.md
 !/docs/MEMORY.md
-!/docs/SETTINGS-MAP.md
 !/docs/HOW-IT-WORKS.md
-!/docs/BRAND.md
 !/docs/img/
 /design/comet-mockups.html
 /design/notch-mockups.html

@@ -8,7 +8,7 @@ First release of Charlie, an open-source MIT cursor companion for Windows.
 
 ### Highlights
 
-- **Cursor companion:** comet pointer on top of the Windows cursor, screen reading through UI Automation and OCR (optional icon detector), spoken answers, typed 2D marks and 3D scenes drawn only when requested, and PC control with verified steps.
+- **Cursor companion:** comet pointer on top of the Windows cursor, screen reading through UI Automation and OCR (optional icon detector), spoken answers and PC control with verified steps.
 - **Notch, island and floating pill:** Ink notch and expandable island (Now, Dock, Shelf, Clipboard, Tasks), ten-page Settings, four-step Welcome card, floating always-listening pill with mic/screen pause, Pause/Resume, Stop listening and running-task row; Start listening in the open island and tray menu.
 - **Two brain paths:** Realtime uses Gemini Live for speech-to-speech with screen sharing controls, backup/long-task brain and live tool calls. Classic uses On this PC (LM Studio, Ollama or other local server), Online (26-provider OpenAI-compatible catalog) or Codex / Claude Code CLI with tools disabled. Hold key, Wake word and Always listening styles work with every brain.
 - **Control:** Hands on (real mouse and keyboard with take-back on movement or Esc) and Background (UI Automation without moving the pointer). No confirmation prompts; fixed block list and hard stops for passwords, CAPTCHA, card typing and UAC/elevated windows. One acting lock; held input released on stop or failure.
@@ -16,7 +16,7 @@ First release of Charlie, an open-source MIT cursor companion for Windows.
 - **Memory and connections:** local SQLite memory always on (facts, preferences, chats, skills, timeline, edit history), optional shared Hindsight bank with offline queue and first-connect upload choice, optional Hermes, and TinyFish search/fetch. Keys are DPAPI-protected.
 - **Voice, audio and listening:** local speech-to-text and voice models with SHA-256-pinned built-in downloads or user-added models; Silero VAD; optional "Hey Charlie" wake model from a local folder; Audio output Auto/Earphones/Speakers with echo gating and WebRTC AEC3 on speakers.
 - **Desktop integration:** tray app with Open Charlie, Start/Stop listening, Start with Windows (per-user Run key, default on for new installs) and Quit Charlie; single-instance behavior; Rewind; Ctrl+Win dictation; bounded diagnostic logs; Ed25519-signed update manifest checks and SHA-256 installer verification.
-- **Privacy:** zero telemetry. Data is sent only to services you configure (Gemini, your chosen endpoint or CLI, TinyFish, Hermes, Hindsight, optional 3D model sources, update manifest). HTTPS is required except on this PC or local/private networks; redirects are refused.
+- **Privacy:** zero telemetry. Data is sent only to services you configure (Gemini, your chosen endpoint or CLI, TinyFish, Hermes, Hindsight, update manifest). HTTPS is required except on this PC or local/private networks; redirects are refused.
 
 ### Release assets
 
