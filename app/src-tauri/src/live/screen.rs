@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use super::continuous::{send_out, SessionView, Sink};
-use super::guards::{screen_paused, ScreenRequests, ScreenShare};
+use super::continuous::{context_note, send_out, SessionView, Sink};
+use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
 
 const SCREEN_EVERY: Duration = Duration::from_millis(100);
 const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(250);
 const UPLOAD_EVERY: Duration = Duration::from_millis(1000);
+const MAX_LIVE_ITEMS: usize = 40;
+const MAX_LIVE_ITEM_NAME_CHARS: usize = 60;
 
 type Monitor = (i32, i32, u32, u32);
 
@@ -100,11 +102,138 @@ pub(super) fn take_screen_request() -> bool {
     SCREEN_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+pub(super) struct LiveItemsNote {
+    pub(super) text: String,
+    pub(super) signature: u64,
+}
+
 pub(super) struct LiveCapture {
     pub(super) jpeg: Option<Vec<u8>>,
-    pub(super) items: Option<String>,
+    pub(super) items_note: Option<LiveItemsNote>,
+    pub(super) raw_items: Option<crate::act::desktop::Items>,
     pub(super) screen: Option<crate::act::ScreenSummary>,
     pub(super) pixels: Option<crate::frame_gate::PixelSignature>,
+}
+
+fn focus_with_cursor(mut focus: crate::act::Focus) -> crate::act::Focus {
+    if focus.cursor.is_none() {
+        focus.cursor = crate::platform::traits::Clicking::cursor_position(crate::platform::traits::backend());
+    }
+    focus
+}
+
+fn clip_item_name(name: &str, max_chars: usize) -> String {
+    let single_line: String = name
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect();
+    single_line.trim().chars().take(max_chars).collect()
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button" | "checkbox" | "combobox" | "edit" | "link" | "listitem" | "menuitem" | "radio" | "slider" | "tab" | "treeitem" | "item" | "splitbutton" | "icon"
+    )
+}
+
+fn rect_center(rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    (rect.0 + (rect.2 - rect.0) / 2, rect.1 + (rect.3 - rect.1) / 2)
+}
+
+fn point_distance(a: (i32, i32), b: (i32, i32)) -> f64 {
+    f64::from(a.0 - b.0).hypot(f64::from(a.1 - b.1))
+}
+
+fn region_distance(region: (i32, i32, i32, i32), (x, y): (i32, i32)) -> f64 {
+    let dx = (region.0 - x).max(x - region.2).max(0) as f64;
+    let dy = (region.1 - y).max(y - region.3).max(0) as f64;
+    dx.hypot(dy)
+}
+
+fn live_item_score(item: &crate::act::ItemSnapshot, focused_name: &str, focused_center: Option<(i32, i32)>, focus: &crate::act::Focus) -> i32 {
+    let mut score = 0;
+    if is_interactive_role(item.role) {
+        score += 30;
+    }
+    if !item.name.trim().is_empty() {
+        score += 20;
+    }
+    if !focused_name.is_empty() && item.name == focused_name {
+        score += 1000;
+    }
+    let center = rect_center(item.rect);
+    let mut nearest: Option<f64> = None;
+    let mut consider = |distance: f64| {
+        nearest = Some(nearest.map_or(distance, |best| best.min(distance)));
+    };
+    if let Some(region) = focus.region {
+        consider(region_distance(region, center));
+    }
+    if let Some(cursor) = focus.cursor {
+        consider(point_distance(cursor, center));
+    }
+    if let Some(fc) = focused_center {
+        consider(point_distance(fc, center));
+    }
+    if let Some(distance) = nearest {
+        score += (50.0 - distance / 20.0).clamp(0.0, 50.0) as i32;
+    }
+    score
+}
+
+fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+/// Cheap FNV-1a signature over id, role and name; ignores rect moves and field values.
+pub(super) fn live_items_signature(items: &[&crate::act::ItemSnapshot]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for item in items {
+        fnv_bytes(&mut hash, &item.id.to_le_bytes());
+        fnv_bytes(&mut hash, &[0]);
+        fnv_bytes(&mut hash, item.role.as_bytes());
+        fnv_bytes(&mut hash, &[0]);
+        fnv_bytes(&mut hash, item.name.as_bytes());
+        fnv_bytes(&mut hash, &[0x1e]);
+    }
+    hash
+}
+
+/// Picks up to 40 items nearest the focused control and pointer, then formats them without values.
+pub(super) fn build_live_items_note(summary: &crate::act::ScreenSummary, focus: &crate::act::Focus) -> Option<LiveItemsNote> {
+    if summary.items.is_empty() {
+        return None;
+    }
+    let focused_name = summary.focused.trim();
+    let focused_center = (!focused_name.is_empty())
+        .then(|| {
+            summary
+                .items
+                .iter()
+                .find(|item| item.name == focused_name)
+                .map(|item| rect_center(item.rect))
+        })
+        .flatten();
+    let mut order: Vec<usize> = (0..summary.items.len()).collect();
+    order.sort_by(|&a, &b| {
+        let sa = live_item_score(&summary.items[a], focused_name, focused_center, focus);
+        let sb = live_item_score(&summary.items[b], focused_name, focused_center, focus);
+        sb.cmp(&sa).then_with(|| summary.items[a].id.cmp(&summary.items[b].id))
+    });
+    order.truncate(MAX_LIVE_ITEMS);
+    order.sort_by_key(|&idx| summary.items[idx].id);
+    let picked: Vec<&crate::act::ItemSnapshot> = order.into_iter().map(|idx| &summary.items[idx]).collect();
+    let signature = live_items_signature(&picked);
+    let mut text = String::from("Screen items (id role name):");
+    for item in picked {
+        let name = clip_item_name(&item.name, MAX_LIVE_ITEM_NAME_CHARS);
+        text.push_str(&format!("\n{} {} \"{name}\"", item.id, item.role));
+    }
+    Some(LiveItemsNote { text, signature })
 }
 
 pub(super) fn capture_live(monitor: Monitor, focus: crate::act::Focus) -> LiveCapture {
@@ -127,26 +256,30 @@ fn capture_live_frame(
     started: Instant,
     want_jpeg: bool,
 ) -> LiveCapture {
+    let focus = focus_with_cursor(focus);
     let reading = crate::act::start_items_read();
     let items = reading.finish(monitor, Some(&frame), &focus);
     let count = items.len();
-    let (text, screen) = crate::act::offer_items_with_summary(Some(items));
+    let screen = items.summary();
+    let items_note = build_live_items_note(&screen, &focus);
     let jpeg = want_jpeg.then(|| crate::platform::screen_capture::encode_observation_jpeg(frame)).flatten();
     eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
-    LiveCapture { jpeg, items: text, screen, pixels: Some(pixels) }
+    LiveCapture { jpeg, items_note, raw_items: Some(items), screen: Some(screen), pixels: Some(pixels) }
 }
 
 /// Old capture-question path kept for platforms or frames where a direct monitor frame is unavailable.
 fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: Instant) -> LiveCapture {
+    let focus = focus_with_cursor(focus);
     let reading = crate::act::start_items_read();
     let shot = crate::platform::screen_capture::capture_question(monitor).ok().filter(|(_, mime, _)| *mime == "image/jpeg");
     let (jpeg, frame) = shot.map_or((None, None), |(bytes, _, frame)| (Some(bytes), frame));
     let pixels = frame.as_ref().map(|frame| crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height));
     let items = reading.finish(monitor, frame.as_ref(), &focus);
     let count = items.len();
-    let (text, screen) = crate::act::offer_items_with_summary(Some(items));
+    let screen = items.summary();
+    let items_note = build_live_items_note(&screen, &focus);
     eprintln!("charlie live: items {} in {} ms", count, started.elapsed().as_millis());
-    LiveCapture { jpeg, items: text, screen, pixels }
+    LiveCapture { jpeg, items_note, raw_items: Some(items), screen: Some(screen), pixels }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,6 +293,64 @@ async fn send_jpeg(sink: &Sink, jpeg: &[u8]) -> bool {
     send_out(sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_ok()
 }
 
+/// Sends the frame JPEG first, then promotes and silently sends changed items when Live is idle.
+/// Returns `false` when the WebSocket sink failed and the loop should exit.
+#[allow(clippy::too_many_arguments)]
+async fn finish_upload(
+    sink: &Sink,
+    view: &Arc<StdMutex<SessionView>>,
+    gate: &mut crate::frame_gate::FrameGate,
+    activity: &Activity,
+    last_upload: &mut Instant,
+    last_items_sig: &mut Option<u64>,
+    monitor: Monitor,
+    capture: LiveCapture,
+    forced: bool,
+) -> bool {
+    let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
+    if !step.send_image {
+        let _ = crate::act::offer_items_with_summary(capture.raw_items);
+        return true;
+    }
+    let Some(jpeg) = &capture.jpeg else {
+        let _ = crate::act::offer_items_with_summary(capture.raw_items);
+        return true;
+    };
+    if !send_jpeg(sink, jpeg).await {
+        return false;
+    }
+    gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
+    *last_upload = Instant::now();
+    // Promote the offered list to the held list only when we actually send it, so ids stay valid for the next act.
+    // Skip while model audio or an act is running; the next uploaded frame will pick up the unchanged signature.
+    let should_send_items = !activity.speaking()
+        && !activity.acting()
+        && capture
+            .items_note
+            .as_ref()
+            .is_some_and(|note| *last_items_sig != Some(note.signature));
+    let item_text = if should_send_items {
+        let promoted = crate::act::use_items(capture.raw_items);
+        if let Some(note) = &capture.items_note {
+            if send_out(sink, context_note(&note.text)).await.is_err() {
+                return false;
+            }
+            *last_items_sig = Some(note.signature);
+        }
+        promoted
+    } else {
+        crate::act::offer_items_with_summary(capture.raw_items).0
+    };
+    let mut latest = crate::lock_recovering(view);
+    latest.monitor = Some(monitor);
+    latest.jpeg = Some(jpeg.clone());
+    if let Some(items) = item_text {
+        latest.items = Some(items);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn screen_loop(
     sink: Sink,
     stop: Arc<AtomicBool>,
@@ -168,6 +359,8 @@ pub(super) async fn screen_loop(
     owner: Arc<StdMutex<OwnerState>>,
     mut gate: crate::frame_gate::FrameGate,
     share: ScreenShare,
+    activity: Arc<Activity>,
+    mut last_items_sig: Option<u64>,
 ) {
     let mut forced_pending = false;
     let mut last_full = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
@@ -252,21 +445,8 @@ pub(super) async fn screen_loop(
                         let started = Instant::now();
                         let capture = tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await;
                         if let Ok(capture) = capture {
-                            if let Some(jpeg) = &capture.jpeg {
-                                let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
-                                if step.send_image {
-                                    if !send_jpeg(&sink, jpeg).await {
-                                        break;
-                                    }
-                                    gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
-                                    last_upload = Instant::now();
-                                    let mut latest = crate::lock_recovering(&view);
-                                    latest.monitor = Some(monitor);
-                                    latest.jpeg = Some(jpeg.clone());
-                                    if let Some(items) = &capture.items {
-                                        latest.items = Some(items.clone());
-                                    }
-                                }
+                            if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
+                                break;
                             }
                         }
                     }
@@ -285,21 +465,8 @@ pub(super) async fn screen_loop(
             Ok(capture) => capture,
             Err(_) => continue,
         };
-        let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
-        if !step.send_image {
-            continue;
-        }
-        let Some(jpeg) = &capture.jpeg else { continue };
-        if !send_jpeg(&sink, jpeg).await {
+        if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
             break;
-        }
-        gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
-        last_upload = Instant::now();
-        let mut latest = crate::lock_recovering(&view);
-        latest.monitor = Some(pending_monitor);
-        latest.jpeg = Some(jpeg.clone());
-        if let Some(items) = &capture.items {
-            latest.items = Some(items.clone());
         }
     }
 }
@@ -355,5 +522,78 @@ mod tests {
         assert!(forced.send_image && forced.forced);
         assert!(upload_due(last_upload + Duration::from_millis(300), last_upload, true));
         let _ = std::fs::remove_file(path);
+    }
+
+    fn snap_item(id: usize, role: &'static str, name: &str, value: &str, rect: (i32, i32, i32, i32)) -> crate::act::ItemSnapshot {
+        crate::act::ItemSnapshot {
+            id,
+            source: "uia",
+            role,
+            name: name.into(),
+            value: value.into(),
+            rect,
+        }
+    }
+
+    #[test]
+    fn items_signature_ignores_rect_moves_and_values_but_detects_id_role_name_changes() {
+        let a = snap_item(1, "button", "Save", "secret-1", (10, 10, 90, 40));
+        let moved = snap_item(1, "button", "Save", "secret-2", (14, 13, 94, 43));
+        let renamed = snap_item(1, "button", "Cancel", "", (10, 10, 90, 40));
+        let re_ided = snap_item(2, "button", "Save", "", (10, 10, 90, 40));
+        let re_roled = snap_item(1, "link", "Save", "", (10, 10, 90, 40));
+        let base = live_items_signature(&[&a]);
+        assert_eq!(base, live_items_signature(&[&moved]), "rect moves and values must not change the signature");
+        assert_ne!(base, live_items_signature(&[&renamed]));
+        assert_ne!(base, live_items_signature(&[&re_ided]));
+        assert_ne!(base, live_items_signature(&[&re_roled]));
+    }
+
+    #[test]
+    fn items_note_caps_at_40_and_prefers_focused_and_pointer_nearest() {
+        let mut items = Vec::new();
+        for i in 1..=60usize {
+            let x = (i as i32) * 100;
+            items.push(snap_item(i, "button", &format!("Far {i}"), "", (x, 2000, x + 40, 2030)));
+        }
+        items.push(snap_item(61, "edit", "Focused Box", "super-secret", (50, 50, 150, 80)));
+        items.push(snap_item(62, "button", "Near Focus", "", (60, 90, 140, 120)));
+        items.push(snap_item(63, "button", "Near Cursor", "", (500, 500, 580, 530)));
+        let summary = crate::act::ScreenSummary {
+            generation: 1,
+            items,
+            focused: "Focused Box".into(),
+            foreground: 1,
+        };
+        let focus = crate::act::Focus { cursor: Some((520, 510)), region: None };
+        let note = build_live_items_note(&summary, &focus).expect("non-empty summary");
+        let lines: Vec<&str> = note.text.lines().collect();
+        assert_eq!(lines[0], "Screen items (id role name):");
+        assert_eq!(lines.len(), 1 + MAX_LIVE_ITEMS, "header plus at most 40 item lines");
+        assert!(note.text.contains("61 edit \"Focused Box\""));
+        assert!(note.text.contains("62 button \"Near Focus\""));
+        assert!(note.text.contains("63 button \"Near Cursor\""));
+        assert!(!note.text.contains("super-secret"), "values must never appear in live item notes");
+    }
+
+    #[test]
+    fn items_note_formats_header_and_clips_names_to_60_chars() {
+        let long_name = "a".repeat(80);
+        let summary = crate::act::ScreenSummary {
+            generation: 1,
+            items: vec![
+                snap_item(7, "edit", "Password\nField", "hunter2", (0, 0, 100, 30)),
+                snap_item(3, "button", &long_name, "", (0, 40, 100, 70)),
+            ],
+            focused: String::new(),
+            foreground: 1,
+        };
+        let note = build_live_items_note(&summary, &crate::act::Focus::default()).expect("non-empty");
+        let lines: Vec<&str> = note.text.lines().collect();
+        assert_eq!(lines[0], "Screen items (id role name):");
+        assert_eq!(lines[1], format!("3 button \"{}\"", "a".repeat(60)));
+        assert_eq!(lines[2], "7 edit \"Password Field\"");
+        assert!(!note.text.contains("hunter2"), "password values must never be included");
+        assert!(build_live_items_note(&crate::act::ScreenSummary { generation: 1, items: vec![], focused: String::new(), foreground: 1 }, &crate::act::Focus::default()).is_none());
     }
 }

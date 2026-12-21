@@ -513,6 +513,10 @@ impl Activity {
         self.speaking.load(Ordering::Acquire)
     }
 
+    pub(super) fn acting(&self) -> bool {
+        self.acting.load(Ordering::Acquire) > 0
+    }
+
     pub(super) fn start_acting(self: &Arc<Self>) -> ActingGuard {
         self.acting.fetch_add(1, Ordering::AcqRel);
         ActingGuard { activity: self.clone() }

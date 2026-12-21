@@ -1190,25 +1190,47 @@ async fn run_session(
 
         let initial_monitor = crate::lock_recovering(&owner).screen_monitor().or_else(crate::platform::monitors::active_monitor_rect).unwrap_or((0, 0, 1920, 1080));
         let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
+        let mut initial_items_sig: Option<u64> = None;
         let initial = tauri::async_runtime::spawn_blocking(move || capture_live(initial_monitor, crate::act::Focus::default())).await;
         if let Ok(capture) = initial {
-            {
-                let mut latest = crate::lock_recovering(&view);
-                latest.jpeg = capture.jpeg.clone();
-                latest.items = capture.items.clone();
-                latest.monitor = Some(initial_monitor);
-            }
-            if share.sends(false) {
+            let item_text = if share.sends(false) {
                 let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), true);
                 if step.send_image {
                     if let Some(jpeg) = &capture.jpeg {
                         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
                         if send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_ok() {
                             gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
+                            if !activity.speaking() && !activity.acting() {
+                                if let Some(note) = capture.items_note {
+                                    let promoted = crate::act::use_items(capture.raw_items);
+                                    if send_out(&sink, context_note(&note.text)).await.is_ok() {
+                                        initial_items_sig = Some(note.signature);
+                                    }
+                                    promoted
+                                } else {
+                                    crate::act::offer_items_with_summary(capture.raw_items).0
+                                }
+                            } else {
+                                crate::act::offer_items_with_summary(capture.raw_items).0
+                            }
+                        } else {
+                            crate::act::offer_items_with_summary(capture.raw_items).0
                         }
+                    } else {
+                        crate::act::offer_items_with_summary(capture.raw_items).0
                     }
+                } else {
+                    crate::act::offer_items_with_summary(capture.raw_items).0
                 }
+            } else {
+                crate::act::offer_items_with_summary(capture.raw_items).0
+            };
+            let mut latest = crate::lock_recovering(&view);
+            latest.jpeg = capture.jpeg;
+            if let Some(items) = item_text {
+                latest.items = Some(items);
             }
+            latest.monitor = Some(initial_monitor);
         }
 
         ready.store(true, Ordering::Release);
@@ -1297,7 +1319,7 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share));
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share, activity.clone(), initial_items_sig));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();

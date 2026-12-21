@@ -1208,6 +1208,10 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
     if matches!(step.action.as_str(), "assist" | "system") {
         return perform_local_tool(step);
     }
+    perform_action(step, stop)
+}
+
+fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
     if window_binding(step) == WindowBinding::Listed {
         ensure_same_window(step)?;
     }
@@ -4452,29 +4456,57 @@ pub(crate) fn uia_invoke(_name: &str) -> Result<String, String> {
     Err("Background mode is available on Windows only.".into())
 }
 
+fn format_runtime_id(parts: &[i32]) -> Option<String> {
+    (!parts.is_empty()).then(|| parts.iter().map(i32::to_string).collect::<Vec<_>>().join(","))
+}
+
+#[cfg(windows)]
+fn read_safearray_i32(array: *const windows::Win32::System::Com::SAFEARRAY) -> Option<String> {
+    use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+    if array.is_null() {
+        return None;
+    }
+    unsafe {
+        let lower = SafeArrayGetLBound(array, 1).ok()?;
+        let upper = SafeArrayGetUBound(array, 1).ok()?;
+        let mut parts = Vec::with_capacity(upper.saturating_sub(lower).saturating_add(1).max(0) as usize);
+        for index in lower..=upper {
+            let mut value = 0i32;
+            if SafeArrayGetElement(array, &index, &mut value as *mut i32 as *mut core::ffi::c_void).is_err() {
+                return None;
+            }
+            parts.push(value);
+        }
+        format_runtime_id(&parts)
+    }
+}
+
 #[cfg(windows)]
 fn runtime_id_of(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
-    use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+    use windows::Win32::System::Ole::SafeArrayDestroy;
     unsafe {
         let array = element.GetRuntimeId().ok()?;
         if array.is_null() {
             return None;
         }
-        let mut parts = Vec::new();
-        let mut valid = false;
-        if let (Ok(lower), Ok(upper)) = (SafeArrayGetLBound(array as *const _, 1), SafeArrayGetUBound(array as *const _, 1)) {
-            valid = true;
-            for index in lower..=upper {
-                let mut value = 0i32;
-                if SafeArrayGetElement(array as *const _, &index, &mut value as *mut i32 as *mut core::ffi::c_void).is_err() {
-                    valid = false;
-                    break;
-                }
-                parts.push(value.to_string());
-            }
-        }
+        let id = read_safearray_i32(array as *const _);
         let _ = SafeArrayDestroy(array as *const _);
-        (valid && !parts.is_empty()).then(|| parts.join(","))
+        id
+    }
+}
+
+#[cfg(windows)]
+fn cached_runtime_id(element: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Option<String> {
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_I4};
+    use windows::Win32::UI::Accessibility::UIA_RuntimeIdPropertyId;
+    unsafe {
+        let variant = element.GetCachedPropertyValue(UIA_RuntimeIdPropertyId).ok()?;
+        let inner = &variant.as_raw().Anonymous.Anonymous;
+        if inner.vt != (VT_ARRAY | VT_I4).0 {
+            return None;
+        }
+        // VARIANT owns the SAFEARRAY and releases it on drop; do not destroy it here.
+        read_safearray_i32(inner.Anonymous.parray as *const _)
     }
 }
 
@@ -4597,6 +4629,10 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
 }
 
 #[cfg(windows)] fn read_window(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(String, String, Vec<Element>), String> {
+    super::stages::timed(super::stages::Stage::Read, || read_window_inner(hwnd))
+}
+
+#[cfg(windows)] fn read_window_inner(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(String, String, Vec<Element>), String> {
     use windows::core::VARIANT;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Accessibility::*;
@@ -4626,6 +4662,7 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
             UIA_IsPasswordPropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_RuntimeIdPropertyId,
         ] {
             cache.AddProperty(property).map_err(to_err)?;
         }
@@ -4662,7 +4699,7 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
             }
             let enabled = element.CachedIsEnabled().map(|flag| flag.as_bool()).unwrap_or(true);
             let offscreen = element.CachedIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(false);
-            let runtime_id = runtime_id_of(&element);
+            let runtime_id = cached_runtime_id(&element);
             let rect = (r.left, r.top, r.right, r.bottom);
             let window_box = (window_rect.left, window_rect.top, window_rect.right, window_rect.bottom);
             let name = caption_button_name(role, &name, rect, window_box).unwrap_or(name);

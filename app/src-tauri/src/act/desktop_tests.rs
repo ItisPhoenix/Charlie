@@ -2143,3 +2143,32 @@ fn bench_notepad_and_edge_steps() {
     let edge_report = format!("{edge_open_report}\n{edge_rest_report}");
     assert!(!edge_report.contains("failed"), "edge report had failure:\n{edge_report}");
 }
+
+#[test]
+fn runtime_id_formatting_matches_safearray_path() {
+    let sample = [42, 1001, -7, 0];
+    let formatted = format_runtime_id(&sample);
+    assert_eq!(formatted.as_deref(), Some("42,1001,-7,0"));
+    assert_eq!(format_runtime_id(&[]), None);
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Com::SAFEARRAYBOUND;
+        use windows::Win32::System::Ole::{SafeArrayCreate, SafeArrayDestroy, SafeArrayPutElement};
+        use windows::Win32::System::Variant::VT_I4;
+        unsafe {
+            let bounds = SAFEARRAYBOUND { cElements: sample.len() as u32, lLbound: 0 };
+            let array = SafeArrayCreate(VT_I4, 1, &bounds);
+            assert!(!array.is_null());
+            for (i, val) in sample.iter().enumerate() {
+                let index = i as i32;
+                let hr = SafeArrayPutElement(array, &index, val as *const i32 as *const core::ffi::c_void);
+                assert!(hr.is_ok(), "SafeArrayPutElement failed: {hr:?}");
+            }
+            let from_array = read_safearray_i32(array as *const _);
+            let _ = SafeArrayDestroy(array);
+            assert_eq!(from_array, formatted);
+        }
+    }
+}
+
