@@ -156,6 +156,10 @@ pub(super) async fn handle_tool_calls(
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
                 let task_goal = goal.to_string();
+                let brain_ms = crate::lock_recovering(&task_stats)
+                    .timing
+                    .last_input_at
+                    .map(crate::turns::elapsed_ms);
                 let handle = tokio::spawn(async move {
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();
@@ -174,8 +178,8 @@ pub(super) async fn handle_tool_calls(
                     if result.first_action_at.is_some() {
                         crate::lock_recovering(&task_no_action).action_ran();
                     }
-                    let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, .. } = result;
-                    super::guards::log_act(&steps, &report, act_ms);
+                    let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, step_ms, .. } = result;
+                    super::guards::log_act(&steps, &report, act_ms, brain_ms, &step_ms);
                     let report = format!("{report}\n{}", crate::act::desktop_map());
                     {
                         let mut state = crate::lock_recovering(&task_stats);
@@ -204,6 +208,7 @@ pub(super) async fn handle_tool_calls(
                     let body = format!("{bounded}\n\n{directive}");
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
                     let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
+                    crate::lock_recovering(&task_stats).timing.last_input_at = Some(std::time::Instant::now());
                     // With periodic screen frames on, the upcoming tick already carries the changed screen; do not duplicate it per action.
                     if send_photo {
                         if let Some(jpeg) = photo {
@@ -427,6 +432,7 @@ pub(super) async fn handle_tool_calls(
     }
     if !responses.is_empty() {
         let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": responses } })).await;
+        crate::lock_recovering(view).timing.last_input_at = Some(std::time::Instant::now());
     }
     for id in start_after_send {
         crate::jobs::start_delegate_job(app, &id);

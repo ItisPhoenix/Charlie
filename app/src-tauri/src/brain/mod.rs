@@ -1783,6 +1783,7 @@ mod tests {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         };
         let content = round_content_with(&mut gate, &fresh, false, false, false);
         assert!(content.iter().all(|part| part["type"] == "text"), "unchanged round must not attach an image: {content:?}");
@@ -1807,6 +1808,7 @@ mod tests {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         };
         let content = round_content_with(&mut gate, &fresh, true, true, false);
         let text = content[0]["text"].as_str().unwrap();

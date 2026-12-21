@@ -621,6 +621,7 @@ pub(super) fn push_task(tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
 #[derive(Default)]
 pub(super) struct LiveTurnTiming {
     pub(super) request_at: Option<Instant>,
+    pub(super) last_input_at: Option<Instant>,
     pub(super) first_response_at: Option<Instant>,
     pub(super) first_action_at: Option<Instant>,
     pub(super) judge_ms: u64,
@@ -1503,6 +1504,9 @@ async fn receive_loop(
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
                 let task_goal = user_text.clone();
+                let brain_ms = stream_changed_at
+                    .or_else(|| crate::lock_recovering(&view).timing.last_input_at)
+                    .map(crate::turns::elapsed_ms);
                 let epoch = tool_epoch.load(Ordering::Acquire);
                 let handle = tokio::spawn(async move {
                     let _acting = task_activity.start_acting();
@@ -1516,7 +1520,7 @@ async fn receive_loop(
                             && crate::companion::current_generation() == generation
                     };
                     let result = crate::act::call_with_goal(&Value::Array(new_steps.clone()), &task_goal, live, &hands).await;
-                    super::guards::log_act(&Value::Array(new_steps.clone()), &result.report, result.act_ms);
+                    super::guards::log_act(&Value::Array(new_steps.clone()), &result.report, result.act_ms, brain_ms, &result.step_ms);
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch || task_stop.load(Ordering::Acquire) {
                         return;
                     }
@@ -1643,10 +1647,12 @@ async fn receive_loop(
                 }
             } else if !text.trim().is_empty() {
                 handled_command = None;
+                let now = Instant::now();
                 let mut state = crate::lock_recovering(&view);
                 if state.timing.request_at.is_none() {
-                    state.timing.request_at = Some(Instant::now());
+                    state.timing.request_at = Some(now);
                 }
+                state.timing.last_input_at = Some(now);
                 if crate::tts_text::asked_question(&user_text) {
                     state.timing.asked_question = true;
                 }

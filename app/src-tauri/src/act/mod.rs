@@ -6,6 +6,7 @@ pub(crate) mod background;
 pub(crate) mod input;
 pub(crate) mod refine;
 pub(crate) mod safety;
+pub(crate) mod stages;
 pub(crate) mod stops;
 pub(crate) mod track;
 pub(crate) mod typing;
@@ -255,6 +256,7 @@ pub(crate) struct ActResult {
     pub judge_ms: u64,
     pub act_ms: u64,
     pub verify_ms: u64,
+    pub step_ms: Vec<stages::StageMs>,
 }
 
 impl ActResult {
@@ -269,6 +271,7 @@ impl ActResult {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         }
     }
 }
@@ -282,6 +285,7 @@ pub(crate) struct ActMetrics {
     pub verify_ms: u64,
     pub outcome: Option<VerifyOutcome>,
     pub calls: usize,
+    pub step_ms: Vec<stages::StageMs>,
 }
 
 impl ActMetrics {
@@ -297,6 +301,7 @@ impl ActMetrics {
             self.outcome = other.outcome;
         }
         self.calls += other.calls;
+        self.step_ms.extend_from_slice(&other.step_ms);
     }
 }
 
@@ -657,6 +662,7 @@ where
                 judge_ms: metrics.judge_ms,
                 act_ms: metrics.act_ms,
                 verify_ms: metrics.verify_ms,
+                step_ms: metrics.step_ms,
             }
         }
         Ok((Err(error), metrics, photo, pixel_signature, screen)) => {
@@ -672,6 +678,7 @@ where
                 judge_ms: metrics.judge_ms,
                 act_ms: metrics.act_ms,
                 verify_ms: metrics.verify_ms,
+                step_ms: metrics.step_ms,
             }
         }
         Err(error) => {
@@ -1098,6 +1105,7 @@ fn run_background_steps(
         verify_ms: trace.verify_ms,
         outcome: trace.outcome,
         calls,
+        step_ms: trace.step_ms,
     };
     (result, metrics)
 }
@@ -1271,7 +1279,7 @@ fn run_with_behavior(
         if touches_window(step) {
             desktop::focus_item_window(step)?;
             let judge_started = std::time::Instant::now();
-            let target_result = desktop::resolve_target(step);
+            let target_result = stages::timed(stages::Stage::Resolve, || desktop::resolve_target(step));
             if behavior.judge_enabled {
                 extra_judge_ms = extra_judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
             }
@@ -1338,6 +1346,7 @@ fn run_with_behavior(
         verify_ms: trace.verify_ms,
         outcome: trace.outcome,
         calls: if steps.is_empty() { 0 } else { 1 },
+        step_ms: trace.step_ms,
     };
     (report, metrics)
 }

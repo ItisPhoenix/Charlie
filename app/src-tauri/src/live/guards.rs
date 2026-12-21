@@ -559,20 +559,20 @@ fn redact_log_field(key: &str, value: &Value) -> Value {
 }
 
 /// Pure: an `act` call as it goes to the local log. Typed text and content are kept only as their lengths, never their words.
-pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64) -> Value {
+pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) -> Value {
     let steps = redact_log_value(steps);
     let report = if crate::memory::looks_sensitive(report) {
         "<sensitive report>".to_string()
     } else {
         report.chars().take(1500).collect::<String>()
     };
-    json!({ "steps": steps, "report": report, "act_ms": act_ms, "at_ms": now_ms() })
+    json!({ "steps": steps, "report": report, "act_ms": act_ms, "brain_ms": brain_ms, "step_ms": step_ms, "at_ms": now_ms() })
 }
 
 /// Appends one `act` call to `act.jsonl` on this PC, so missed clicks can be traced. Nothing leaves the device.
-pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64) {
+pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) {
     let path = crate::downloads::app_data_dir().join("act.jsonl");
-    let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms).to_string());
+    let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms, brain_ms, step_ms).to_string());
 }
 
 pub(super) fn log_live(kind: &str, reason: &str) {

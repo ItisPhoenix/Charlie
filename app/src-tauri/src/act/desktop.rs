@@ -719,6 +719,7 @@ pub(crate) struct RunTrace {
     pub judge_ms: u64,
     pub verify_ms: u64,
     pub outcome: Option<VerifyOutcome>,
+    pub step_ms: Vec<super::stages::StageMs>,
 }
 
 fn note_first_action(trace: &mut RunTrace) {
@@ -727,8 +728,10 @@ fn note_first_action(trace: &mut RunTrace) {
     }
 }
 
-fn with_step_ms(line: String, started: Instant) -> String {
-    format!("{line} [{} ms]", crate::turns::elapsed_ms(started))
+fn with_step_ms(line: String, started: Instant, trace: &mut RunTrace) -> String {
+    let ms = crate::turns::elapsed_ms(started);
+    trace.step_ms.push(super::stages::end_step(ms));
+    format!("{line} [{ms} ms]")
 }
 
 pub(crate) fn run_reporting_traced(
@@ -752,6 +755,7 @@ pub(crate) fn run_reporting_traced(
     let mut watched: Option<Instant> = None;
     for (index, step) in steps.iter().enumerate() {
         let step_started = Instant::now();
+        super::stages::begin_step();
         cache_resolved_target(None);
         if stop() {
             crate::act::input::release_held_inputs();
@@ -764,7 +768,7 @@ pub(crate) fn run_reporting_traced(
                     reread_after_loss();
                 }
                 crate::act::input::release_held_inputs();
-                let line = with_step_ms(format!("Stopped before step {} (repeat): {reason}", index + 1), step_started);
+                let line = with_step_ms(format!("Stopped before step {} (repeat): {reason}", index + 1), step_started, &mut trace);
                 on_step(&line);
                 report.push(line);
                 break;
@@ -775,7 +779,7 @@ pub(crate) fn run_reporting_traced(
             let outcome = perform_repeat(step, stop, &mut |inner| before(inner, true));
             match outcome {
                 Ok(line) => {
-                    let finished = with_step_ms(line, step_started);
+                    let finished = with_step_ms(line, step_started, &mut trace);
                     on_step(&finished);
                     report.push(finished);
                     continue;
@@ -790,6 +794,7 @@ pub(crate) fn run_reporting_traced(
                     let line = with_step_ms(
                         format!("Step {} (repeat) failed: {error}. Later steps were not run.", index + 1),
                         step_started,
+                        &mut trace,
                     );
                     on_step(&line);
                     report.push(line);
@@ -807,7 +812,11 @@ pub(crate) fn run_reporting_traced(
                 Some((armed_index, gate)) if armed_index == index => gate,
                 _ => before(step, false),
             };
-            let outcome = if after_watch { super::input::without_hover(|| gate.and_then(|()| perform(step, stop))) } else { gate.and_then(|()| perform(step, stop)) };
+            let outcome = if after_watch {
+                super::stages::timed(super::stages::Stage::Act, || super::input::without_hover(|| gate.and_then(|()| perform(step, stop))))
+            } else {
+                super::stages::timed(super::stages::Stage::Act, || gate.and_then(|()| perform(step, stop)))
+            };
             match outcome {
                 Ok(line) => {
                     let line = match (after_watch, watched, super::input::last_press()) {
@@ -816,7 +825,7 @@ pub(crate) fn run_reporting_traced(
                         }
                         _ => line,
                     };
-                    let line = with_step_ms(line, step_started);
+                    let line = with_step_ms(line, step_started, &mut trace);
                     on_step(&line);
                     report.push(line);
                     continue;
@@ -831,6 +840,7 @@ pub(crate) fn run_reporting_traced(
                     let line = with_step_ms(
                         format!("Step {} ({}) failed: {error}. Later steps were not run.", index + 1, step.action),
                         step_started,
+                        &mut trace,
                     );
                     on_step(&line);
                     report.push(line);
@@ -843,7 +853,7 @@ pub(crate) fn run_reporting_traced(
                 reread_after_loss();
             }
             crate::act::input::release_held_inputs();
-            let line = with_step_ms(format!("Stopped before step {} ({}): {reason}", index + 1, step.action), step_started);
+            let line = with_step_ms(format!("Stopped before step {} ({}): {reason}", index + 1, step.action), step_started, &mut trace);
             on_step(&line);
             report.push(line);
             break;
@@ -859,7 +869,7 @@ pub(crate) fn run_reporting_traced(
         }
         match outcome {
             Ok(line) => {
-                let line = with_step_ms(line, step_started);
+                let line = with_step_ms(line, step_started, &mut trace);
                 on_step(&line);
                 report.push(line);
             }
@@ -876,6 +886,7 @@ pub(crate) fn run_reporting_traced(
                 let line = with_step_ms(
                     format!("Step {} ({}) failed: {error}. Later steps were not run.", index + 1, step.action),
                     step_started,
+                    &mut trace,
                 );
                 on_step(&line);
                 report.push(line);
@@ -950,22 +961,24 @@ fn verify_performed_step(
     watch: &UiaEventWatch,
     trace: &mut RunTrace,
 ) -> VerifyOutcome {
-    let started = Instant::now();
-    attach_frame_rect(before, after, frame_after.or(frame_before));
-    let changed_box = frame_changed_box(frame_before, frame_after);
-    let target = before.target_name.as_deref().or(after.target_name.as_deref());
-    let event_name = watch.last_name();
-    let mut judge_ms = 0u64;
-    let outcome = verify_step(step, target, before, after, event_name.as_deref(), changed_box, |goal, label, before, after, evidence| {
-        let judge_started = Instant::now();
-        let done = judge_done(goal, label, before, after, evidence);
-        judge_ms = judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
-        done
-    });
-    trace.judge_ms = trace.judge_ms.saturating_add(judge_ms);
-    trace.verify_ms = trace.verify_ms.saturating_add(crate::turns::elapsed_ms(started));
-    trace.outcome = Some(outcome);
-    outcome
+    super::stages::timed(super::stages::Stage::Check, || {
+        let started = Instant::now();
+        attach_frame_rect(before, after, frame_after.or(frame_before));
+        let changed_box = frame_changed_box(frame_before, frame_after);
+        let target = before.target_name.as_deref().or(after.target_name.as_deref());
+        let event_name = watch.last_name();
+        let mut judge_ms = 0u64;
+        let outcome = verify_step(step, target, before, after, event_name.as_deref(), changed_box, |goal, label, before, after, evidence| {
+            let judge_started = Instant::now();
+            let done = judge_done(goal, label, before, after, evidence);
+            judge_ms = judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
+            done
+        });
+        trace.judge_ms = trace.judge_ms.saturating_add(judge_ms);
+        trace.verify_ms = trace.verify_ms.saturating_add(crate::turns::elapsed_ms(started));
+        trace.outcome = Some(outcome);
+        outcome
+    })
 }
 
 /// Runtime evidence that undo may work (the focused window exposes an editable/document control; no app names).
@@ -993,23 +1006,23 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
         if matches!(step.action.as_str(), "open" | "focus" | "assist" | "system" | "track") {
             note_first_action(trace);
         }
-        return perform(step, stop);
+        return super::stages::timed(super::stages::Stage::Act, || perform(step, stop));
     }
     watch.clear();
-    let before = observe_signals(step, false);
+    let before = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, false));
     let frame_before = capture_frame_probe();
     watch.clear();
     note_first_action(trace);
-    let performed = perform(step, stop);
+    let performed = super::stages::timed(super::stages::Stage::Act, || perform(step, stop));
     if stop() {
         return Err("stopped".into());
     }
     let line = performed?;
-    let _ = watch.wait(Duration::from_millis(40));
+    let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
     if stop() {
         return Err("stopped".into());
     }
-    let mut after = observe_signals(step, true);
+    let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, true));
     let target = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
     let frame_after = if uia_verified(step, &before, &after, target, event_name.as_deref()) { None } else { capture_frame_probe() };
@@ -1054,18 +1067,18 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
                 ));
             };
             watch.clear();
-            let retry_before = observe_signals(step, false);
+            let retry_before = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, false));
             let retry_frame_before = capture_frame_probe();
             watch.clear();
-            let retry_line = uia_invoke(&named)?;
+            let retry_line = super::stages::timed(super::stages::Stage::Act, || uia_invoke(&named))?;
             if stop() {
                 return Err("stopped".into());
             }
-            let _ = watch.wait(Duration::from_millis(40));
+            let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
             if stop() {
                 return Err("stopped".into());
             }
-            let mut retry_after = observe_signals(step, true);
+            let mut retry_after = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, true));
             let retry_target = retry_before.target_name.as_deref().or(retry_after.target_name.as_deref());
             let retry_event = watch.last_name();
             let retry_frame_after = if uia_verified(step, &retry_before, &retry_after, retry_target, retry_event.as_deref()) { None } else { capture_frame_probe() };
@@ -1131,13 +1144,13 @@ pub(crate) fn verify_background_action(
     }
     let watch = UiaEventWatch::start();
     watch.clear();
-    let before = observe_background_signals(step, target, false);
+    let before = super::stages::timed(super::stages::Stage::Check, || observe_background_signals(step, target, false));
     let frame_before = capture_frame_probe();
     watch.clear();
     note_first_action(trace);
-    let line = action()?;
-    let _ = watch.wait(Duration::from_millis(40));
-    let mut after = observe_background_signals(step, target, true);
+    let line = super::stages::timed(super::stages::Stage::Act, action)?;
+    let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
+    let mut after = super::stages::timed(super::stages::Stage::Check, || observe_background_signals(step, target, true));
     let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
     let frame_after = if uia_verified(step, &before, &after, target_name, event_name.as_deref()) { None } else { capture_frame_probe() };
@@ -2410,18 +2423,20 @@ fn reacquire_element(
     stale: bool,
     fresh_reader: impl FnOnce(isize) -> Result<Vec<Element>, String>,
 ) -> Result<Element, String> {
-    if element.source == ItemSource::Ground {
-        return Ok(element.clone());
-    }
-    if !stale {
-        return Ok(element.clone());
-    }
-    let subject = format!("{} \"{}\"", element.role, element.name);
-    if element.window == 0 {
-        return Err(target_lost_message(&subject));
-    }
-    let fresh = fresh_reader(element.window).map_err(|_| target_lost_message(&subject))?;
-    rematch_element(element, &fresh).ok_or_else(|| target_lost_message(&subject))
+    super::stages::timed(super::stages::Stage::Resolve, || {
+        if element.source == ItemSource::Ground {
+            return Ok(element.clone());
+        }
+        if !stale {
+            return Ok(element.clone());
+        }
+        let subject = format!("{} \"{}\"", element.role, element.name);
+        if element.window == 0 {
+            return Err(target_lost_message(&subject));
+        }
+        let fresh = fresh_reader(element.window).map_err(|_| target_lost_message(&subject))?;
+        rematch_element(element, &fresh).ok_or_else(|| target_lost_message(&subject))
+    })
 }
 
 fn ground_element_with(
@@ -2483,7 +2498,7 @@ fn snapshot_needs_refresh(max_age: Duration) -> bool {
 
 fn refresh_snapshot_for_wait() {
     let monitor = crate::platform::monitors::active_monitor_rect().unwrap_or((0, 0, 1920, 1080));
-    let frame = crate::platform::screen_capture::capture_monitor_observation(monitor);
+    let frame = super::stages::timed(super::stages::Stage::See, || crate::platform::screen_capture::capture_monitor_observation(monitor));
     let items = screen_items(monitor, frame.as_ref(), &Focus::default());
     let _ = use_items(Some(items));
 }
@@ -2930,14 +2945,16 @@ fn look_settled_with(settle: bool, request: LookPage, watch: &UiaEventWatch, sto
     }
     let mut view = attempt?;
     if settle {
-        view = settle_view(
-            view,
-            SETTLE_CAP,
-            stop,
-            |timeout| watch.wait(timeout),
-            read_front_window,
-            same_view,
-        );
+        view = super::stages::timed(super::stages::Stage::Settle, || {
+            settle_view(
+                view,
+                SETTLE_CAP,
+                stop,
+                |timeout| watch.wait(timeout),
+                read_front_window,
+                same_view,
+            )
+        });
     }
     let (title, process, elements) = view;
     let key = lesson_key(&process, &elements);
@@ -3181,7 +3198,7 @@ pub(crate) fn clear_debug_summary() {
 /// Reads the screen for the live debug view without replacing the snapshot that actions resolve against.
 pub(crate) fn capture_debug_summary(monitor: (i32, i32, u32, u32)) -> Option<ScreenSummary> {
     let reading = start_items_read();
-    let frame = crate::platform::screen_capture::capture_monitor_observation(monitor);
+    let frame = super::stages::timed(super::stages::Stage::See, || crate::platform::screen_capture::capture_monitor_observation(monitor));
     let items = reading.finish(monitor, frame.as_ref(), &Focus::default());
     let summary = items.summary();
     *crate::lock_recovering(&DEBUG_LAST) = Some(summary.clone());
@@ -4509,18 +4526,22 @@ fn snapshot_parts(snapshot: PlatformSnapshot) -> (isize, String, String, Vec<Ele
 
 /// The front window snapshot, read through the selected platform backend.
 fn read_front_window() -> Result<(String, String, Vec<Element>), String> {
-    use crate::platform::traits::{backend, Seeing};
-    let snapshot = Seeing::snapshot(backend(), SnapshotRequest::front())?;
-    let (_, title, process, elements) = snapshot_parts(snapshot);
-    Ok((title, process, elements))
+    super::stages::timed(super::stages::Stage::Read, || {
+        use crate::platform::traits::{backend, Seeing};
+        let snapshot = Seeing::snapshot(backend(), SnapshotRequest::front())?;
+        let (_, title, process, elements) = snapshot_parts(snapshot);
+        Ok((title, process, elements))
+    })
 }
 
 /// One window snapshot, read through the selected platform backend.
 fn read_window_for_platform(window: isize) -> Result<(String, String, Vec<Element>), String> {
-    use crate::platform::traits::{backend, Seeing};
-    let snapshot = Seeing::snapshot(backend(), SnapshotRequest::window(window))?;
-    let (_, title, process, elements) = snapshot_parts(snapshot);
-    Ok((title, process, elements))
+    super::stages::timed(super::stages::Stage::Read, || {
+        use crate::platform::traits::{backend, Seeing};
+        let snapshot = Seeing::snapshot(backend(), SnapshotRequest::window(window))?;
+        let (_, title, process, elements) = snapshot_parts(snapshot);
+        Ok((title, process, elements))
+    })
 }
 
 #[cfg(windows)]
@@ -5316,10 +5337,12 @@ struct FrameProbe {
 }
 
 fn capture_frame_probe() -> Option<FrameProbe> {
-    let monitor = crate::platform::monitors::active_monitor_rect()?;
-    let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)).ok()?;
-    let signature = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
-    Some(FrameProbe { signature, width: frame.width, height: frame.height, monitor })
+    super::stages::timed(super::stages::Stage::See, || {
+        let monitor = crate::platform::monitors::active_monitor_rect()?;
+        let frame = crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor)).ok()?;
+        let signature = crate::frame_gate::pixel_signature(&frame.bgra, frame.width, frame.height);
+        Some(FrameProbe { signature, width: frame.width, height: frame.height, monitor })
+    })
 }
 
 fn frame_changed_box(before: Option<&FrameProbe>, after: Option<&FrameProbe>) -> Option<ChangedBox> {

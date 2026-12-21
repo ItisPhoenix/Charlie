@@ -662,7 +662,7 @@ fn failed_fast_steps_are_given_back_and_others_stay_taken() {
 
 #[test]
 fn act_log_keeps_typed_text_out() {
-    let entry = super::guards::act_log_entry(&json!([{ "action": "type", "text": "my secret note" }, { "action": "click", "name": "Save" }]), "Typed.", 42);
+    let entry = super::guards::act_log_entry(&json!([{ "action": "type", "text": "my secret note" }, { "action": "click", "name": "Save" }]), "Typed.", 42, None, &[]);
     let line = entry.to_string();
     assert!(!line.contains("secret"), "{line}");
     assert!(line.contains("<14 chars>") && line.contains("Save") && line.contains("\"act_ms\":42"), "{line}");
@@ -674,11 +674,33 @@ fn act_log_keeps_typed_text_out() {
         ]),
         "my password is hunter2",
         7,
+        None,
+        &[],
     );
     let line = nested.to_string();
     assert!(!line.contains("hunter2") && !line.contains("sk-abcdef"), "{line}");
     assert!(line.contains("<22 chars>") && line.contains("<sensitive report>"), "{line}");
     assert!(line.contains("~/notes.txt"), "non-secret metadata stays for tracing: {line}");
+}
+
+#[test]
+fn act_log_includes_brain_and_step_stage_timings() {
+    let stages = [crate::act::stages::StageMs {
+        see: 12,
+        read: 18,
+        resolve: 3,
+        act: 45,
+        check: 21,
+        settle: 40,
+        total: 139,
+    }];
+    let entry = super::guards::act_log_entry(&json!([{ "action": "click", "name": "OK" }]), "Clicked.", 150, Some(310), &stages);
+    assert_eq!(entry["act_ms"], 150);
+    assert_eq!(entry["brain_ms"], 310);
+    assert_eq!(
+        entry["step_ms"],
+        json!([{ "see": 12, "read": 18, "resolve": 3, "act": 45, "check": 21, "settle": 40, "total": 139 }])
+    );
 }
 
 

@@ -94,8 +94,10 @@ pub(crate) fn send_text_paced(
     real_keys: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<usize, usize> {
-    use crate::platform::traits::{backend, Clicking};
-    Clicking::send_text(backend(), text, pace, real_keys, stop)
+    super::stages::timed(super::stages::Stage::Act, || {
+        use crate::platform::traits::{backend, Clicking};
+        Clicking::send_text(backend(), text, pace, real_keys, stop)
+    })
 }
 
 /// Pure: whether a key list holds a modifier, so it is one shortcut (ctrl+tab) rather than separate keys.
@@ -468,7 +470,7 @@ pub(crate) fn mouse_move_screen(fx: f64, fy: f64) -> Result<(), String> {
     let (px, py) = screen_fraction_to_pixel(fx, fy, vs);
     let (nx, ny) = normalized_absolute(px, py, vs);
     use crate::platform::traits::{backend, Clicking};
-    verified_mouse_send(Clicking::send_mouse(backend(), nx, ny, None, false), px, py)
+    verified_mouse_send(super::stages::timed(super::stages::Stage::Act, || Clicking::send_mouse(backend(), nx, ny, None, false)), px, py)
 }
 
 /// Click physical screen pixels with the real cursor, chosen button.
@@ -482,7 +484,9 @@ pub(crate) fn mouse_click_pixels_button(
     let (nx, ny) = normalized_absolute(px, py, vs);
     super::take_back::check()?;
     use crate::platform::traits::{backend, Clicking};
-    let sent = crate::platform::foreground::through_notch((px, py), || Clicking::send_mouse(backend(), nx, ny, Some(pointer_button(button)), double));
+    let sent = super::stages::timed(super::stages::Stage::Act, || {
+        crate::platform::foreground::through_notch((px, py), || Clicking::send_mouse(backend(), nx, ny, Some(pointer_button(button)), double))
+    });
     verified_mouse_send(sent, px, py)
 }
 
@@ -526,7 +530,7 @@ pub(crate) fn send_global_hotkey(keys: &[String]) -> Result<(), String> {
     super::keys_sent();
     use crate::platform::traits::{backend, Clicking};
     let normalized = normalize_hotkey_keys(keys);
-    let sent = Clicking::send_chord(backend(), &normalized);
+    let sent = super::stages::timed(super::stages::Stage::Act, || Clicking::send_chord(backend(), &normalized));
     super::keys_sent();
     sent
 }

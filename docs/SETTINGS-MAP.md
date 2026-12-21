@@ -146,7 +146,7 @@ Diagnostic logs written to `%APPDATA%\dev.charlie.app` (no image data, typed tex
 - `frames.jsonl` — gate decisions: Live lines are written only after the upload succeeds and carry the real JPEG bytes sent; Text-brain lines cover each round's decision with considered/sent/skipped, bytes sent and not sent, generation, reason, pixel/item change booleans, mode, time.
 - `judge.jsonl` — one line per judge decision: question kind (`pick`, `absent`, `risky`, `done`, `stale`, `addressed`), backend, scores, confidence, ok, milliseconds; no goals, typed text or screenshots.
 - `live.jsonl` — Live guard events such as `turn_muted`, `sentence_dropped`, `wake_unavailable`, `wake_failed` with a reason and time; no frames or text.
-- `act.jsonl` — one line per act call: steps with typed text, content and sensitive values replaced by their character count or a placeholder, the report clipped to 1500 characters, `act_ms` and time; nothing leaves the device.
+- `act.jsonl` — one line per act call: steps with typed text, content and sensitive values replaced by their character count or a placeholder, the report clipped to 1500 characters, `act_ms`, `brain_ms`, per-step `step_ms` (`see`, `read`, `resolve`, `act`, `check`, `settle`, `total`) and time; nothing leaves the device.
 - `turns.jsonl` — one JSON line per turn with stage timings: `brain` (`gemini_live`, `cloud`, `local`, `cli`), `listen` (`hold`, `wake`, `always`), `fast_lane`, `first_action_ms`, `snapshot_ms`, `brain_ms`, `judge_ms`, `act_ms`, `verify_ms`, `stop_ms`. `bench/run.ps1 -Summary` reads this file for speed targets.
 - `computer-notes.jsonl` — per-app lessons saved by `learn` steps (newest 3 per app, at most 300 lines).
 
