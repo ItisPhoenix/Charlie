@@ -899,7 +899,7 @@ where
                     let mut response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
                     if non_blocking {
                         match call["name"].as_str() {
-                            Some("draw" | "draw3d" | "task") => response["scheduling"] = json!("SILENT"),
+                            Some("task") => response["scheduling"] = json!("SILENT"),
                             Some("delegate") => response["scheduling"] = json!("WHEN_IDLE"),
                             _ => {}
                         }
@@ -1210,7 +1210,7 @@ mod tests {
     fn non_blocking_setup_declares_behavior_and_fallback_omits_it() {
         let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
         let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate", "task"] {
+        for name in ["delegate", "task"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
         }
@@ -1223,10 +1223,10 @@ mod tests {
         assert_eq!(delegate["parameters"]["properties"]["needs_screen"]["type"], "BOOLEAN");
         let reply = tools.iter().find(|tool| tool["name"] == "delegate_reply").expect("delegate_reply declared");
         assert_eq!(reply["parameters"]["required"], json!(["job_id", "answer"]));
-        assert!(reply.get("behavior").is_none(), "only delegate, draw, draw3d and task are async");
+        assert!(reply.get("behavior").is_none(), "only delegate and task are async");
         let fallback = setup_with("gemini-4-live", None, true, &SetupOptions { non_blocking: false, ..SetupOptions::default() });
         let tools = fallback["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate", "task"] {
+        for name in ["delegate", "task"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert!(tool.get("behavior").is_none(), "fallback {name} uses blocking declarations");
         }
@@ -1247,7 +1247,8 @@ mod tests {
         assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"assist") && names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"task") && names.contains(&"delegate"), "{names:?}");
+        assert!(names.contains(&"assist") && names.contains(&"act") && names.contains(&"task") && names.contains(&"delegate"), "{names:?}");
+        assert!(["draw", "draw3d", "ui"].iter().all(|removed| !names.contains(removed)), "{names:?}");
         let blocks = body["tools"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "no Google Search grounding: it has its own quota and breaks connects without it");
         let assist = tools.iter().find(|tool| tool["name"] == "assist").unwrap();
@@ -1271,14 +1272,6 @@ mod tests {
         }
         assert_eq!(params["properties"]["seconds"]["type"], "NUMBER");
         assert_eq!(params["properties"]["at"]["type"], "STRING");
-        let draw = tools.iter().find(|tool| tool["name"] == "draw").unwrap();
-        let kinds = draw["parameters"]["properties"]["marks"]["items"]["properties"]["kind"]["enum"].as_array().unwrap();
-        for kind in ["circle", "frame", "path", "connect", "write", "clear"] {
-            assert!(kinds.iter().any(|value| value == kind), "draw schema missing {kind}");
-        }
-        let three = tools.iter().find(|tool| tool["name"] == "draw3d").unwrap();
-        let scene_props = &three["parameters"]["properties"]["scene"]["properties"];
-        assert!(scene_props["ttl_ms"].is_object() && scene_props["spin_y"].is_object() && scene_props["clear"].is_object());
         assert!(setup("m", None, false)["setup"]["sessionResumption"].as_object().is_some_and(|map| map.is_empty()));
     }
 
@@ -1405,7 +1398,7 @@ mod tests {
     fn delegate_hidden_unless_advanced_on() {
         let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: false, ..SetupOptions::default() });
         let names: Vec<_> = hidden["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"act") && names.contains(&"draw") && names.contains(&"draw3d"), "{names:?}");
+        assert!(names.contains(&"act"), "{names:?}");
         assert!(!names.contains(&"delegate"), "delegate must stay hidden unless advanced delegation is on");
         let shown = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: true, ..SetupOptions::default() });
         let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
@@ -1470,7 +1463,7 @@ mod tests {
         let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            let async_tool = matches!(name, "draw" | "draw3d" | "delegate" | "task");
+            let async_tool = matches!(name, "delegate" | "task");
             assert_eq!(tool.get("behavior").is_some(), async_tool, "{name}");
             if async_tool {
                 assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");

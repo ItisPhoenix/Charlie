@@ -1,4 +1,4 @@
-//! Tool-call handling for the hands-free Live session: draw, draw3d, act and delegate responses.
+//! Tool-call handling for the hands-free Live session: act and delegate responses.
 
 use base64::Engine;
 use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};

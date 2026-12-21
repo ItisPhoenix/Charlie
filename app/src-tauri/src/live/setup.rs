@@ -135,21 +135,6 @@ pub(super) fn setup(model: &str, resumption: Option<&str>, continuous: bool) -> 
 
 pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool, options: &SetupOptions<'_>) -> Value {
     let number = json!({ "type": "NUMBER" });
-    let mark = json!({
-        "type": "OBJECT",
-        "properties": {
-            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "point", "check", "cross", "path", "connect", "write", "clear"] },
-            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "monitor": { "type": "INTEGER" },
-            "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
-            "text": { "type": "STRING" },
-            "color": { "type": "STRING" },
-            "points": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
-            "element": { "type": "STRING" }, "to_element": { "type": "STRING" },
-            "ttl_ms": { "type": "INTEGER" }, "delay_ms": { "type": "INTEGER" },
-            "line_width": { "type": "NUMBER" }, "closed": { "type": "BOOLEAN" },
-        },
-        "required": ["kind"],
-    });
     let text = json!({ "type": "STRING" });
     let actions = crate::act::ACTIONS;
     let states = crate::act::STATES;
@@ -213,104 +198,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     } else {
         json!({ "automaticActivityDetection": { "disabled": true }, "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" })
     };
-    let vec3 = json!({ "type": "ARRAY", "items": { "type": "NUMBER" } });
-    let pair = json!({ "type": "ARRAY", "items": { "type": "NUMBER" } });
-    let hole = json!({
-        "type": "OBJECT",
-        "properties": { "x": number, "y": number, "r": number, "points": { "type": "ARRAY", "items": pair } },
-    });
-    let outline_step = json!({
-        "type": "OBJECT",
-        "properties": {
-            "x": number, "y": number,
-            "arc": { "type": "OBJECT", "properties": { "x": number, "y": number, "r": number, "from": number, "to": number } },
-        },
-    });
-    let part = json!({
-        "type": "OBJECT",
-        "properties": {
-            "shape": { "type": "STRING", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube", "rounded_box", "capsule", "gear", "shape"] },
-            "pos": vec3.clone(), "rot": vec3.clone(), "scale": vec3.clone(),
-            "color": text, "outline": { "type": "BOOLEAN" },
-            "material": { "type": "STRING", "enum": ["metal", "brushed", "plastic", "gloss", "glass", "rubber", "matte", "glow"] },
-            "profile": { "type": "ARRAY", "items": pair.clone() },
-            "path": { "type": "ARRAY", "items": vec3.clone() },
-            "holes": { "type": "ARRAY", "items": hole.clone() },
-            "bevel": { "type": "OBJECT", "properties": { "size": number, "segments": { "type": "INTEGER" } } },
-            "depth": number, "radius": number, "teeth": { "type": "INTEGER" },
-            "outer_radius": number, "inner_radius": number, "hole_radius": number,
-            "outline2d": { "type": "ARRAY", "items": outline_step.clone() },
-            "lathe": { "type": "BOOLEAN" }, "parent": { "type": "INTEGER" }, "subtract": { "type": "BOOLEAN" },
-        },
-        "required": ["shape"],
-    });
-    let scene_label = json!({
-        "type": "OBJECT",
-        "properties": { "pos": vec3.clone(), "text": text, "part": { "type": "INTEGER" }, "say": text },
-        "required": ["text"],
-    });
-    let scene_schema = json!({
-        "type": "OBJECT",
-        "properties": {
-            "parts": { "type": "ARRAY", "items": part.clone() },
-            "labels": { "type": "ARRAY", "items": scene_label.clone() },
-            "title": text, "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
-            "x": number, "y": number, "w": number, "h": number,
-            "anchor": { "type": "OBJECT", "properties": { "id": { "type": "INTEGER" }, "x": number, "y": number, "w": number, "h": number } },
-            "spin_y": number, "ttl_ms": { "type": "INTEGER" }, "clear": { "type": "BOOLEAN" },
-        },
-        "required": ["parts"],
-    });
-    let ui_step = json!({ "type": "OBJECT", "properties": { "text": text, "detail": text }, "required": ["text"] });
-    let ui_check = json!({ "type": "OBJECT", "properties": { "text": text, "done": { "type": "BOOLEAN" } }, "required": ["text"] });
-    let ui_row = json!({ "type": "OBJECT", "properties": { "label": text, "value": text } });
-    let ui_image = json!({ "type": "OBJECT", "properties": { "x": number, "y": number, "w": number, "h": number }, "required": ["x", "y", "w", "h"] });
-    let ui_data = json!({
-        "type": "OBJECT",
-        "properties": {
-            "title": text, "text": text,
-            "bullets": { "type": "ARRAY", "items": text },
-            "checklist": { "type": "ARRAY", "items": ui_check },
-            "pinned": { "type": "BOOLEAN" },
-            "rows": { "type": "ARRAY", "items": ui_row },
-            "image": ui_image,
-            "sources": { "type": "ARRAY", "items": text },
-            "kind": { "type": "STRING", "enum": ["bar", "line", "pie", "donut", "area"] },
-            "labels": { "type": "ARRAY", "items": scene_label },
-            "values": { "type": "ARRAY", "items": number },
-            "units": text,
-            "steps": { "type": "ARRAY", "items": ui_step },
-            "parts": { "type": "ARRAY", "items": part },
-            "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
-            "spin_y": number,
-        },
-    });
-    let ui_op = json!({
-        "type": "OBJECT",
-        "properties": {
-            "op": { "type": "STRING", "enum": ["create", "update", "append", "remove", "focus"] },
-            "id": text,
-            "component": { "type": "STRING", "enum": ["note", "card", "chart", "steps", "object3d"] },
-            "data": ui_data,
-        },
-        "required": ["op", "id", "component"],
-    });
     let mut tools = vec![
-        json!({
-            "name": "draw",
-            "description": "Shows marks on the user's screen while you talk about them.",
-            "parameters": { "type": "OBJECT", "properties": { "marks": { "type": "ARRAY", "items": mark } }, "required": ["marks"] },
-        }),
-        json!({
-            "name": "draw3d",
-            "description": "Shows a labelled 3D figure on the user's screen while you talk about it.",
-            "parameters": { "type": "OBJECT", "properties": { "scene": scene_schema }, "required": ["scene"] },
-        }),
-        json!({
-            "name": "ui",
-            "description": "Shows a live UI kit item on screen: note, card, chart, steps or object3d. Ops create, update, append, remove and focus edit items by id.",
-            "parameters": { "type": "OBJECT", "properties": { "ops": { "type": "ARRAY", "items": ui_op } }, "required": ["ops"] },
-        }),
         json!({
             "name": "act",
             "description": act_description(options.control_mode),
@@ -400,7 +288,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     }));
     if options.non_blocking {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("draw" | "draw3d" | "delegate" | "task")) {
+            if matches!(tool["name"].as_str(), Some("delegate" | "task")) {
                 tool["behavior"] = json!("NON_BLOCKING");
             }
         }
