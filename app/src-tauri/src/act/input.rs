@@ -136,6 +136,9 @@ fn key_vk(name: &str) -> Option<u16> {
         "arrowleft" | "left" => Some(0x25),
         "arrowright" | "right" => Some(0x27),
         "printscreen" => Some(0x2C),
+        "volumeup" => Some(0xAF),
+        "volumedown" => Some(0xAE),
+        "volumemute" => Some(0xAD),
         _ => None,
     };
     if let Some(vk) = named {

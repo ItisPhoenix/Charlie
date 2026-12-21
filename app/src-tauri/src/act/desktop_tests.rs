@@ -2216,3 +2216,141 @@ fn runtime_id_formatting_matches_safearray_path() {
     }
 }
 
+#[test]
+fn point_element_acceptance_rule() {
+    let target_rect = (100, 100, 200, 140); // area 4000
+    let ids = |slice: &[&str]| slice.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    // Exact match.
+    assert!(point_element_matches("t", target_rect, &ids(&["t"]), &ids(&["t"]), target_rect));
+
+    // Point element is a descendant of target within 5 parent hops.
+    assert!(point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["p0", "p1", "p2", "p3", "p4", "t"]),
+        &ids(&["t"]),
+        (110, 110, 150, 130),
+    ));
+
+    // Beyond 5 parent hops is rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["p0", "p1", "p2", "p3", "p4", "p5", "t"]),
+        &ids(&["t"]),
+        (110, 110, 150, 130),
+    ));
+
+    // Target is a descendant of point element within 2x target area -> accepted.
+    assert!(point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["parent"]),
+        &ids(&["t", "parent"]),
+        (90, 90, 210, 150), // 120 * 60 = 7200 <= 8000
+    ));
+
+    // Target is a descendant of point element larger than 2x target area -> rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["parent"]),
+        &ids(&["t", "parent"]),
+        (0, 0, 300, 200), // 60000 > 8000
+    ));
+
+    // Unrelated element is rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["other", "window"]),
+        &ids(&["t", "window"]),
+        target_rect,
+    ));
+}
+
+#[test]
+fn plain_point_snap_rule() {
+    let requested = (102, 105);
+    let small_button = (100, 100, 180, 140); // 80 * 40 = 3200 < 16000
+    assert_eq!(snap_plain_point(requested, "button", "Save", small_button), aim_point("button", small_button));
+
+    // Large clickable control (>= 200x80) keeps exact x,y.
+    let large_button = (0, 0, 200, 80);
+    assert_eq!(snap_plain_point(requested, "button", "Canvas", large_button), requested);
+
+    // Unnamed clickable control keeps exact x,y.
+    assert_eq!(snap_plain_point(requested, "button", "   ", small_button), requested);
+
+    // Small non-clickable control keeps exact x,y.
+    assert_eq!(snap_plain_point(requested, "document", "Editor", small_button), requested);
+
+    // Ground/OCR/icon point check rejects a different named control and never snaps.
+    assert!(check_ground_point_name("Save", "button", "Save").is_ok());
+    assert!(check_ground_point_name("Save", "pane", "").is_ok());
+    let mismatch = check_ground_point_name("Save", "button", "Delete").unwrap_err();
+    assert!(mismatch.starts_with("aim_missed:"), "{mismatch}");
+}
+
+#[test]
+fn settle_timing_rule() {
+    let start = Instant::now();
+    assert!(!settle_complete(start, start, start, false));
+    assert!(!settle_complete(start, start, start + Duration::from_millis(49), false));
+    assert!(settle_complete(start, start, start + Duration::from_millis(50), false));
+
+    // Activity every 30 ms prevents settling until the 350 ms cap (normal).
+    let active_320 = start + Duration::from_millis(320);
+    assert!(!settle_complete(start, active_320, start + Duration::from_millis(349), false));
+    assert!(settle_complete(start, active_320, start + Duration::from_millis(350), false));
+
+    // Navigating stays waiting past 350 ms while active, settles at 3000 ms cap or after 50 ms quiet.
+    assert!(!settle_complete(start, active_320, start + Duration::from_millis(350), true));
+    assert!(settle_complete(start, active_320, start + Duration::from_millis(370), true));
+    let active_2980 = start + Duration::from_millis(2980);
+    assert!(!settle_complete(start, active_2980, start + Duration::from_millis(2999), true));
+    assert!(settle_complete(start, active_2980, start + Duration::from_millis(3000), true));
+}
+
+#[test]
+fn aim_missed_counts_as_failure() {
+    assert!(crate::act::is_step_failure("aim_missed: expected button \"Save\""));
+    assert!(!crate::act::is_step_failure("target_lost: button \"Save\" is gone"));
+    let second = crate::act::failure_policy(
+        crate::behavior::ControlMode::Drive,
+        "click",
+        "Save",
+        VerifyOutcome::NoChange,
+        2,
+        false,
+        false,
+    );
+    match second {
+        crate::act::StepDecision::StopAndAsk { prompt } => assert!(prompt.contains("failed twice"), "{prompt}"),
+        other => panic!("expected StopAndAsk, got {other:?}"),
+    }
+}
+
+#[test]
+fn expand_state_change_is_verified() {
+    let step = click_step();
+    let before = StepSignals {
+        target_present: true,
+        target_name: Some("More".into()),
+        target_expanded: Some(false),
+        ..Default::default()
+    };
+    let after = StepSignals {
+        target_present: true,
+        target_name: Some("More".into()),
+        target_expanded: Some(true),
+        ..Default::default()
+    };
+    assert!(uia_evidence(&step, &before, &after, "More", None).contains(&"expand_state_changed"));
+    let outcome = verify_step(&step, Some("More"), &before, &after, None, None, |_, _, _, _, _| {
+        panic!("judge.done must not run when expand state changed");
+    });
+    assert_eq!(outcome, VerifyOutcome::Changed);
+}
+

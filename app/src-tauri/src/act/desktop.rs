@@ -274,6 +274,69 @@ fn take_cached_target() -> Option<ResolvedTarget> {
     crate::lock_recovering(&CACHED_TARGET).take()
 }
 
+/// Clickable roles eligible for plain-point snapping and tie-breaking among exact-name matches.
+const CLICKABLE: &[&str] = &["link", "button", "menuitem", "tab", "checkbox", "radio", "listitem", "treeitem"];
+/// Area ceiling (px^2) below which a plain x,y click snaps to a named clickable control under the point.
+const PLAIN_SNAP_MAX_AREA: i64 = 200 * 80;
+/// Maximum parent hops walked via the UIA control view TreeWalker when comparing runtime ids.
+const AIM_MAX_PARENTS: usize = 5;
+
+fn rect_area(rect: (i32, i32, i32, i32)) -> i64 {
+    i64::from((rect.2 - rect.0).max(0)) * i64::from((rect.3 - rect.1).max(0))
+}
+
+/// Pure: whether `ElementFromPoint` matches the target. Accepts the point element being the target or a
+/// descendant of it (within `AIM_MAX_PARENTS` hops), or the target being a descendant of the point element
+/// when the point element's rect is within 2x the target's area.
+fn point_element_matches(
+    target_id: &str,
+    target_rect: (i32, i32, i32, i32),
+    point_ancestors: &[String],
+    target_ancestors: &[String],
+    point_rect: (i32, i32, i32, i32),
+) -> bool {
+    if target_id.trim().is_empty() {
+        return false;
+    }
+    if point_ancestors.iter().take(AIM_MAX_PARENTS + 1).any(|id| id == target_id) {
+        return true;
+    }
+    let Some(point_id) = point_ancestors.first().filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    if !target_ancestors.iter().take(AIM_MAX_PARENTS + 1).any(|id| id == point_id) {
+        return false;
+    }
+    let target_area = rect_area(target_rect);
+    let point_area = rect_area(point_rect);
+    target_area > 0 && point_area > 0 && point_area <= target_area.saturating_mul(2)
+}
+
+/// Pure: snaps a plain x,y click to a small named clickable control's aim point; leaves large panes and
+/// non-clickable controls at the exact requested coordinates.
+fn snap_plain_point(requested: (i32, i32), role: &str, name: &str, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    let area = rect_area(rect);
+    if !name.trim().is_empty()
+        && CLICKABLE.iter().any(|candidate| role.eq_ignore_ascii_case(candidate))
+        && area > 0
+        && area < PLAIN_SNAP_MAX_AREA
+    {
+        aim_point(role, rect)
+    } else {
+        requested
+    }
+}
+
+/// Pure: rejects a picture/ground/OCR/icon press when `ElementFromPoint` lands on a different named control.
+fn check_ground_point_name(expected_name: &str, point_role: &str, point_name: &str) -> Result<(), String> {
+    if !expected_name.trim().is_empty() && !point_name.trim().is_empty() && !id_matches_name(point_name, expected_name) {
+        return Err(format!(
+            "aim_missed: expected \"{expected_name}\" at that spot, but {point_role} \"{point_name}\" is there"
+        ));
+    }
+    Ok(())
+}
+
 /// Physical pixel snap radius for checked clicks carrying both `name` and `(x, y)` (matches Open Skydive).
 const AIM_SNAP_PX: i64 = 160;
 
@@ -1022,7 +1085,7 @@ fn perform_real_verified(
         cache_resolved_target(Some(target.clone()));
     }
     watch.clear();
-    let before = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, false));
+    let before = super::stages::timed(super::stages::Stage::Check, || observe_signals_for(step, cached, false));
     let frame_before = capture_frame_probe();
     watch.clear();
     note_first_action(trace);
@@ -1031,11 +1094,13 @@ fn perform_real_verified(
         return Err("stopped".into());
     }
     let line = performed?;
-    let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
+    let _ = super::stages::timed(super::stages::Stage::Settle, || {
+        wait_until_settled(watch, step_navigates(step), stop, desktop_frame_arrived)
+    });
     if stop() {
         return Err("stopped".into());
     }
-    let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, true));
+    let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals_for(step, cached, true));
     let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
     let frame_after = if uia_verified(step, &before, &after, target_name, event_name.as_deref()) { None } else { capture_frame_probe() };
@@ -1101,7 +1166,24 @@ fn perform_verified(
                 if halted(stop) {
                     return Err("stopped".into());
                 }
-                let (retry_line, retry_outcome, _, _, retry_undo) = perform_real_verified(step, cached.as_ref(), stop, watch, trace)?;
+                let (retry_line, retry_outcome, _, _, retry_undo) = match perform_real_verified(step, cached.as_ref(), stop, watch, trace) {
+                    Ok(ok) => ok,
+                    Err(error) if super::is_step_failure(&error) => {
+                        return match super::failure_policy(
+                            crate::behavior::ControlMode::Drive,
+                            &step.action,
+                            &label,
+                            VerifyOutcome::NoChange,
+                            2,
+                            true,
+                            true,
+                        ) {
+                            super::StepDecision::StopAndAsk { prompt } => Err(format!("{error} ({prompt})")),
+                            _ => Err(error),
+                        };
+                    }
+                    Err(error) => return Err(error),
+                };
                 let listed_role = listed_target_for(step).map(|item| item.role);
                 if verification_passed(step, retry_outcome, listed_role) {
                     return Ok(format!("{retry_line}{retry_undo}"));
@@ -1139,7 +1221,68 @@ fn perform_verified(
             }
         }
     }
-    let (line, outcome, label, _, undo_note) = perform_real_verified(step, cached.as_ref(), stop, watch, trace)?;
+    let (line, outcome, label, _, undo_note) = match perform_real_verified(step, cached.as_ref(), stop, watch, trace) {
+        Ok(ok) => ok,
+        Err(error) if super::is_step_failure(&error) => {
+            let label = cached
+                .as_ref()
+                .map(|target| target.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| step.name.clone())
+                .or_else(|| step.id.map(|id| format!("#{id}")))
+                .unwrap_or_else(|| step_label(step));
+            let retry_bg = bg_target.filter(|bg| super::background::drive_click_eligible(step, bg, uia));
+            return match super::failure_policy(
+                crate::behavior::ControlMode::Drive,
+                &step.action,
+                &label,
+                VerifyOutcome::NoChange,
+                1,
+                false,
+                retry_bg.is_some(),
+            ) {
+                super::StepDecision::RetryViaPattern => {
+                    let Some(bg) = retry_bg else {
+                        return Err(error);
+                    };
+                    if halted(stop) {
+                        return Err("stopped".into());
+                    }
+                    on_point(bg.rect);
+                    let (retry_line, retry_outcome) =
+                        verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace)?;
+                    if halted(stop) {
+                        return Err("stopped".into());
+                    }
+                    if retry_outcome.is_changed() {
+                        return Ok(retry_line);
+                    }
+                    match super::failure_policy(
+                        crate::behavior::ControlMode::Drive,
+                        &step.action,
+                        &label,
+                        retry_outcome,
+                        2,
+                        true,
+                        true,
+                    ) {
+                        super::StepDecision::ReportTargetLost { message } => {
+                            reread_after_loss();
+                            Err(format!("{error} ({message})"))
+                        }
+                        super::StepDecision::StopAndAsk { prompt } => Err(format!("{error} ({prompt})")),
+                        super::StepDecision::Continue => Ok(retry_line),
+                        _ => Err(error),
+                    }
+                }
+                super::StepDecision::StopAndAsk { prompt } | super::StepDecision::AskHandsOn { prompt } => {
+                    Err(format!("{error} ({prompt})"))
+                }
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let listed_role = listed_target_for(step).map(|item| item.role);
     if verification_passed(step, outcome, listed_role) {
         return Ok(format!("{line}{undo_note}"));
@@ -1228,7 +1371,9 @@ pub(crate) fn verify_background_action(
     watch.clear();
     note_first_action(trace);
     let line = super::stages::timed(super::stages::Stage::Act, action)?;
-    let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
+    let _ = super::stages::timed(super::stages::Stage::Settle, || {
+        wait_until_settled(&watch, step_navigates(step), &|| false, desktop_frame_arrived)
+    });
     let mut after = super::stages::timed(super::stages::Stage::Check, || observe_background_signals(step, target, true));
     let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
@@ -1238,10 +1383,11 @@ pub(crate) fn verify_background_action(
 }
 
 fn observe_background_signals(step: &Step, target: Option<&super::background::ResolvedTarget>, after_action: bool) -> StepSignals {
-    let Some(target) = target else { return observe_signals(step, after_action) };
+    let Some(target) = target else { return observe_signals_for(step, None, after_action) };
+    let focused_value = if step.action == "type" { focused_text().unwrap_or_default() } else { String::new() };
     let mut signals = StepSignals {
         focused: focused_descriptor(),
-        focused_value: focused_text().unwrap_or_default(),
+        focused_value,
         ..Default::default()
     };
     match background_uia().state(target.root, &target.runtime_id) {
@@ -1283,6 +1429,127 @@ fn perform(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
         return perform_local_tool(step);
     }
     perform_action(step, stop)
+}
+
+#[cfg(windows)]
+fn element_ancestors_runtime_ids(
+    automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+    element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    max_parents: usize,
+) -> Vec<String> {
+    let mut ids = Vec::with_capacity(max_parents + 1);
+    if let Some(id) = runtime_id_of(element) {
+        ids.push(id);
+    }
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return ids;
+    };
+    let mut current = element.clone();
+    for _ in 0..max_parents {
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            break;
+        };
+        if let Some(id) = runtime_id_of(&parent) {
+            ids.push(id);
+        }
+        current = parent;
+    }
+    ids
+}
+
+#[cfg(windows)]
+fn uia_point_info(point: (i32, i32)) -> Option<(String, String, (i32, i32, i32, i32))> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    unsafe {
+        let automation = automation().ok()?;
+        let element: IUIAutomationElement = automation.ElementFromPoint(POINT { x: point.0, y: point.1 }).ok()?;
+        let name = element.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
+        let control_type = element.CurrentControlType().ok().map(|t| t.0).unwrap_or(0);
+        let role_name = role(control_type, !name.trim().is_empty()).unwrap_or("").to_string();
+        let rect = element.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right, r.bottom)).unwrap_or((0, 0, 0, 0));
+        Some((role_name, name, rect))
+    }
+}
+
+#[cfg(windows)]
+fn check_uia_aim_once(uia: &super::background::ResolvedTarget) -> Result<(i32, i32), String> {
+    use windows::Win32::Foundation::POINT;
+    unsafe {
+        let automation = automation().map_err(|error| format!("aim_missed: UI Automation unavailable: {error}"))?;
+        let target_element = find_runtime_element(uia.root, &uia.runtime_id)
+            .map_err(|_| format!("aim_missed: {} \"{}\" could not be re-found", uia.role, uia.name))?;
+        let r = target_element
+            .CurrentBoundingRectangle()
+            .map_err(|_| format!("aim_missed: {} \"{}\" has no bounds", uia.role, uia.name))?;
+        let current_rect = (r.left, r.top, r.right, r.bottom);
+        if !has_area(current_rect) {
+            return Err(format!("aim_missed: {} \"{}\" has empty bounds", uia.role, uia.name));
+        }
+        let aim = aim_point(&uia.role, current_rect);
+        let point_element = automation
+            .ElementFromPoint(POINT { x: aim.0, y: aim.1 })
+            .map_err(|_| format!("aim_missed: nothing under {} \"{}\"", uia.role, uia.name))?;
+        let point_rect = point_element
+            .CurrentBoundingRectangle()
+            .map(|pr| (pr.left, pr.top, pr.right, pr.bottom))
+            .unwrap_or((0, 0, 0, 0));
+        let point_ancestors = element_ancestors_runtime_ids(&automation, &point_element, AIM_MAX_PARENTS);
+        let target_ancestors = element_ancestors_runtime_ids(&automation, &target_element, AIM_MAX_PARENTS);
+        if point_element_matches(&uia.runtime_id, current_rect, &point_ancestors, &target_ancestors, point_rect) {
+            return Ok(aim);
+        }
+        let found_name = point_element.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
+        let found_type = point_element.CurrentControlType().ok().map(|t| t.0).unwrap_or(0);
+        let found_role = role(found_type, !found_name.trim().is_empty()).unwrap_or("control");
+        Err(format!(
+            "aim_missed: expected {} \"{}\" at that spot, but {found_role} \"{found_name}\" is there",
+            uia.role, uia.name
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(i32, i32), String> {
+    if let Some(uia) = target.uia.as_ref() {
+        if let Ok(aim) = check_uia_aim_once(uia) {
+            return Ok(aim);
+        }
+        // Re-resolve once via the existing reacquire path before giving up.
+        let reacquired = if let Some(id) = step.id {
+            let snapshot = crate::lock_recovering(&LAST).clone();
+            snapshot
+                .and_then(|snap| {
+                    let element = id.checked_sub(1).and_then(|i| snap.elements.get(i)).cloned()?;
+                    reacquire_element(&element, true, read_root_window_elements).ok()
+                })
+                .map(|element| ResolvedTarget::from_element(&element))
+        } else {
+            resolve_target(step).ok().flatten()
+        };
+        if let Some(fresh_uia) = reacquired.as_ref().and_then(|t| t.uia.as_ref()) {
+            return check_uia_aim_once(fresh_uia);
+        }
+        return check_uia_aim_once(uia);
+    }
+    if target.source.is_none() && step.id.is_none() && step.name.is_none() {
+        if let Some((point_role, point_name, point_rect)) = uia_point_info(target.point) {
+            return Ok(snap_plain_point(target.point, &point_role, &point_name, point_rect));
+        }
+        return Ok(target.point);
+    }
+    if matches!(target.source, Some(ItemSource::Ground | ItemSource::Ocr | ItemSource::Icon)) {
+        if let Some((point_role, point_name, _)) = uia_point_info(target.point) {
+            check_ground_point_name(&target.name, &point_role, &point_name)?;
+        }
+        return Ok(target.point);
+    }
+    Ok(target.point)
+}
+
+#[cfg(not(windows))]
+fn verify_and_aim_before_press(_step: &Step, target: &ResolvedTarget) -> Result<(i32, i32), String> {
+    Ok(target.point)
 }
 
 fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
@@ -1328,7 +1595,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             let target = take_cached_target()
                 .map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?
                 .ok_or_else(|| format!("{} needs id, name, or x and y", step.action))?;
-            let (px, py) = target.point;
+            let (px, py) = verify_and_aim_before_press(step, &target)?;
             let coordinate = step.id.is_none() && step.name.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(px, py) } else { None };
@@ -1371,7 +1638,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                     }
                 }
                 let focus_before = focused_descriptor();
-                let (px, py) = target.point;
+                let (px, py) = verify_and_aim_before_press(step, &target)?;
                 let coordinate_click = step.id.is_none() && step.name.is_none();
                 let before = foreground();
                 let root = if coordinate_click { root_window_at_point(px, py) } else { None };
@@ -1535,6 +1802,7 @@ pub(crate) struct ResolvedTarget {
     pub(crate) role: String,
     pub(crate) name: String,
     pub(crate) point: (i32, i32),
+    pub(crate) source: Option<ItemSource>,
     pub(crate) uia: Option<super::background::ResolvedTarget>,
 }
 
@@ -1561,6 +1829,7 @@ impl ResolvedTarget {
             role: element.role.to_string(),
             name: element.name.clone(),
             point: aim_point(element.role, element.rect),
+            source: Some(element.source),
             uia,
         }
     }
@@ -1612,6 +1881,7 @@ pub(crate) struct StepSignals {
     pub target_value: String,
     pub target_selected: Option<bool>,
     pub target_toggled: Option<bool>,
+    pub target_expanded: Option<bool>,
     pub target_focused: bool,
     pub focused: String,
     pub focused_value: String,
@@ -1627,12 +1897,13 @@ fn names_target(event: &str, target: &str) -> bool {
 
 fn signals_summary(signals: &StepSignals) -> String {
     format!(
-        "present={} name={:?} value={:?} selected={:?} toggled={:?} focused={} focused_value={:?} scroll={:?} scroll_x={:?}",
+        "present={} name={:?} value={:?} selected={:?} toggled={:?} expanded={:?} focused={} focused_value={:?} scroll={:?} scroll_x={:?}",
         signals.target_present,
         signals.target_name.as_deref().unwrap_or(""),
         signals.target_value,
         signals.target_selected,
         signals.target_toggled,
+        signals.target_expanded,
         signals.focused,
         signals.focused_value,
         signals.scroll_percent,
@@ -1660,6 +1931,9 @@ fn uia_evidence(step: &Step, before: &StepSignals, after: &StepSignals, target_n
     }
     if before.target_toggled != after.target_toggled && (before.target_toggled.is_some() || after.target_toggled.is_some()) {
         evidence.push("toggle_state_changed");
+    }
+    if before.target_expanded != after.target_expanded && (before.target_expanded.is_some() || after.target_expanded.is_some()) {
+        evidence.push("expand_state_changed");
     }
     if let (Some(before_scroll), Some(after_scroll)) = (before.scroll_percent, after.scroll_percent) {
         if (before_scroll - after_scroll).abs() >= 0.005 {
@@ -2331,7 +2605,6 @@ static LAST_AMBIGUOUS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Pure: among exact-name matches, the top-most (then left-most) one with a clickable role, else the top-most.
 fn first_clickable(elements: &[Element], matches: &[usize]) -> usize {
-    const CLICKABLE: &[&str] = &["link", "button", "menuitem", "tab", "checkbox", "radio", "listitem", "treeitem"];
     *matches
         .iter()
         .min_by_key(|&&index| {
@@ -2793,6 +3066,7 @@ pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, Stri
             role: "point".to_string(),
             name: hit.unwrap_or_default(),
             point,
+            source: None,
             uia: None,
         }));
     }
@@ -2978,8 +3252,64 @@ enum LookPage {
 }
 
 const SETTLE_CAP: Duration = Duration::from_millis(350);
-const SETTLE_QUIET: Duration = Duration::from_millis(80);
+const SETTLE_NAV_CAP: Duration = Duration::from_millis(3000);
+const SETTLE_QUIET: Duration = Duration::from_millis(50);
 const SETTLE_EVENT_QUIET: Duration = Duration::from_millis(50);
+
+fn settle_cap_for(navigates: bool) -> Duration {
+    if navigates { SETTLE_NAV_CAP } else { SETTLE_CAP }
+}
+
+/// Pure: whether settling is complete at `now`, given when settling `started`, the timestamp of the
+/// most recent desktop frame or UIA event (`last_activity`), and whether the step navigated.
+fn settle_complete(started: Instant, last_activity: Instant, now: Instant, navigates: bool) -> bool {
+    let cap = settle_cap_for(navigates);
+    if now.saturating_duration_since(started) >= cap {
+        return true;
+    }
+    now.saturating_duration_since(last_activity) >= SETTLE_QUIET
+}
+
+#[cfg(windows)]
+fn desktop_frame_arrived() -> bool {
+    let Some(monitor) = crate::platform::monitors::active_monitor_rect() else {
+        return false;
+    };
+    matches!(crate::platform::capture_dxgi::windows_capture_monitor_bgra_if_new(Some(monitor)), Ok(Some(_)))
+}
+
+#[cfg(not(windows))]
+fn desktop_frame_arrived() -> bool {
+    false
+}
+
+/// Waits with no full window reads until no new desktop frame or UIA focus/structure event arrives for
+/// `SETTLE_QUIET` (50 ms), capped at `SETTLE_CAP` (350 ms) or `SETTLE_NAV_CAP` (3000 ms) when navigating.
+fn wait_until_settled(
+    watch: &UiaEventWatch,
+    navigates: bool,
+    stop: &dyn Fn() -> bool,
+    mut has_new_frame: impl FnMut() -> bool,
+) -> Duration {
+    let started = Instant::now();
+    let cap = settle_cap_for(navigates);
+    let mut last_activity = started;
+    loop {
+        let now = Instant::now();
+        if stop() || settle_complete(started, last_activity, now, navigates) {
+            break;
+        }
+        let remaining_cap = cap.saturating_sub(now.saturating_duration_since(started));
+        let remaining_quiet = SETTLE_QUIET.saturating_sub(now.saturating_duration_since(last_activity));
+        let slice = SETTLE_SLICE.min(remaining_cap).min(remaining_quiet);
+        let uia_event = watch.wait(slice);
+        let frame_event = has_new_frame();
+        if uia_event || frame_event {
+            last_activity = Instant::now();
+        }
+    }
+    started.elapsed()
+}
 
 fn look_page_number(request: LookPage, previous: Option<u32>) -> u32 {
     match request {
@@ -3075,7 +3405,7 @@ fn look_settled_with(settle: bool, request: LookPage, watch: &UiaEventWatch, sto
                 view,
                 SETTLE_CAP,
                 stop,
-                |timeout| watch.wait(timeout),
+                |timeout| watch.wait(timeout) || desktop_frame_arrived(),
                 read_front_window,
                 same_view,
             )
@@ -4522,28 +4852,6 @@ fn find_runtime_element(root: isize, runtime_id: &str) -> Result<windows::Win32:
     Err("target_lost: the target is no longer in its window; look again before acting".into())
 }
 
-#[cfg(windows)]
-fn uia_element(wanted: &str) -> Result<windows::Win32::UI::Accessibility::IUIAutomationElement, String> {
-    use windows::core::VARIANT;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Accessibility::*;
-    unsafe {
-        let automation = automation().map_err(|error| format!("UI Automation unavailable: {error}"))?;
-        // Search under the front window, not the whole desktop: a desktop-wide name lookup costs about a
-        // second per call on a browser, and this runs before and after every verified step.
-        let root = match front_window().and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok()) {
-            Some(root) => root,
-            None => automation.GetRootElement().map_err(|error| format!("Desktop unavailable: {error}"))?,
-        };
-        let condition = automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(wanted)).map_err(|error| format!("Control lookup failed: {error}"))?;
-        let element = root.FindFirst(TreeScope_Descendants, &condition).map_err(|error| format!("Control lookup failed: {error}"))?;
-        if element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true) {
-            return Err(format!("\"{wanted}\" is not visible; switch to Hands on."));
-        }
-        Ok(element)
-    }
-}
-
 fn format_runtime_id(parts: &[i32]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.iter().map(i32::to_string).collect::<Vec<_>>().join(","))
 }
@@ -5523,13 +5831,40 @@ fn listed_target_for(step: &Step) -> Option<ItemSnapshot> {
     None
 }
 
+struct UiaElementState {
+    name: String,
+    value: String,
+    rect: (i32, i32, i32, i32),
+    selected: Option<bool>,
+    toggled: Option<bool>,
+    expanded: Option<bool>,
+    scroll_vertical: Option<f64>,
+    scroll_horizontal: Option<f64>,
+    focused: bool,
+}
+
 #[cfg(windows)]
-fn uia_target_state(name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Option<f64>, bool) {
+fn read_target_state_by_runtime_id(root: isize, runtime_id: &str) -> Option<UiaElementState> {
     use windows::Win32::UI::Accessibility::*;
-    let Ok(element) = uia_element(name) else {
-        return (None, None, None, None, false);
-    };
+    let element = find_runtime_element(root, runtime_id).ok()?;
     unsafe {
+        let name = element.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
+        let password = element.CurrentIsPassword().ok().is_some_and(|flag| flag.as_bool());
+        let value = if password {
+            String::new()
+        } else {
+            element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|pattern| pattern.CurrentValue().ok())
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        };
+        let rect = element
+            .CurrentBoundingRectangle()
+            .ok()
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .unwrap_or((0, 0, 0, 0));
         let selected = element
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             .ok()
@@ -5538,6 +5873,19 @@ fn uia_target_state(name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Opt
             .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
             .ok()
             .and_then(|pattern| pattern.CurrentToggleState().ok().map(|state| state != ToggleState_Off));
+        let expanded = element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .ok()
+            .and_then(|pattern| pattern.CurrentExpandCollapseState().ok())
+            .and_then(|state| {
+                if state == ExpandCollapseState_Expanded || state == ExpandCollapseState_PartiallyExpanded {
+                    Some(true)
+                } else if state == ExpandCollapseState_Collapsed {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
         let (scroll_vertical, scroll_horizontal) = element
             .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
             .ok()
@@ -5548,19 +5896,21 @@ fn uia_target_state(name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Opt
             })
             .unwrap_or((None, None));
         let focused = element.CurrentHasKeyboardFocus().ok().is_some_and(|flag| flag.as_bool());
-        (selected, toggled, scroll_vertical, scroll_horizontal, focused)
+        Some(UiaElementState { name, value, rect, selected, toggled, expanded, scroll_vertical, scroll_horizontal, focused })
     }
 }
 
 #[cfg(not(windows))]
-fn uia_target_state(_name: &str) -> (Option<bool>, Option<bool>, Option<f64>, Option<f64>, bool) {
-    (None, None, None, None, false)
+fn read_target_state_by_runtime_id(_root: isize, _runtime_id: &str) -> Option<UiaElementState> {
+    None
 }
 
-fn observe_signals(step: &Step, after_action: bool) -> StepSignals {
+fn observe_signals_for(step: &Step, target: Option<&ResolvedTarget>, after_action: bool) -> StepSignals {
+    // Only type steps read back focused_text; other steps inspect the target element directly and frame diff.
+    let focused_value = if step.action == "type" { focused_text().unwrap_or_default() } else { String::new() };
     let mut signals = StepSignals {
         focused: focused_descriptor(),
-        focused_value: focused_text().unwrap_or_default(),
+        focused_value,
         ..Default::default()
     };
     let has_explicit_target = step.id.is_some() || step.name.is_some();
@@ -5581,34 +5931,27 @@ fn observe_signals(step: &Step, after_action: bool) -> StepSignals {
     } else if let Some(id) = step.id {
         signals.target_name = Some(format!("#{id}"));
     }
-    if has_explicit_target && !signals.target_present {
-        let fresh = read_front_window().ok().and_then(|(_, _, elements)| {
-            if step.id.is_some() {
-                return None;
+    if let Some(uia) = target.and_then(|t| t.uia.as_ref()) {
+        match read_target_state_by_runtime_id(uia.root, &uia.runtime_id) {
+            Some(state) => {
+                signals.target_present = true;
+                signals.target_name = Some(if state.name.trim().is_empty() { uia.name.clone() } else { state.name });
+                signals.target_rect = Some(if has_area(state.rect) { state.rect } else { uia.rect });
+                signals.target_value = state.value;
+                signals.target_selected = state.selected;
+                signals.target_toggled = state.toggled;
+                signals.target_expanded = state.expanded;
+                signals.scroll_percent = state.scroll_vertical;
+                signals.scroll_horizontal_percent = state.scroll_horizontal;
+                signals.target_focused = state.focused;
             }
-            let name = step.name.as_deref()?;
-            let role = step.role.as_deref();
-            matching_element_indices(&elements, name, role).first().map(|index| {
-                let element = elements[*index].clone();
-                (element.role.to_string(), element.name.clone(), element.value.clone(), element.rect)
-            })
-        });
-        if let Some((_role, name, value, rect)) = fresh {
-            signals.target_present = true;
-            signals.target_name = Some(name);
-            signals.target_rect = Some(rect);
-            signals.target_value = value;
-        } else if !after_action {
-            signals.target_lost = true;
+            None if !after_action => signals.target_lost = true,
+            None => {}
         }
+        return signals;
     }
-    if let Some(name) = signals.target_name.as_deref().filter(|_| signals.target_present) {
-        let (selected, toggled, scroll_vertical, scroll_horizontal, focused) = uia_target_state(name);
-        signals.target_selected = selected;
-        signals.target_toggled = toggled;
-        signals.scroll_percent = scroll_vertical;
-        signals.scroll_horizontal_percent = scroll_horizontal;
-        signals.target_focused = focused;
+    if has_explicit_target && !signals.target_present && !after_action {
+        signals.target_lost = true;
     }
     signals
 }

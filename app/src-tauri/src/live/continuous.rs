@@ -863,6 +863,9 @@ fn fast_spoken_steps_for(text: &str, settled: bool, is_browser: bool) -> Vec<Val
                     "delete" | "del" => "delete",
                     "space" => "space",
                     "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => token,
+                    "volumeup" => "volumeup",
+                    "volumedown" => "volumedown",
+                    "volumemute" => "volumemute",
                     other if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => other,
                     other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) && other.len() <= 3 => other,
                     _ => {
@@ -885,6 +888,9 @@ fn fast_spoken_steps_for(text: &str, settled: bool, is_browser: bool) -> Vec<Val
                 "undo" | "undo that" => Some(vec!["ctrl", "z"]),
                 "redo" => Some(vec!["ctrl", "y"]),
                 "select all" | "select everything" => Some(vec!["ctrl", "a"]),
+                "volume up" | "turn it up" | "louder" => Some(vec!["volumeup"]),
+                "volume down" | "turn it down" | "quieter" => Some(vec!["volumedown"]),
+                "mute" | "unmute" => Some(vec!["volumemute"]),
                 "next tab" => is_browser.then_some(vec!["ctrl", "tab"]),
                 "previous tab" | "prev tab" => is_browser.then_some(vec!["ctrl", "shift", "tab"]),
                 "new tab" | "open a new tab" => is_browser.then_some(vec!["ctrl", "t"]),
@@ -1552,6 +1558,11 @@ async fn receive_loop(
                     if tools::report_failed(&result.report) {
                         task_force_speech.store(true, Ordering::Release);
                         forget_steps(&mut crate::lock_recovering(&task_done), &new_steps);
+                    } else {
+                        let summary = result.report.trim();
+                        if !summary.is_empty() {
+                            let _ = note_silent(&format!("Already ran locally for this request: {summary}. Do not repeat it."));
+                        }
                     }
                 });
                 super::continuous::push_task(&tasks, handle);

@@ -801,6 +801,11 @@ pub(crate) fn failure_policy(
     }
 }
 
+/// Whether a step error counts as a failure toward `failure_policy`'s two-failures stop.
+pub(crate) fn is_step_failure(error: &str) -> bool {
+    error.starts_with("aim_missed:")
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect()
 }

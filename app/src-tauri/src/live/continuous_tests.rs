@@ -482,6 +482,32 @@ fn spoken_steps_run_clear_commands_quickly() {
     assert_eq!(fast_spoken_steps("click the Save button", true), vec![json!({ "action": "click", "name": "Save" })]);
     assert_eq!(fast_spoken_steps("press ctrl+s", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
     assert_eq!(fast_spoken_steps("scroll up", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down a bit", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down more", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll up a bit", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll up more", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(
+        fast_spoken_steps("scroll down then copy", true),
+        vec![json!({ "action": "scroll", "direction": "down", "amount": 5 }), json!({ "action": "key", "keys": ["ctrl", "c"] })]
+    );
+    assert_eq!(fast_spoken_steps("volume up", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("turn it up", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("louder", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("volume down", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("turn it down", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("quieter", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("mute", true), vec![json!({ "action": "key", "keys": ["volumemute"] })]);
+    assert_eq!(fast_spoken_steps("unmute", true), vec![json!({ "action": "key", "keys": ["volumemute"] })]);
+    assert_eq!(fast_spoken_steps("press volumeup", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert!(fast_spoken_steps("volume up", false).is_empty(), "partial volume waits until settled");
+    assert!(fast_spoken_steps("mute", false).is_empty(), "partial mute waits until settled");
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumeup".into()]), Ok(vec![0xAF]));
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumedown".into()]), Ok(vec![0xAE]));
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumemute".into()]), Ok(vec![0xAD]));
+    assert!(crate::confirm::blocked("key", None, None, &["volumeup".into()], "Notes", "notepad.exe").is_none());
+    assert!(crate::confirm::blocked("key", None, None, &["volumedown".into()], "Notes", "notepad.exe").is_none());
+    assert!(crate::confirm::blocked("key", None, None, &["volumemute".into()], "Notes", "notepad.exe").is_none());
     assert_eq!(fast_spoken_steps("save", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
     assert_eq!(fast_spoken_steps("select all", true), vec![json!({ "action": "key", "keys": ["ctrl", "a"] })]);
     assert_eq!(fast_spoken_steps("copy that", true), vec![json!({ "action": "key", "keys": ["ctrl", "c"] })]);
