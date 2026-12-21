@@ -23,6 +23,23 @@ const GEOMETRY_REFRESH: Duration = Duration::from_secs(2);
 static TEXT_OPEN: AtomicBool = AtomicBool::new(false);
 /// The generation of the question that has acted on the PC (0: none); Esc stops it until that question ends.
 static ACTING: AtomicU64 = AtomicU64::new(0);
+/// Active Classic local TTS player, so Esc and voice barge-in silence it immediately.
+static ACTIVE_TTS: Mutex<Option<(u64, Arc<crate::speech::SpeechPlayer>)>> = Mutex::new(None);
+static ACTIVE_TTS_PLAYING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_speaking_local() -> bool {
+    ACTIVE_TTS_PLAYING.load(Ordering::Acquire)
+}
+
+/// Immediately silences any active Classic local TTS playback and returns true if something was stopped.
+pub(crate) fn stop_active_tts() -> bool {
+    ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+    if let Some((_, player)) = crate::lock_recovering(&ACTIVE_TTS).take() {
+        player.stop();
+        return true;
+    }
+    false
+}
 
 pub(crate) fn acting(generation: u64) {
     ACTING.store(generation, Ordering::Release);
@@ -403,12 +420,13 @@ fn input_loop(app: AppHandle) {
     let mut gesture = Gesture::Idle;
     let mut captured: HashMap<String, bool> = HashMap::new();
     let mut owner: Option<String> = None;
-    let mut last_cursor = None;
+    let mut last_cursor: Option<(i32, i32)> = None;
     let mut last_refresh = Instant::now();
     let mut last_debug = Instant::now();
     let mut last_debug_gen: Option<u64> = None;
     let mut esc_was = false;
     loop {
+        let tick = Instant::now();
         let dirty = LAYOUT_DIRTY.swap(false, Ordering::AcqRel);
         if dirty || last_refresh.elapsed() >= GEOMETRY_REFRESH {
             sync_overlays(&app, dirty);
@@ -424,10 +442,17 @@ fn input_loop(app: AppHandle) {
         }
         let cursor = cursor_position();
         if let Some((x, y)) = cursor.filter(|_| cursor != last_cursor) {
+            let previous = last_cursor;
             last_cursor = cursor;
             for overlay in &overlays {
+                let inside = overlay.contains(x, y);
+                let was_inside = previous.is_some_and(|(px, py)| overlay.contains(px, py));
+                // Skip IPC for monitors the cursor was already outside.
+                if !inside && !was_inside {
+                    continue;
+                }
                 let (lx, ly) = overlay.to_local(x, y);
-                let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": overlay.contains(x, y) }));
+                let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": inside }));
             }
         }
         if last_debug.elapsed() >= Duration::from_millis(250) {
@@ -443,19 +468,24 @@ fn input_loop(app: AppHandle) {
         }
 
         let keys = keys::read(TEXT_OPEN.load(Ordering::Acquire));
-        // Esc stops Charlie's hands at once; the key still reaches the app, as every key does.
+        // Esc stops Charlie's hands and speech at once; the key still reaches the app, as every key does.
         let acting = ACTING.load(Ordering::Acquire);
-        if keys.esc && !esc_was && acting != 0 && acting == GENERATION.load(Ordering::Acquire) && !crate::act::sent_keys_lately() {
+        let esc_pressed = keys.esc && !esc_was && !crate::act::sent_keys_lately();
+        if esc_pressed && stop_active_tts() {
             crate::turns::note_stop_requested();
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
-        if keys.esc && !esc_was && !crate::act::sent_keys_lately() && crate::jobs::cancel_local_tasks() {
+        if esc_pressed && acting != 0 && acting == GENERATION.load(Ordering::Acquire) {
+            crate::turns::note_stop_requested();
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        if esc_pressed && crate::jobs::cancel_local_tasks() {
             crate::turns::note_stop_requested();
         }
-        if keys.esc && !esc_was && crate::live::continuous_active() && !crate::act::sent_keys_lately() {
+        if esc_pressed && crate::live::continuous_active() {
             crate::live::interrupt_continuous();
         }
-        if keys.esc && !esc_was && !crate::act::sent_keys_lately() {
+        if esc_pressed {
             for overlay in &overlays {
                 let _ = app.emit_to(&overlay.label, "companion://ui-escape", ());
             }
@@ -506,7 +536,7 @@ fn input_loop(app: AppHandle) {
             captured.insert(overlay.label.clone(), capture);
         }
         captured.retain(|label, _| overlays.iter().any(|overlay| overlay.label == *label));
-        std::thread::sleep(POLL);
+        std::thread::sleep(POLL.saturating_sub(tick.elapsed()));
     }
 }
 
@@ -729,6 +759,7 @@ impl LocalVoice {
         let (tx, rx) = std::sync::mpsc::channel();
         let player = crate::speech::SpeechPlayer::open(tx).ok()?;
         let generation = player.begin_stream();
+        *crate::lock_recovering(&ACTIVE_TTS) = Some((generation, player.clone()));
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let thread_queue = queue.clone();
@@ -739,6 +770,7 @@ impl LocalVoice {
             while let Ok(event) = rx.recv() {
                 match event {
                     crate::speech::SpeechEvent::CaptionStarted { generation: event_generation, .. } if event_generation == generation => {
+                        ACTIVE_TTS_PLAYING.store(true, Ordering::Release);
                         let line = crate::lock_recovering(&thread_queue).pop_front();
                         if let Some(LocalLine { caption: Some(caption), draw, next }) = line {
                             if !caption.is_empty() || draw.is_some() {
@@ -751,6 +783,11 @@ impl LocalVoice {
                     }
                     _ => {}
                 }
+            }
+            ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+            let mut active = crate::lock_recovering(&ACTIVE_TTS);
+            if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == generation) {
+                active.take();
             }
             let (lock, ready) = &*thread_done;
             *crate::lock_recovering(lock) = true;
@@ -795,6 +832,11 @@ impl LocalVoice {
 
     fn finish(&mut self) {
         if !self.started {
+            ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+            let mut active = crate::lock_recovering(&ACTIVE_TTS);
+            if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+                active.take();
+            }
             return;
         }
         let _ = self.player.finish_stream(self.generation);
@@ -802,9 +844,19 @@ impl LocalVoice {
         let guard = crate::lock_recovering(lock);
         let _ = ready.wait_timeout_while(guard, std::time::Duration::from_secs(120), |done| !*done);
         self.player.stop();
+        ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+        let mut active = crate::lock_recovering(&ACTIVE_TTS);
+        if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+            active.take();
+        }
     }
 
     fn cancel(&self) {
+        ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+        let mut active = crate::lock_recovering(&ACTIVE_TTS);
+        if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+            active.take();
+        }
         self.player.stop();
     }
 }
@@ -901,7 +953,7 @@ impl TurnSink {
         let group = format!("turn-{}-{}", self.turn, self.index);
         let draw = crate::brain::draw_payload(line.draw.clone(), &group);
         let next = line.next.clone();
-        let full_say = line.say.clone();
+        let full_say = crate::brain::sanitize_say_text(&line.say);
         self.said.push(crate::rewind::Said { say: full_say.clone(), draw: line.draw.clone() });
         let spoken_limit = crate::tts_text::spoken_step_result(&full_say);
         let audio_allowed = !self.voiced && !tick_only && !full_say.trim().is_empty() && self.answers.allow();
@@ -912,6 +964,9 @@ impl TurnSink {
                     if voice.speak_line(&full_say, &spoken, draw.clone(), next.clone()) {
                         return;
                     }
+                    // Never fall back to Windows speechSynthesis when a local voice is active: show the caption silently instead of switching voices mid-answer.
+                    self.emit_caption(full_say.clone(), draw, next, true);
+                    return;
                 }
                 let fits_full = spoken == full_say.trim();
                 self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, next, !fits_full);

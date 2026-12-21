@@ -174,7 +174,7 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
   if (state.kind === "idle") return null;
   const captions = opts.captions ?? "notch";
   const width = pillWidth(state, captions);
-  const height = state.kind === "hand" ? HAND_SIZE.height : PILL_HEIGHT;
+  const height = state.kind === "hand" && !state.collapsed ? HAND_SIZE.height : PILL_HEIGHT;
 
   if (state.kind === "listen") return { width, height, html: listenHtml(state, { ...opts, captions }) };
   if (state.kind === "speak") return { width, height, html: speakingHtml(state, { ...opts, captions }) };
@@ -199,6 +199,15 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
   }
   if (state.kind === "hand") {
     const title = state.resume ? "Paused" : "Your turn";
+    if (state.collapsed) {
+      return {
+        width,
+        height,
+        html:
+          `<button type="button" class="pill-card pill-hand pill-hand-collapsed" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}" title="${attr(state.caption)}">` +
+          `${handIcon}<span class="hand-copy"><b>${title}</b></span></button>`,
+      };
+    }
     return {
       width,
       height,

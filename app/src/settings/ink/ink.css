@@ -151,11 +151,9 @@
 .ink-select-trigger:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 .ink-select-trigger:disabled { opacity: .45; cursor: default; }
 .ink-select-menu {
-  position: absolute;
-  z-index: 90;
-  top: calc(100% + 4px);
-  right: 0;
-  min-width: 100%;
+  position: fixed;
+  z-index: 900;
+  min-width: 120px;
   width: max-content;
   max-width: min(400px, 70vw);
   max-height: 240px;
@@ -168,7 +166,7 @@
   box-shadow: var(--ink-nSh);
   scrollbar-width: thin;
 }
-.ink-select-menu.up { top: auto; bottom: calc(100% + 4px); }
+.ink-select-menu.up { top: auto; }
 .ink-select-group {
   padding: 6px 8px 3px;
   font-size: 11px;
@@ -525,10 +523,26 @@
 }
 .ink-voice-chip[aria-checked="true"] { background: var(--ink-bBg); color: var(--ink-bFg); font-weight: 600; }
 
+.ink-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  padding: 6px 14px 10px;
+  border-top: 0 !important;
+}
+.ink-status-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 24px;
+  flex: 1 1 auto;
+}
 .ink-status-chip {
   display: inline-flex;
   align-items: center;
-  max-width: 260px;
+  max-width: 100%;
   min-height: 22px;
   padding: 2px 9px;
   border-radius: 999px;

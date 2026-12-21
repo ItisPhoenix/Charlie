@@ -10,14 +10,29 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[default] Compatible,
     Codex,
     Claude,
     Antigravity,
-    GeminiCli,
     Grok,
+}
+
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compatible" | "" => Ok(Self::Compatible),
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            // Migrate saved Gemini CLI configs to Antigravity, which covers Gemini sign-in.
+            "antigravity" | "geminicli" => Ok(Self::Antigravity),
+            "grok" => Ok(Self::Grok),
+            other => Err(serde::de::Error::unknown_variant(other, &["compatible", "codex", "claude", "antigravity", "grok"])),
+        }
+    }
 }
 
 /// Codex features that would let the model run commands, browse, start helpers or pull in the user's skills, hooks and memories; any tool it still uses stops the turn (`text_of`).
@@ -53,7 +68,6 @@ fn find(provider: Provider) -> Option<PathBuf> {
     let path_dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     match provider {
         Provider::Codex => {
             let fallback = local.map(|d| d.join(r"Programs\OpenAI\Codex\bin"));
@@ -66,11 +80,6 @@ fn find(provider: Provider) -> Option<PathBuf> {
         Provider::Antigravity => {
             let preferred = local.map(|d| d.join(r"agy\bin"));
             find_in(preferred.into_iter().chain(path_dirs), &["agy.exe"])
-        }
-        Provider::GeminiCli => {
-            // Run via the .cmd shim so Windows cmd handles Node execution without PowerShell policy issues.
-            let npm = appdata.map(|d| d.join("npm"));
-            find_in(path_dirs.into_iter().chain(npm), &["gemini.cmd"])
         }
         Provider::Grok => find_in(path_dirs, &["grok.exe", "grok.cmd"]),
         Provider::Compatible => None,
@@ -109,27 +118,15 @@ pub(crate) fn codex_account(ok: bool, said: &str) -> Account {
 
 /// Pure: an account from `agy login --status`, which exits 0 only when signed in and prints "Signed in as <email> (<method>).".
 pub(crate) fn antigravity_account(ok: bool, said: &str) -> Account {
-    let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = said
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("Signed in"))
+        .unwrap_or_default();
     let who = line
         .strip_prefix("Signed in as ")
         .map_or_else(String::new, |rest| rest.trim_end_matches('.').to_string());
     Account { installed: true, signed_in: ok && line.starts_with("Signed in"), who, connected: false }
-}
-
-/// Gemini CLI has no status subcommand; check for local OAuth credentials or auth env vars without reading secret values.
-fn gemini_cli_account() -> Account {
-    let has_env = ["GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
-    let gemini_dir = std::env::var_os("USERPROFILE").map(|d| PathBuf::from(d).join(".gemini"));
-    let has_oauth = gemini_dir.as_ref().is_some_and(|d| d.join("oauth_creds.json").is_file());
-    let who = gemini_dir
-        .as_ref()
-        .and_then(|d| std::fs::read_to_string(d.join("google_accounts.json")).ok())
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v["active"].as_str().map(str::to_string))
-        .unwrap_or_else(|| if has_env { "Signed in via env".into() } else { String::new() });
-    Account { installed: true, signed_in: has_oauth || has_env, who, connected: false }
 }
 
 /// Pure: an account from `grok auth status` / `grok login status`.
@@ -162,7 +159,6 @@ async fn account(provider: Provider) -> Account {
             Provider::Claude => account_command(provider, &["auth", "status", "--json"]).map(|(_, said)| claude_account(&said)),
             Provider::Codex => account_command(provider, &["login", "status"]).map(|(ok, said)| codex_account(ok, &said)),
             Provider::Antigravity => account_command(provider, &["login", "--status"]).map(|(ok, said)| antigravity_account(ok, &said)),
-            Provider::GeminiCli => Ok(gemini_cli_account()),
             Provider::Grok => account_command(provider, &["login", "status"]).map(|(ok, said)| grok_account(ok, &said)),
             Provider::Compatible => Ok(Account::default()),
         }
@@ -179,30 +175,82 @@ pub async fn brain_cli_account(app: tauri::AppHandle, provider: Provider) -> Acc
     Account { connected: connected && found.signed_in, ..found }
 }
 
-/// Connect (and Switch account): always opens the provider's own sign-in page in the browser, so the user approves the account Charlie will use, then remembers the brain as connected.
+/// A model option returned by a sign-in CLI's own listing command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CliModelOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Pure: parses tab-separated `<id>\t<label>` lines printed by `agy models`.
+pub(crate) fn parse_agy_models(said: &str) -> Vec<CliModelOption> {
+    said.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (id, label) = trimmed.split_once('\t')?;
+            let value = id.trim();
+            let label = label.trim();
+            if value.is_empty() || value.contains(' ') {
+                return None;
+            }
+            Some(CliModelOption {
+                value: value.to_string(),
+                label: if label.is_empty() { value.to_string() } else { label.to_string() },
+            })
+        })
+        .collect()
+}
+
+/// Returns models listed by the sign-in CLI itself when it provides a list command.
+#[tauri::command]
+pub async fn cli_models(provider: Provider) -> Result<Vec<CliModelOption>, String> {
+    match provider {
+        Provider::Antigravity => {
+            let (ok, said) = tauri::async_runtime::spawn_blocking(move || account_command(Provider::Antigravity, &["models"]))
+                .await
+                .map_err(|e| e.to_string())??;
+            if !ok {
+                return Err(super::redact(said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("Couldn't list Antigravity models.")));
+            }
+            Ok(parse_agy_models(&said))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Connect (and Switch account): reuses an existing Antigravity sign-in when valid; otherwise opens the provider's own sign-in page, then remembers the brain as connected.
 #[tauri::command]
 pub async fn brain_cli_connect(app: tauri::AppHandle, provider: Provider) -> Result<Account, String> {
-    if provider == Provider::GeminiCli {
-        let found = account(provider).await;
-        if !found.installed {
-            return Err(missing(provider));
+    let existing = account(provider).await;
+    if provider == Provider::Antigravity && existing.signed_in {
+        let mut settings = super::load_settings(&app);
+        if !settings.connected.contains(&provider) {
+            settings.connected.push(provider);
+            super::save(&app, &settings, None)?;
         }
-        if !found.signed_in {
-            return Err("Run `gemini` in a terminal once to sign in, then click Connect.".into());
+        return Ok(brain_cli_account(app, provider).await);
+    }
+    let args: &[&str] = match provider {
+        Provider::Claude => &["auth", "login", "--claudeai"],
+        Provider::Codex | Provider::Antigravity | Provider::Grok => &["login"],
+        Provider::Compatible => return Err("Choose a CLI brain first.".into()),
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(600), tauri::async_runtime::spawn_blocking(move || account_command(provider, args))).await;
+    match finished {
+        Ok(Ok(Ok((true, _)))) => {}
+        Ok(Ok(Ok((false, said)))) => {
+            // Re-check status in case the CLI completed auth on stderr or exited non-zero after signing in.
+            if provider == Provider::Antigravity && account(provider).await.signed_in {
+                // Already signed in; proceed to mark connected.
+            } else {
+                return Err(super::redact(said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("Sign-in did not finish.")));
+            }
         }
-    } else {
-        let args: &[&str] = match provider {
-            Provider::Claude => &["auth", "login", "--claudeai"],
-            Provider::Codex | Provider::Antigravity | Provider::Grok => &["login"],
-            Provider::Compatible | Provider::GeminiCli => return Err("Choose a CLI brain first.".into()),
-        };
-        let finished = tokio::time::timeout(Duration::from_secs(600), tauri::async_runtime::spawn_blocking(move || account_command(provider, args))).await;
-        match finished {
-            Ok(Ok(Ok((true, _)))) => {}
-            Ok(Ok(Ok((false, said)))) => return Err(super::redact(said.trim().lines().last().unwrap_or("Sign-in did not finish."))),
-            Ok(Ok(Err(error))) => return Err(error),
-            _ => return Err("Sign-in did not finish.".into()),
-        }
+        Ok(Ok(Err(error))) => return Err(error),
+        _ => return Err("Sign-in did not finish.".into()),
     }
     let mut settings = super::load_settings(&app);
     if !settings.connected.contains(&provider) {
@@ -237,7 +285,6 @@ pub async fn cli_ping(provider: Provider) -> super::PingResult {
         let sign_in = match provider {
             Provider::Claude => "Sign in to Claude Code first.",
             Provider::Antigravity => "Sign in to Antigravity first.",
-            Provider::GeminiCli => "Run `gemini` in a terminal to sign in first.",
             Provider::Grok => "Sign in to Grok CLI first.",
             _ => "Sign in to Codex first.",
         };
@@ -251,7 +298,6 @@ fn missing(provider: Provider) -> String {
         Provider::Codex => "Install the Codex CLI and sign in with ChatGPT first.".into(),
         Provider::Claude => "Install Claude Code and sign in first.".into(),
         Provider::Antigravity => "Install Antigravity CLI (`agy.exe`) and sign in first.".into(),
-        Provider::GeminiCli => "Install Gemini CLI (`npm i -g @google/gemini-cli`) and sign in first.".into(),
         Provider::Grok => "Install Grok CLI (`grok`) on PATH and sign in first.".into(),
         Provider::Compatible => "Choose a CLI brain first.".into(),
     }
@@ -329,17 +375,6 @@ pub(crate) fn text_of(provider: Provider, line: &str) -> Event {
             }
             _ => Event::Nothing,
         },
-        Provider::GeminiCli => match event["type"].as_str() {
-            Some("message") if event["role"] == "assistant" => {
-                let content = text(&event["content"]);
-                if content.is_empty() { Event::Nothing } else { Event::Text(content) }
-            }
-            Some("tool_use" | "tool_call" | "tool_result") => Event::Fail(TOOL.into()),
-            Some("error") if event["severity"] == "warning" => Event::Warn(text(&event["message"])),
-            Some("error") => Event::Fail(event["message"].as_str().unwrap_or("Gemini CLI failed.").to_string()),
-            Some("result") if event["status"] == "error" => Event::Fail(event["error"]["message"].as_str().unwrap_or("Gemini CLI failed.").to_string()),
-            _ => Event::Nothing,
-        },
         Provider::Grok => match event["type"].as_str() {
             Some("text" | "content_block_delta") => {
                 let content = event["text"].as_str().or_else(|| event["delta"]["text"].as_str()).unwrap_or_default();
@@ -387,11 +422,6 @@ fn command(provider: Provider, exe: PathBuf, model: &str, dir: &std::path::Path,
         Provider::Antigravity => {
             // Keep slash commands enabled so `--mode plan` stays enforced (agy warns it is ignored when disabled).
             cmd.args(["--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan", "--sandbox"]);
-        }
-        Provider::GeminiCli => {
-            // `--approval-mode plan` is read-only; `--skip-trust` keeps it from reverting to `default` in Charlie's quiet folder.
-            // No `--sandbox`: it needs Docker or Podman, and any tool use already fails the turn.
-            cmd.args(["--prompt", "", "--approval-mode", "plan", "--skip-trust", "--output-format", "stream-json"]);
         }
         Provider::Grok => {
             cmd.args(["--print", "--output-format", "stream-json", "--sandbox", "read-only"]);
@@ -610,11 +640,26 @@ mod tests {
         assert!(!claude_account(r#"{"loggedIn": false}"#).signed_in);
         assert_eq!(codex_account(true, "Logged in using ChatGPT\n").who, "Signed in with ChatGPT");
         assert!(!codex_account(false, "Not logged in").signed_in);
-        let agy = antigravity_account(true, "Signed in as user@example.com (Google OAuth).\n");
+        let agy = antigravity_account(true, "Fetching status...\nSigned in as user@example.com (Google OAuth).\n");
         assert_eq!(agy, Account { installed: true, signed_in: true, who: "user@example.com (Google OAuth)".into(), connected: false });
         assert!(!antigravity_account(false, "Not signed in").signed_in);
         assert!(grok_account(true, "Logged in as x@example.com").signed_in);
         assert!(!grok_account(false, "Not logged in").signed_in);
+    }
+
+    #[test]
+    fn geminicli_migrates_to_antigravity_and_agy_models_parse() {
+        let migrated: Provider = serde_json::from_str("\"geminicli\"").unwrap();
+        assert_eq!(migrated, Provider::Antigravity);
+        assert_eq!(serde_json::to_string(&migrated).unwrap(), "\"antigravity\"");
+        let parsed = parse_agy_models("Fetching available models...\n\ngemini-helium-high\tGemini Helium (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\n");
+        assert_eq!(
+            parsed,
+            vec![
+                CliModelOption { value: "gemini-helium-high".into(), label: "Gemini Helium (High)".into() },
+                CliModelOption { value: "gemini-4-hydrogen-low".into(), label: "Gemini Hydrogen (Low)".into() },
+            ]
+        );
     }
 
     #[test]
@@ -635,14 +680,6 @@ mod tests {
         assert_eq!(text_of(Provider::Antigravity, &json!({ "event": "step_update", "step_update": { "step_type": "system_message" } }).to_string()), Event::Nothing);
         assert_eq!(text_of(Provider::Antigravity, &json!({ "event": "result", "result": { "status": "ERROR", "error": "empty prompt" } }).to_string()), Event::Fail("empty prompt".into()));
 
-        let gem_args = args(Provider::GeminiCli, "gemini-2.5-flash");
-        assert!(gem_args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
-        assert!(gem_args.contains(&"--skip-trust".to_string()));
-        assert!(!gem_args.contains(&"--yolo".to_string()));
-        assert!(gem_args.windows(2).any(|w| w == ["--model", "gemini-2.5-flash"]));
-        assert_eq!(text_of(Provider::GeminiCli, &json!({ "type": "tool_use", "name": "shell" }).to_string()), Event::Fail(TOOL.into()));
-        assert_eq!(text_of(Provider::GeminiCli, &json!({ "type": "message", "role": "assistant", "content": "ok" }).to_string()), Event::Text("ok".into()));
-
         let grok_args = args(Provider::Grok, "");
         assert!(grok_args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert_eq!(text_of(Provider::Grok, &json!({ "type": "tool_call", "name": "bash" }).to_string()), Event::Fail(TOOL.into()));
@@ -653,9 +690,9 @@ mod tests {
         let second = temp.join("second");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        let shim = second.join("gemini.cmd");
-        std::fs::write(&shim, "").unwrap();
-        assert_eq!(find_in([first.clone(), second.clone()], &["gemini.cmd"]), Some(shim));
+        let exe = second.join("agy.exe");
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(find_in([first.clone(), second.clone()], &["agy.exe"]), Some(exe));
         assert_eq!(find_in([first], &["missing.exe"]), None);
         let _ = std::fs::remove_dir_all(&temp);
     }

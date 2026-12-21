@@ -40,11 +40,32 @@ const MARK = (
   </svg>
 );
 
-export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => void; initialPage?: PageId }) {
-  const [page, setPage] = useState<PageId>(initialPage);
+const LAST_PAGE_KEY = "charlie.settings.page";
+
+function readLastPage(fallback: PageId): PageId {
+  try {
+    const saved = window.localStorage.getItem(LAST_PAGE_KEY);
+    if (saved && PAGES.some((item) => item.id === saved)) return saved as PageId;
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  return fallback;
+}
+
+export function Settings({ onClose, initialPage }: { onClose?: () => void; initialPage?: PageId }) {
+  const [page, setPage] = useState<PageId>(() => initialPage ?? readLastPage("brain"));
   const [saved, setSaved] = useState(false);
   const [version, setVersion] = useState("");
   const timer = useRef(0);
+
+  const selectPage = useCallback((next: PageId) => {
+    setPage(next);
+    try {
+      window.localStorage.setItem(LAST_PAGE_KEY, next);
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -128,7 +149,7 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
         </header>
         <nav className="side" aria-label="Settings sections">
           {PAGES.map((item) => (
-            <button key={item.id} type="button" className={page === item.id ? "on" : ""} aria-current={page === item.id ? "page" : undefined} onClick={() => setPage(item.id)}>
+            <button key={item.id} type="button" className={page === item.id ? "on" : ""} aria-current={page === item.id ? "page" : undefined} onClick={() => selectPage(item.id)}>
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d={item.icon} />
               </svg>

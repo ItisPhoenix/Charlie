@@ -92,6 +92,7 @@ export function installMock(params: URLSearchParams): void {
     theme: params.get("theme") ?? "dark",
     closedStyle: "clock",
     expandPlayer: true,
+    ambientArt: true,
     debugBoxes: false,
     glassNotch: params.get("glass") === "true",
     livePillPos: null as [number, number] | null,
@@ -210,8 +211,7 @@ export function installMock(params: URLSearchParams): void {
   const cliAccounts: Record<string, { installed: boolean; signed_in: boolean; connected: boolean; who: string }> = {
     codex: { installed: true, signed_in: true, connected: false, who: "user@example.com" },
     claude: { installed: true, signed_in: false, connected: false, who: "" },
-    antigravity: { installed: false, signed_in: false, connected: false, who: "" },
-    geminicli: { installed: false, signed_in: false, connected: false, who: "" },
+    antigravity: { installed: true, signed_in: true, connected: false, who: "demo@example.com (Google OAuth)" },
     grok: { installed: false, signed_in: false, connected: false, who: "" },
     copilot: { installed: false, signed_in: false, connected: false, who: "" },
   };
@@ -252,8 +252,15 @@ export function installMock(params: URLSearchParams): void {
         },
         brain_models: () => ["LFM3 Omni 2B"],
         brain_ping: () => ({ ok: true, ms: 840 }),
-        pointer_model_test: () => "OK",
+        pointer_model_test: () => ({ ok: true, ms: 42 }),
         cli_ping: () => ({ ok: true, ms: 840 }),
+        cli_models: (input) =>
+          input.provider === "antigravity"
+            ? [
+                { value: "gemini-helium-high", label: "Gemini Helium (High)" },
+                { value: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+              ]
+            : [],
         live_models: () => ["Gemini 2.5 Flash Live"],
         brain_cli_account: (input) => {
           const id = String(input.provider ?? "codex");

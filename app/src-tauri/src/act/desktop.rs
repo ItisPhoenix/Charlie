@@ -3270,6 +3270,13 @@ fn settle_complete(started: Instant, last_activity: Instant, now: Instant, navig
     now.saturating_duration_since(last_activity) >= SETTLE_QUIET
 }
 
+/// Pure: whether a wake keeps settling open. Frames count only inside `SETTLE_CAP`: animated pages, video and
+/// blinking carets repaint forever, so past it only UIA focus/structure events (a page actually loading) extend
+/// the wait toward the navigation cap.
+fn settle_activity(elapsed: Duration, uia_event: bool, frame_event: bool) -> bool {
+    uia_event || (frame_event && elapsed < SETTLE_CAP)
+}
+
 #[cfg(windows)]
 fn desktop_frame_arrived() -> bool {
     let Some(monitor) = crate::platform::monitors::active_monitor_rect() else {
@@ -3304,7 +3311,7 @@ fn wait_until_settled(
         let slice = SETTLE_SLICE.min(remaining_cap).min(remaining_quiet);
         let uia_event = watch.wait(slice);
         let frame_event = has_new_frame();
-        if uia_event || frame_event {
+        if settle_activity(started.elapsed(), uia_event, frame_event) {
             last_activity = Instant::now();
         }
     }

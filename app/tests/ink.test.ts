@@ -176,11 +176,11 @@ describe("Ink foundation", () => {
 
   it("settings_panel_is_900x620", () => {
     expect(SETTINGS_PANEL).toEqual({ width: 900, height: 620 });
-    expect(SETTINGS_SIZE.width).toBe(SETTINGS_PANEL.width + SETTINGS_SHADOW_PAD.x * 2);
-    expect(SETTINGS_SIZE.height).toBe(SETTINGS_PANEL.height + SETTINGS_SHADOW_PAD.bottom);
+    expect(SETTINGS_SHADOW_PAD).toEqual({ x: 0, bottom: 0 });
+    expect(SETTINGS_SIZE).toEqual(SETTINGS_PANEL);
     const notchCss = read("src/notch/notch.css");
     expect(notchCss).toContain("border-radius: 0 0 var(--ink-pR) var(--ink-pR)");
-    expect(notchCss).toContain("box-shadow: var(--ink-pSh)");
+    expect(notchCss).toContain('.notch[data-kind="settings"] .notch-surface { box-shadow: none; }');
     expect(notchCss).toContain("animation: cdrop var(--ink-drop) var(--ink-ease) backwards");
     const notchSource = read("src/notch/notch.ts");
     expect(notchSource).toContain("SETTINGS_PANEL.width, SETTINGS_PANEL.height, SETTINGS_SIZE");

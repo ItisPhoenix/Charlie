@@ -92,11 +92,22 @@ struct Detector {
 
 enum State {
     Unloaded,
-    Ready(Detector),
+    Ready(Detector, std::time::Instant),
     Failed(String),
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Unloaded);
+
+/// Drops the cached icon-detector session if it has been unused for at least `max_idle`.
+pub(crate) fn unload_idle(max_idle: std::time::Duration) -> bool {
+    let Ok(mut guard) = STATE.try_lock() else { return false };
+    let expired = matches!(&*guard, State::Ready(_, last_used) if last_used.elapsed() >= max_idle);
+    if expired {
+        *guard = State::Unloaded;
+        return true;
+    }
+    false
+}
 
 fn load_detector(env: ort::environment::Environment) -> Result<Detector, String> {
     let path = model_path();
@@ -128,7 +139,10 @@ fn with_detector<T>(
     {
         let mut guard = crate::lock_recovering(&STATE);
         match &mut *guard {
-            State::Ready(detector) => return run(detector),
+            State::Ready(detector, last_used) => {
+                *last_used = std::time::Instant::now();
+                return run(detector);
+            }
             State::Failed(error) => return Err(error.clone()),
             State::Unloaded => {}
         }
@@ -138,13 +152,19 @@ fn with_detector<T>(
     let env = crate::downloads::ort_environment()?;
     let mut guard = crate::lock_recovering(&STATE);
     match &mut *guard {
-        State::Ready(detector) => run(detector),
+        State::Ready(detector, last_used) => {
+            *last_used = std::time::Instant::now();
+            run(detector)
+        }
         State::Failed(error) => Err(error.clone()),
         State::Unloaded => match load_detector(env) {
             Ok(detector) => {
-                *guard = State::Ready(detector);
+                *guard = State::Ready(detector, std::time::Instant::now());
                 match &mut *guard {
-                    State::Ready(detector) => run(detector),
+                    State::Ready(detector, last_used) => {
+                        *last_used = std::time::Instant::now();
+                        run(detector)
+                    }
                     State::Failed(error) => Err(error.clone()),
                     State::Unloaded => Err("icon detector state inconsistent".into()),
                 }

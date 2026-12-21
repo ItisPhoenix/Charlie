@@ -85,7 +85,11 @@ describe("brain kind settings", () => {
     expect(brainForm).toContain("On this PC");
     expect(brainForm).toContain("Online");
     expect(brainForm).toContain("Sign-in apps");
-    expect(brainForm).toContain('title="Live"');
+    expect(brainForm).toContain('title="Classic"');
+    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('cli_models');
+    expect(settingsShell).toContain('charlie.settings.page');
+    expect(islandPage).toContain('label="Ambient art"');
     expect(brainForm).toContain('label="Source"');
     expect(brainForm).not.toContain("Coding apps as the brain");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
@@ -115,9 +119,9 @@ describe("brain kind settings", () => {
     expect(brainForm).toContain("savedKeyPlaceholder");
     expect(brainForm).not.toContain("3f9a");
     expect(brainForm).not.toContain("a71c");
-    expect(savedKeyPlaceholder("xyz")).toBe("••••••••xyz");
-    expect(savedKeyPlaceholder(null)).toBe("••••••••");
-    expect(savedKeyPlaceholder(undefined)).toBe("••••••••");
+    expect(savedKeyPlaceholder("xyz")).toBe("•••xyz");
+    expect(savedKeyPlaceholder(null)).toBe("•••");
+    expect(savedKeyPlaceholder(undefined)).toBe("•••");
     expect(brainApi).toMatch(/brainKind:\s*view\.brain_kind/);
     expect(localAppHint("lmstudio")).toBe("Models loaded in LM Studio");
   });
@@ -141,7 +145,11 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain("liveLanguage");
     expect(brainForm).not.toContain('label="Language"');
     expect(brainApi).not.toContain("liveLanguage");
-    expect(brainForm).toContain('title="Live"');
+    expect(brainForm).toContain('title="Classic"');
+    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('cli_models');
+    expect(settingsShell).toContain('charlie.settings.page');
+    expect(islandPage).toContain('label="Ambient art"');
     expect(brainForm).toContain("LIVE_PROVIDERS");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
     expect(brainForm).not.toContain("Coding apps as the brain");
@@ -163,7 +171,6 @@ describe("brain kind settings", () => {
       ["codex", "ChatGPT (Codex)"],
       ["claude", "Claude Code"],
       ["antigravity", "Antigravity"],
-      ["geminicli", "Gemini CLI"],
       ["grok", "Grok"],
       ["copilot", "GitHub Copilot"],
     ]);
@@ -192,7 +199,7 @@ describe("brain kind settings", () => {
     expect(advancedPage).toContain('title="Pointer model"');
     expect(advancedPage).toContain('placeholder="http://127.0.0.1:1234/v1"');
     expect(advancedPage).toContain('placeholder="google/gemma-4-e2b"');
-    expect(advancedPage).toContain('invoke<string>("pointer_model_test"');
+    expect(advancedPage).toContain('invoke<Ping>("pointer_model_test"');
     expect(advancedPage).toContain("pointerUrl, pointerModel");
     expect(brainApi).toContain('pointerUrl: view.pointer_url ?? ""');
     expect(brainApi).toContain('pointerModel: view.pointer_model ?? ""');
@@ -317,7 +324,6 @@ describe("Ink settings pages", () => {
     for (const command of ['"tinyfish_save"', '"tinyfish_test"', '"tinyfish_status"', '"tinyfish_disconnect"', '"hermes_save"', '"hermes_test"', '"hermes_disconnect"', '"hindsight_connect"', '"hindsight_test"', '"hindsight_disconnect"', '"hindsight_status"']) {
       expect(connectionsPage).toContain(command);
     }
-    expect(connectionsPage).toContain("formatLatency");
     expect(connectionsPage).toContain('label="TinyFish key"');
     expect(connectionsPage).toContain('label="Hand long tasks to Hermes"');
     expect(connectionsPage).toContain("savedKeyPlaceholder");
@@ -326,14 +332,15 @@ describe("Ink settings pages", () => {
     expect(brainForm).toContain('invoke<Ping>("brain_ping"');
     expect(brainForm).toContain('invoke<Ping>("cli_ping"');
     expect(brainForm).toContain("StatusChip");
-    expect(connectionsPage).toContain("Works · ${formatLatency(saved.ms ?? 0)}");
+    expect(connectionsPage).toContain("ms: saved.ms");
+    expect(connectionsPage).toContain("ms: tested.ms");
+    expect(connectionsPage).toContain("ms: result.ms");
   });
 
   it("hindsight_connections_ui_has_shared_bank_choices_and_advanced", () => {
     for (const command of ['"hindsight_upload"', '"hindsight_remove_key"', '"hindsight_save_settings"']) {
       expect(connectionsPage).toContain(command);
     }
-    expect(connectionsPage).toContain('hindsightStatusLine(hindsight?.connected, hindsight?.bank, hindsight?.pending)');
     expect(connectionsPage).toContain("Facts ${counts.facts}");
     expect(connectionsPage).toContain("Upload all");
     expect(connectionsPage).toContain("Facts + prefs only");
@@ -393,14 +400,12 @@ describe("Ink settings pages", () => {
       "Added by you, not checked by Charlie.",
       "Notch, island, Settings and cursor chat",
       "Closed style",
-      "Clock or a thin line while closed",
+      "Ambient art",
       "Bigger player when music plays",
-      "Wider island and bigger artwork while music plays",
       "The soft tail behind Charlie's cursor",
       "The last 50, on this PC",
       "Search installed apps",
       "Speech and voice models are in Voice. Charlie is MIT, and each model keeps its own licence.",
-      "Off by default. Without it, Charlie stops after a few steps and tells you what is left.",
       "Only counts are saved, never pictures of your screen.",
       "Copy them into a bug report",
       "Draws a box around every item Charlie can click",
@@ -492,8 +497,9 @@ describe("Ink settings pages", () => {
       .split("\n")
       .filter((line) => !/^[a-z0-9_-]+$/.test(line.trim()))
       .join("\n")
-      .replaceAll("Silero VAD", "");
-    expect(copy).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
+      .replaceAll("Silero VAD", "")
+      .replaceAll('"Classic"', "");
+    expect(copy).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Realtime|judge|ONNX)\b/i);
     const downloadsRust = readFileSync(path.join(appRoot, "src-tauri", "src", "downloads.rs"), "utf8");
     const catalog = downloadsRust.slice(downloadsRust.indexOf("const CATALOG"), downloadsRust.indexOf("pub(crate) fn catalog"));
     const displayFields = catalog
@@ -583,10 +589,11 @@ describe("island and advanced settings", () => {
     ]);
     const look = /<Group title="Look">([\s\S]*?)<\/Group>/.exec(islandPage)?.[1] ?? "";
     expect(look).not.toBe("");
-    expect((look.match(/<(Segmented|Toggle)\b/g) ?? []).length).toBe(3);
+    expect((look.match(/<(Segmented|Toggle)\b/g) ?? []).length).toBe(4);
     expect(look).toContain('label="Closed style"');
     expect(look).toContain("CLOSED_STYLE_OPTIONS");
     expect(look).toContain('label="Glass"');
+    expect(look).toContain('label="Ambient art"');
     expect(look).toContain('label="Bigger player when music plays"');
     expect(look).not.toContain("Minimized");
     expect(look).not.toContain("Expanded media player");

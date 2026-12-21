@@ -11,7 +11,7 @@ import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, afterHandTimeout, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
 import { createLiveControls } from "./liveControls";
 import "./notch.css";
@@ -126,6 +126,7 @@ export function startNotch(): void {
     scene: null,
     idle: normalizeClosedStyle(prefs.closedStyle),
     expandPlayer: prefs.expandPlayer,
+    ambientArt: prefs.ambientArt,
     tabs: enabledTabs(OPTIONAL_TABS),
     surface: prefs.glassNotch ? "glass" : "solid",
     hideInFullscreen: false,
@@ -409,15 +410,16 @@ export function startNotch(): void {
       const output = rest.output ?? rest.audio_output;
       if (output) audioOutput = output;
     }
-    if (rest.kind === "hand") {
+    if (rest.kind === "hand" || rest.kind === "paused") {
       const lifetime = handLifetime(rest);
-      handUntil = lifetime === null ? Number.POSITIVE_INFINITY : Date.now() + lifetime;
+      handUntil = lifetime === null ? 0 : Date.now() + lifetime;
       clearTimeout(handTimer);
       if (lifetime !== null) {
         handTimer = window.setTimeout(() => {
           handUntil = 0;
-          if (state.kind === "hand") {
-            state = { kind: "idle" };
+          const timedOut = afterHandTimeout(state);
+          if (timedOut) {
+            state = timedOut;
             renderPill();
           }
         }, lifetime);

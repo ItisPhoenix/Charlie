@@ -603,7 +603,21 @@ impl SpeechToText for AsrEngine {
     }
 }
 
-static ENGINE: std::sync::Mutex<Option<(String, Box<dyn SpeechToText>)>> = std::sync::Mutex::new(None);
+/// Unload cached ONNX models after this much inactivity so RAM returns when unused.
+pub(crate) const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+static ENGINE: std::sync::Mutex<Option<(String, std::time::Instant, Box<dyn SpeechToText>)>> = std::sync::Mutex::new(None);
+
+/// Drops the cached STT session if it has not been used for at least `max_idle`.
+pub(crate) fn unload_idle_stt(max_idle: std::time::Duration) -> bool {
+    let Ok(mut guard) = ENGINE.try_lock() else { return false };
+    let expired = guard.as_ref().is_some_and(|(_, last_used, _)| last_used.elapsed() >= max_idle);
+    if expired {
+        *guard = None;
+        return true;
+    }
+    false
+}
 
 pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
     if !stt_installed() {
@@ -612,7 +626,7 @@ pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
     let spec = crate::voice_models::active_stt_spec().ok_or("Unknown speech-to-text model.")?;
     let key = format!("{}|{:?}|{}|{}", spec.id, spec.source, spec.clean, spec.root.display());
     let mut guard = crate::lock_recovering(&ENGINE);
-    let reload = guard.as_ref().is_none_or(|(current, _)| current != &key);
+    let reload = guard.as_ref().is_none_or(|(current, _, _)| current != &key);
     if reload {
         if spec.source == ModelSource::User {
             speech_model::validate_user_model("stt", &spec.root, &spec.hashes)?;
@@ -628,9 +642,11 @@ pub(crate) fn transcribe_samples(samples: &[f32]) -> Result<String, String> {
         if engine.model_id() != spec.id.as_str() || engine.source() != spec.source {
             return Err("Speech engine does not match the chosen model.".into());
         }
-        *guard = Some((key, engine));
+        *guard = Some((key, std::time::Instant::now(), engine));
     }
-    let text = guard.as_mut().ok_or("The speech engine could not be loaded.")?.1.transcribe(samples)?;
+    let (_, last_used, engine) = guard.as_mut().ok_or("The speech engine could not be loaded.")?;
+    *last_used = std::time::Instant::now();
+    let text = engine.transcribe(samples)?;
     // Only the "stt" model has a cleaning variant; for every other model "Tidy my words" tidies the text itself.
     let tidy = !spec.clean && crate::voice_models::load().stt_clean;
     Ok(if tidy { tidy_words(&text) } else { text })

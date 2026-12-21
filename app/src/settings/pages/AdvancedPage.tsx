@@ -1,26 +1,59 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { plainError } from "../../ui/plainError";
 import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
-import { Button, Buttons } from "../ink/Buttons";
+import { Button } from "../ink/Buttons";
 import { Field } from "../ink/Field";
 import { Group } from "../ink/Group";
 import { Note } from "../ink/Note";
 import { useSaved } from "../ink/saved";
+import { StatusChip, type ConnectionState } from "../ink/StatusChip";
 import { Toggle } from "../ink/Toggle";
+
+type Ping = { ok: boolean; ms: number; error?: string };
+
+const RECHECK_DEBOUNCE_MS = 800;
 
 export function AdvancedPage() {
   const markSaved = useSaved();
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
   const [pointerUrl, setPointerUrl] = useState("");
   const [pointerModel, setPointerModel] = useState("");
-  const [pointerResult, setPointerResult] = useState<{ text: string; ok: boolean } | null>(null);
+  const [pointerChip, setPointerChip] = useState<ConnectionState>({ kind: "not_set" });
   const [testingPointer, setTestingPointer] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [error, setError] = useState("");
   const loadedPointer = useRef(false);
   const savedPointer = useRef("");
+  const testSeq = useRef(0);
+  const recheckTimer = useRef(0);
+
+  const testPointer = useCallback(async (urlValue: string, modelValue: string): Promise<void> => {
+    const cleanUrl = urlValue.trim();
+    const cleanModel = modelValue.trim();
+    if (!cleanUrl || !cleanModel) {
+      setPointerChip({ kind: "not_set" });
+      return;
+    }
+    const seq = ++testSeq.current;
+    setTestingPointer(true);
+    setPointerChip({ kind: "checking" });
+    try {
+      const result = await invoke<Ping>("pointer_model_test", { url: cleanUrl, model: cleanModel });
+      if (seq !== testSeq.current) return;
+      if (result.ok) {
+        setPointerChip({ kind: "connected", ms: result.ms });
+      } else {
+        setPointerChip({ kind: "error", message: plainError(result.error ?? "The pointer model is unavailable.", "The pointer model is unavailable.").text });
+      }
+    } catch (error_) {
+      if (seq !== testSeq.current) return;
+      setPointerChip({ kind: "error", message: plainError(String(error_), "The pointer model is unavailable.").text });
+    } finally {
+      if (seq === testSeq.current) setTestingPointer(false);
+    }
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -51,13 +84,17 @@ export function AdvancedPage() {
         setPointerModel(model);
         savedPointer.current = JSON.stringify({ pointerUrl: url, pointerModel: model });
         loadedPointer.current = true;
+        if (url.trim() && model.trim()) {
+          void testPointer(url, model);
+        }
       },
       () => undefined,
     );
     return () => {
       alive = false;
+      window.clearTimeout(recheckTimer.current);
     };
-  }, []);
+  }, [testPointer]);
 
   useEffect(() => {
     if (!loadedPointer.current || !brain) return;
@@ -79,18 +116,15 @@ export function AdvancedPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pointerUrl, pointerModel]);
 
-  const testPointer = async (): Promise<void> => {
-    setPointerResult(null);
-    setTestingPointer(true);
-    try {
-      const reply = await invoke<string>("pointer_model_test", { url: pointerUrl, model: pointerModel });
-      setPointerResult({ text: reply, ok: true });
-    } catch (error_) {
-      setPointerResult({ text: String(error_), ok: false });
-    } finally {
-      setTestingPointer(false);
-    }
-  };
+  useEffect(() => {
+    if (!loadedPointer.current) return;
+    testSeq.current += 1;
+    window.clearTimeout(recheckTimer.current);
+    recheckTimer.current = window.setTimeout(() => {
+      void testPointer(pointerUrl, pointerModel);
+    }, RECHECK_DEBOUNCE_MS);
+    return () => window.clearTimeout(recheckTimer.current);
+  }, [pointerUrl, pointerModel, testPointer]);
 
   const saveAutostart = (next: boolean): void => {
     setAutostart(next);
@@ -110,11 +144,6 @@ export function AdvancedPage() {
     );
   };
 
-  const pointerNote = pointerResult
-    ? pointerResult.ok
-      ? { tone: "ok" as const, text: pointerResult.text, detail: undefined }
-      : { tone: "warn" as const, ...plainError(pointerResult.text, "The pointer model is unavailable.") }
-    : null;
   const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
 
   return (
@@ -128,7 +157,7 @@ export function AdvancedPage() {
           value={pointerUrl}
           onChange={(next) => {
             setPointerUrl(next);
-            setPointerResult(null);
+            setPointerChip({ kind: "not_set" });
           }}
           placeholder="http://127.0.0.1:1234/v1"
           mono
@@ -138,17 +167,19 @@ export function AdvancedPage() {
           value={pointerModel}
           onChange={(next) => {
             setPointerModel(next);
-            setPointerResult(null);
+            setPointerChip({ kind: "not_set" });
           }}
           placeholder="google/gemma-4-e2b"
           mono
         />
-        <Buttons label="Pointer model test">
-          <Button onClick={() => void testPointer()} disabled={testingPointer}>
+        <div className="ink-status-row">
+          <div className="ink-status-slot">
+            <StatusChip state={pointerChip} />
+          </div>
+          <Button onClick={() => void testPointer(pointerUrl, pointerModel)} disabled={testingPointer}>
             Test
           </Button>
-        </Buttons>
-        {pointerNote && <Note tone={pointerNote.tone} detail={pointerNote.detail}>{pointerNote.text}</Note>}
+        </div>
       </Group>
       <Group title="Startup">
         <Toggle label="Start with Windows" checked={autostart} onChange={saveAutostart} />

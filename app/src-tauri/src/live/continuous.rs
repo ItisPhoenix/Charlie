@@ -106,6 +106,7 @@ impl FailureState {
 
 static HANDLE: OnceLock<StdMutex<Option<Handle>>> = OnceLock::new();
 static LIVE_OUT: StdMutex<Option<(u64, tokio::sync::mpsc::Sender<Value>)>> = StdMutex::new(None);
+static LIVE_QUEUE: StdMutex<Option<(u64, Arc<StdMutex<playback::Queue>>)>> = StdMutex::new(None);
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static TURN_ID: AtomicU32 = AtomicU32::new(1);
 static USER_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -207,6 +208,9 @@ pub(crate) fn focus_continuous(owner: &str, monitor: Monitor, focus: crate::act:
 /// Stops the current spoken reply and any acting run; the ears stay open for the next request.
 pub(crate) fn interrupt_continuous() {
     crate::turns::note_stop_requested();
+    if let Some((_, queue)) = crate::lock_recovering(&LIVE_QUEUE).as_ref() {
+        crate::lock_recovering(queue).clear();
+    }
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         handle.interrupt.store(true, Ordering::Release);
     }
@@ -1204,6 +1208,7 @@ async fn run_session(
         let warm = open_warm(&key, &model, resumption.clone(), true, &options).await?;
         let Warm { ws, speaker, non_blocking, status_block, resumed, .. } = warm;
         let queue = speaker.queue.clone();
+        *crate::lock_recovering(&LIVE_QUEUE) = Some((session, queue.clone()));
         let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<i16>>(crate::companion::mic::MAX_PENDING_CHUNKS);
         let mic = crate::companion::mic::start_continuous(mic_tx, paused.clone())?;
         let (sink, mut stream) = ws.split();
@@ -1406,6 +1411,7 @@ async fn run_session(
         .await;
 
         outbound.abort();
+        *crate::lock_recovering(&LIVE_QUEUE) = None;
         clear_live_out(session);
         screen.abort();
         notes.abort();

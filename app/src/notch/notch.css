@@ -68,9 +68,9 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 }
 .notch[data-kind="rewind"] .notch-surface,
 .notch[data-kind="settings"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
-/* Settings keeps its own shadow room in its window (SETTINGS_SHADOW_PAD). */
-.notch[data-kind="settings"] .notch-surface { box-shadow: var(--ink-pSh); }
-.notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: var(--ink-glassSh); }
+/* Settings window bounds equal the visible card, so no shadow extends outside it. */
+.notch[data-kind="settings"] .notch-surface { box-shadow: none; }
+.notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: none; }
 .notch[data-kind="rewind"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
 /* Your turn: the notch itself turns amber, like the board's pill. */
 .notch[data-kind="hand"] { --notch-fill: var(--ink-turnBg); }

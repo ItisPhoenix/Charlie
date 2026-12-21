@@ -2314,6 +2314,13 @@ fn settle_timing_rule() {
 }
 
 #[test]
+fn settle_ignores_endless_repaints_after_the_base_cap() {
+    assert!(settle_activity(Duration::from_millis(100), false, true));
+    assert!(!settle_activity(SETTLE_CAP, false, true), "a video or animation must not hold a click for 3 s");
+    assert!(settle_activity(Duration::from_millis(2000), true, false), "a page that is still loading keeps settling");
+}
+
+#[test]
 fn aim_missed_counts_as_failure() {
     assert!(crate::act::is_step_failure("aim_missed: expected button \"Save\""));
     assert!(!crate::act::is_step_failure("target_lost: button \"Save\" is gone"));

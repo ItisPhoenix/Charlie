@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { HAND_MS, LIVE_PILL_WIDTH, acceptMessage, cloudAudioTag, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState } from "../src/notch/model";
+import { HAND_COLLAPSED_SIZE, HAND_MS, LIVE_PILL_WIDTH, PAUSED_MS, PILL_HEIGHT, acceptMessage, afterHandTimeout, cloudAudioTag, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState } from "../src/notch/model";
+import { pillView } from "../src/notch/pills";
 
 describe("notch pill", () => {
   it("stays one size for listening, looking and speaking", () => {
@@ -174,9 +175,35 @@ describe("hand-back", () => {
     expect(handClick({ kind: "act", caption: "Click Save" })).toBeNull();
   });
 
-  it("keeps a paused plan waiting until clicked but lets a hard stop fade", () => {
-    expect(handLifetime({ kind: "hand", caption: "Paused", resume: true })).toBeNull();
-    expect(handLifetime({ kind: "hand", caption: "Your turn" })).toBe(HAND_MS);
-    expect(handLifetime({ kind: "idle" })).toBe(HAND_MS);
+  it("returns resume/paused to idle after 3 s and collapses hard stops to a small amber pill after 3 s", () => {
+    expect(HAND_MS).toBe(3000);
+    expect(PAUSED_MS).toBe(3000);
+
+    const pausedMove: NotchState = { kind: "hand", caption: "Paused: you moved the mouse.", resume: true };
+    expect(handLifetime(pausedMove)).toBe(3000);
+    expect(afterHandTimeout(pausedMove)).toEqual({ kind: "idle" });
+
+    const pausedState: NotchState = { kind: "paused" };
+    expect(handLifetime(pausedState)).toBe(3000);
+    expect(afterHandTimeout(pausedState)).toEqual({ kind: "idle" });
+
+    const hardStop: NotchState = { kind: "hand", caption: "Your turn" };
+    expect(handLifetime(hardStop)).toBe(3000);
+    const collapsed = afterHandTimeout(hardStop);
+    expect(collapsed).toEqual({ kind: "hand", caption: "Your turn", collapsed: true });
+    if (collapsed?.kind === "hand") {
+      expect(handLifetime(collapsed)).toBeNull();
+      expect(afterHandTimeout(collapsed)).toBeNull();
+      expect(handClick(collapsed)).toBe("dismiss");
+      expect(pillWidth(collapsed, "notch")).toBe(HAND_COLLAPSED_SIZE.width);
+      const rendered = pillView(collapsed);
+      expect(rendered?.width).toBe(HAND_COLLAPSED_SIZE.width);
+      expect(rendered?.height).toBe(PILL_HEIGHT);
+      expect(rendered?.html).toContain("pill-hand-collapsed");
+      expect(rendered?.html).toContain("Your turn");
+    }
+
+    expect(handLifetime({ kind: "idle" })).toBeNull();
+    expect(afterHandTimeout({ kind: "idle" })).toBeNull();
   });
 });

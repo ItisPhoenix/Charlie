@@ -208,11 +208,22 @@ struct Model {
 
 enum State {
     Unloaded,
-    Ready(Model),
+    Ready(Model, std::time::Instant),
     Failed(String),
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Unloaded);
+
+/// Drops the cached Laya reranker session if it has been unused for at least `max_idle`.
+pub(crate) fn unload_idle(max_idle: std::time::Duration) -> bool {
+    let Ok(mut guard) = STATE.try_lock() else { return false };
+    let expired = matches!(&*guard, State::Ready(_, last_used) if last_used.elapsed() >= max_idle);
+    if expired {
+        *guard = State::Unloaded;
+        return true;
+    }
+    false
+}
 
 fn load_model(env: ort::environment::Environment, files: &ModelFiles) -> Result<Model, String> {
     verify_pin(&files.config, CONFIG_SHA256, "config")?;
@@ -250,7 +261,10 @@ fn with_model<T>(run: impl FnOnce(&mut Model) -> Result<T, String>) -> Result<T,
     {
         let mut guard = crate::lock_recovering(&STATE);
         match &mut *guard {
-            State::Ready(model) => return run(model),
+            State::Ready(model, last_used) => {
+                *last_used = std::time::Instant::now();
+                return run(model);
+            }
             State::Failed(error) => return Err(error.clone()),
             State::Unloaded => {}
         }
@@ -264,13 +278,19 @@ fn with_model<T>(run: impl FnOnce(&mut Model) -> Result<T, String>) -> Result<T,
     {
         let mut guard = crate::lock_recovering(&STATE);
         match &mut *guard {
-            State::Ready(model) => return run(model),
+            State::Ready(model, last_used) => {
+                *last_used = std::time::Instant::now();
+                return run(model);
+            }
             State::Failed(error) => return Err(error.clone()),
             State::Unloaded => match load_model(env, &files) {
                 Ok(model) => {
-                    *guard = State::Ready(model);
+                    *guard = State::Ready(model, std::time::Instant::now());
                     match &mut *guard {
-                        State::Ready(model) => run(model),
+                        State::Ready(model, last_used) => {
+                            *last_used = std::time::Instant::now();
+                            run(model)
+                        }
                         State::Failed(error) => Err(error.clone()),
                         State::Unloaded => Err("Laya model state inconsistent".into()),
                     }

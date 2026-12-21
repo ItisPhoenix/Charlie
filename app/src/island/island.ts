@@ -31,6 +31,7 @@ export interface IslandInput {
   timer?: { remainingMs: number; paused: boolean } | null;
   micLive?: boolean;
   expandPlayer?: boolean;
+  ambientArt?: boolean;
   listeningStyle?: "hold" | "wake" | "always";
   configuredListen?: "hold" | "wake" | "always";
   listeningStopped?: boolean;
@@ -581,7 +582,8 @@ export class Island {
   private renderAmbience(input: IslandInput): void {
     const surface = this.mode === "open" || this.mode === "live";
     const playing = Boolean(input.media.available && input.media.title && input.media.playing);
-    if (!surface || !playing) {
+    const enabled = input.ambientArt !== false;
+    if (!enabled || !surface || !playing) {
       this.amb.classList.remove("on");
       this.el.dataset.ambient = "off";
       return;

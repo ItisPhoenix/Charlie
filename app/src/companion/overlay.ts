@@ -171,13 +171,21 @@ export function startOverlay(): void {
     }
   }, () => undefined);
 
+  let dpiQuery: MediaQueryList | null = null;
+  const watchDpi = (): void => {
+    dpiQuery?.removeEventListener("change", resize);
+    if (typeof window.matchMedia !== "function") return;
+    dpiQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dpiQuery.addEventListener("change", resize);
+  };
   const resize = (): void => {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = innerWidth * dpr;
-    canvas.height = innerHeight * dpr;
+    canvas.width = Math.round(innerWidth * dpr);
+    canvas.height = Math.round(innerHeight * dpr);
     canvas.style.width = `${innerWidth}px`;
     canvas.style.height = `${innerHeight}px`;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    watchDpi();
     dirty = true;
   };
   resize();
@@ -430,6 +438,13 @@ export function startOverlay(): void {
 
   void self.listen<number>("companion://say-end", ({ payload }) => {
     if (payload === turn) replyEnded?.();
+  });
+
+  void self.listen("companion://ui-escape", () => {
+    stopTurn();
+    say("");
+    comet.setState(handsFree ? "listen" : "idle", performance.now());
+    dirty = true;
   });
 
   void self.listen<Gesture>("companion://gesture", ({ payload }) => {

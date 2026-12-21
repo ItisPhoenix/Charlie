@@ -121,7 +121,6 @@ fn backup_name(settings: &BrainSettings, kind: BrainKind) -> Option<&'static str
             Provider::Codex => Some("Codex"),
             Provider::Claude => Some("Claude"),
             Provider::Antigravity => Some("Antigravity"),
-            Provider::GeminiCli => Some("Gemini CLI"),
             Provider::Grok => Some("Grok"),
             Provider::Compatible => None,
         },
@@ -293,7 +292,6 @@ mod tests {
         assert_eq!(configured_backup(&cli).unwrap().name, "Codex");
         assert_eq!(configured_backup(&BrainSettings { provider: Provider::Claude, connected: vec![Provider::Claude], ..cli.clone() }).unwrap().name, "Claude");
         assert_eq!(configured_backup(&BrainSettings { provider: Provider::Antigravity, connected: vec![Provider::Antigravity], ..cli.clone() }).unwrap().name, "Antigravity");
-        assert_eq!(configured_backup(&BrainSettings { provider: Provider::GeminiCli, connected: vec![Provider::GeminiCli], ..cli.clone() }).unwrap().name, "Gemini CLI");
         assert_eq!(configured_backup(&BrainSettings { provider: Provider::Grok, connected: vec![Provider::Grok], ..cli.clone() }).unwrap().name, "Grok");
         assert!(configured_backup(&BrainSettings { connected: Vec::new(), ..cli }).is_none());
         assert!(configured_backup(&settings(BrainKind::Cloud)).is_none());

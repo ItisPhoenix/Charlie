@@ -10,6 +10,178 @@ const LEARNED_FILE: &str = "dictation-learned.json";
 const MAX_PAIRS: usize = 200;
 const REVISION_WINDOW: Duration = Duration::from_secs(120);
 
+const DEFAULT_PRODUCT_NAMES: [&str; 11] = [
+    "Claude",
+    "Claude Code",
+    "Codex",
+    "ChatGPT",
+    "Gemini",
+    "Antigravity",
+    "Charlie",
+    "Grok",
+    "OpenCode",
+    "LM Studio",
+    "Ollama",
+];
+
+/// Default heard -> meant fixes seeded for common product names; explicit user dictionary entries take priority.
+const DEFAULT_HEARD_FIXES: &[(&str, &str)] = &[
+    ("krillian code", "Claude Code"),
+    ("krillian", "Claude"),
+    ("clod code", "Claude Code"),
+    ("clod", "Claude"),
+    ("charly", "Charlie"),
+    ("charley", "Charlie"),
+    ("chat gpt", "ChatGPT"),
+    ("open code", "OpenCode"),
+    ("lm studio", "LM Studio"),
+    ("anti gravity", "Antigravity"),
+];
+
+fn phonetic_key(word: &str) -> String {
+    let mut out = String::new();
+    let lower: Vec<char> = word.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect();
+    if lower.is_empty() {
+        return out;
+    }
+    let map = |c: char| match c {
+        'c' | 'k' | 'q' => 'k',
+        'p' | 'b' => 'b',
+        't' | 'd' => 't',
+        'f' | 'v' => 'f',
+        'g' | 'j' => 'j',
+        's' | 'z' => 's',
+        'm' | 'n' => 'm',
+        other => other,
+    };
+    let mut prev = '\0';
+    for (i, ch) in lower.iter().copied().enumerate() {
+        let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+        if i > 0 && is_vowel {
+            continue;
+        }
+        let mapped = map(ch);
+        if mapped != prev {
+            out.push(mapped);
+            prev = mapped;
+        }
+    }
+    out
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// Normal English words that share a short phonetic skeleton with a product name and must never be rewritten.
+fn protected_common_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "clean" | "cloud" | "called" | "clock" | "close" | "closed" | "code" | "cold" | "cool"
+            | "grow" | "group" | "great" | "green" | "chair" | "chart" | "chat" | "open" | "hello"
+            | "chrome" | "notepad" | "search" | "click" | "scroll"
+    )
+}
+
+fn fuzzy_product_match(word: &str) -> Option<&'static str> {
+    let lower = word.to_ascii_lowercase();
+    if lower.len() < 4 || protected_common_word(&lower) {
+        return None;
+    }
+    let key = phonetic_key(&lower);
+    let mut best: Option<(&'static str, usize)> = None;
+    for target in DEFAULT_PRODUCT_NAMES {
+        if target.contains(' ') {
+            continue;
+        }
+        let target_lower = target.to_ascii_lowercase();
+        if lower == target_lower {
+            return Some(target);
+        }
+        let dist = edit_distance(&lower, &target_lower);
+        let max_dist = if target_lower.len() >= 8 { 2 } else { 1 };
+        let exact_phonetic = !key.is_empty() && key.len() >= 3 && key == phonetic_key(&target_lower) && dist <= max_dist + 1;
+        if dist <= max_dist || exact_phonetic {
+            if best.is_none_or(|(_, best_d)| dist < best_d) {
+                best = Some((target, dist));
+            }
+        }
+    }
+    best.map(|(target, _)| target)
+}
+
+fn apply_fuzzy_products(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            let start = token.find(|c: char| c.is_alphanumeric()).unwrap_or(token.len());
+            let end = token.rfind(|c: char| c.is_alphanumeric()).map_or(start, |i| i + token[i..].chars().next().map_or(0, char::len_utf8));
+            if start >= end {
+                return token.to_string();
+            }
+            let core = &token[start..end];
+            match fuzzy_product_match(core) {
+                Some(replacement) => format!("{}{}{}", &token[..start], replacement, &token[end..]),
+                None => token.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Applies explicit word fixes (user dictionary + learned + seeded defaults) and conservative fuzzy product-name matching.
+pub(crate) fn apply_word_fixes_with(text: &str, dictionary: &[(String, String)], learned: &[(String, String)]) -> String {
+    let overrides: std::collections::HashSet<String> = dictionary.iter().map(|(from, _)| from.trim().to_ascii_lowercase()).collect();
+    let defaults: Vec<(String, String)> = DEFAULT_HEARD_FIXES
+        .iter()
+        .filter(|(from, _)| !overrides.contains(&from.to_ascii_lowercase()))
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let out = apply_pairs(text, dictionary);
+    let out = apply_pairs(&out, learned);
+    let out = apply_pairs(&out, &defaults);
+    if overrides.is_empty() {
+        apply_fuzzy_products(&out)
+    } else {
+        out.split_whitespace()
+            .map(|token| {
+                let start = token.find(|c: char| c.is_alphanumeric()).unwrap_or(token.len());
+                let end = token.rfind(|c: char| c.is_alphanumeric()).map_or(start, |i| i + token[i..].chars().next().map_or(0, char::len_utf8));
+                if start >= end {
+                    return token.to_string();
+                }
+                let core = &token[start..end];
+                if overrides.contains(&core.to_ascii_lowercase()) {
+                    return token.to_string();
+                }
+                match fuzzy_product_match(core) {
+                    Some(replacement) => format!("{}{}{}", &token[..start], replacement, &token[end..]),
+                    None => token.to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Routes any Classic, wake, or always-listening transcript through the dictation word-fix dictionary.
+pub(crate) fn apply_word_fixes(text: &str) -> String {
+    let settings = load_settings();
+    let learned = load_learned();
+    apply_word_fixes_with(text, &settings.dictionary, &learned)
+}
+
 fn default_language() -> String {
     "auto".into()
 }
@@ -599,5 +771,26 @@ mod tests {
         assert_eq!(learned.len(), MAX_PAIRS);
         let sanitized = sanitize_pairs(vec![(" ".into(), "x".into()), ("a".into(), "b".into()), ("A".into(), "c".into())]);
         assert_eq!(sanitized, vec![("a".to_string(), "c".to_string())]);
+    }
+
+    #[test]
+    fn word_fixes_correct_product_names_without_over_correcting_normal_words() {
+        assert_eq!(apply_word_fixes_with("open krillian code", &[], &[]), "open Claude Code");
+        assert_eq!(apply_word_fixes_with("ask krillian about this", &[], &[]), "ask Claude about this");
+        assert_eq!(apply_word_fixes_with("use antigravty and olama", &[], &[]), "use Antigravity and Ollama");
+        assert_eq!(apply_word_fixes_with("open chat gpt please", &[], &[]), "open ChatGPT please");
+        assert_eq!(apply_word_fixes_with("hey charly", &[], &[]), "hey Charlie");
+        // Normal English words stay untouched.
+        for normal in [
+            "open the clean cloud folder",
+            "she called at the clock to close the code",
+            "great green group chair chart",
+            "open notepad and chrome please",
+        ] {
+            assert_eq!(apply_word_fixes_with(normal, &[], &[]), normal, "must not rewrite: {normal}");
+        }
+        // User dictionary overrides defaults.
+        let custom = vec![("krillian".to_string(), "Krillian".to_string())];
+        assert_eq!(apply_word_fixes_with("ask krillian", &custom, &[]), "ask Krillian");
     }
 }

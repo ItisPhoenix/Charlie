@@ -17,6 +17,7 @@ pub mod providers;
 pub use cli::Provider;
 
 const PROMPT: &str = concat!(include_str!("prompt_core.md"), "\n\n", include_str!("prompt.md"));
+const PROMPT_COMPACT: &str = include_str!("prompt_compact.md");
 const KEY_FILE: &str = "brain.key";
 const LIVE_KEY_FILE: &str = "live.key";
 const SETTINGS_FILE: &str = "brain.json";
@@ -599,6 +600,12 @@ pub(crate) fn schema_refused(status: u16, body: &str) -> bool {
     lower.contains("response_format") || lower.contains("json_schema") || lower.contains("json schema")
 }
 
+fn language_instruction(code: &str) -> String {
+    let trimmed = code.trim().to_ascii_lowercase();
+    let lang = if trimmed.is_empty() || trimmed == "auto" { "en" } else { trimmed.as_str() };
+    format!("Always reply in language code '{lang}' unless the user explicitly asks for another language.")
+}
+
 fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &str, local: bool) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     // Classic voice is transcribed locally before this point; endpoints get text, screenshot and screen items only.
@@ -614,7 +621,11 @@ fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &st
     if let Some(jpeg) = &input.jpeg {
         content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }));
     }
-    let mut system = PROMPT.to_string();
+    let mut system = (if local { PROMPT_COMPACT } else { PROMPT }).to_string();
+    if local {
+        system.push_str("\n\n");
+        system.push_str(&language_instruction(&crate::dictation::configured_language()));
+    }
     if !capabilities.trim().is_empty() {
         system.push_str("\n\n");
         system.push_str(capabilities.trim());
@@ -697,7 +708,52 @@ impl Lines {
     }
 }
 
-/// A grammar line, or plain prose spoken as-is when the model ignores the grammar; fences and blanks are dropped.
+/// Strips model control tokens, markup tags, markdown fences, and JSON/option fragments so only spoken prose remains.
+pub(crate) fn sanitize_say_text(raw: &str) -> String {
+    let without_code = crate::tts_text::strip_code(raw);
+    let mut stripped = String::with_capacity(without_code.len());
+    let mut rest = without_code.as_str();
+    while let Some(open) = rest.find('<') {
+        stripped.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            let tag = after[..close].trim();
+            let is_markup = tag.starts_with('/')
+                || tag.starts_with('|')
+                || tag.ends_with('|')
+                || tag.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+            if is_markup {
+                rest = &after[close + 1..];
+                stripped.push(' ');
+                continue;
+            }
+        }
+        stripped.push('<');
+        rest = after;
+    }
+    stripped.push_str(rest);
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_markup_or_json_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('{')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with(']')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("- [")
+        || trimmed.starts_with("* [")
+        || trimmed.contains("\"say\":")
+        || trimmed.contains("\"act\":")
+        || trimmed.contains("\"draw\":")
+        || trimmed.contains("\"next\":")
+        || trimmed.contains("\"task\":")
+        || trimmed.contains("\"action\":")
+        || trimmed.starts_with("<|")
+}
+
+/// A grammar line, or plain prose spoken as-is when the model ignores the grammar; fences, markup and JSON fragments are dropped.
 pub(crate) fn parse_line(raw: &str) -> Option<Line> {
     let line = raw.trim();
     if line.is_empty() || line.starts_with("```") {
@@ -724,21 +780,26 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
             let next: Vec<String> = wire
                 .next
                 .into_iter()
-                .map(|item| item.trim().chars().take(80).collect::<String>())
+                .map(|item| sanitize_say_text(&item).chars().take(80).collect::<String>())
                 .filter(|item| !item.is_empty())
                 .take(4)
                 .collect();
             let task = wire.task.and_then(|value| crate::executor::TaskSpec::parse(&value).ok());
-            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || task.is_some()).then(|| Line {
-                say: wire.say.trim().to_string(),
+            let say = sanitize_say_text(&wire.say);
+            (!say.is_empty() || has_draw || !wire.act.is_empty() || task.is_some()).then(|| Line {
+                say,
                 draw,
                 act: wire.act,
                 next,
                 task,
             })
         }
-        Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None }),
+        Err(_) if looks_like_markup_or_json_line(line) || !line.chars().any(char::is_alphanumeric) => None,
+        Err(_) => {
+            let say = sanitize_say_text(line);
+            (!say.is_empty() && say.chars().any(char::is_alphanumeric))
+                .then(|| Line { say, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None })
+        }
     }
 }
 
@@ -813,10 +874,46 @@ pub(crate) async fn get_json(url: &str, (name, value): (&str, String)) -> Result
     checked(sent).await?.json().await.map_err(|e| e.to_string())
 }
 
+/// Parses `brain.key` plaintext as either a per-origin JSON map or a legacy single key string.
+pub(crate) fn parse_key_store(raw: &str, legacy_origin: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed) {
+            return map
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let key = v.trim().to_string();
+                    (!k.is_empty() && !key.is_empty()).then_some((k, key))
+                })
+                .collect();
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    if let Some(orig) = legacy_origin.filter(|o| !o.is_empty()) {
+        map.insert(orig.to_string(), trimmed.to_string());
+    }
+    map
+}
+
+fn load_key_store(app: &AppHandle) -> std::collections::BTreeMap<String, String> {
+    let Ok(dir) = data_dir(app) else { return std::collections::BTreeMap::new() };
+    let Ok(sealed) = std::fs::read(dir.join(KEY_FILE)) else { return std::collections::BTreeMap::new() };
+    let Ok(raw) = crate::platform::keystore::dpapi_unprotect(&sealed) else { return std::collections::BTreeMap::new() };
+    let Ok(text) = String::from_utf8(raw) else { return std::collections::BTreeMap::new() };
+    let prev_origin = origin(&load_settings(app).base_url);
+    parse_key_store(&text, prev_origin.as_deref())
+}
+
+fn load_key_for(app: &AppHandle, base_url: &str) -> Option<String> {
+    let orig = origin(base_url)?;
+    load_key_store(app).remove(&orig).filter(|key| !key.is_empty())
+}
+
 fn load_key(app: &AppHandle) -> Option<String> {
-    let sealed = std::fs::read(data_dir(app).ok()?.join(KEY_FILE)).ok()?;
-    let raw = crate::platform::keystore::dpapi_unprotect(&sealed).ok()?;
-    String::from_utf8(raw).ok().filter(|key| !key.is_empty())
+    load_key_for(app, &load_settings(app).base_url)
 }
 
 fn load_live_key(app: &AppHandle) -> Option<String> {
@@ -838,17 +935,17 @@ fn save(app: &AppHandle, settings: &BrainSettings, key: Option<&str>) -> Result<
     use crate::platform::keystore::{atomic_write, dpapi_protect, restrict_file_acl};
     let dir = data_dir(app)?;
     let path = dir.join(KEY_FILE);
-    match key {
-        Some(key) => {
-            let sealed = dpapi_protect(key.trim().as_bytes()).map_err(|e| format!("{e:?}"))?;
+    // Store keys keyed by origin so switching providers never deletes another provider's key
+    // while still ensuring a key is only ever sent to the host it was saved for.
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(orig) = origin(&settings.base_url) {
+            let mut store = load_key_store(app);
+            store.insert(orig, key.to_string());
+            let encoded = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
+            let sealed = dpapi_protect(&encoded).map_err(|e| format!("{e:?}"))?;
             atomic_write(&path, &sealed).map_err(|e| format!("{e:?}"))?;
             restrict_file_acl(&path)?;
         }
-        // A key belongs to the host it was entered for; moving to another host forgets it rather than sending it there.
-        None if origin(&load_settings(app).base_url) != origin(&settings.base_url) => {
-            let _ = std::fs::remove_file(&path);
-        }
-        None => {}
     }
     let json = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     atomic_write(&dir.join(SETTINGS_FILE), &json).map_err(|e| format!("{e:?}"))?;
@@ -1421,11 +1518,14 @@ pub(crate) fn key_tail(key: Option<&str>) -> Option<String> {
     Some(chars[start..].iter().collect())
 }
 
-/// Pure: drops transcripts that are empty, under 2 real words, or mostly non-letters before they reach any brain.
+/// Pure: drops transcripts that are empty, under 2 real words (except known voice commands), or mostly non-letters before they reach any brain.
 pub(crate) fn clean_transcript(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if crate::listen::parse_voice_command(trimmed).is_some() {
+        return Some(trimmed.to_string());
     }
     let real_words = trimmed.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).count();
     if real_words < 2 {
@@ -1447,13 +1547,14 @@ pub(crate) fn clean_transcript(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Classic voice transcript: one local STT pass before any brain request.
+/// Classic voice transcript: one local STT pass, word-fix dictionary, then noise filtering before any brain request.
 pub(crate) async fn transcribe_wav(wav: Vec<u8>) -> Result<String, String> {
     if !crate::voice::stt_installed() {
         return Err("Download local speech-to-text in Settings → Downloads to ask by voice.".into());
     }
     let text = tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe_wav(&wav)).await.map_err(|error| error.to_string())??;
-    clean_transcript(&text).ok_or_else(|| "I couldn't make out the question; try again a little closer to the microphone.".into())
+    let fixed = crate::dictation::apply_word_fixes(&text);
+    clean_transcript(&fixed).ok_or_else(|| "I couldn't make out the question; try again a little closer to the microphone.".into())
 }
 
 #[derive(Serialize)]
@@ -1464,19 +1565,26 @@ pub struct BrainView {
     has_live_key: bool,
     key_tail: Option<String>,
     live_key_tail: Option<String>,
+    key_tails: std::collections::BTreeMap<String, String>,
 }
 
 #[tauri::command]
 pub fn brain_settings(app: AppHandle) -> BrainView {
     let settings = load_settings(&app);
-    let key = load_key(&app);
-    let live_key = load_live_key(&app).or_else(|| (origin(&settings.base_url).as_deref() == Some(GOOGLE)).then(|| key.clone()).flatten());
+    let store = load_key_store(&app);
+    let key = origin(&settings.base_url).and_then(|o| store.get(&o).cloned()).filter(|k| !k.is_empty());
+    let live_key = load_live_key(&app).or_else(|| store.get(GOOGLE).cloned().filter(|k| !k.is_empty()));
+    let key_tails = store
+        .into_iter()
+        .filter_map(|(orig, val)| key_tail(Some(&val)).map(|tail| (orig, tail)))
+        .collect();
     BrainView {
         settings,
         has_key: key.is_some(),
         has_live_key: live_key.is_some(),
         key_tail: key_tail(key.as_deref()),
         live_key_tail: key_tail(live_key.as_deref()),
+        key_tails,
     }
 }
 
@@ -1571,15 +1679,23 @@ pub fn brain_save(
 
 /// Sends a tiny 1x1 JPEG prompt to the pointer model endpoint with a 5 s timeout.
 #[tauri::command]
-pub async fn pointer_model_test(url: String, model: String) -> Result<String, String> {
+pub async fn pointer_model_test(url: String, model: String) -> PingResult {
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
     let trimmed_url = url.trim();
     let trimmed_model = model.trim();
     if trimmed_url.is_empty() || trimmed_model.is_empty() {
-        return Err("Enter both a pointer model URL and model name.".into());
+        return PingResult::failed(0, "Enter both a pointer model URL and model name.");
     }
-    let base = endpoint(trimmed_url)?;
+    let base = match endpoint(trimmed_url) {
+        Ok(base) => base,
+        Err(error) => return PingResult::failed(elapsed(), error),
+    };
     let rgba = [128u8, 128, 128, 255];
-    let jpeg = crate::platform::capture_dxgi::jpeg_encode_rgba(&rgba, 1, 1)?;
+    let jpeg = match crate::platform::capture_dxgi::jpeg_encode_rgba(&rgba, 1, 1) {
+        Ok(jpeg) => jpeg,
+        Err(error) => return PingResult::failed(elapsed(), error),
+    };
     let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let mut body = json!({
         "model": trimmed_model,
@@ -1600,28 +1716,33 @@ pub async fn pointer_model_test(url: String, model: String) -> Result<String, St
         body["reasoning_effort"] = json!("none");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
-    let response = http()
+    let response = match http()
         .post(format!("{base}/chat/completions"))
         .timeout(std::time::Duration::from_secs(5))
         .json(&body)
         .send()
         .await
-        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    {
+        Ok(response) => response,
+        Err(error) => return PingResult::failed(elapsed(), format!("the pointer model is unavailable: {}", redact(&error.to_string()))),
+    };
     if !response.status().is_success() {
-        return Err(format!("the pointer model is unavailable: {}", refusal(response).await.message));
+        return PingResult::failed(elapsed(), format!("the pointer model is unavailable: {}", refusal(response).await.message));
     }
-    let reply: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("the pointer model answered unreadable JSON: {}", redact(&error.to_string())))?;
-    let content = reply
+    let reply: Value = match response.json().await {
+        Ok(reply) => reply,
+        Err(error) => return PingResult::failed(elapsed(), format!("the pointer model answered unreadable JSON: {}", redact(&error.to_string()))),
+    };
+    let has_content = reply
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "the pointer model did not return a reply".to_string())?;
-    Ok(content.to_string())
+        .is_some_and(|text| !text.is_empty());
+    if !has_content {
+        return PingResult::failed(elapsed(), "the pointer model did not return a reply");
+    }
+    PingResult { ok: true, ms: elapsed(), error: None }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1665,7 +1786,7 @@ pub async fn brain_ping(app: AppHandle, base_url: String, key: Option<String>, m
     if model.is_empty() {
         return PingResult::failed(elapsed(), "Pick a model first.");
     }
-    let saved = (origin(&load_settings(&app).base_url) == origin(&base)).then(|| load_key(&app)).flatten();
+    let saved = load_key_for(&app, &base);
     let key = key.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).or(saved);
     let body = ping_body(model, is_local_endpoint(&base));
     let request = http().post(format!("{base}/chat/completions")).timeout(std::time::Duration::from_secs(15)).json(&body);
@@ -1686,7 +1807,7 @@ pub async fn brain_ping(app: AppHandle, base_url: String, key: Option<String>, m
 pub async fn brain_models(app: AppHandle, base_url: String, key: Option<String>) -> Result<Vec<String>, String> {
     // Uses the key typed on the page, else the saved key only when it was saved for this same host.
     let base = endpoint(&base_url)?;
-    let saved = (origin(&load_settings(&app).base_url) == origin(&base)).then(|| load_key(&app)).flatten();
+    let saved = load_key_for(&app, &base);
     let key = key.filter(|k| !k.trim().is_empty()).or(saved);
     let sent = with_key(http().get(format!("{base}/models")), key, &base).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
     let body: Value = checked(sent).await?.json().await.map_err(|e| e.to_string())?;
@@ -2396,5 +2517,94 @@ mod tests {
         assert_eq!(clean_transcript("uh... ??? ..."), None);
         assert_eq!(clean_transcript("hello world"), Some("hello world".into()));
         assert_eq!(clean_transcript("  Open notepad please?  "), Some("Open notepad please?".into()));
+        assert_eq!(clean_transcript("stop"), Some("stop".into()));
+        assert_eq!(clean_transcript("Cancel."), Some("Cancel.".into()));
+    }
+
+    #[test]
+    fn sanitize_and_parse_line_never_speak_markup_json_or_options() {
+        assert!(parse_line("\"say\": \"broken\"").is_none());
+        assert!(parse_line("\"next\": [\"Open Notepad\"]").is_none());
+        assert!(parse_line("] }").is_none());
+        assert!(parse_line("- [ ] Option one").is_none());
+        assert!(parse_line("<|im_end|>").is_none());
+        let parsed = parse_line(r#"{"say": "Hello <tool_call>x</tool_call> world!", "next": ["<b>Ask</b>"]}"#).unwrap();
+        assert_eq!(parsed.say, "Hello x world!");
+        assert_eq!(parsed.next, vec!["Ask"]);
+        assert_eq!(sanitize_say_text("Hi ```json {\"action\":\"click\"}``` there."), "Hi there.");
+    }
+
+    #[test]
+    fn local_messages_use_compact_prompt_with_language_rule() {
+        let input = TurnInput {
+            history: Vec::new(),
+            text: Some("What is on screen?".into()),
+            wav: None,
+            jpeg: None,
+            circled: None,
+            items: None,
+            pixel_signature: None,
+            screen: None,
+            streamed: false,
+            read_only: false,
+            notices: Vec::new(),
+        };
+        let local = messages_for(&input, "", "", "", true);
+        let local_system = local[0]["content"].as_str().unwrap();
+        assert!(local_system.len() < PROMPT.len() / 2, "compact prompt should be much smaller than full prompt");
+        assert!(local_system.contains("Always reply in language code '"));
+        assert!(local_system.contains("passwords, CAPTCHAs"));
+        let cloud = messages_for(&input, "", "", "", false);
+        let cloud_system = cloud[0]["content"].as_str().unwrap();
+        assert!(cloud_system.contains("Always reply in the user's language"));
+    }
+
+    #[test]
+    #[ignore = "hits local LM Studio at http://127.0.0.1:1234/v1 with lfm3-omni-2b"]
+    fn repro_classic_local_lm_studio_reply() {
+        let input = TurnInput {
+            history: Vec::new(),
+            text: Some("What apps are on my screen? Give me 3 follow-up ideas.".into()),
+            wav: None,
+            jpeg: None,
+            circled: None,
+            items: Some("[1] Chrome (window)\n[2] Notepad (window)\n[3] Save (button)".into()),
+            pixel_signature: None,
+            screen: None,
+            streamed: false,
+            read_only: false,
+            notices: Vec::new(),
+        };
+        let messages = messages_for(&input, "", "", "", true);
+        let mut body = request_body_for("lfm3-omni-2b", &messages, false, true);
+        body["stream"] = json!(false);
+        let json: Value = tauri::async_runtime::block_on(async {
+            let response = http()
+                .post("http://127.0.0.1:1234/v1/chat/completions")
+                .json(&body)
+                .send()
+                .await
+                .expect("LM Studio request failed");
+            response.json().await.expect("invalid JSON response")
+        });
+        let raw = json.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("");
+        let parsed = reply_lines(raw);
+        let spoken: Vec<String> = parsed.iter().map(|line| line.say.clone()).filter(|s| !s.is_empty()).collect();
+        println!("prompt_tokens={:?}", json.pointer("/usage/prompt_tokens"));
+        println!("raw={raw}");
+        println!("parsed_count={}", parsed.len());
+        println!("spoken={spoken:?}");
+        assert!(!spoken.is_empty(), "expected spoken say text");
+        assert!(spoken.iter().all(|s| !s.contains('{') && !s.contains("\"say\"")));
+    }
+
+    #[test]
+    fn key_store_parses_origin_map_and_migrates_legacy_key() {
+        let map = parse_key_store(r#"{"https://opencode.ai":"sk-go-xyz","http://127.0.0.1:1234":"  "}"#, None);
+        assert_eq!(map.get("https://opencode.ai").map(String::as_str), Some("sk-go-xyz"));
+        assert!(!map.contains_key("http://127.0.0.1:1234"));
+        let legacy = parse_key_store("  sk-legacy-123  ", Some("https://api.openai.com"));
+        assert_eq!(legacy.get("https://api.openai.com").map(String::as_str), Some("sk-legacy-123"));
+        assert!(parse_key_store("   ", Some("https://api.openai.com")).is_empty());
     }
 }

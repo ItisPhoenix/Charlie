@@ -594,7 +594,6 @@ fn provider_name(provider: Provider) -> String {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
-        Provider::GeminiCli => "geminicli",
         Provider::Grok => "grok",
     }
     .into()

@@ -100,12 +100,12 @@ export function IslandPage() {
     <>
       <div className="ink-page-head">
         <h2>Island</h2>
-        <p>The notch, the island and where text shows.</p>
       </div>
       <Group title="Look">
-        <Segmented label="Closed style" hint="Clock or a thin line while closed" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
-        <Toggle label="Glass" hint="See-through glass for the notch, island, floating pill and chat" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
-        <Toggle label="Bigger player when music plays" hint="Wider island and bigger artwork while music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
+        <Segmented label="Closed style" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
+        <Toggle label="Glass" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
+        <Toggle label="Ambient art" checked={prefs.ambientArt} onChange={(ambientArt) => changePrefs({ ambientArt })} />
+        <Toggle label="Bigger player when music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
       </Group>
       <Group title="Theme">
         <Segmented label="Theme" hint="Notch, island, Settings and cursor chat" value={prefs.theme} options={THEME_OPTIONS} onChange={(next) => changePrefs({ theme: next as UiPrefs["theme"] })} />

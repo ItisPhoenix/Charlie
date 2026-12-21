@@ -131,10 +131,36 @@ impl KokoroEngine {
         ipa.chars().filter_map(|ch| self.tokens.get(&ch).copied()).collect()
     }
 
-    pub(crate) fn synthesize_units(&mut self, text: &str, lang: &str) -> Result<Vec<SpokenUnit>, String> {
-        if !lang.is_empty() && !lang.to_ascii_lowercase().starts_with("en") && lang != "auto" {
-            return Err("Kokoro speaks English only. Choose another voice model in Settings → Voice.".into());
+    fn synthesize_tokens(&mut self, tokens: &[i64]) -> Result<Vec<f32>, String> {
+        // Kokoro's style table has 510 slots, indexed by the unpadded token count.
+        let style_index = tokens.len().min(self.voice.len() / 256 - 1);
+        let start = style_index * 256;
+        let style = self.voice[start..start + 256].to_vec();
+        let mut ids = Vec::with_capacity(tokens.len() + 2);
+        ids.push(0);
+        ids.extend_from_slice(tokens);
+        ids.push(0);
+        let seq = ids.len();
+        let input = ort::value::Tensor::from_array(([1usize, seq], ids)).map_err(|error| format!("Kokoro ids tensor failed: {error}"))?;
+        let style_tensor = ort::value::Tensor::from_array(([1usize, 256usize], style)).map_err(|error| format!("Kokoro style tensor failed: {error}"))?;
+        let speed = ort::value::Tensor::from_array(([1usize], vec![1.0f32])).map_err(|error| format!("Kokoro speed tensor failed: {error}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs! { "input_ids" => input, "style" => style_tensor, "speed" => speed })
+            .map_err(|error| format!("Kokoro inference failed: {error}"))?;
+        let (_, pcm) = outputs
+            .get("waveform")
+            .ok_or("missing Kokoro waveform output")?
+            .try_extract_tensor::<f32>()
+            .map_err(|error| format!("cannot read Kokoro waveform: {error}"))?;
+        let pcm = pcm.to_vec();
+        if pcm.is_empty() || !pcm.iter().all(|sample| sample.is_finite()) {
+            return Err("Kokoro produced invalid audio".into());
         }
+        Ok(pcm)
+    }
+
+    pub(crate) fn synthesize_units(&mut self, text: &str, _lang: &str) -> Result<Vec<SpokenUnit>, String> {
         let units = speech_units(text, "en");
         if units.is_empty() {
             return Ok(Vec::new());
@@ -146,39 +172,29 @@ impl KokoroEngine {
             if tokens.is_empty() {
                 continue;
             }
-            // Kokoro's style table has 510 slots, indexed by the unpadded token count.
-            if tokens.len() > 509 {
-                return Err("a Kokoro sentence is too long to synthesize".into());
+            let mut pcm = Vec::new();
+            for chunk in split_token_chunks(&tokens, KOKORO_MAX_TOKENS) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                pcm.extend(self.synthesize_tokens(chunk)?);
             }
-            let style_index = tokens.len().min(self.voice.len() / 256 - 1);
-            let start = style_index * 256;
-            let style = self.voice[start..start + 256].to_vec();
-            let mut ids = Vec::with_capacity(tokens.len() + 2);
-            ids.push(0);
-            ids.extend_from_slice(&tokens);
-            ids.push(0);
-            let seq = ids.len();
-            let input = ort::value::Tensor::from_array(([1usize, seq], ids)).map_err(|error| format!("Kokoro ids tensor failed: {error}"))?;
-            let style_tensor = ort::value::Tensor::from_array(([1usize, 256usize], style)).map_err(|error| format!("Kokoro style tensor failed: {error}"))?;
-            let speed = ort::value::Tensor::from_array(([1usize], vec![1.0f32])).map_err(|error| format!("Kokoro speed tensor failed: {error}"))?;
-            let outputs = self
-                .session
-                .run(ort::inputs! { "input_ids" => input, "style" => style_tensor, "speed" => speed })
-                .map_err(|error| format!("Kokoro inference failed: {error}"))?;
-            let (_, pcm) = outputs
-                .get("waveform")
-                .ok_or("missing Kokoro waveform output")?
-                .try_extract_tensor::<f32>()
-                .map_err(|error| format!("cannot read Kokoro waveform: {error}"))?;
-            let pcm = pcm.to_vec();
-            if pcm.is_empty() || !pcm.iter().all(|sample| sample.is_finite()) {
-                return Err("Kokoro produced invalid audio".into());
+            if !pcm.is_empty() {
+                spoken.push(SpokenUnit { caption: caption_text(unit), pcm });
             }
-            spoken.push(SpokenUnit { caption: caption_text(unit), pcm });
         }
         eprintln!("Kokoro {} synthesized {} unit(s)", self.voice_id, spoken.len());
         Ok(spoken)
     }
+}
+
+const KOKORO_MAX_TOKENS: usize = 509;
+
+fn split_token_chunks(tokens: &[i64], max_len: usize) -> Vec<&[i64]> {
+    if max_len == 0 || tokens.is_empty() {
+        return Vec::new();
+    }
+    tokens.chunks(max_len).collect()
 }
 
 #[cfg(test)]
@@ -191,5 +207,15 @@ mod tests {
         assert_eq!(map.get(&'a'), Some(&43));
         assert_eq!(map.get(&' '), Some(&16));
         assert_eq!(map.get(&'ˈ'), Some(&156));
+    }
+
+    #[test]
+    fn long_token_sequences_split_within_style_table_limit() {
+        let tokens: Vec<i64> = (0..1100).collect();
+        let chunks = split_token_chunks(&tokens, KOKORO_MAX_TOKENS);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= KOKORO_MAX_TOKENS));
+        assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), 1100);
+        assert!(split_token_chunks(&[], KOKORO_MAX_TOKENS).is_empty());
     }
 }

@@ -35,6 +35,12 @@ type DictationView = {
   learned: [string, string][];
 };
 
+type WakeTestResult = {
+  heard: string;
+  matched: boolean;
+  score: number;
+};
+
 const dictionaryLines = (pairs: readonly [string, string][]): string => pairs.map(([from, to]) => `${from} = ${to}`).join("\n");
 
 function parseDictionary(text: string): [string, string][] {
@@ -58,6 +64,8 @@ export function VoicePage() {
   const [groups, setGroups] = useState<VoiceGroupView[]>([]);
   const [editingDict, setEditingDict] = useState(false);
   const [dictText, setDictText] = useState("");
+  const [wakeTesting, setWakeTesting] = useState(false);
+  const [wakeResult, setWakeResult] = useState<WakeTestResult | null>(null);
 
   const applyDictation = (next: DictationView): void => {
     setDictation(next);
@@ -234,6 +242,19 @@ export function VoicePage() {
     }
   };
 
+  const runWakeTest = async (): Promise<void> => {
+    if (wakeTesting) return;
+    setWakeTesting(true);
+    setWakeResult(null);
+    try {
+      setWakeResult(await invoke<WakeTestResult>("wake_word_test"));
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setWakeTesting(false);
+    }
+  };
+
   const live = brain?.brain_kind === "gemini_live";
   const ordered = sortModels(models);
   const sttRows = ordered.filter((model) => model.kind === "stt" && model.source === "builtin");
@@ -261,6 +282,17 @@ export function VoicePage() {
       )}
       <Group title="Listening">
         <Segmented label="Listening style" value={listen} options={LISTEN_OPTIONS} onChange={(next) => void saveListen(next as ListenStyle)} wide />
+        <Row label="Follow-up window">
+          <span className="ink-pill">15 s</span>
+        </Row>
+        <Buttons label="Test wake word">
+          <Button disabled={wakeTesting} onClick={() => void runWakeTest()}>{wakeTesting ? "Listening…" : "Test wake word"}</Button>
+        </Buttons>
+        {wakeResult && (
+          <Note tone={wakeResult.matched ? undefined : "warn"}>
+            {`${wakeResult.matched ? "Matched" : "No match"}${wakeResult.heard ? ` — "${wakeResult.heard}"` : ""}`}
+          </Note>
+        )}
         <Note>Holding Ctrl+Alt talks in all three.</Note>
         <Note>{listenLineFor(listen, live)}</Note>
       </Group>

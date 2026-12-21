@@ -185,8 +185,9 @@ const MB = 1024 * 1024;
 function IdleForms() {
   const date = new Date(2026, 11, 18, 10, 24);
   const cover = previewCover();
+  const ambientOn = params.get("ambient") !== "false";
   const media = { available: true, title: "Midnight Study", artist: "Lofi Radio, Spotify", playing: true, positionMs: 0, durationMs: 0 };
-  const ambient = Boolean(media.playing && cover);
+  const ambient = Boolean(ambientOn && media.playing && cover);
   const islandStyle = (width: number, height: number): CSSProperties => ({ position: "relative", left: "auto", transform: "none", width, height });
   return (
     <div className="pv-idle-section">
@@ -227,7 +228,8 @@ function IslandScene() {
   const fallback = expanded ? (OPEN_HEIGHT_EXPANDED[itab] ?? 332) : (OPEN_HEIGHT[itab] ?? 272);
   const html = openView({ ...input, tab: itab });
   const cover = input.cover;
-  const ambient = Boolean(input.media.playing && cover);
+  const ambientOn = params.get("ambient") !== "false";
+  const ambient = Boolean(ambientOn && input.media.playing && cover);
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     let alive = true;

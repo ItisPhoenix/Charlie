@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
+import { COMET_BASE_SCALE, CURSOR_VERTICES, Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
 import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
 import { AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
@@ -207,13 +207,31 @@ describe("speech failure", () => {
 });
 
 describe("comet on the pointer", () => {
-  it("sits exactly on the Windows pointer tip with no spring", () => {
+  it("snaps directly to the Windows pointer tip with no easing and keeps the trail setting", () => {
     const comet = new Comet();
     comet.follow(100, 100, true);
-    comet.update(16);
     expect([comet.x, comet.y]).toEqual([100, 100]);
     comet.follow(400, 250, true);
-    comet.update(32);
+    // Immediate snap before update() runs.
     expect([comet.x, comet.y]).toEqual([400, 250]);
+    expect(comet.animating(performance.now())).toBe(true);
+    comet.update(performance.now() + 16);
+    expect([comet.x, comet.y]).toEqual([400, 250]);
+
+    const noTrail = new Comet();
+    noTrail.showTrail = false;
+    noTrail.follow(50, 50, true);
+    noTrail.follow(250, 250, true);
+    expect([noTrail.x, noTrail.y]).toEqual([250, 250]);
+    expect(noTrail.animating(performance.now())).toBe(false);
+  });
+
+  it("uses a larger symmetric arrow silhouette with tip at the origin", () => {
+    expect(COMET_BASE_SCALE).toBeCloseTo(2.1, 2);
+    const [tip, leftWing, _notch, rightWing] = CURSOR_VERTICES;
+    expect(tip).toEqual([0, 0]);
+    const leftLen = Math.hypot(leftWing[0] - tip[0], leftWing[1] - tip[1]);
+    const rightLen = Math.hypot(rightWing[0] - tip[0], rightWing[1] - tip[1]);
+    expect(leftLen).toBeCloseTo(rightLen, 1);
   });
 });

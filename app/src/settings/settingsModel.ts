@@ -39,7 +39,7 @@ export const BRAIN_HINTS: Record<string, string> = {
 /** Placeholder shown for saved API keys, revealing only the real tail returned by the backend. */
 export function savedKeyPlaceholder(tail?: string | null): string {
   const suffix = (tail ?? "").trim();
-  return `••••••••${suffix}`;
+  return `•••${suffix}`;
 }
 
 export const LIVE_PROVIDERS = [
@@ -249,13 +249,21 @@ export const CLI_APP_OPTIONS: ReadonlyArray<{ value: CliProviderId; label: strin
   { value: "codex", label: "ChatGPT (Codex)" },
   { value: "claude", label: "Claude Code" },
   { value: "antigravity", label: "Antigravity" },
-  { value: "geminicli", label: "Gemini CLI" },
   { value: "grok", label: "Grok" },
   { value: "copilot", label: "GitHub Copilot" },
 ];
 
 export function isCliProviderId(value: string): value is CliProviderId {
   return CLI_APP_OPTIONS.some((option) => option.value === value);
+}
+
+/** Extracts the URL origin used to index per-provider saved key tails. */
+export function originOf(url: string): string {
+  try {
+    return new URL(url.trim()).origin;
+  } catch {
+    return "";
+  }
 }
 
 /** Formats a Test round trip: milliseconds under a second, one-decimal seconds at 1000 ms and above. */

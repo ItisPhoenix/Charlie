@@ -22,6 +22,7 @@ import {
   cliAppName,
   isCliProviderId,
   localAppFrom,
+  originOf,
   savedKeyPlaceholder,
 } from "../settingsModel";
 import { Button } from "./Buttons";
@@ -36,8 +37,31 @@ import { Select } from "./Select";
 import { StatusChip, type ConnectionState } from "./StatusChip";
 
 type TextKind = "local" | "cloud" | "cli";
+type BrainSection = "live" | "classic";
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type Ping = { ok: boolean; ms: number; error?: string };
+type CliModelOption = { value: string; label: string };
+
+const BRAIN_SECTION_KEY = "charlie.settings.brainSection";
+const RECHECK_DEBOUNCE_MS = 800;
+
+function readLastSection(): BrainSection {
+  try {
+    const saved = window.localStorage.getItem(BRAIN_SECTION_KEY);
+    if (saved === "live" || saved === "classic") return saved;
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  return "classic";
+}
+
+function saveLastSection(section: BrainSection): void {
+  try {
+    window.localStorage.setItem(BRAIN_SECTION_KEY, section);
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
 
 interface BrainFields {
   baseUrl: string;
@@ -101,9 +125,15 @@ function errorMessage(error: unknown, fallback: string): string {
   return plainError(String(error), fallback).text;
 }
 
+function normalizeCliProvider(raw: string): CliProviderId {
+  if (raw === "geminicli") return "antigravity";
+  return isCliProviderId(raw) ? raw : "codex";
+}
+
 /** One Brain form for Settings and the welcome card, saving every change in place. */
 export function BrainForm({ variant = "settings" }: { variant?: "settings" | "welcome" }) {
   const markSaved = useSaved();
+  const [section, setSection] = useState<BrainSection>(() => readLastSection());
   const [liveOn, setLiveOn] = useState(false);
   const [liveProvider, setLiveProvider] = useState<string>(LIVE_PROVIDERS[0].value);
   const [textKind, setTextKind] = useState<TextKind>("local");
@@ -116,6 +146,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [key, setKey] = useState("");
   const [hasKey, setHasKey] = useState(false);
   const [keyTail, setKeyTail] = useState<string | null>(null);
+  const [keyTails, setKeyTails] = useState<Record<string, string>>({});
   const [liveKey, setLiveKey] = useState("");
   const [hasLiveKey, setHasLiveKey] = useState(false);
   const [liveKeyTail, setLiveKeyTail] = useState<string | null>(null);
@@ -123,6 +154,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [cliProvider, setCliProvider] = useState<CliProviderId>("codex");
   const [cliModel, setCliModel] = useState("");
+  const [cliModelOptions, setCliModelOptions] = useState<CliModelOption[]>([]);
   const [installedClis, setInstalledClis] = useState<CliProviderId[]>([]);
   const [listen, setListen] = useState<"hold" | "wake" | "always">("hold");
   const [liveVoice, setLiveVoice] = useState("");
@@ -138,7 +170,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [brainStatus, setBrainStatus] = useState<ConnectionState>({ kind: "not_set" });
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
-  const [busy, setBusy] = useState<"models" | "live" | null>(null);
+  const [busy, setBusy] = useState<"models" | "live" | "cliModels" | null>(null);
   const [error, setError] = useState("");
   const loaded = useRef(false);
   const savedSnapshot = useRef("");
@@ -146,6 +178,19 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const pending = useRef<{ snapshot: string; payload: Record<string, unknown> } | null>(null);
   const brainCheckSeq = useRef(0);
   const liveCheckSeq = useRef(0);
+  const cliModelSeq = useRef(0);
+  const recheckBrainTimer = useRef(0);
+  const recheckLiveTimer = useRef(0);
+
+  const loadCliModels = useCallback(async (provider: CliProviderId): Promise<void> => {
+    const seq = ++cliModelSeq.current;
+    try {
+      const list = await invoke<CliModelOption[]>("cli_models", { provider });
+      if (seq === cliModelSeq.current) setCliModelOptions(Array.isArray(list) ? list : []);
+    } catch {
+      if (seq === cliModelSeq.current) setCliModelOptions([]);
+    }
+  }, []);
 
   const checkLive = useCallback(async (typedKey: string, hasSavedKey: boolean, currentModel: string): Promise<void> => {
     const cleanKey = typedKey.trim();
@@ -155,8 +200,10 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     }
     const seq = ++liveCheckSeq.current;
     setLiveStatus({ kind: "checking" });
+    const started = performance.now();
     try {
       const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: cleanKey || null });
+      const ms = Math.round(performance.now() - started);
       if (seq !== liveCheckSeq.current) return;
       setLiveModels(list);
       const picked = currentModel || list[0] || "";
@@ -164,7 +211,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       if (list.length === 0) {
         setLiveStatus({ kind: "error", message: "No Gemini Live models were found." });
       } else {
-        setLiveStatus({ kind: "connected", label: picked || undefined });
+        setLiveStatus({ kind: "connected", label: picked || undefined, ms });
       }
     } catch (error_) {
       if (seq !== liveCheckSeq.current) return;
@@ -187,7 +234,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         const result = await invoke<Ping>("cli_ping", { provider: opts.cliProvider });
         if (seq !== brainCheckSeq.current) return;
         if (result.ok) {
-          setBrainStatus({ kind: "connected", label: opts.cliModel || cliAppName(opts.cliProvider) });
+          setBrainStatus({ kind: "connected", label: opts.cliModel || cliAppName(opts.cliProvider), ms: result.ms });
         } else {
           setBrainStatus({ kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't reach that app.") });
         }
@@ -208,7 +255,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       const result = await invoke<Ping>("brain_ping", { baseUrl: opts.url, key: cleanKey || null, model: opts.model });
       if (seq !== brainCheckSeq.current) return;
       if (result.ok) {
-        setBrainStatus({ kind: "connected", label: opts.model || undefined });
+        setBrainStatus({ kind: "connected", label: opts.model || undefined, ms: result.ms });
       } else {
         setBrainStatus({ kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't connect.") });
       }
@@ -239,7 +286,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         const base = view.base_url || LOCAL_APP_URLS.lmstudio;
         const loadedProviderId = resolvedProviderId(list, view.provider_id ?? "", base);
         const loadedApp = localAppFrom(loadedProviderId, base);
-        const loadedCli: CliProviderId = isCliProviderId(view.provider) ? view.provider : "codex";
+        const loadedCli = normalizeCliProvider(view.provider);
         const loadedLiveOn = view.brain_kind === "gemini_live";
         const loadedBackup = view.backup_brain;
         const loadedTextKind: TextKind = loadedLiveOn
@@ -252,6 +299,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
         const installed = accountEntries.filter((entry) => entry.found?.installed).map((entry) => entry.id);
         const selectedAccount = accountEntries.find((entry) => entry.id === loadedCli)?.found ?? null;
+        const loadedTails = { ...(view.key_tails ?? {}) };
+        const baseOrigin = originOf(base);
+        if (view.has_key && view.key_tail && baseOrigin && !loadedTails[baseOrigin]) {
+          loadedTails[baseOrigin] = view.key_tail;
+        }
 
         const fields: BrainFields = {
           baseUrl: base,
@@ -291,6 +343,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         savedUrl.current = normalizedEndpointUrl(base);
         setModel(view.model);
         setModels(view.model ? [view.model] : []);
+        setKeyTails(loadedTails);
         setHasKey(view.has_key);
         setKeyTail(view.key_tail ?? null);
         setHasLiveKey(view.has_live_key);
@@ -312,8 +365,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         savedSnapshot.current = snapshotOf(fields);
         loaded.current = true;
 
+        if (loadedTextKind === "cli") {
+          void loadCliModels(loadedCli);
+        }
         if (loadedLiveOn) {
-          void checkLive("", view.has_live_key || view.has_key, view.live_model);
+          void checkLive("", view.has_live_key, view.live_model);
         }
         void checkBrain(loadedTextKind, {
           url: base,
@@ -330,8 +386,10 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     })();
     return () => {
       alive = false;
+      window.clearTimeout(recheckBrainTimer.current);
+      window.clearTimeout(recheckLiveTimer.current);
     };
-  }, [checkBrain, checkLive]);
+  }, [checkBrain, checkLive, loadCliModels]);
 
   const effectiveKind: BrainKind = liveOn ? "gemini_live" : textKind;
   const effectiveBackup: string | null = liveOn ? textKind : null;
@@ -407,30 +465,21 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           savedSnapshot.current = snap;
           const savedBase = normalizedEndpointUrl(String(payload.baseUrl ?? next.baseUrl));
           savedUrl.current = savedBase;
-          const nextHasKey = next.key.trim() ? true : hasKey;
-          const nextHasLive = next.liveKey.trim() ? true : hasLiveKey;
-          if (next.key.trim()) {
+          const typedKey = next.key.trim();
+          const typedLive = next.liveKey.trim();
+          if (typedKey) {
+            const tail = typedKey.slice(-3);
             setHasKey(true);
-            setKeyTail(next.key.trim().slice(-3));
+            setKeyTail(tail);
+            const orig = originOf(savedBase);
+            if (orig) setKeyTails((prev) => ({ ...prev, [orig]: tail }));
           }
-          if (next.liveKey.trim()) {
+          if (typedLive) {
             setHasLiveKey(true);
-            setLiveKeyTail(next.liveKey.trim().slice(-3));
+            setLiveKeyTail(typedLive.slice(-3));
           }
           setError("");
           markSaved();
-          if (next.liveOn) {
-            void checkLive(next.liveKey, nextHasLive || nextHasKey, next.liveModel);
-          }
-          void checkBrain(next.textKind, {
-            url: savedBase || next.baseUrl,
-            key: next.key,
-            hasKey: nextHasKey,
-            model: next.model,
-            cliProvider,
-            cliModel: next.cliModel,
-            accountConnected: Boolean(account?.connected),
-          });
         },
         (error_: unknown) => setError(String(error_)),
       );
@@ -439,6 +488,36 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     // Saves whenever any form field changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, model, liveOn, textKind, liveModel, key, liveKey, providerId, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
+
+  // Debounced auto-recheck for Classic brain config changes.
+  useEffect(() => {
+    if (!loaded.current) return;
+    brainCheckSeq.current += 1;
+    window.clearTimeout(recheckBrainTimer.current);
+    recheckBrainTimer.current = window.setTimeout(() => {
+      void checkBrain(textKind, {
+        url,
+        key,
+        hasKey,
+        model,
+        cliProvider,
+        cliModel,
+        accountConnected: Boolean(account?.connected),
+      });
+    }, RECHECK_DEBOUNCE_MS);
+    return () => window.clearTimeout(recheckBrainTimer.current);
+  }, [textKind, url, key, hasKey, model, cliProvider, cliModel, account?.connected, checkBrain]);
+
+  // Debounced auto-recheck for Live config changes.
+  useEffect(() => {
+    if (!loaded.current || !liveOn) return;
+    liveCheckSeq.current += 1;
+    window.clearTimeout(recheckLiveTimer.current);
+    recheckLiveTimer.current = window.setTimeout(() => {
+      void checkLive(liveKey, hasLiveKey, liveModel);
+    }, RECHECK_DEBOUNCE_MS);
+    return () => window.clearTimeout(recheckLiveTimer.current);
+  }, [liveOn, liveKey, hasLiveKey, liveModel, checkLive]);
 
   useEffect(
     () => () => {
@@ -457,6 +536,9 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const liveOptions = liveModels.includes(liveModel) || !liveModel
     ? liveModels.map((item) => ({ value: item, label: item }))
     : [{ value: liveModel, label: liveModel }, ...liveModels.map((item) => ({ value: item, label: item }))];
+  const cliOptions = cliModelOptions.some((option) => option.value === cliModel) || !cliModel
+    ? cliModelOptions
+    : [{ value: cliModel, label: cliModel }, ...cliModelOptions];
 
   const sourceOptions = [
     { value: "local:lmstudio", label: "LM Studio", group: "On this PC" },
@@ -474,21 +556,32 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         ? `cli:${cliProvider}`
         : `cloud:${providerById(cloudProviders, providerId) ? providerId : CUSTOM_PROVIDER}`;
 
+  const clearBrainStatus = (): void => {
+    brainCheckSeq.current += 1;
+    window.clearTimeout(recheckBrainTimer.current);
+    setBrainStatus({ kind: "checking" });
+  };
+
   const pickSource = (next: string): void => {
     setError("");
     const [group, id] = next.split(":");
     if (!group || !id) return;
+    clearBrainStatus();
     if (group === "local") {
       const nextApp = id === "ollama" ? "ollama" : id === "other" ? "other" : "lmstudio";
       setTextKind("local");
       setApp(nextApp);
+      setKey("");
+      setHasKey(false);
+      setKeyTail(null);
       if (nextApp === "other") {
         setProviderId(CUSTOM_PROVIDER);
       } else {
         setProviderId(nextApp);
         setUrl(LOCAL_APP_URLS[nextApp] ?? "");
       }
-      setModels(model ? [model] : []);
+      setModels([]);
+      setModel("");
       return;
     }
     if (group === "cloud") {
@@ -496,8 +589,10 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setKey("");
       if (id === CUSTOM_PROVIDER) {
         setProviderId(CUSTOM_PROVIDER);
-        setHasKey(false);
-        setKeyTail(null);
+        const orig = originOf(url);
+        const savedTail = orig ? keyTails[orig] ?? null : null;
+        setHasKey(Boolean(savedTail));
+        setKeyTail(savedTail);
         return;
       }
       const picked = providerById(cloudProviders, id);
@@ -506,13 +601,17 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setUrl(picked.baseUrl);
       setModels([]);
       setModel("");
-      setHasKey(false);
-      setKeyTail(null);
+      const orig = originOf(picked.baseUrl);
+      const savedTail = orig ? keyTails[orig] ?? null : null;
+      setHasKey(Boolean(savedTail));
+      setKeyTail(savedTail);
       return;
     }
     if (group === "cli" && isCliProviderId(id)) {
       setTextKind("cli");
       setCliProvider(id);
+      setCliModelOptions([]);
+      void loadCliModels(id);
       void invoke<Account>("brain_cli_account", { provider: id }).then(
         (found) => {
           setAccount(found);
@@ -526,7 +625,10 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             accountConnected: found.connected,
           });
         },
-        () => setAccount(null),
+        () => {
+          setAccount(null);
+          setBrainStatus({ kind: "not_set" });
+        },
       );
     }
   };
@@ -535,7 +637,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     setBusy("live");
     setError("");
     try {
-      await checkLive(liveKey, hasLiveKey || hasKey, liveModel);
+      await checkLive(liveKey, hasLiveKey, liveModel);
     } finally {
       setBusy(null);
     }
@@ -550,6 +652,15 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setModel((current) => current || list[0] || "");
     } catch (error_) {
       setError(String(error_));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const refreshCliModels = async (): Promise<void> => {
+    setBusy("cliModels");
+    try {
+      await loadCliModels(cliProvider);
     } finally {
       setBusy(null);
     }
@@ -585,115 +696,179 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
   const errorNote = error ? plainError(error, "Couldn't save that. Try again.") : null;
   const appName = cliAppName(cliProvider);
+  const chooseSection = (next: string): void => {
+    const picked: BrainSection = next === "live" ? "live" : "classic";
+    setSection(picked);
+    saveLastSection(picked);
+  };
 
   return (
     <>
-      <Group title="Live">
-        <Row label="Live">
-          <StatusChip state={liveOn ? liveStatus : { kind: "not_set" }} />
-          <button
-            type="button"
-            role="switch"
-            aria-checked={liveOn}
-            aria-label="Live"
-            className="ink-toggle"
-            onClick={() => {
-              const next = !liveOn;
-              setLiveOn(next);
-              if (next) void checkLive(liveKey, hasLiveKey || hasKey, liveModel);
-            }}
-          >
-            <span className="ink-knob" aria-hidden="true" />
-          </button>
-        </Row>
-        {liveOn && (
-          <>
-            <Select
-              label="Provider"
-              value={liveProvider}
-              options={LIVE_PROVIDERS}
-              onChange={setLiveProvider}
-            />
-            <Field
-              label="Gemini key"
-              type="password"
-              mono
-              value={liveKey}
-              onChange={setLiveKey}
-              placeholder={hasLiveKey ? savedKeyPlaceholder(liveKeyTail) : ""}
-            />
-            <Row label="Model">
-              <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Pick a live model" />
-              <button type="button" className={`ink-icon-btn${busy === "live" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void fetchLiveModels()} disabled={busy !== null}>
-                {REFRESH_ICON}
-              </button>
-            </Row>
-            {variant === "settings" && (
-              <>
-                <Segmented label="Wait before answering" value={String(liveSilenceMs)} options={LIVE_SILENCE_OPTIONS} onChange={(next) => setLiveSilenceMs(Number(next))} />
-                <Segmented label="Hearing" value={liveSensitivity} options={LIVE_SENSITIVITY_OPTIONS} onChange={setLiveSensitivity} />
-                <Segmented label="Share my screen" value={liveScreen} options={LIVE_SCREEN_OPTIONS} onChange={setLiveScreen} wide />
-                <Select
-                  label="Voice"
-                  value={liveVoice}
-                  options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
-                  onChange={setLiveVoice}
-                />
-              </>
-            )}
-          </>
-        )}
-      </Group>
+      {variant === "settings" && (
+        <Segmented
+          label="Section"
+          value={section}
+          options={[
+            { value: "live", label: "Live" },
+            { value: "classic", label: "Classic" },
+          ]}
+          onChange={chooseSection}
+        />
+      )}
 
-      <Group title={liveOn ? "Brain (backup)" : "Brain"}>
-        <Row label="Source">
-          <StatusChip state={brainStatus} />
-          <Select bare label="Source" value={currentSource} options={sourceOptions} onChange={pickSource} width={220} />
-        </Row>
-        {textKind === "local" && (
-          <>
-            {app === "other" && <Field label="Address" value={url} onChange={setUrl} placeholder="http://localhost:8080/v1" mono />}
-            <Row label="Model">
-              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Choose a model" />
-              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
-                {REFRESH_ICON}
-              </button>
-            </Row>
-          </>
-        )}
-        {textKind === "cloud" && (
-          <>
-            {providerId === CUSTOM_PROVIDER && (
-              <Field label="Address" value={url} onChange={setUrl} placeholder="https://api.example.com/v1" mono />
-            )}
-            <Field
-              label="Key"
-              type="password"
-              mono
-              value={key}
-              onChange={setKey}
-              placeholder={hasKey ? savedKeyPlaceholder(keyTail) : ""}
-            />
-            <Row label="Model">
-              <Select bare label="Model" value={model} options={modelOptions} onChange={setModel} width={214} placeholder="Pick a model" />
-              <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
-                {REFRESH_ICON}
-              </button>
-            </Row>
-          </>
-        )}
-        {textKind === "cli" && (
-          <>
-            <Row label={appName} hint={account?.connected ? account.who || "Signed in" : "Not signed in"}>
-              <Button primary disabled={signing} onClick={() => void connectCli()}>
-                {account?.connected ? "Disconnect" : "Sign in"}
-              </Button>
-            </Row>
-            <Field label="Model" value={cliModel} onChange={setCliModel} placeholder="App default" />
-          </>
-        )}
-        {errorNote && <Note tone="warn" detail={errorNote.detail}>{errorNote.text}</Note>}
-      </Group>
+      {(variant === "welcome" || section === "live") && (
+        <Group title="Live">
+          <Row label="Live">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={liveOn}
+              aria-label="Live"
+              className="ink-toggle"
+              onClick={() => {
+                const next = !liveOn;
+                setLiveOn(next);
+                if (next) void checkLive(liveKey, hasLiveKey, liveModel);
+                else setLiveStatus({ kind: "not_set" });
+              }}
+            >
+              <span className="ink-knob" aria-hidden="true" />
+            </button>
+          </Row>
+          {liveOn && (
+            <>
+              <div className="ink-status-row">
+                <div className="ink-status-slot">
+                  <StatusChip state={liveStatus} />
+                </div>
+                <Button onClick={() => void checkLive(liveKey, hasLiveKey, liveModel)} disabled={liveStatus.kind === "checking"}>
+                  Test
+                </Button>
+              </div>
+              <Select
+                label="Provider"
+                value={liveProvider}
+                options={LIVE_PROVIDERS}
+                onChange={setLiveProvider}
+              />
+              <Field
+                label="Gemini key"
+                type="password"
+                mono
+                value={liveKey}
+                onChange={(next) => {
+                  setLiveKey(next);
+                  setLiveStatus({ kind: "not_set" });
+                }}
+                placeholder={hasLiveKey ? savedKeyPlaceholder(liveKeyTail) : ""}
+              />
+              <Row label="Model">
+                <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Pick a live model" />
+                <button type="button" className={`ink-icon-btn${busy === "live" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void fetchLiveModels()} disabled={busy !== null}>
+                  {REFRESH_ICON}
+                </button>
+              </Row>
+              {variant === "settings" && (
+                <>
+                  <Segmented label="Wait before answering" value={String(liveSilenceMs)} options={LIVE_SILENCE_OPTIONS} onChange={(next) => setLiveSilenceMs(Number(next))} />
+                  <Segmented label="Hearing" value={liveSensitivity} options={LIVE_SENSITIVITY_OPTIONS} onChange={setLiveSensitivity} />
+                  <Segmented label="Share my screen" value={liveScreen} options={LIVE_SCREEN_OPTIONS} onChange={setLiveScreen} wide />
+                  <Select
+                    label="Voice"
+                    value={liveVoice}
+                    options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
+                    onChange={setLiveVoice}
+                  />
+                </>
+              )}
+            </>
+          )}
+        </Group>
+      )}
+
+      {(variant === "welcome" || section === "classic") && (
+        <Group title="Classic">
+          <Row label="Source">
+            <Select bare label="Source" value={currentSource} options={sourceOptions} onChange={pickSource} width={220} />
+          </Row>
+          <div className="ink-status-row">
+            <div className="ink-status-slot">
+              <StatusChip state={brainStatus} />
+            </div>
+            <Button
+              onClick={() =>
+                void checkBrain(textKind, {
+                  url,
+                  key,
+                  hasKey,
+                  model,
+                  cliProvider,
+                  cliModel,
+                  accountConnected: Boolean(account?.connected),
+                })
+              }
+              disabled={brainStatus.kind === "checking"}
+            >
+              Test
+            </Button>
+          </div>
+          {textKind === "local" && (
+            <>
+              {app === "other" && <Field label="Address" value={url} onChange={(next) => { setUrl(next); setBrainStatus({ kind: "not_set" }); }} placeholder="http://localhost:8080/v1" mono />}
+              <Row label="Model">
+                <Select bare label="Model" value={model} options={modelOptions} onChange={(next) => { setModel(next); setBrainStatus({ kind: "not_set" }); }} width={214} placeholder="Choose a model" />
+                <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+                  {REFRESH_ICON}
+                </button>
+              </Row>
+            </>
+          )}
+          {textKind === "cloud" && (
+            <>
+              {providerId === CUSTOM_PROVIDER && (
+                <Field label="Address" value={url} onChange={(next) => { setUrl(next); setBrainStatus({ kind: "not_set" }); }} placeholder="https://api.example.com/v1" mono />
+              )}
+              <Field
+                label="Key"
+                type="password"
+                mono
+                value={key}
+                onChange={(next) => {
+                  setKey(next);
+                  setBrainStatus({ kind: "not_set" });
+                }}
+                placeholder={hasKey ? savedKeyPlaceholder(keyTail) : ""}
+              />
+              <Row label="Model">
+                <Select bare label="Model" value={model} options={modelOptions} onChange={(next) => { setModel(next); setBrainStatus({ kind: "not_set" }); }} width={214} placeholder="Pick a model" />
+                <button type="button" className={`ink-icon-btn${busy === "models" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void loadModels()} disabled={busy !== null}>
+                  {REFRESH_ICON}
+                </button>
+              </Row>
+            </>
+          )}
+          {textKind === "cli" && (
+            <>
+              <Row label={appName} hint={account?.connected ? account.who || "Signed in" : "Not signed in"}>
+                <Button primary disabled={signing} onClick={() => void connectCli()}>
+                  {account?.connected ? "Disconnect" : "Sign in"}
+                </Button>
+              </Row>
+              {cliOptions.length > 0 ? (
+                <Row label="Model">
+                  <Select bare label="Model" value={cliModel} options={cliOptions} onChange={(next) => { setCliModel(next); setBrainStatus({ kind: "not_set" }); }} width={214} placeholder="App default" />
+                  <button type="button" className={`ink-icon-btn${busy === "cliModels" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void refreshCliModels()} disabled={busy !== null}>
+                    {REFRESH_ICON}
+                  </button>
+                </Row>
+              ) : (
+                <Field label="Model" value={cliModel} onChange={(next) => { setCliModel(next); setBrainStatus({ kind: "not_set" }); }} placeholder="App default" />
+              )}
+            </>
+          )}
+          {errorNote && <Note tone="warn" detail={errorNote.detail}>{errorNote.text}</Note>}
+        </Group>
+      )}
     </>
   );
 }

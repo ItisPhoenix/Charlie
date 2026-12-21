@@ -5,6 +5,7 @@ export interface BrainSettingsView {
   model: string;
   has_key: boolean;
   key_tail?: string | null;
+  key_tails?: Record<string, string>;
   has_live_key: boolean;
   live_key_tail?: string | null;
   brain_kind: BrainKind;
