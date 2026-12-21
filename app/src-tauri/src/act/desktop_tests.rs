@@ -1896,3 +1896,250 @@ fn window_caption_buttons_are_named_as_window_buttons() {
     assert_eq!(caption_button_name("tab", "Close", (1874, 0, 1920, 40), window), None);
     assert_eq!(caption_button_name("button", "Close tab", (1874, 0, 1920, 40), window), None);
 }
+
+fn bench_item_id(look_text: &str, wanted: &str) -> Option<u32> {
+    let needle = wanted.to_ascii_lowercase();
+    let mut partial = None;
+    for line in look_text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('[') else { continue };
+        let Some((id_text, after_id)) = rest.split_once(']') else { continue };
+        let Ok(id) = id_text.parse::<u32>() else { continue };
+        let Some((_, quoted)) = after_id.split_once('"') else { continue };
+        let Some((name, _)) = quoted.split_once('"') else { continue };
+        let lower = name.to_ascii_lowercase();
+        if lower == needle {
+            return Some(id);
+        }
+        if partial.is_none() && lower.contains(&needle) {
+            partial = Some(id);
+        }
+    }
+    partial
+}
+
+fn bench_run_chunk(
+    steps: Vec<Step>,
+    start_index: usize,
+) -> (Result<String, String>, Vec<(usize, String, crate::act::stages::StageMs)>) {
+    let actions: Vec<String> = steps.iter().map(|s| s.action.clone()).collect();
+    crate::platform::com::on_com_thread(move || {
+        crate::act::take_back::start();
+        let stop = || false;
+        let mut before = |step: &Step, _inner: bool| -> Result<(), String> {
+            crate::act::take_back::check()?;
+            if matches!(
+                step.action.as_str(),
+                "click" | "double_click" | "right_click" | "type" | "key" | "press" | "drag" | "scroll"
+            ) {
+                focus_item_window(step)?;
+                let target = match crate::act::stages::timed(crate::act::stages::Stage::Resolve, || resolve_target(step)) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if error.starts_with("target_lost") {
+                            reread_after_target_lost();
+                        }
+                        if let Some(route) = step.name.as_deref().and_then(keyboard_route_for) {
+                            return Err(route.offer());
+                        }
+                        return Err(error);
+                    }
+                };
+                let aimed = target.as_ref().map(|target| target.name.clone());
+                let point = target.as_ref().map(|target| target.point).or_else(foreground_center);
+                let front = match point {
+                    Some(point) => crate::act::stops::front_under_point(point, root_window_under_point, |hwnd| {
+                        window_front_for(hwnd, &step.action, aimed.as_deref())
+                    }),
+                    None => crate::act::stops::Front::default(),
+                };
+                if let Some(hard) = crate::act::stops::classify(&front, &step.action, aimed.as_deref()) {
+                    return Err(crate::act::stops::refusal(hard));
+                }
+                if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
+                    return Err(format!("{} was not done: {reason}.", crate::act::describe(step)));
+                }
+                if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
+                    return Err(format!("{} was not done: {reason}.", crate::act::describe(step)));
+                }
+                crate::awareness::note_charlie_input();
+                cache_resolved_target(target);
+            }
+            Ok(())
+        };
+        let (result, trace) = run_reporting_traced(&steps, &stop, &mut before, &mut |_| {});
+        let rows = trace
+            .step_ms
+            .into_iter()
+            .enumerate()
+            .map(|(offset, ms)| {
+                let action = actions.get(offset).cloned().unwrap_or_default();
+                (start_index + offset, action, ms)
+            })
+            .collect();
+        (result, rows)
+    })
+}
+
+fn bench_append_jsonl(rows: &[serde_json::Value]) {
+    use std::io::Write;
+    let dir = crate::downloads::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("bench.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("open bench.jsonl");
+    for row in rows {
+        writeln!(file, "{row}").expect("write bench.jsonl row");
+    }
+}
+
+fn bench_report_plan(plan: &str, label: &str, rows: &[(usize, String, crate::act::stages::StageMs)]) {
+    let mut json_rows = Vec::with_capacity(rows.len() + 2);
+    let (mut see, mut read, mut resolve, mut act, mut check, mut settle, mut total) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut max_total = 0u64;
+    for (index, action, ms) in rows {
+        println!(
+            "plan={plan} index={index} action={action} see={} read={} resolve={} act={} check={} settle={} total={}",
+            ms.see, ms.read, ms.resolve, ms.act, ms.check, ms.settle, ms.total
+        );
+        json_rows.push(json!({
+            "label": label,
+            "plan": plan,
+            "index": index,
+            "action": action,
+            "see": ms.see,
+            "read": ms.read,
+            "resolve": ms.resolve,
+            "act": ms.act,
+            "check": ms.check,
+            "settle": ms.settle,
+            "total": ms.total,
+        }));
+        see += ms.see;
+        read += ms.read;
+        resolve += ms.resolve;
+        act += ms.act;
+        check += ms.check;
+        settle += ms.settle;
+        total += ms.total;
+        max_total = max_total.max(ms.total);
+    }
+    let count = rows.len().max(1) as u64;
+    let avg = (see / count, read / count, resolve / count, act / count, check / count, settle / count, total / count);
+    println!(
+        "plan={plan} avg see={} read={} resolve={} act={} check={} settle={} total={} max_total={max_total}",
+        avg.0, avg.1, avg.2, avg.3, avg.4, avg.5, avg.6
+    );
+    json_rows.push(json!({
+        "label": label,
+        "plan": plan,
+        "row": "avg",
+        "see": avg.0,
+        "read": avg.1,
+        "resolve": avg.2,
+        "act": avg.3,
+        "check": avg.4,
+        "settle": avg.5,
+        "total": avg.6,
+    }));
+    json_rows.push(json!({
+        "label": label,
+        "plan": plan,
+        "row": "max",
+        "total": max_total,
+    }));
+    bench_append_jsonl(&json_rows);
+}
+
+fn bench_click_step(look_text: &str, name: &str) -> Step {
+    let value = match bench_item_id(look_text, name) {
+        Some(id) => json!({ "action": "click", "id": id, "name": name }),
+        None => json!({ "action": "click", "name": name }),
+    };
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+#[ignore = "live benchmark: drives Notepad and Edge on the owner desktop"]
+fn bench_notepad_and_edge_steps() {
+    let label = std::env::var("CHARLIE_BENCH_LABEL").unwrap_or_else(|_| "run".into());
+    let html_path = std::env::temp_dir().join("charlie-bench.html");
+    let paragraphs: String = (1..=30)
+        .map(|i| format!("<p>Paragraph {i}: local benchmark filler text for scrolling without network access.</p>\n"))
+        .collect();
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Charlie Bench</title></head>\n\
+        <body><h1>Charlie Live Benchmark</h1>\n\
+        <label for=\"name\">Name</label><input id=\"name\" type=\"text\">\n\
+        <button id=\"add\" type=\"button\">Add</button>\n\
+        <ul id=\"items\"></ul>\n\
+        <label><input id=\"done\" type=\"checkbox\">Done</label>\n\
+        {paragraphs}\n\
+        <script>document.getElementById('add').addEventListener('click',()=>{{const input=document.getElementById('name');const li=document.createElement('li');li.textContent=input.value;document.getElementById('items').appendChild(li);input.value='';}});</script>\n\
+        </body></html>\n"
+    );
+    std::fs::write(&html_path, html).expect("write charlie-bench.html");
+    // Charlie opens only http(s) links, so the page is served from a one-file server on localhost.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind bench server");
+    let file_url = format!("http://127.0.0.1:{}/charlie-bench.html", listener.local_addr().unwrap().port());
+    let page = std::fs::read(&html_path).expect("read charlie-bench.html");
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
+            let _ = stream.write_all(&page);
+        }
+    });
+
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+
+    let notepad_steps = vec![
+        parse(json!({ "action": "open", "app": "notepad" })),
+        parse(json!({ "action": "wait", "amount": 500 })),
+        parse(json!({ "action": "type", "text": "First benchmark line.\nSecond benchmark line." })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "a"] })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "c"] })),
+        parse(json!({ "action": "key", "keys": ["end"] })),
+        parse(json!({ "action": "type", "text": " More text.", "state": "append" })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "z"] })),
+        parse(json!({ "action": "look" })),
+        parse(json!({ "action": "key", "keys": ["escape"] })),
+    ];
+    let (notepad_result, notepad_rows) = bench_run_chunk(notepad_steps, 1);
+    bench_report_plan("notepad", &label, &notepad_rows);
+    let notepad_report = notepad_result.unwrap_or_else(|error| panic!("notepad plan error: {error}"));
+    assert!(!notepad_report.contains("failed"), "notepad report had failure:\n{notepad_report}");
+
+    let edge_open_steps = vec![
+        parse(json!({ "action": "open", "app": "msedge", "text": file_url })),
+        parse(json!({ "action": "look" })),
+    ];
+    let (edge_open_result, mut edge_rows) = bench_run_chunk(edge_open_steps, 1);
+    let edge_open_report = match edge_open_result {
+        Ok(report) => report,
+        Err(error) => {
+            bench_report_plan("edge", &label, &edge_rows);
+            panic!("edge open/look error: {error}");
+        }
+    };
+    let edge_rest_steps = vec![
+        bench_click_step(&edge_open_report, "Name"),
+        parse(json!({ "action": "type", "text": "Ada" })),
+        bench_click_step(&edge_open_report, "Add"),
+        bench_click_step(&edge_open_report, "Done"),
+        parse(json!({ "action": "scroll", "direction": "down" })),
+        parse(json!({ "action": "scroll", "direction": "up" })),
+        parse(json!({ "action": "look" })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "w"] })),
+    ];
+    let (edge_rest_result, edge_rest_rows) = bench_run_chunk(edge_rest_steps, 3);
+    edge_rows.extend(edge_rest_rows);
+    bench_report_plan("edge", &label, &edge_rows);
+    let edge_rest_report = edge_rest_result.unwrap_or_else(|error| panic!("edge plan error: {error}"));
+    let edge_report = format!("{edge_open_report}\n{edge_rest_report}");
+    assert!(!edge_report.contains("failed"), "edge report had failure:\n{edge_report}");
+}

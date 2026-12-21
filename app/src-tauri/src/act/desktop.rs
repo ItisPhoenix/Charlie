@@ -914,7 +914,12 @@ pub(crate) fn run_reporting_traced(
     }
     if needs_look {
         let settle = should_settle(navigated, trace.outcome);
-        match look_settled_with(settle, look_request, &watch, stop) {
+        // The closing read is timed as one extra trailing entry in step_ms, after the steps' own entries.
+        let look_started = Instant::now();
+        super::stages::begin_step();
+        let looked = super::stages::timed(super::stages::Stage::Read, || look_settled_with(settle, look_request, &watch, stop));
+        trace.step_ms.push(super::stages::end_step(crate::turns::elapsed_ms(look_started)));
+        match looked {
             Ok(elements) => {
                 if stop() {
                     crate::act::input::release_held_inputs();
