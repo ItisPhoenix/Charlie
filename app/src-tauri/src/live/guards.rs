@@ -503,6 +503,8 @@ pub(super) struct GoalGuard {
     goal: Option<OpenGoal>,
     /// Acts started but not finished; Live's turn ends before a background act does, so the goal waits for them.
     acts_in_flight: usize,
+    /// A turn ended while an act ran, so it was not judged; the act's end judges it if Live does not.
+    deferred: bool,
 }
 
 /// Held by a running act; counts it as in flight until dropped, on every exit path.
@@ -855,8 +857,19 @@ impl GoalGuard {
     fn act_dispatched(&mut self) {
         self.acts_in_flight += 1;
         if let Some(goal) = self.goal.as_mut() {
+            // Acting again means the list is being worked on, so a pause from an interjection ends.
+            goal.paused = false;
+            goal.paused_text.clear();
             goal.turn_acted = true;
         }
+    }
+
+    /// Judges a turn that ended while acts ran, once they have all finished and Live has not ended another turn since.
+    pub(super) fn judge_deferred(&mut self, now: Instant) -> GoalDecision {
+        if !self.deferred || self.acts_in_flight > 0 {
+            return GoalDecision::None;
+        }
+        self.turn_complete(now, None)
     }
 
     pub(super) fn record_act(&mut self, steps: &Value) {
@@ -897,7 +910,12 @@ impl GoalGuard {
             self.goal = None;
             return GoalDecision::Cleared { reason: "max_continuations" };
         }
-        if goal.paused || self.acts_in_flight > 0 {
+        if self.acts_in_flight > 0 {
+            self.deferred = true;
+            return GoalDecision::None;
+        }
+        self.deferred = false;
+        if goal.paused {
             return GoalDecision::None;
         }
         if !goal.turn_acted {
@@ -1514,6 +1532,31 @@ mod tests {
         guard.act_dispatched();
         assert!(!matches!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { .. }));
         assert!(guard.is_open(), "turns that started acts are not quiet turns");
+    }
+
+    #[test]
+    fn a_turn_that_ended_mid_act_is_judged_once_the_act_finishes() {
+        let now = Instant::now();
+        let shared = Arc::new(StdMutex::new(GoalGuard::new()));
+        crate::lock_recovering(&shared).open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
+        let running = ActInFlight::start(&shared);
+        assert_eq!(crate::lock_recovering(&shared).turn_complete(now, Some(1)), GoalDecision::None);
+        assert_eq!(crate::lock_recovering(&shared).judge_deferred(now), GoalDecision::None, "still running");
+        crate::lock_recovering(&shared).record_act(&json!([{ "action": "open", "app": "x" }]));
+        drop(running);
+        assert!(matches!(crate::lock_recovering(&shared).judge_deferred(now), GoalDecision::Continue { .. }), "Live stayed quiet, so the list is pushed on");
+        assert_eq!(crate::lock_recovering(&shared).judge_deferred(now), GoalDecision::None, "judged only once");
+    }
+
+    #[test]
+    fn acting_again_ends_a_pause_from_an_interjection() {
+        let now = Instant::now();
+        let shared = Arc::new(StdMutex::new(GoalGuard::new()));
+        crate::lock_recovering(&shared).open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
+        assert_eq!(crate::lock_recovering(&shared).user_spoke("what time is it"), GoalSpeech::Paused);
+        drop(ActInFlight::start(&shared));
+        crate::lock_recovering(&shared).record_act(&json!([{ "action": "key", "keys": ["enter"] }]));
+        assert!(matches!(crate::lock_recovering(&shared).turn_complete(now, Some(3)), GoalDecision::Continue { .. }));
     }
 
     #[test]

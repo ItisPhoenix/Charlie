@@ -41,13 +41,17 @@ pub(super) fn fast_spoken_clauses(
         if clause.is_empty() {
             continue;
         }
+        let key = clause.to_ascii_lowercase();
+        if let Some(search) = page_search_steps(clause, items) {
+            steps.extend(search.into_iter().enumerate().map(|(index, step)| (format!("{key}#{index}"), step)));
+            continue;
+        }
         let Some(value) = spoken_step_for(clause, settled, is_browser, items) else {
             continue;
         };
         if !stream_step_allowed(&value) {
             continue;
         }
-        let key = clause.to_ascii_lowercase();
         steps.push((key, value));
     }
     steps
@@ -467,6 +471,29 @@ fn clause_separator_len(rest: &str) -> Option<usize> {
     None
 }
 
+/// "search for X" while the page shows exactly one search box: type X there and press Enter, without waiting for Live.
+/// The browser's own address bar is never used, so the site's own search runs.
+fn page_search_steps(clause: &str, items: &[StreamItem]) -> Option<Vec<Value>> {
+    let lower = clause.to_ascii_lowercase();
+    let rest = verb_rest(clause, &lower, "search")?;
+    let query = rest.strip_prefix("for ").unwrap_or(rest).trim().trim_matches(|c| c == '"' || c == '\'').trim_end_matches(['.', '!', '?']).trim();
+    if query.is_empty() || query.chars().count() > 120 || refers_back(query) {
+        return None;
+    }
+    let mut boxes = items.iter().filter(|item| {
+        let name = item.name.to_ascii_lowercase();
+        matches!(item.role.as_str(), "edit" | "combobox") && name.contains("search") && !name.contains("address")
+    });
+    let field = boxes.next()?;
+    if boxes.next().is_some() {
+        return None;
+    }
+    Some(vec![
+        json!({ "action": "type", "id": field.id, "name": field.name, "text": query }),
+        json!({ "action": "key", "keys": ["enter"] }),
+    ])
+}
+
 fn verb_rest<'a>(clause: &'a str, lower: &str, verb: &str) -> Option<&'a str> {
     if !lower.starts_with(verb) {
         return None;
@@ -737,6 +764,20 @@ mod tests {
         assert_eq!(request_parts("open YouTube, play the video, then pause it").len(), 3);
         assert!(request_parts("close this tab and switch to the first tab").is_empty(), "two quick commands need no list");
         assert!(request_parts("what is playing and who sings it").is_empty(), "questions are not commands");
+    }
+
+    #[test]
+    fn a_spoken_search_uses_the_page_search_box_never_the_address_bar() {
+        let item = |id: usize, role: &str, name: &str| StreamItem { id, role: role.into(), name: name.into() };
+        let page = vec![item(12, "edit", "Address and search bar"), item(28, "combobox", "Search")];
+        let steps = fast_spoken_clauses("search for Seedhe Maut and play the second video", false, true, &page);
+        assert_eq!(steps.len(), 2, "the search runs while the user is still talking: {steps:?}");
+        assert_eq!(steps[0].1, json!({ "action": "type", "id": 28, "name": "Search", "text": "Seedhe Maut" }));
+        assert_eq!(steps[1].1, json!({ "action": "key", "keys": ["enter"] }));
+        let only_address_bar = vec![item(12, "edit", "Address and search bar")];
+        assert!(page_search_steps("search for Seedhe Maut", &only_address_bar).is_none(), "no page box: Live decides");
+        let two_boxes = vec![item(1, "edit", "Search mail"), item(2, "edit", "Search contacts")];
+        assert!(page_search_steps("search for Ravi", &two_boxes).is_none(), "ambiguous boxes: Live decides");
     }
 
     #[test]

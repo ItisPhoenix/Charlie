@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
-use super::guards::{delegate_result, log_live, steps_request_screen, ActInFlight, Activity, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, steps_request_screen, ActInFlight, Activity, GoalDecision, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{LiveOptions, ToolLedger};
@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tauri::AppHandle;
 
 const MAX_REPORT_CHARS: usize = 9000;
+/// How long an act result waits for Live to take its own next turn before the open list is pushed on.
+const DEFERRED_GOAL_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// True when an `act` report stopped on a failure, a blocked action, a hard stop or a timeout.
 pub(super) fn report_failed(report: &str) -> bool {
@@ -248,7 +250,7 @@ pub(super) async fn handle_tool_calls(
                 let handle = tokio::spawn(async move {
                     // Serialize overlapping act calls so two calls never fight over the single acting lock
                     // and return a spurious "Not done: stopped." to the goal guard.
-                    let _in_flight = in_flight;
+                    let in_flight = in_flight;
                     let _act_guard = task_act_lock.lock().await;
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();
@@ -324,6 +326,27 @@ pub(super) async fn handle_tool_calls(
                     if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
                         crate::notch::emit_state(&task_app, listen_state());
                     }
+                    drop(_act_guard);
+                    drop(in_flight);
+                    // Live usually answers the act result with a new turn; if it stays quiet, the open list is pushed on from here.
+                    tokio::time::sleep(DEFERRED_GOAL_WAIT).await;
+                    if task_stop.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let decision = crate::lock_recovering(&task_goal_guard).judge_deferred(std::time::Instant::now());
+                    match decision {
+                        GoalDecision::None => return,
+                        GoalDecision::Continue { text, count } => {
+                            let _ = send_out(&task_sink, goal_continue_message(&text)).await;
+                            log_live("goal_continue", &format!("round={count} after_act"));
+                        }
+                        GoalDecision::Cleared { reason } => log_live("goal_stop", reason),
+                        GoalDecision::Stuck { text, reason } => {
+                            let _ = send_out(&task_sink, goal_stuck_message(&text)).await;
+                            log_live("goal_stuck", reason);
+                        }
+                    }
+                    super::guards::publish_goal(&task_goal_guard);
                 });
                 super::continuous::push_task(tasks, handle);
             }
