@@ -294,10 +294,6 @@ pub(crate) struct Line {
     pub draw: Vec<RawDrawOp>,
     /// Steps to run on the PC after the reply (Classic only; Live acts through its tool).
     pub act: Vec<Value>,
-    /// Validated 3D figure scenes shown while the sentence is spoken.
-    pub scene: Vec<draw_ops::ValidatedScene3d>,
-    /// Validated Live UI kit ops (note, card, chart, steps, object3d).
-    pub ui: Vec<crate::draw::ui_kit::ValidatedUiOp>,
     /// Optional short follow-up suggestions.
     pub next: Vec<String>,
     /// Long-task action: one local-executor job with goal, optional checklist and needed data.
@@ -408,102 +404,6 @@ pub(crate) fn reply_schema() -> Value {
         "required": ["kind"],
         "additionalProperties": false,
     });
-    let vec3 = json!({ "type": "array", "items": number, "minItems": 3, "maxItems": 3 });
-    let pair = json!({ "type": "array", "items": number, "minItems": 2, "maxItems": 2 });
-    let hole = json!({
-        "type": "object",
-        "properties": { "x": number, "y": number, "r": number, "points": { "type": "array", "items": pair } },
-        "additionalProperties": false,
-    });
-    let outline_step = json!({
-        "type": "object",
-        "properties": {
-            "x": number, "y": number,
-            "arc": { "type": "object", "properties": { "x": number, "y": number, "r": number, "from": number, "to": number }, "required": ["x", "y", "r", "from", "to"], "additionalProperties": false },
-        },
-        "additionalProperties": false,
-    });
-    let part = json!({
-        "type": "object",
-        "properties": {
-            "shape": { "type": "string", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube", "rounded_box", "capsule", "gear", "shape"] },
-            "pos": vec3, "rot": vec3, "scale": vec3,
-            "color": text, "outline": { "type": "boolean" },
-            "material": { "type": "string", "enum": ["metal", "brushed", "plastic", "gloss", "glass", "rubber", "matte", "glow"] },
-            "profile": { "type": "array", "items": pair },
-            "path": { "type": "array", "items": vec3 },
-            "holes": { "type": "array", "items": hole },
-            "bevel": { "type": "object", "properties": { "size": number, "segments": { "type": "integer" } }, "additionalProperties": false },
-            "depth": number, "radius": number, "teeth": { "type": "integer" },
-            "outer_radius": number, "inner_radius": number, "hole_radius": number,
-            "outline2d": { "type": "array", "items": outline_step },
-            "lathe": { "type": "boolean" }, "parent": { "type": "integer" }, "subtract": { "type": "boolean" },
-        },
-        "required": ["shape"],
-        "additionalProperties": false,
-    });
-    let scene_label = json!({
-        "type": "object",
-        "properties": { "pos": vec3, "text": text, "part": { "type": "integer" }, "say": text },
-        "required": ["text"],
-        "additionalProperties": false,
-    });
-    let scene = json!({
-        "type": "object",
-        "properties": {
-            "parts": { "type": "array", "items": part },
-            "labels": { "type": "array", "items": scene_label },
-            "clear": { "type": "boolean" },
-            "mode": { "type": "string", "enum": ["studio", "davinci"] },
-            "x": number, "y": number, "w": number, "h": number, "spin_y": number,
-            "title": text, "ttl_ms": { "type": "integer" },
-            "anchor": { "type": "object", "properties": { "id": { "type": "integer" }, "x": number, "y": number, "w": number, "h": number }, "additionalProperties": false },
-        },
-        "required": ["parts"],
-        "additionalProperties": false,
-    });
-    let ui_label = json!({
-        "type": "object",
-        "properties": { "text": text, "pos": vec3, "part": { "type": "integer" }, "say": text },
-        "required": ["text"],
-        "additionalProperties": false,
-    });
-    let ui_step = json!({ "type": "object", "properties": { "text": text, "detail": text }, "required": ["text"], "additionalProperties": false });
-    let ui_check = json!({ "type": "object", "properties": { "text": text, "done": { "type": "boolean" } }, "required": ["text"], "additionalProperties": false });
-    let ui_row = json!({ "type": "object", "properties": { "label": text, "value": text }, "additionalProperties": false });
-    let ui_image = json!({ "type": "object", "properties": { "x": number, "y": number, "w": number, "h": number }, "required": ["x", "y", "w", "h"], "additionalProperties": false });
-    let ui_data = json!({
-        "type": "object",
-        "properties": {
-            "title": text, "text": text,
-            "bullets": { "type": "array", "items": text },
-            "checklist": { "type": "array", "items": ui_check },
-            "pinned": { "type": "boolean" },
-            "rows": { "type": "array", "items": ui_row },
-            "image": ui_image,
-            "sources": { "type": "array", "items": text },
-            "kind": { "type": "string", "enum": ["bar", "line", "pie", "donut", "area"] },
-            "labels": { "type": "array", "items": ui_label },
-            "values": { "type": "array", "items": number },
-            "units": text,
-            "steps": { "type": "array", "items": ui_step },
-            "parts": { "type": "array", "items": part },
-            "mode": { "type": "string", "enum": ["studio", "davinci"] },
-            "spin_y": number,
-        },
-        "additionalProperties": false,
-    });
-    let ui_op = json!({
-        "type": "object",
-        "properties": {
-            "op": { "type": "string", "enum": ["create", "update", "append", "remove", "focus"] },
-            "id": text,
-            "component": { "type": "string", "enum": ["note", "card", "chart", "steps", "object3d"] },
-            "data": ui_data,
-        },
-        "required": ["op", "id"],
-        "additionalProperties": false,
-    });
     let region = json!({
         "type": "object",
         "properties": { "x": number, "y": number, "w": number, "h": number },
@@ -590,8 +490,6 @@ pub(crate) fn reply_schema() -> Value {
         "properties": {
             "say": text,
             "draw": { "type": "array", "items": mark },
-            "scene3d": { "type": "array", "items": scene },
-            "ui": { "type": "array", "items": ui_op },
             "act": { "type": "array", "items": step },
             "task": task,
             "next": { "type": "array", "items": text },
@@ -801,10 +699,6 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
         draw: Vec<Value>,
         #[serde(default)]
         act: Vec<Value>,
-        #[serde(default, alias = "figure3d")]
-        scene3d: Vec<Value>,
-        #[serde(default)]
-        ui: Vec<Value>,
         #[serde(default)]
         next: Vec<String>,
         #[serde(default)]
@@ -815,19 +709,6 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
             // One malformed mark never costs the sentence it rides with, but an all-invalid draw list is not visible output.
             let draw: Vec<RawDrawOp> = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).filter(draw_ops::raw_mark_is_plausible).collect();
             let has_draw = !draw.is_empty();
-            let scene: Vec<draw_ops::ValidatedScene3d> = wire
-                .scene3d
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<draw_ops::RawScene3d>(value).ok())
-                .filter_map(|raw| draw_ops::validate_scene_3d(raw).ok())
-                .collect();
-            let ui: Vec<crate::draw::ui_kit::ValidatedUiOp> = wire
-                .ui
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value).ok())
-                .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
-                .take(crate::draw::ui_kit::MAX_UI_OPS)
-                .collect();
             let next: Vec<String> = wire
                 .next
                 .into_iter()
@@ -836,18 +717,16 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
                 .take(4)
                 .collect();
             let task = wire.task.and_then(|value| crate::executor::TaskSpec::parse(&value).ok());
-            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || !scene.is_empty() || !ui.is_empty() || task.is_some()).then(|| Line {
+            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || task.is_some()).then(|| Line {
                 say: wire.say.trim().to_string(),
                 draw,
                 act: wire.act,
-                scene,
-                ui,
                 next,
                 task,
             })
         }
         Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }),
+        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None }),
     }
 }
 
@@ -868,9 +747,9 @@ pub(crate) fn draw_payload(ops: Vec<RawDrawOp>, group: &str) -> Option<Value> {
     (!ops.is_empty()).then(|| draw_ops::build_draw_payload(&ops, group))
 }
 
-/// A Classic line is shown or spoken when it carries a sentence, marks, a 3D scene or UI kit ops; act-only lines just run steps.
+/// A Classic line is shown or spoken when it carries a sentence or pointer marks; act-only lines just run steps.
 fn has_visible_output(line: &Line) -> bool {
-    !line.say.is_empty() || !line.draw.is_empty() || !line.scene.is_empty() || !line.ui.is_empty()
+    !line.say.is_empty() || !line.draw.is_empty()
 }
 
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1344,7 +1223,7 @@ where
                 let done = if said.trim().is_empty() { "did what I could" } else { said.trim() };
                 let report = crate::act::round_cap_report(done, &leftover);
                 spoken += 1;
-                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
             }
             break;
         }
@@ -1755,16 +1634,10 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_only_line_is_still_visible_but_an_act_only_line_is_not() {
-        let mut lines = Lines::default();
-        let got = lines.push("{\"scene3d\":[{\"parts\":[{\"shape\":\"box\"}]}]}\n");
-        assert_eq!(got.len(), 1);
-        assert!(got[0].say.is_empty() && got[0].draw.is_empty());
-        assert_eq!(got[0].scene.len(), 1);
-        assert!(has_visible_output(&got[0]));
-        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+    fn a_marks_only_line_is_visible_but_an_act_only_line_is_not() {
+        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], next: Vec::new(), task: None };
         assert!(!has_visible_output(&act_only));
-        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), next: Vec::new(), task: None };
         assert!(has_visible_output(&marks_only));
     }
 
@@ -2052,14 +1925,14 @@ mod tests {
             "Closing apps by keyboard",
             "it is their turn",
             "up to 10 steps",
-            "Draw or point only when the user asks",
-            "1280x720 canvas over the screenshot",
             "item id",
         ];
         for phrase in shared {
             assert!(PROMPT.contains(phrase), "brain prompt missing shared rule: {phrase}");
             assert!(crate::live::PROMPT.contains(phrase), "live prompt missing shared rule: {phrase}");
         }
+        assert!(PROMPT.contains("Point only when the user asks"));
+        assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
         assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
         assert!(PROMPT.contains("use assist search for current facts (weather, news, prices, scores)"));
         assert!(crate::live::PROMPT.contains("use assist search for current facts (weather, news, prices, scores)"));
@@ -2073,7 +1946,7 @@ mod tests {
             for phrase in [
                 "Never say \"I can't\" or \"I don't have access\" for anything a tool, act, explore, learned skill or delegate can do",
                 "check the \"What I can do on this PC\" lines before claiming a limit",
-                "When unsure how: look at the screen, recall learned how-tos, explore, try, verify with `check` when available, and learn the working steps (a verified plan is saved as a skill), then do it",
+                "When unsure how: look at the screen, recall learned how-tos, explore, try, confirm on the next screen, and learn the working steps (a verified plan is saved as a skill), then do it",
                 "retry another way (different op, act or delegate) up to twice before reporting",
                 "Only the fixed block list and hard stops (password, CAPTCHA, card, UAC) stop you; then say so in one short line and hand over",
                 "hold for the whole task: never take a shortcut that breaks one",
@@ -2183,9 +2056,10 @@ mod tests {
         assert_eq!(format["type"], "json_schema");
         assert_eq!(format["json_schema"]["strict"], true);
         let schema = &format["json_schema"]["schema"];
-        for key in ["say", "draw", "scene3d", "act", "next"] {
+        for key in ["say", "draw", "act", "next"] {
             assert!(schema["properties"].get(key).is_some(), "schema missing {key}");
         }
+        assert!(schema["properties"].get("scene3d").is_none(), "schema must not expose removed scene3d");
         let actions = schema["properties"]["act"]["items"]["properties"]["action"]["enum"].as_array().unwrap();
         for action in ["look", "click", "type", "drag", "learn"] {
             assert!(actions.iter().any(|value| value == action), "schema missing action {action}");

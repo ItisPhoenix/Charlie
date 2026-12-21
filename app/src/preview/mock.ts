@@ -94,7 +94,6 @@ export function installMock(params: URLSearchParams): void {
     expandPlayer: true,
     debugBoxes: false,
     glassNotch: params.get("glass") === "true",
-    real3d: true,
     livePillPos: null as [number, number] | null,
     listeningStopped: false,
   };
@@ -288,8 +287,6 @@ export function installMock(params: URLSearchParams): void {
           prefs = { ...prefs, ...(input.prefs as typeof prefs) };
           return null;
         },
-        models3d_find: () => ({ status: "none" }),
-        models3d_file: () => new ArrayBuffer(0),
         dock_get: () => dock,
         dock_set: (input) => {
           dock = (input.apps as string[]) ?? [];

@@ -4,7 +4,6 @@ pub mod audio_output;
 pub mod capture_dxgi;
 pub mod com;
 pub mod foreground;
-pub mod frost;
 pub mod input_watch;
 pub mod keystore;
 pub mod linux_backend;

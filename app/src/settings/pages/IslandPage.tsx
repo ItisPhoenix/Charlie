@@ -104,7 +104,7 @@ export function IslandPage() {
       </div>
       <Group title="Look">
         <Segmented label="Closed style" hint="Clock or a thin line while closed" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
-        <Toggle label="Glass" hint="See-through glass for the notch, island, floating pill, chat and on-screen cards" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
+        <Toggle label="Glass" hint="See-through glass for the notch, island, floating pill and chat" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
         <Toggle label="Bigger player when music plays" hint="Wider island and bigger artwork while music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
       </Group>
       <Group title="Theme">
@@ -117,7 +117,6 @@ export function IslandPage() {
       <Group title="Extras">
         <Toggle label="Comet trail" hint="The soft tail behind Charlie's cursor" checked={prefs.trail} onChange={(trail) => changePrefs({ trail })} />
         <Toggle label="Keep answers for Rewind" hint="The last 50, on this PC" checked={prefs.rewind} onChange={(rewind) => changePrefs({ rewind })} />
-        <Toggle label="Real 3D models" hint="Download real models for 3D figures when online" checked={prefs.real3d} onChange={(real3d) => changePrefs({ real3d })} />
       </Group>
       <Group title="Dock">
         <Row label="In the dock" hint={`${pinned.length} of ${DOCK_MAX}`} wide start className="ink-dock-row">

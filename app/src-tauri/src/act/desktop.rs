@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use super::typing::{inserted_keystrokes, readback_matches, typed_appeared, TypeMode};
+use super::typing::{readback_matches, TypeMode};
 use crate::act::conditions::{parse_hex_color, At, Until};
 use crate::frame_gate::ChangedBox;
 use crate::platform::traits::{Snapshot as PlatformSnapshot, SnapshotRequest};
@@ -3518,12 +3518,6 @@ pub(crate) fn open_app(name: &str) -> Result<String, String> {
     }
 }
 
-/// Whether item `id` is soft text or an unnamed icon (re-resolved by scroll shifts rather than UIA).
-pub(crate) fn item_soft(id: usize) -> bool {
-    let last = crate::lock_recovering(&LAST);
-    last.as_ref().and_then(|snapshot| snapshot.elements.get(id.checked_sub(1)?)).is_some_and(|element| matches!(element.role, "text" | "icon"))
-}
-
 /// Live rectangle for item `id`: re-reads its window's controls and finds the same role/name/value nearest the old box.
 pub(crate) fn resolve_item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
     let element = {
@@ -3561,29 +3555,8 @@ pub(crate) fn resolve_item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// Resolves a visible control by its label in the current list or the front window, exact match first then a unique substring.
-pub(crate) fn named_rect(name: &str) -> Option<(i32, i32, i32, i32)> {
-    let wanted = name.trim().to_lowercase();
-    if wanted.is_empty() {
-        return None;
-    }
-    let pick = |elements: &[Element]| -> Option<(i32, i32, i32, i32)> {
-        if let Some(exact) = elements.iter().find(|element| element.name.trim().to_lowercase() == wanted) {
-            return Some(exact.rect);
-        }
-        let partial: Vec<&Element> = elements.iter().filter(|element| !element.name.trim().is_empty() && element.name.to_lowercase().contains(&wanted)).collect();
-        (partial.len() == 1).then(|| partial[0].rect)
-    };
-    if let Some(snapshot) = crate::lock_recovering(&LAST).as_ref() {
-        if let Some(rect) = pick(&snapshot.elements) {
-            return Some(rect);
-        }
-    }
-    let Ok((_, _, elements)) = read_front_window() else { return None };
-    pick(&elements)
-}
-
 /// The physical rectangle of item `id` in the current list.
+#[cfg(test)]
 pub(crate) fn item_rect(id: usize) -> Option<(i32, i32, i32, i32)> {
     let last = crate::lock_recovering(&LAST);
     last.as_ref()?.elements.get(id.checked_sub(1)?).map(|element| element.rect)
@@ -3688,10 +3661,21 @@ pub(crate) fn item_line(id: usize) -> Option<String> {
 fn aim_point(role: &str, rect: (i32, i32, i32, i32)) -> (i32, i32) {
     let (cx, cy) = centre(rect);
     let (width, height) = (rect.2 - rect.0, rect.3 - rect.1);
-    if matches!(role, "tab" | "listitem" | "treeitem") && width > height * 3 {
+    // A tab's middle and right hold its audio (mute) and close buttons, even when tabs are squeezed narrow.
+    if role == "tab" && width > 0 {
+        return (rect.0 + (width / 4).min(height), cy);
+    }
+    if matches!(role, "listitem" | "treeitem") && width > height * 3 {
         return (rect.0 + height, cy);
     }
     (cx, cy)
+}
+
+/// The window's own caption buttons say so, so "close the tab" never picks the button that closes the whole window.
+fn caption_button_name(role: &str, name: &str, rect: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> Option<String> {
+    let caption = matches!(name, "Close" | "Minimize" | "Maximize" | "Restore");
+    let top_right = rect.1 - window.1 < 60 && window.2 - rect.2 < 200;
+    (role == "button" && caption && top_right).then(|| format!("{name} window"))
 }
 
 fn centre(rect: (i32, i32, i32, i32)) -> (i32, i32) {
@@ -4653,6 +4637,9 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
             let enabled = element.CachedIsEnabled().map(|flag| flag.as_bool()).unwrap_or(true);
             let offscreen = element.CachedIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(false);
             let runtime_id = runtime_id_of(&element);
+            let rect = (r.left, r.top, r.right, r.bottom);
+            let window_box = (window_rect.left, window_rect.top, window_rect.right, window_rect.bottom);
+            let name = caption_button_name(role, &name, rect, window_box).unwrap_or(name);
             elements.push(Element {
                 id: 0,
                 role,

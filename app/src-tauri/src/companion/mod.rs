@@ -576,7 +576,6 @@ struct Say {
     turn: u32,
     say: String,
     draw: Option<serde_json::Value>,
-    scene: Vec<serde_json::Value>,
     next: Vec<String>,
     /// Already heard in Gemini Live's own voice, so the overlay shows it without speaking it again.
     voiced: bool,
@@ -633,7 +632,7 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
             let _ = app.emit_to(
                 label,
                 "companion://say",
-                Say { turn, say: spoken, draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free: false },
+                Say { turn, say: spoken, draw: None, next: Vec::new(), voiced: false, hands_free: false },
             );
         }
     }
@@ -642,7 +641,6 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
 struct LocalLine {
     caption: Option<String>,
     draw: Option<serde_json::Value>,
-    scene: Vec<serde_json::Value>,
     next: Vec<String>,
 }
 
@@ -677,9 +675,9 @@ impl LocalVoice {
                 match event {
                     crate::speech::SpeechEvent::CaptionStarted { generation: event_generation, .. } if event_generation == generation => {
                         let line = crate::lock_recovering(&thread_queue).pop_front();
-                        if let Some(LocalLine { caption: Some(caption), draw, scene, next }) = line {
-                            if !caption.is_empty() || draw.is_some() || !scene.is_empty() {
-                                let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: caption, draw, scene, next, voiced: true, hands_free });
+                        if let Some(LocalLine { caption: Some(caption), draw, next }) = line {
+                            if !caption.is_empty() || draw.is_some() {
+                                let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: caption, draw, next, voiced: true, hands_free });
                             }
                         }
                     }
@@ -696,12 +694,12 @@ impl LocalVoice {
         Some(Self { player, generation, turn, app, label, queue, done, lang: "en".into(), failed: false, started: false, hands_free })
     }
 
-    fn speak_line(&mut self, caption: &str, spoken: &str, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>) -> bool {
+    fn speak_line(&mut self, caption: &str, spoken: &str, draw: Option<serde_json::Value>, next: Vec<String>) -> bool {
         if self.failed {
             return false;
         }
         if spoken.trim().is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: caption.to_string(), draw, scene, next, voiced: true, hands_free: self.hands_free });
+            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: caption.to_string(), draw, next, voiced: true, hands_free: self.hands_free });
             return true;
         }
         let speech = match crate::tts::synthesize_units(spoken, &self.lang) {
@@ -718,7 +716,6 @@ impl LocalVoice {
             crate::lock_recovering(&self.queue).push_back(LocalLine {
                 caption: first.then(|| caption.to_string()),
                 draw: if first { draw.clone() } else { None },
-                scene: if first { scene.clone() } else { Vec::new() },
                 next: if first { next.clone() } else { Vec::new() },
             });
             if let Err(error) = self.player.submit_exact(speech.rate, vec![(unit.pcm, unit.caption)], self.generation) {
@@ -818,8 +815,8 @@ impl TurnSink {
         });
     }
 
-    fn emit_caption(&self, say: String, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>, voiced: bool) {
-        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say, draw, scene, next, voiced, hands_free: self.hands_free });
+    fn emit_caption(&self, say: String, draw: Option<serde_json::Value>, next: Vec<String>, voiced: bool) {
+        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say, draw, next, voiced, hands_free: self.hands_free });
     }
 
     fn handle(&mut self, mut line: crate::brain::Line) {
@@ -835,17 +832,9 @@ impl TurnSink {
             emit_tick(&self.app, &self.label);
         }
         self.index += 1;
-        let raw_draw = line.draw.clone();
         crate::act::place_highlight_ops(&mut line.draw, self.monitor);
         let group = format!("turn-{}-{}", self.turn, self.index);
         let draw = crate::brain::draw_payload(line.draw.clone(), &group);
-        if let Some(payload) = &draw {
-            crate::draw::follow::remember(&group, &raw_draw, self.monitor, payload);
-        }
-        let scene: Vec<serde_json::Value> = line.scene.iter().enumerate().map(|(i, item)| crate::draw::draw_ops::build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
-        if !line.ui.is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://ui", crate::draw::ui_kit::build_ui_payload(&line.ui));
-        }
         let next = line.next.clone();
         let full_say = line.say.clone();
         self.said.push(crate::rewind::Said { say: full_say.clone(), draw: line.draw.clone() });
@@ -855,20 +844,20 @@ impl TurnSink {
             let spoken = repeated_filtered(&spoken_limit, std::time::Instant::now());
             if !spoken.is_empty() {
                 if let Some(voice) = self.local_voice.as_mut() {
-                    if voice.speak_line(&full_say, &spoken, draw.clone(), scene.clone(), next.clone()) {
+                    if voice.speak_line(&full_say, &spoken, draw.clone(), next.clone()) {
                         return;
                     }
                 }
                 let fits_full = spoken == full_say.trim();
-                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, scene, next, !fits_full);
+                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, next, !fits_full);
                 return;
             }
         }
-        self.emit_caption(full_say, draw, scene, next, self.voiced || !audio_allowed);
+        self.emit_caption(full_say, draw, next, self.voiced || !audio_allowed);
     }
 
     fn announce(&mut self, say: &str) {
-        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
     }
 
     fn spoke(&self) -> bool {

@@ -458,63 +458,6 @@ function LivepillScene() {
   );
 }
 
-function Scene3dScene() {
-  const mount = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    let cancelled = false;
-    let raf = 0;
-    let dispose = (): void => undefined;
-    void import("../annotate/scene3d").then((module) => {
-      if (cancelled) return;
-      const painter = new module.Scene3dPainter();
-      dispose = () => painter.dispose();
-      painter.enqueue({
-        groupId: "preview-3d",
-        canvasWidth: 1280,
-        canvasHeight: 720,
-        scene: {
-          clear: false,
-          x: 640,
-          y: 360,
-          w: 640,
-          h: 560,
-          spin_y: 0.012,
-          ttl_ms: 120_000,
-          mode: "studio",
-          title: "A + B materials",
-          labels: [{ part: 0, text: "Gear", pos: [0, 0, 0] }],
-          parts: [
-            { shape: "gear", teeth: 14, outer_radius: 0.9, inner_radius: 0.7, hole_radius: 0.25, depth: 0.35, material: "metal", color: "#c9ccd2", pos: [-0.9, 0.9, 0], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
-            { shape: "sphere", material: "gloss", color: "#ff5a36", pos: [1.2, 0.6, 0.4], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
-            { shape: "torus", material: "glass", color: "#9fe1cb", pos: [0.55, 0.75, 1.2], rot: [0, 0, 0], scale: [1, 1, 1], outline: false },
-            { shape: "rounded_box", material: "brushed", color: "#8d99ae", radius: 0.16, pos: [-0.2, 0.35, -0.9], rot: [0, 0.5, 0], scale: [0.8, 0.5, 0.8], outline: false },
-            { shape: "capsule", material: "glow", color: "#c4b5fd", pos: [0.1, 1.1, -0.6], rot: [0, 0, 0.4], scale: [0.45, 0.45, 0.45], outline: false },
-          ],
-        },
-      });
-      const frame = (now: number): void => {
-        if (cancelled) return;
-        painter.render(now, innerWidth, innerHeight);
-        raf = requestAnimationFrame(frame);
-      };
-      raf = requestAnimationFrame(frame);
-    });
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-      dispose();
-    };
-  }, []);
-  return (
-    <Stage minHeight={700}>
-      <div ref={mount} style={{ padding: 24, color: "#cbd5e1", fontFamily: '"Segoe UI", system-ui, sans-serif' }}>
-        <h2>A + B 3D materials scene</h2>
-        <p>Gear (metal), gloss sphere, glass torus, brushed rounded box and a glowing capsule, lit with PMREM, ACES tone mapping and PCF soft shadows.</p>
-      </div>
-    </Stage>
-  );
-}
-
 function OverlayScene() {
   const mark = (
     <svg className="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#c4b5fd" /><stop offset="1" stopColor="#a5f3d0" /></linearGradient></defs>
@@ -560,63 +503,6 @@ function OverlayScene() {
   );
 }
 
-function UiKitScene() {
-  useEffect(() => {
-    let timer = 0;
-    void import("../annotate/uiKit").then((module) => {
-      const kit = new module.UiKit({
-        ensureScene3d: () => Promise.resolve(null),
-        getScene3d: () => null,
-        removeScene3d: () => undefined,
-        saveNote: () => Promise.resolve("preview-note.md"),
-        captureImage: () => Promise.resolve(""),
-        realModelsEnabled: () => false,
-        onRegionsChanged: () => undefined,
-        viewport: () => ({ width: 1180, height: 760 }),
-        cursor: () => ({ x: 180, y: 140 }),
-      });
-      kit.applyOps(
-        [{ op: "create", id: "note", component: "note", data: { title: "Plan for tonight", text: "Check the installer, sign the build, then upload the release notes.", bullets: ["Run the full test suite", "Update the changelog"], checklist: [{ text: "Polish pass", done: true }, { text: "Visual check", done: false }] } }],
-        { x: 180, y: 140 },
-        null,
-        performance.now(),
-      );
-      kit.applyOps(
-        [{ op: "create", id: "card", component: "card", data: { title: "Disk space on this PC", text: "The Charlie folder is small; the model cache takes the rest.", rows: [{ label: "Free", value: "212 GB" }, { label: "Used", value: "2.4 GB" }, { label: "Folder", value: String.raw`C:\Users\you\.charlie\models` }], sources: ["This PC"] } }],
-        { x: 620, y: 130 },
-        null,
-        performance.now(),
-      );
-      kit.applyOps(
-        [{ op: "create", id: "chart", component: "chart", data: { title: "Monthly usage", kind: "bar", labels: ["Jan", "Feb", "Mar", "Apr"], values: [3, 5, 2, 7], units: "GB" } }],
-        { x: 170, y: 500 },
-        null,
-        performance.now(),
-      );
-      kit.applyOps(
-        [{ op: "create", id: "steps", component: "steps", data: { title: "Order steps", steps: [{ text: "Choose a plan", detail: "Monthly" }, { text: "Check out", detail: "Card" }, { text: "Finish", detail: "Ready" }] } }],
-        { x: 680, y: 500 },
-        null,
-        performance.now(),
-      );
-      kit.render(performance.now());
-      timer = window.setTimeout(() => kit.render(performance.now() + 2000), 50);
-    });
-    return () => {
-      window.clearTimeout(timer);
-      document.querySelector(".ui-kit-layer")?.remove();
-      document.querySelectorAll("style").forEach((node) => {
-        if (node.textContent?.includes(".ui-kit-layer")) node.remove();
-      });
-    };
-  }, []);
-  return (
-    <Stage minHeight={760}>
-      <div className="pv-uikit-note">On-screen cards</div>
-    </Stage>
-  );
-}
-
 function Scene() {
   if (scr === "settings") return <SettingsScene />;
   if (scr === "welcome") return <WelcomeScene />;
@@ -625,8 +511,6 @@ function Scene() {
   if (scr === "pill") return <PillsScene />;
   if (scr === "livepill") return <LivepillScene />;
   if (scr === "overlay") return <OverlayScene />;
-  if (scr === "uikit") return <UiKitScene />;
-  if (scr === "scene3d") return <Scene3dScene />;
   return <ChatScene />;
 }
 

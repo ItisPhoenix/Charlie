@@ -538,7 +538,6 @@ describe("island and advanced settings", () => {
     expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
     expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(255,255,255,\.80\);/);
     expect(themeCss).toContain("backdrop-filter: blur(22px) saturate(140%);");
-    expect(themeCss).toContain("html[data-glass=\"true\"] .ui-kit-item:not(.ui-kit-object3d)");
     expect(themeCss).not.toContain("saturate(160%)");
   });
 

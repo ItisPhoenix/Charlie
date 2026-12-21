@@ -517,10 +517,6 @@ impl Activity {
         self.acting.fetch_add(1, Ordering::AcqRel);
         ActingGuard { activity: self.clone() }
     }
-
-    pub(super) fn paused_for_screen(&self) -> bool {
-        self.speaking() || self.acting.load(Ordering::Acquire) > 0
-    }
 }
 
 pub(super) struct ActingGuard {
@@ -530,6 +526,8 @@ pub(super) struct ActingGuard {
 impl Drop for ActingGuard {
     fn drop(&mut self) {
         self.activity.acting.fetch_sub(1, Ordering::AcqRel);
+        // The model sees what its action did on the very next screen tick, not a second later.
+        super::screen::request_screen();
     }
 }
 

@@ -1,43 +1,25 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
-use crate::draw::draw_ops::{validate_scene_3d, RawScene3d};
 use crate::live::guards::delegate_result;
 use crate::tts_text::SpeechGuard;
 
 #[test]
-fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
+fn hands_free_graphics_payloads_carry_marks_for_the_overlay() {
     let mark = Line {
         say: String::new(),
         draw: vec![serde_json::from_value(json!({"kind": "circle", "x": 640, "y": 360, "w": 80, "h": 80, "ttl_ms": 20000})).unwrap()],
         act: Vec::new(),
-        scene: Vec::new(),
-        ui: Vec::new(),
         next: Vec::new(),
         task: None,
     };
     let draw = crate::brain::draw_payload(mark.draw.clone(), "live-7-0").expect("valid mark payload");
-    let payload = line_payload(7, &mark, Some(draw), Vec::new());
+    let payload = line_payload(7, &mark, Some(draw));
     assert_eq!(payload["voiced"], true);
     assert_eq!(payload["hands_free"], true);
     assert_eq!(payload["draw"]["canvasWidth"], 1280.0);
     assert_eq!(payload["draw"]["canvasHeight"], 720.0);
     assert_eq!(payload["draw"]["ops"][0]["kind"], "circle");
-    assert!(payload["scene"].as_array().is_some_and(|scenes| scenes.is_empty()));
-
-    // Same validation path as the draw3d tool call handler in handle_tool_calls.
-    let args = json!({"scene": {"parts": [{"shape": "box", "color": "cyan"}], "labels": [{"pos": [0, 1, 0], "text": "Box"}], "title": "Demo", "ttl_ms": 30000}});
-    let recipe = args.get("scene").cloned().unwrap_or_else(|| args.clone());
-    let validated = serde_json::from_value::<RawScene3d>(recipe).ok().and_then(|raw| validate_scene_3d(raw).ok()).expect("valid scene");
-    let built = build_draw3d_payload(&validated, "live-7-0-3d-0");
-    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], ui: Vec::new(), next: Vec::new(), task: None };
-    let payload = line_payload(7, &scene_line, None, vec![built]);
-    assert_eq!(payload["scene"][0]["canvasWidth"], 1280.0);
-    assert_eq!(payload["scene"][0]["scene"]["parts"][0]["shape"], "box");
-    assert_eq!(payload["scene"][0]["scene"]["title"], "Demo");
-    assert_eq!(payload["scene"][0]["scene"]["ttl_ms"], 30000);
-    assert!(validate_scene_3d(serde_json::from_value(json!({"parts": []})).unwrap()).is_err());
-    assert!(serde_json::from_value::<RawScene3d>(json!({"parts": [{"shape": "lathe", "profile": [[0, 0]]}]})).ok().and_then(|raw| validate_scene_3d(raw).ok()).is_none());
 }
 
 #[test]
@@ -52,14 +34,6 @@ fn hands_free_setup_enables_server_voice_detection() {
     let push = setup("gemini-4-live", None, false);
     assert_eq!(push["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"], true);
     assert!(push["setup"]["inputAudioTranscription"].is_null());
-}
-
-#[test]
-fn item_id_connects_survive_the_mark_gate_but_malformed_marks_do_not() {
-    let args = json!({ "marks": [{ "kind": "connect", "to_id": 2 }, { "kind": "label" }, { "kind": "path", "points": [[1, 1]] }, { "kind": "circle", "id": 1 }] });
-    let valid = marks(&args);
-    assert_eq!(valid.len(), 2);
-    assert!(valid.iter().any(|op| op.kind == crate::draw::draw_ops::DrawOpKind::Connect && op.to_id == Some(2)));
 }
 
 #[test]
@@ -449,17 +423,12 @@ fn spoken_commands_stay_silent_while_conversation_is_spoken() {
 }
 
 #[test]
-fn frames_paused_while_speaking() {
+fn finishing_an_action_requests_a_fresh_screen() {
     let activity = Arc::new(Activity::default());
-    assert!(!activity.paused_for_screen());
-    activity.set_speaking(true);
-    assert!(activity.paused_for_screen());
-    activity.set_speaking(false);
-    {
-        let _acting = activity.start_acting();
-        assert!(activity.paused_for_screen());
-    }
-    assert!(!activity.paused_for_screen());
+    let acting = activity.start_acting();
+    super::screen::take_screen_request();
+    drop(acting);
+    assert!(super::screen::take_screen_request(), "the frame after an action must be sent at once");
 }
 
 #[test]
@@ -628,34 +597,14 @@ fn listen_state_carries_style_cloud_audio_and_screen_pause() {
 }
 
 #[test]
-fn live_check_tool_schema_valid() {
-    let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
-    let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
-    let check = tools
-        .iter()
-        .find(|tool| tool["name"] == "check")
-        .expect("check tool declared");
-    assert!(check["description"].as_str().is_some_and(|description| !description.trim().is_empty()));
-    let parameters = &check["parameters"];
-    assert_eq!(parameters["type"], "OBJECT");
-    let properties = parameters["properties"].as_object().expect("check properties");
-    let required: Vec<&str> = parameters["required"]
-        .as_array()
-        .expect("check required")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    for field in ["goal", "step", "before", "after", "evidence", "plan"] {
-        assert_eq!(properties.get(field).expect(field)["type"], "STRING", "{field} schema");
-        assert!(required.contains(&field), "{field} must be required");
+fn live_never_offers_a_self_graded_check_tool() {
+    // The model filled `check` with its own before/after/evidence text, and the judge marked that done.
+    for value in [setup_with("gemini-4-live", None, true, &SetupOptions::default()), setup("gemini-4-live", None, true)] {
+        let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
+        assert!(tools.iter().all(|tool| tool["name"] != "check"));
+        let acts = tools.iter().find(|tool| tool["name"] == "act").expect("act tool");
+        assert_eq!(acts["parameters"]["required"][0], "steps");
     }
-    assert_eq!(required.len(), 6);
-    let acts = tools.iter().find(|tool| tool["name"] == "act").expect("act tool");
-    assert_eq!(acts["parameters"]["required"][0], "steps");
-    assert!(tools.iter().any(|tool| tool["name"] == "draw"));
-    let continuous = setup("gemini-4-live", None, true);
-    let continuous_tools = continuous["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
-    assert!(continuous_tools.iter().any(|tool| tool["name"] == "check"));
 }
 
 #[test]

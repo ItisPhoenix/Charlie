@@ -207,7 +207,6 @@ html, body, #root {
 .pv-overlay-scene .chat.show { display: flex; }
 .pv-overlay-scene .chat .msgs { max-height: none; }
 .pv-overlay-scene .next.show { display: flex; }
-.pv-uikit-note { padding: 18px 20px 0; color: var(--ink-deskFg); font-size: 14px; font-weight: 600; }
 
 /* Settings preview shell shoulders use the notch's own recipe: body fill cut by a mask. */
 .pv-shoulder { position: absolute; top: 0; width: 20px; height: 20px; pointer-events: none; background: var(--ink-pBg); }

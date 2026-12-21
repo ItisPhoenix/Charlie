@@ -330,22 +330,6 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             },
         }),
         json!({
-            "name": "check",
-            "description": "Checks locally whether an action is done and whether a plan is stale before acting again.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "goal": text,
-                    "step": text,
-                    "before": text,
-                    "after": text,
-                    "evidence": text,
-                    "plan": text,
-                },
-                "required": ["goal", "step", "before", "after", "evidence", "plan"],
-            },
-        }),
-        json!({
             "name": "assist",
             "description": "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking.",
             "parameters": {

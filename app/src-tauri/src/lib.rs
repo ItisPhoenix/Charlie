@@ -27,7 +27,6 @@ mod timeline;
 mod web_search;
 #[allow(dead_code)] mod jobs;
 mod laya;
-#[allow(dead_code)] mod lessons;
 #[allow(dead_code)] mod listen;
 mod listen_loop;
 mod live;
@@ -35,11 +34,9 @@ mod livepill;
 mod local_command;
 mod log_file;
 mod memory;
-mod models3d;
 mod notch;
 mod onboarding;
 mod rewind;
-#[allow(dead_code)] mod scroll_follow;
 #[allow(dead_code)] mod speech;
 #[allow(dead_code)] mod tts;
 mod tts_text;
@@ -67,16 +64,6 @@ pub(crate) fn app_handle() -> Option<&'static AppHandle> {
 
 pub(crate) fn lock_recovering<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-#[tauri::command]
-fn companion_follow_marks() -> crate::draw::follow::FollowUpdate {
-    crate::draw::follow::refresh()
-}
-
-#[tauri::command]
-fn companion_follow_clear() {
-    crate::draw::follow::clear();
 }
 
 /// Matches a window label against exact labels or `prefix*` entries.
@@ -189,12 +176,6 @@ pub fn run() {
             updater::update_install,
             companion::companion_text_closed,
             companion::companion_perf,
-            draw::ui_kit::ui_note_save,
-            draw::ui_kit::ui_card_image,
-            models3d::models3d_find,
-            models3d::models3d_file,
-            companion_follow_marks,
-            companion_follow_clear,
             brain::brain_settings,
             brain::brain_save,
             brain::brain_models,
@@ -205,7 +186,6 @@ pub fn run() {
             brain::cli::brain_cli_disconnect,
             brain::cli::cli_ping,
             notch::notch_resize,
-            notch::frost_shape,
             notch::notch_focus,
             livepill::live_pill_state,
             livepill::live_pill_moved,
@@ -233,8 +213,6 @@ pub fn run() {
             voice_models::models_choose_file,
             voice_models::voice_groups,
             voice_preview::voice_preview,
-            lessons::lessons_progress,
-            lessons::lesson_wait,
             notch::ui_prefs,
             notch::ui_prefs_save,
             system::media_thumbnail,

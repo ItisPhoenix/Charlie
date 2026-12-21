@@ -23,8 +23,10 @@ pub(crate) const STATES: &[&str] = &["appear", "disappear", "change", "color", "
 pub(crate) use desktop::item_line;
 pub(crate) use desktop::screen_items;
 pub(crate) use desktop::desktop_map;
-pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, item_rect, item_soft, focus_window, named_rect, open_app, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
-pub(crate) use refine::{place_highlight_ops, refined_item_rect, resolve_highlight_rect};
+pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, focus_window, open_app, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
+pub(crate) use refine::place_highlight_ops;
+#[cfg(test)]
+pub(crate) use desktop::item_rect;
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
 pub(crate) use desktop::note_frame_change;

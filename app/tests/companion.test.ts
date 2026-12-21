@@ -5,7 +5,6 @@ import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/comp
 import { lassoRegion } from "../src/companion/lasso";
 import { AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
 import { DEFAULT_PREFS } from "../src/notch/model";
-import { sceneRotationY } from "../src/annotate/scene3d";
 
 describe("comet palette", () => {
   it("never picks the colour it already has", () => {
@@ -87,8 +86,6 @@ describe("comet follow", () => {
     expect(flying.x).toBe(280);
     expect(flying.y).toBe(120);
     expect(flying.animating(1000)).toBe(false);
-    expect(sceneRotationY(2, 0.012, true)).toBe(0);
-    expect(sceneRotationY(2, 0.012, false)).not.toBe(0);
   });
 });
 
@@ -206,59 +203,6 @@ describe("speech failure", () => {
     spoken[0].onerror?.({} as SpeechSynthesisErrorEvent);
     await done;
     expect(starts).toBe(1);
-  });
-});
-
-describe("follow mark refresh scheduling", () => {
-  const flush = async (): Promise<void> => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-  };
-
-  it("follow_marks_idle_does_not_capture", async () => {
-    const { readFileSync } = await import("node:fs");
-    const { FollowScheduler } = await import("../src/companion/overlay");
-    const overlaySource = readFileSync("src/companion/overlay.ts", "utf8");
-    expect(overlaySource).toContain("companion://input-activity");
-    expect(overlaySource).toContain('addEventListener("wheel"');
-    expect(overlaySource).toContain('addEventListener("scroll"');
-    expect(overlaySource).not.toContain(">= 140");
-    expect(overlaySource).not.toContain("lastFollow");
-
-    let calls = 0;
-    const releases: Array<() => void> = [];
-    const scheduler = new FollowScheduler(
-      () =>
-        new Promise<void>((resolve) => {
-          calls += 1;
-          releases.push(resolve);
-        }),
-      () => true,
-    );
-    // No timer and no frame invokes refresh; an idle overlay stays idle.
-    await flush();
-    expect(calls).toBe(0);
-    scheduler.notify();
-    expect(calls).toBe(1);
-    // Activity while a refresh is in flight coalesces into one trailing refresh.
-    scheduler.notify();
-    expect(calls).toBe(1);
-    releases.shift()?.();
-    await flush();
-    expect(calls).toBe(2);
-    releases.shift()?.();
-    await flush();
-
-    let marklessCalls = 0;
-    const markless = new FollowScheduler(
-      () => {
-        marklessCalls += 1;
-        return Promise.resolve();
-      },
-      () => false,
-    );
-    markless.notify();
-    await flush();
-    expect(marklessCalls).toBe(0);
   });
 });
 

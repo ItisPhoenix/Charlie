@@ -105,10 +105,3 @@ html[data-glass="true"] :is(.ink-select-menu, .ink-model-details, .ink-voice-pan
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
 }
-html[data-glass="true"] .ui-kit-item:not(.ui-kit-object3d) {
-  background: linear-gradient(180deg, var(--ink-glassHi), transparent 40%), var(--ink-glassBg);
-  border-color: var(--ink-glassBorder);
-  box-shadow: var(--ink-glassSh);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
-}

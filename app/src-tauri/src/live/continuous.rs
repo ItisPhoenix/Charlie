@@ -4,7 +4,6 @@ use super::*;
 use super::guards::{connecting_status, failure_status, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, NoActionGuard, ScreenShare};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use crate::brain::{BrainSettings, Line};
-use crate::draw::draw_ops::build_draw3d_payload;
 use crate::listen::{ListenStyle, VoiceCommand, WakeGate};
 use crate::platform::audio_output::{self, OutputKind, OutputTracker};
 use crate::voice::wake::{WakeDetector, WAKE_CHECK_INTERVAL_MS, WAKE_RING_SAMPLES};
@@ -1094,13 +1093,12 @@ fn finish_turn(app: &AppHandle, turn: Turn, view: &Arc<StdMutex<SessionView>>) {
     crate::rewind::remember(app, crate::rewind::Answer { at_ms, overlay: turn.overlay, ask: asked, lines: turn.said });
 }
 
-/// Overlay payload for one hands-free line: voiced lines are already heard in Gemini's voice, and marks/scenes ride with their sentence.
-fn line_payload(turn: u32, line: &Line, draw: Option<Value>, scene: Vec<Value>) -> Value {
+/// Overlay payload for one hands-free line: voiced lines are already heard in Gemini's voice, and pointer marks ride with their sentence.
+fn line_payload(turn: u32, line: &Line, draw: Option<Value>) -> Value {
     serde_json::json!({
         "turn": turn,
         "say": &line.say,
         "draw": draw,
-        "scene": scene,
         "next": &line.next,
         "voiced": true,
         "hands_free": true,
@@ -1110,20 +1108,12 @@ fn line_payload(turn: u32, line: &Line, draw: Option<Value>, scene: Vec<Value>) 
 /// Emits one typed line to the overlay and returns the placed draw ops for Rewind.
 pub(super) fn emit_line(app: &AppHandle, overlay: &str, monitor: Monitor, turn: u32, index: &mut u32, line: &Line) -> Vec<RawDrawOp> {
     let mut draw_ops = line.draw.clone();
-    let raw = draw_ops.clone();
     crate::act::place_highlight_ops(&mut draw_ops, monitor);
     let group = format!("live-{turn}-{}", *index);
     *index += 1;
     let draw = crate::brain::draw_payload(draw_ops.clone(), &group);
-    if let Some(payload) = &draw {
-        crate::draw::follow::remember(&group, &raw, monitor, payload);
-    }
-    let scene: Vec<Value> = line.scene.iter().enumerate().map(|(i, item)| build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
-    if !line.ui.is_empty() {
-        let _ = app.emit_to(overlay, "companion://ui", crate::draw::ui_kit::build_ui_payload(&line.ui));
-    }
-    if !line.say.is_empty() || draw.is_some() || !scene.is_empty() || !line.ui.is_empty() {
-        let _ = app.emit_to(overlay, "companion://say", line_payload(turn, line, draw, scene));
+    if !line.say.is_empty() || draw.is_some() {
+        let _ = app.emit_to(overlay, "companion://say", line_payload(turn, line, draw));
     }
     draw_ops
 }
@@ -1306,7 +1296,7 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, activity.clone(), share));
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();
@@ -1705,7 +1695,7 @@ async fn receive_loop(
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    held.push_back((mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }));
+                    held.push_back((mark, Line { say, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None }));
                     sentence_at = crate::lock_recovering(queue).pushed;
                 }
             }
@@ -1740,7 +1730,7 @@ async fn receive_loop(
             let rest = transcript.trim().to_string();
             transcript.clear();
             if !rest.is_empty() {
-                held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }));
+                held.push_back((sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None }));
             }
             if !speaking {
                 crate::lock_recovering(&owner).release();

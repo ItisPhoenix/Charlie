@@ -182,17 +182,6 @@ fn take_sentences(text: &mut String) -> Vec<String> {
     out
 }
 
-/// The draw tool's marks; a malformed mark is dropped without losing the rest.
-fn marks(args: &Value) -> Vec<RawDrawOp> {
-    args["marks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|mark| serde_json::from_value(mark.clone()).ok())
-        .filter(crate::draw::draw_ops::raw_mark_is_plausible)
-        .collect()
-}
-
 /// PCM samples and rate from the 44-byte WAV the mic produces.
 fn pcm(wav: &[u8]) -> Option<(&[u8], u32)> {
     (wav.len() >= 44 && &wav[0..4] == b"RIFF").then(|| (&wav[44..], u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]])))
@@ -260,9 +249,8 @@ fn stop_speaking(queue: &StdMutex<playback::Queue>, held: &mut Held) {
     held.clear();
 }
 
-/// Clears marks/scenes and remembered item-anchored groups on every overlay after an interruption or session end.
+/// Clears the pointer's marks on every overlay after an interruption or session end.
 pub(crate) fn clear_graphics(app: Option<&AppHandle>) {
-    crate::draw::follow::clear();
     if let Some(app) = app {
         use tauri::Emitter;
         let _ = app.emit("companion://clear", ());
@@ -776,10 +764,7 @@ where
                 stop_speaking(&queue, &mut held);
                 return Ok(());
             }
-            let (pushed, played) = {
-                let q = crate::lock_recovering(&queue);
-                (q.pushed, q.played)
-            };
+            let played = crate::lock_recovering(&queue).played;
             release(&mut held, played, &mut |line| {
                 emitted += 1;
                 on_line(line);
@@ -830,41 +815,6 @@ where
                         continue;
                     }
                     let result = match (call["name"].as_str(), &hands) {
-                        (Some("draw"), _) => {
-                            let valid = marks(&call["args"]);
-                            if valid.is_empty() {
-                                "That draw call had no valid marks.".to_string()
-                            } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
-                                "shown".to_string()
-                            }
-                        }
-                        (Some("draw3d"), _) => {
-                            let recipe = call["args"].get("scene").cloned().unwrap_or_else(|| call["args"].clone());
-                            match serde_json::from_value::<crate::draw::draw_ops::RawScene3d>(recipe).ok().and_then(|raw| crate::draw::draw_ops::validate_scene_3d(raw).ok()) {
-                                Some(scene) => {
-                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new(), task: None });
-                                    "shown".to_string()
-                                }
-                                None => "That 3D figure recipe was not valid.".to_string(),
-                            }
-                        }
-                        (Some("ui"), _) => {
-                            let ops: Vec<crate::draw::ui_kit::ValidatedUiOp> = call["args"]["ops"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value.clone()).ok())
-                                .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
-                                .take(crate::draw::ui_kit::MAX_UI_OPS)
-                                .collect();
-                            if ops.is_empty() {
-                                "That UI kit call had no valid ops.".to_string()
-                            } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: ops, next: Vec::new(), task: None });
-                                "shown".to_string()
-                            }
-                        }
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
                             let crate::act::ActResult { report: act_report, photo, first_action_at, .. } = crate::act::call_with_goal(&steps, &goal, live.clone(), hands).await;
@@ -880,12 +830,6 @@ where
                             } else {
                                 act_report
                             }
-                        }
-                        (Some("check"), _) => {
-                            let args = call["args"].clone();
-                            tauri::async_runtime::spawn_blocking(move || tools::check_tool_result(&args))
-                                .await
-                                .unwrap_or_else(|error| format!("Check failed: {error}"))
                         }
                         (Some("assist"), _) => crate::assist::run(&call["args"]).await,
                         (Some("system"), _) => {
@@ -997,7 +941,7 @@ where
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
                     sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
@@ -1017,7 +961,7 @@ where
                         let rest = transcript.trim().to_string();
                         transcript.clear();
                         if !rest.is_empty() {
-                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
                         }
                         send_json(&mut warm.ws, nudge_message(&claim)).await?;
                         log_nudge_no_action(&claim);
@@ -1036,7 +980,7 @@ where
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -1173,7 +1117,7 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None };
         let mut held: Held = [(0, line("a")), (100, line("b"))].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
@@ -1186,7 +1130,7 @@ mod tests {
     fn barge_in_drops_queued_voice_and_held_lines_at_once() {
         let queue = StdMutex::new(playback::Queue::default());
         crate::lock_recovering(&queue).push_pcm(&[0x00, 0x40].repeat(1024));
-        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None })].into();
+        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None })].into();
         stop_speaking(&queue, &mut held);
         let q = crate::lock_recovering(&queue);
         assert_eq!(q.len(), 0);
@@ -1201,12 +1145,6 @@ mod tests {
         assert_eq!(text, "It");
         let mut version = "Version 2.5 works".to_string();
         assert!(take_sentences(&mut version).is_empty());
-    }
-
-    #[test]
-    fn a_bad_mark_never_costs_the_others() {
-        let args = json!({ "marks": [{ "kind": "circle", "x": 10, "y": 20, "w": 30, "h": 30 }, { "kind": "sparkle" }, { "kind": "label" }, { "kind": "connect", "to_id": 2 }] });
-        assert_eq!(marks(&args).len(), 2);
     }
 
     #[test]
@@ -1347,8 +1285,8 @@ mod tests {
     #[test]
     fn held_lines_keep_playback_order_when_a_tool_graphic_precedes_the_first_sentence() {
         let mut held = Held::new();
-        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
-        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
+        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
         let mut said = Vec::new();
         release(&mut held, 499, &mut |line| said.push(line.say));
         assert!(said.is_empty(), "the sentence must not jump ahead of the already queued graphic");
@@ -1382,8 +1320,10 @@ mod tests {
     }
 
     #[test]
-    fn live_prompt_says_canvas() {
-        assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
+    fn live_prompt_uses_exact_points_without_draw_instructions() {
+        assert!(!PROMPT.contains("1280x720 canvas over the screenshot"));
+        assert!(!PROMPT.contains("draw3d"));
+        assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
         assert!(!PROMPT.contains("0..1000 across the desktop"));
     }

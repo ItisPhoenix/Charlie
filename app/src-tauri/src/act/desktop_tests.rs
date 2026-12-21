@@ -1,4 +1,5 @@
 use super::*;
+use crate::act::typing::{inserted_keystrokes, typed_appeared};
 
 fn step(action: &str) -> Step {
     serde_json::from_value(json!({ "action": action })).unwrap()
@@ -1335,7 +1336,8 @@ fn a_watch_needs_a_spot_and_marks_the_next_step_as_the_reaction() {
 #[test]
 fn wide_tabs_are_clicked_near_their_start() {
     assert_eq!(aim_point("tab", (0, 100, 240, 132)), (32, 116), "vertical tab: near the icon, not the middle");
-    assert_eq!(aim_point("tab", (0, 0, 80, 32)), (40, 16), "narrow tab keeps its centre");
+    assert_eq!(aim_point("tab", (0, 0, 80, 32)), (20, 16), "narrow tab: left quarter, never the mute icon in its middle");
+    assert_eq!(aim_point("tab", (0, 0, 40, 32)), (10, 16), "squeezed tab still left of centre");
     assert_eq!(aim_point("button", (0, 0, 240, 32)), (120, 16));
 }
 
@@ -1883,4 +1885,14 @@ fn a_background_frame_read_never_renumbers_the_list_the_model_holds() {
     let text = offer_into(&mut held, Some(listed("Ad")));
     assert_eq!(text.as_deref(), Some("[1] button \"Ad\""));
     assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "the model's ids keep pointing at the list it saw");
+}
+
+#[test]
+fn window_caption_buttons_are_named_as_window_buttons() {
+    let window = (0, 0, 1920, 1080);
+    assert_eq!(caption_button_name("button", "Close", (1874, 0, 1920, 40), window).as_deref(), Some("Close window"));
+    assert_eq!(caption_button_name("button", "Minimize", (1782, 0, 1828, 40), window).as_deref(), Some("Minimize window"));
+    assert_eq!(caption_button_name("button", "Close", (900, 500, 960, 530), window), None, "a dialog's own Close stays");
+    assert_eq!(caption_button_name("tab", "Close", (1874, 0, 1920, 40), window), None);
+    assert_eq!(caption_button_name("button", "Close tab", (1874, 0, 1920, 40), window), None);
 }

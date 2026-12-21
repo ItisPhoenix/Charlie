@@ -377,22 +377,6 @@ fn nearest_label(icons: &[crate::icon_detect::IconBox], descendants: &[UiDescend
         .collect()
 }
 
-fn monitor_for_rect(rect: Rect) -> (i32, i32, u32, u32) {
-    let cx = (i64::from(rect.0) + i64::from(rect.2)) / 2;
-    let cy = (i64::from(rect.1) + i64::from(rect.3)) / 2;
-    crate::companion::overlay_rects()
-        .into_iter()
-        .map(|(_, monitor)| monitor)
-        .find(|(mx, my, mw, mh)| {
-            cx >= i64::from(*mx)
-                && cx < i64::from(*mx) + i64::from(*mw)
-                && cy >= i64::from(*my)
-                && cy < i64::from(*my) + i64::from(*mh)
-        })
-        .or_else(crate::platform::monitors::active_monitor_rect)
-        .unwrap_or((0, 0, 1920, 1080))
-}
-
 fn compute_refined(target: &crate::act::desktop::ItemTarget, raw: Rect, monitor: (i32, i32, u32, u32)) -> Rect {
     if !might_refine(raw, target.role) {
         return raw;
@@ -440,17 +424,6 @@ pub(crate) fn refined_item_rect(id: usize, monitor: (i32, i32, u32, u32)) -> Opt
     } else {
         target.rect
     };
-    Some(cached_refine(target.generation, id, raw, || compute_refined(&target, raw, monitor)))
-}
-
-/// Follow refresh resolver: fresh raw box from the window, then the cached refinement.
-pub(crate) fn resolve_highlight_rect(id: usize) -> Option<Rect> {
-    let target = crate::act::desktop::item_target(id)?;
-    let raw = crate::act::desktop::resolve_item_rect(id)?;
-    if target.source == crate::act::desktop::ItemSource::Ground {
-        return Some(raw);
-    }
-    let monitor = monitor_for_rect(raw);
     Some(cached_refine(target.generation, id, raw, || compute_refined(&target, raw, monitor)))
 }
 

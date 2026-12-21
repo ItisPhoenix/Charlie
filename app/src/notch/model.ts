@@ -8,8 +8,8 @@ export function normalizeClosedStyle(value: unknown): ClosedStyle {
   const key = typeof value === "string" ? value.trim().toLowerCase() : "";
   return key === "line" || key === "mini" || key === "minimized" ? "line" : "clock";
 }
-export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean; real3d: boolean; livePillPos: [number, number] | null; listeningStopped: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, debugBoxes: false, glassNotch: false, real3d: true, livePillPos: null, listeningStopped: false };
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean; livePillPos: [number, number] | null; listeningStopped: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, debugBoxes: false, glassNotch: false, livePillPos: null, listeningStopped: false };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";

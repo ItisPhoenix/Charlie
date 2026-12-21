@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use super::continuous::{send_out, SessionView, Sink};
-use super::guards::{screen_paused, Activity, ScreenRequests, ScreenShare};
+use super::guards::{screen_paused, ScreenRequests, ScreenShare};
 
 const SCREEN_EVERY: Duration = Duration::from_millis(100);
 const FULL_CAPTURE_EVERY: Duration = Duration::from_millis(250);
@@ -96,6 +96,10 @@ pub(crate) fn request_screen() {
     SCREEN_REQUESTED.store(true, Ordering::Release);
 }
 
+pub(super) fn take_screen_request() -> bool {
+    SCREEN_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
 pub(super) struct LiveCapture {
     pub(super) jpeg: Option<Vec<u8>>,
     pub(super) items: Option<String>,
@@ -163,7 +167,6 @@ pub(super) async fn screen_loop(
     view: Arc<StdMutex<SessionView>>,
     owner: Arc<StdMutex<OwnerState>>,
     mut gate: crate::frame_gate::FrameGate,
-    activity: Arc<Activity>,
     share: ScreenShare,
 ) {
     let mut forced_pending = false;
@@ -188,10 +191,11 @@ pub(super) async fn screen_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if screen_paused() || activity.paused_for_screen() {
+        // The screen keeps streaming while Charlie speaks and acts, so every action is aimed at what is on screen now.
+        if screen_paused() {
             continue;
         }
-        if SCREEN_REQUESTED.swap(false, Ordering::AcqRel) {
+        if take_screen_request() {
             requests.request();
         }
         let requested = requests.take();

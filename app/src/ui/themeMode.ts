@@ -19,7 +19,7 @@ function paint(): void {
   document.documentElement.dataset.theme = resolvedTheme(current, prefersLight());
 }
 
-/** Glass finish for every Charlie surface in this window: the notch, island, floating pill, chat, captions and on-screen cards. */
+/** Glass finish for every Charlie surface in this window: the notch, island, floating pill, chat and captions. */
 export function applyGlass(on: boolean): void {
   if (typeof document !== "undefined") document.documentElement.dataset.glass = String(on);
 }

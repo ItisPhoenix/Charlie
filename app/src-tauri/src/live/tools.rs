@@ -1,17 +1,16 @@
 //! Tool-call handling for the hands-free Live session: draw, draw3d, act and delegate responses.
 
 use base64::Engine;
-use super::continuous::{emit_line, listen_state, send_out, SessionView, Sink, OWNER, TURN_ID};
+use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
 use super::guards::{delegate_result, steps_request_screen, Activity, NoActionGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
-use super::{marks, LiveOptions, ToolLedger};
-use crate::brain::{Line, TurnInput};
-use crate::draw::draw_ops::{validate_scene_3d, RawScene3d};
+use super::{LiveOptions, ToolLedger};
+use crate::brain::TurnInput;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 const MAX_REPORT_CHARS: usize = 9000;
 
@@ -60,50 +59,6 @@ pub(super) fn same_step(a: &Value, b: &Value) -> bool {
         && ["w", "h", "color", "tolerance", "duration", "until", "steps", "then", "at", "on"]
             .iter()
             .all(|key| a.get(*key) == b.get(*key))
-}
-
-fn current_candidates() -> Vec<crate::brain::judge::Candidate> {
-    crate::act::current_summary()
-        .map(|summary| {
-            summary
-                .items
-                .into_iter()
-                .map(|item| crate::brain::judge::Candidate::new(item.id, item.role, &item.name, &item.value, item.rect))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Pure-injectable check: judge done over the supplied facts and stale over the supplied current items.
-pub(super) fn check_result_with(
-    args: &Value,
-    done: impl FnOnce(&str, &str, &str, &str, &str) -> crate::brain::judge::DoneResult,
-    stale: impl FnOnce(&str, &[crate::brain::judge::Candidate]) -> bool,
-    items: &[crate::brain::judge::Candidate],
-) -> String {
-    let field = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
-    let (goal, step, before, after, evidence, plan) = (
-        field("goal"),
-        field("step"),
-        field("before"),
-        field("after"),
-        field("evidence"),
-        field("plan"),
-    );
-    let done = done(&goal, &step, &before, &after, &evidence);
-    let stale = if plan.is_empty() { false } else { stale(&plan, items) };
-    json!({ "done": done.done, "confidence": done.confidence, "stale": stale }).to_string()
-}
-
-/// Local judge check tool: done (from the supplied before/after/evidence) plus stale against the current screen list.
-pub(super) fn check_tool_result(args: &Value) -> String {
-    let items = current_candidates();
-    check_result_with(
-        args,
-        |goal, step, before, after, evidence| crate::brain::judge::done(goal, step, before, after, evidence),
-        |plan, items| crate::brain::judge::stale(plan, items),
-        &items,
-    )
 }
 
 /// Pure: `delegate` carries a non-empty task and an explicit boolean deciding whether it needs this PC's screen.
@@ -161,77 +116,6 @@ pub(super) async fn handle_tool_calls(
             continue;
         }
         match name.as_str() {
-            "draw" => {
-                let stopped = stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
-                let valid = marks(&args);
-                let result = if stopped {
-                    "Stopped.".to_string()
-                } else if valid.is_empty() {
-                    "That draw call had no valid marks.".to_string()
-                } else {
-                    let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
-                    let turn = TURN_ID.fetch_add(1, Ordering::AcqRel);
-                    let line = Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
-                    let mut index = 0;
-                    if emit_line(app, &overlay, monitor, turn, &mut index, &line).is_empty() {
-                        "That draw call had no valid marks.".to_string()
-                    } else {
-                        "shown".to_string()
-                    }
-                };
-                let response = with_scheduling(
-                    json!({ "id": id, "name": name, "response": { "result": result } }),
-                    non_blocking.then_some("SILENT"),
-                );
-                crate::lock_recovering(ledger).remember(&id, response.clone());
-                responses.push(response);
-            }
-            "draw3d" => {
-                let stopped = stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
-                let recipe = args.get("scene").cloned().unwrap_or_else(|| args.clone());
-                let validated = serde_json::from_value::<RawScene3d>(recipe).ok().and_then(|raw| validate_scene_3d(raw).ok());
-                let result = if stopped {
-                    "Stopped.".to_string()
-                } else if let Some(scene) = validated {
-                    let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
-                    let turn = TURN_ID.fetch_add(1, Ordering::AcqRel);
-                    let line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new(), task: None };
-                    let mut index = 0;
-                    emit_line(app, &overlay, monitor, turn, &mut index, &line);
-                    "shown".to_string()
-                } else {
-                    "That 3D figure recipe was not valid.".to_string()
-                };
-                let response = with_scheduling(
-                    json!({ "id": id, "name": name, "response": { "result": result } }),
-                    non_blocking.then_some("SILENT"),
-                );
-                crate::lock_recovering(ledger).remember(&id, response.clone());
-                responses.push(response);
-            }
-            "ui" => {
-                let stopped = stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
-                let ops: Vec<crate::draw::ui_kit::ValidatedUiOp> = args["ops"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value.clone()).ok())
-                    .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
-                    .take(crate::draw::ui_kit::MAX_UI_OPS)
-                    .collect();
-                let result = if stopped {
-                    "Stopped.".to_string()
-                } else if ops.is_empty() {
-                    "That UI kit call had no valid ops.".to_string()
-                } else {
-                    let (overlay, _) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
-                    let _ = app.emit_to(&overlay, "companion://ui", crate::draw::ui_kit::build_ui_payload(&ops));
-                    "shown".to_string()
-                };
-                let response = json!({ "id": id, "name": name, "response": { "result": result } });
-                crate::lock_recovering(ledger).remember(&id, response.clone());
-                responses.push(response);
-            }
             "act" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
@@ -256,7 +140,8 @@ pub(super) async fn handle_tool_calls(
                 let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
                 let generation = crate::companion::current_generation();
-                let hands = crate::act::Hands { monitor, generation, status, capture_photo: true, priority: crate::act::ActingPriority::Interactive };
+                let send_photo = matches!(options.screen.as_str(), "on_ask" | "off");
+                let hands = crate::act::Hands { monitor, generation, status, capture_photo: send_photo, priority: crate::act::ActingPriority::Interactive };
                 let task_stats = view.clone();
                 let task_sink = sink.clone();
                 let task_ledger = ledger.clone();
@@ -318,13 +203,14 @@ pub(super) async fn handle_tool_calls(
                     };
                     let body = format!("{bounded}\n\n{directive}");
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
-                    // The screen after the action goes first: the model plans its next step as soon as the result lands,
-                    // and the periodic frame tick (up to 1 s away) would leave it reasoning on the screen from before.
-                    if let Some(jpeg) = photo {
-                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                        let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
-                    }
                     let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
+                    // With periodic screen frames on, the upcoming tick already carries the changed screen; do not duplicate it per action.
+                    if send_photo {
+                        if let Some(jpeg) = photo {
+                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                            let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+                        }
+                    }
                     crate::lock_recovering(&task_ledger).remember(&task_id, response);
                     if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
                         crate::notch::emit_state(&task_app, listen_state());
@@ -332,7 +218,7 @@ pub(super) async fn handle_tool_calls(
                 });
                 super::continuous::push_task(tasks, handle);
             }
-            "check" | "assist" | "system" => {
+            "assist" | "system" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
                 }
@@ -350,10 +236,7 @@ pub(super) async fn handle_tool_calls(
                     let result = if task_name_key == "assist" {
                         crate::assist::run(&task_args).await
                     } else {
-                        tauri::async_runtime::spawn_blocking(move || match task_name_key.as_str() {
-                            "check" => check_tool_result(&task_args),
-                            _ => crate::system_tool::run(&task_args),
-                        })
+                        tauri::async_runtime::spawn_blocking(move || crate::system_tool::run(&task_args))
                         .await
                         .unwrap_or_else(|error| format!("{failure_name} failed: {error}"))
                     };
@@ -553,48 +436,6 @@ pub(super) async fn handle_tool_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brain::judge::{Candidate, DoneResult};
-
-    #[test]
-    fn check_reports_done_and_stale_from_judge() {
-        let args = json!({
-            "goal": "Save the file",
-            "step": "click Save",
-            "before": "dialog open",
-            "after": "dialog closed",
-            "evidence": "frame_region_changed",
-            "plan": "click Save then close",
-        });
-        let items = vec![Candidate::new(1, "button", "Cancel", "", (0, 0, 40, 20))];
-        let mut saw_done = false;
-        let result = check_result_with(
-            &args,
-            |goal, step, before, after, evidence| {
-                saw_done = goal == "Save the file" && step == "click Save" && before == "dialog open" && after == "dialog closed" && evidence == "frame_region_changed";
-                DoneResult { done: true, confidence: 0.92 }
-            },
-            |plan, candidates| {
-                assert_eq!(plan, "click Save then close");
-                assert_eq!(candidates.len(), 1);
-                true
-            },
-            &items,
-        );
-        assert!(saw_done);
-        let parsed: Value = serde_json::from_str(&result).expect("check json");
-        assert_eq!(parsed["done"], true);
-        assert_eq!(parsed["stale"], true);
-        assert!((parsed["confidence"].as_f64().unwrap_or_default() - 0.92).abs() < 0.001);
-        let no_plan = check_result_with(
-            &json!({ "goal": "g", "step": "s", "before": "b", "after": "a", "evidence": "e" }),
-            |_, _, _, _, _| DoneResult { done: false, confidence: 0.1 },
-            |_, _| panic!("empty plan must not call stale"),
-            &[],
-        );
-        let parsed: Value = serde_json::from_str(&no_plan).unwrap();
-        assert_eq!(parsed["done"], false);
-        assert_eq!(parsed["stale"], false);
-    }
 
     #[test]
     fn delegate_args_require_task_and_explicit_needs_screen() {
@@ -606,24 +447,23 @@ mod tests {
     }
 }
 
-/// What the model is told after an act result. A finished plan is not a finished task: games, challenges and other
-/// multi-step work go on from the new screen without waiting for the user to say "continue".
+/// What the model is told after an act result: a finished plan ends the request, except a goal the user set
+/// (win, finish, complete), which goes on round by round without waiting for "continue".
 fn act_directive(failed: bool) -> &'static str {
     if failed {
         "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
     } else {
-        "Plan finished. Look at the screen now: if the user's task is not done yet (a game, a challenge, more steps), call act again at once with the next plan and keep going until it is done; never wait for the user to say continue. Do not repeat steps that already worked. When the task is done, stay silent unless the user asked a question."
+        "Plan finished. Do not call act again for this request unless the user set a goal that needs more rounds (win, finish, complete); then send the next plan without waiting for them to say continue. Stay silent unless the user asked a question."
     }
 }
 
 #[cfg(test)]
 mod act_directive_tests {
     #[test]
-    fn a_finished_plan_keeps_going_until_the_task_is_done() {
+    fn a_finished_plan_ends_the_request_unless_the_user_set_a_goal() {
         let done = super::act_directive(false);
-        assert!(done.contains("call act again at once"));
-        assert!(done.contains("never wait for the user to say continue"));
-        assert!(!done.contains("Do not call act again"));
+        assert!(done.starts_with("Plan finished. Do not call act again for this request"), "a plain command ends after one plan");
+        assert!(done.contains("without waiting for them to say continue"), "a goal the user set keeps going");
         assert!(super::act_directive(true).contains("failure"));
     }
 }
