@@ -17,6 +17,7 @@ pub mod providers;
 pub use cli::Provider;
 
 const PROMPT: &str = concat!(include_str!("prompt_core.md"), "\n\n", include_str!("prompt.md"));
+const PROMPT_COMPACT: &str = include_str!("prompt_compact.md");
 const KEY_FILE: &str = "brain.key";
 const LIVE_KEY_FILE: &str = "live.key";
 const SETTINGS_FILE: &str = "brain.json";
@@ -81,6 +82,10 @@ pub struct BrainSettings {
     pub live_screen: String,
     pub audio_output: String,
     pub delegate_hermes: bool,
+    /// Optional keyless OpenAI-compatible vision endpoint used for picture grounding regardless of main brain.
+    pub pointer_url: String,
+    /// Model id sent to `pointer_url` for picture grounding; empty disables the pointer model.
+    pub pointer_model: String,
     /// Derived from `brain_kind` for the still-legacy Gemini Live supervisor; never serialized.
     #[serde(skip)]
     pub mode: Mode,
@@ -107,6 +112,8 @@ impl Default for BrainSettings {
             live_screen: DEFAULT_LIVE_SCREEN.to_string(),
             audio_output: DEFAULT_AUDIO_OUTPUT.to_string(),
             delegate_hermes: false,
+            pointer_url: String::new(),
+            pointer_model: String::new(),
             mode: Mode::Classic,
         }
     }
@@ -152,6 +159,10 @@ struct StoredSettings {
     audio_output: Option<String>,
     #[serde(default)]
     delegate_hermes: Option<bool>,
+    #[serde(default)]
+    pointer_url: String,
+    #[serde(default)]
+    pointer_model: String,
 }
 
 impl StoredSettings {
@@ -176,6 +187,8 @@ impl StoredSettings {
             live_screen: normalize_live_screen(self.live_screen.as_deref()),
             audio_output: normalize_audio_output(self.audio_output.as_deref()),
             delegate_hermes: self.delegate_hermes.unwrap_or(hermes_configured),
+            pointer_url: self.pointer_url,
+            pointer_model: self.pointer_model,
             mode: brain_kind.legacy_mode(),
         }
     }
@@ -294,10 +307,6 @@ pub(crate) struct Line {
     pub draw: Vec<RawDrawOp>,
     /// Steps to run on the PC after the reply (Classic only; Live acts through its tool).
     pub act: Vec<Value>,
-    /// Validated 3D figure scenes shown while the sentence is spoken.
-    pub scene: Vec<draw_ops::ValidatedScene3d>,
-    /// Validated Live UI kit ops (note, card, chart, steps, object3d).
-    pub ui: Vec<crate::draw::ui_kit::ValidatedUiOp>,
     /// Optional short follow-up suggestions.
     pub next: Vec<String>,
     /// Long-task action: one local-executor job with goal, optional checklist and needed data.
@@ -408,102 +417,6 @@ pub(crate) fn reply_schema() -> Value {
         "required": ["kind"],
         "additionalProperties": false,
     });
-    let vec3 = json!({ "type": "array", "items": number, "minItems": 3, "maxItems": 3 });
-    let pair = json!({ "type": "array", "items": number, "minItems": 2, "maxItems": 2 });
-    let hole = json!({
-        "type": "object",
-        "properties": { "x": number, "y": number, "r": number, "points": { "type": "array", "items": pair } },
-        "additionalProperties": false,
-    });
-    let outline_step = json!({
-        "type": "object",
-        "properties": {
-            "x": number, "y": number,
-            "arc": { "type": "object", "properties": { "x": number, "y": number, "r": number, "from": number, "to": number }, "required": ["x", "y", "r", "from", "to"], "additionalProperties": false },
-        },
-        "additionalProperties": false,
-    });
-    let part = json!({
-        "type": "object",
-        "properties": {
-            "shape": { "type": "string", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube", "rounded_box", "capsule", "gear", "shape"] },
-            "pos": vec3, "rot": vec3, "scale": vec3,
-            "color": text, "outline": { "type": "boolean" },
-            "material": { "type": "string", "enum": ["metal", "brushed", "plastic", "gloss", "glass", "rubber", "matte", "glow"] },
-            "profile": { "type": "array", "items": pair },
-            "path": { "type": "array", "items": vec3 },
-            "holes": { "type": "array", "items": hole },
-            "bevel": { "type": "object", "properties": { "size": number, "segments": { "type": "integer" } }, "additionalProperties": false },
-            "depth": number, "radius": number, "teeth": { "type": "integer" },
-            "outer_radius": number, "inner_radius": number, "hole_radius": number,
-            "outline2d": { "type": "array", "items": outline_step },
-            "lathe": { "type": "boolean" }, "parent": { "type": "integer" }, "subtract": { "type": "boolean" },
-        },
-        "required": ["shape"],
-        "additionalProperties": false,
-    });
-    let scene_label = json!({
-        "type": "object",
-        "properties": { "pos": vec3, "text": text, "part": { "type": "integer" }, "say": text },
-        "required": ["text"],
-        "additionalProperties": false,
-    });
-    let scene = json!({
-        "type": "object",
-        "properties": {
-            "parts": { "type": "array", "items": part },
-            "labels": { "type": "array", "items": scene_label },
-            "clear": { "type": "boolean" },
-            "mode": { "type": "string", "enum": ["studio", "davinci"] },
-            "x": number, "y": number, "w": number, "h": number, "spin_y": number,
-            "title": text, "ttl_ms": { "type": "integer" },
-            "anchor": { "type": "object", "properties": { "id": { "type": "integer" }, "x": number, "y": number, "w": number, "h": number }, "additionalProperties": false },
-        },
-        "required": ["parts"],
-        "additionalProperties": false,
-    });
-    let ui_label = json!({
-        "type": "object",
-        "properties": { "text": text, "pos": vec3, "part": { "type": "integer" }, "say": text },
-        "required": ["text"],
-        "additionalProperties": false,
-    });
-    let ui_step = json!({ "type": "object", "properties": { "text": text, "detail": text }, "required": ["text"], "additionalProperties": false });
-    let ui_check = json!({ "type": "object", "properties": { "text": text, "done": { "type": "boolean" } }, "required": ["text"], "additionalProperties": false });
-    let ui_row = json!({ "type": "object", "properties": { "label": text, "value": text }, "additionalProperties": false });
-    let ui_image = json!({ "type": "object", "properties": { "x": number, "y": number, "w": number, "h": number }, "required": ["x", "y", "w", "h"], "additionalProperties": false });
-    let ui_data = json!({
-        "type": "object",
-        "properties": {
-            "title": text, "text": text,
-            "bullets": { "type": "array", "items": text },
-            "checklist": { "type": "array", "items": ui_check },
-            "pinned": { "type": "boolean" },
-            "rows": { "type": "array", "items": ui_row },
-            "image": ui_image,
-            "sources": { "type": "array", "items": text },
-            "kind": { "type": "string", "enum": ["bar", "line", "pie", "donut", "area"] },
-            "labels": { "type": "array", "items": ui_label },
-            "values": { "type": "array", "items": number },
-            "units": text,
-            "steps": { "type": "array", "items": ui_step },
-            "parts": { "type": "array", "items": part },
-            "mode": { "type": "string", "enum": ["studio", "davinci"] },
-            "spin_y": number,
-        },
-        "additionalProperties": false,
-    });
-    let ui_op = json!({
-        "type": "object",
-        "properties": {
-            "op": { "type": "string", "enum": ["create", "update", "append", "remove", "focus"] },
-            "id": text,
-            "component": { "type": "string", "enum": ["note", "card", "chart", "steps", "object3d"] },
-            "data": ui_data,
-        },
-        "required": ["op", "id"],
-        "additionalProperties": false,
-    });
     let region = json!({
         "type": "object",
         "properties": { "x": number, "y": number, "w": number, "h": number },
@@ -590,8 +503,6 @@ pub(crate) fn reply_schema() -> Value {
         "properties": {
             "say": text,
             "draw": { "type": "array", "items": mark },
-            "scene3d": { "type": "array", "items": scene },
-            "ui": { "type": "array", "items": ui_op },
             "act": { "type": "array", "items": step },
             "task": task,
             "next": { "type": "array", "items": text },
@@ -689,6 +600,12 @@ pub(crate) fn schema_refused(status: u16, body: &str) -> bool {
     lower.contains("response_format") || lower.contains("json_schema") || lower.contains("json schema")
 }
 
+fn language_instruction(code: &str) -> String {
+    let trimmed = code.trim().to_ascii_lowercase();
+    let lang = if trimmed.is_empty() || trimmed == "auto" { "en" } else { trimmed.as_str() };
+    format!("Always reply in language code '{lang}' unless the user explicitly asks for another language.")
+}
+
 fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &str, local: bool) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     // Classic voice is transcribed locally before this point; endpoints get text, screenshot and screen items only.
@@ -704,7 +621,11 @@ fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &st
     if let Some(jpeg) = &input.jpeg {
         content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }));
     }
-    let mut system = PROMPT.to_string();
+    let mut system = (if local { PROMPT_COMPACT } else { PROMPT }).to_string();
+    if local {
+        system.push_str("\n\n");
+        system.push_str(&language_instruction(&crate::dictation::configured_language()));
+    }
     if !capabilities.trim().is_empty() {
         system.push_str("\n\n");
         system.push_str(capabilities.trim());
@@ -787,7 +708,52 @@ impl Lines {
     }
 }
 
-/// A grammar line, or plain prose spoken as-is when the model ignores the grammar; fences and blanks are dropped.
+/// Strips model control tokens, markup tags, markdown fences, and JSON/option fragments so only spoken prose remains.
+pub(crate) fn sanitize_say_text(raw: &str) -> String {
+    let without_code = crate::tts_text::strip_code(raw);
+    let mut stripped = String::with_capacity(without_code.len());
+    let mut rest = without_code.as_str();
+    while let Some(open) = rest.find('<') {
+        stripped.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            let tag = after[..close].trim();
+            let is_markup = tag.starts_with('/')
+                || tag.starts_with('|')
+                || tag.ends_with('|')
+                || tag.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+            if is_markup {
+                rest = &after[close + 1..];
+                stripped.push(' ');
+                continue;
+            }
+        }
+        stripped.push('<');
+        rest = after;
+    }
+    stripped.push_str(rest);
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_markup_or_json_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('{')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with(']')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("- [")
+        || trimmed.starts_with("* [")
+        || trimmed.contains("\"say\":")
+        || trimmed.contains("\"act\":")
+        || trimmed.contains("\"draw\":")
+        || trimmed.contains("\"next\":")
+        || trimmed.contains("\"task\":")
+        || trimmed.contains("\"action\":")
+        || trimmed.starts_with("<|")
+}
+
+/// A grammar line, or plain prose spoken as-is when the model ignores the grammar; fences, markup and JSON fragments are dropped.
 pub(crate) fn parse_line(raw: &str) -> Option<Line> {
     let line = raw.trim();
     if line.is_empty() || line.starts_with("```") {
@@ -801,10 +767,6 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
         draw: Vec<Value>,
         #[serde(default)]
         act: Vec<Value>,
-        #[serde(default, alias = "figure3d")]
-        scene3d: Vec<Value>,
-        #[serde(default)]
-        ui: Vec<Value>,
         #[serde(default)]
         next: Vec<String>,
         #[serde(default)]
@@ -815,39 +777,29 @@ pub(crate) fn parse_line(raw: &str) -> Option<Line> {
             // One malformed mark never costs the sentence it rides with, but an all-invalid draw list is not visible output.
             let draw: Vec<RawDrawOp> = wire.draw.into_iter().filter_map(|op| serde_json::from_value(op).ok()).filter(draw_ops::raw_mark_is_plausible).collect();
             let has_draw = !draw.is_empty();
-            let scene: Vec<draw_ops::ValidatedScene3d> = wire
-                .scene3d
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<draw_ops::RawScene3d>(value).ok())
-                .filter_map(|raw| draw_ops::validate_scene_3d(raw).ok())
-                .collect();
-            let ui: Vec<crate::draw::ui_kit::ValidatedUiOp> = wire
-                .ui
-                .into_iter()
-                .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value).ok())
-                .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
-                .take(crate::draw::ui_kit::MAX_UI_OPS)
-                .collect();
             let next: Vec<String> = wire
                 .next
                 .into_iter()
-                .map(|item| item.trim().chars().take(80).collect::<String>())
+                .map(|item| sanitize_say_text(&item).chars().take(80).collect::<String>())
                 .filter(|item| !item.is_empty())
                 .take(4)
                 .collect();
             let task = wire.task.and_then(|value| crate::executor::TaskSpec::parse(&value).ok());
-            (!wire.say.trim().is_empty() || has_draw || !wire.act.is_empty() || !scene.is_empty() || !ui.is_empty() || task.is_some()).then(|| Line {
-                say: wire.say.trim().to_string(),
+            let say = sanitize_say_text(&wire.say);
+            (!say.is_empty() || has_draw || !wire.act.is_empty() || task.is_some()).then(|| Line {
+                say,
                 draw,
                 act: wire.act,
-                scene,
-                ui,
                 next,
                 task,
             })
         }
-        Err(_) if line.starts_with('{') || !line.chars().any(char::is_alphanumeric) => None,
-        Err(_) => Some(Line { say: line.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None }),
+        Err(_) if looks_like_markup_or_json_line(line) || !line.chars().any(char::is_alphanumeric) => None,
+        Err(_) => {
+            let say = sanitize_say_text(line);
+            (!say.is_empty() && say.chars().any(char::is_alphanumeric))
+                .then(|| Line { say, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None })
+        }
     }
 }
 
@@ -868,9 +820,9 @@ pub(crate) fn draw_payload(ops: Vec<RawDrawOp>, group: &str) -> Option<Value> {
     (!ops.is_empty()).then(|| draw_ops::build_draw_payload(&ops, group))
 }
 
-/// A Classic line is shown or spoken when it carries a sentence, marks, a 3D scene or UI kit ops; act-only lines just run steps.
+/// A Classic line is shown or spoken when it carries a sentence or pointer marks; act-only lines just run steps.
 fn has_visible_output(line: &Line) -> bool {
-    !line.say.is_empty() || !line.draw.is_empty() || !line.scene.is_empty() || !line.ui.is_empty()
+    !line.say.is_empty() || !line.draw.is_empty()
 }
 
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -922,10 +874,51 @@ pub(crate) async fn get_json(url: &str, (name, value): (&str, String)) -> Result
     checked(sent).await?.json().await.map_err(|e| e.to_string())
 }
 
+pub(crate) async fn post_json(url: &str, (name, value): (&str, String), body: &Value) -> Result<Value, String> {
+    let sent = http().post(url).header(name, value.trim()).json(body).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    checked(sent).await?.json().await.map_err(|e| e.to_string())
+}
+
+/// Parses `brain.key` plaintext as either a per-origin JSON map or a legacy single key string.
+pub(crate) fn parse_key_store(raw: &str, legacy_origin: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed) {
+            return map
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let key = v.trim().to_string();
+                    (!k.is_empty() && !key.is_empty()).then_some((k, key))
+                })
+                .collect();
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    if let Some(orig) = legacy_origin.filter(|o| !o.is_empty()) {
+        map.insert(orig.to_string(), trimmed.to_string());
+    }
+    map
+}
+
+fn load_key_store(app: &AppHandle) -> std::collections::BTreeMap<String, String> {
+    let Ok(dir) = data_dir(app) else { return std::collections::BTreeMap::new() };
+    let Ok(sealed) = std::fs::read(dir.join(KEY_FILE)) else { return std::collections::BTreeMap::new() };
+    let Ok(raw) = crate::platform::keystore::dpapi_unprotect(&sealed) else { return std::collections::BTreeMap::new() };
+    let Ok(text) = String::from_utf8(raw) else { return std::collections::BTreeMap::new() };
+    let prev_origin = origin(&load_settings(app).base_url);
+    parse_key_store(&text, prev_origin.as_deref())
+}
+
+fn load_key_for(app: &AppHandle, base_url: &str) -> Option<String> {
+    let orig = origin(base_url)?;
+    load_key_store(app).remove(&orig).filter(|key| !key.is_empty())
+}
+
 fn load_key(app: &AppHandle) -> Option<String> {
-    let sealed = std::fs::read(data_dir(app).ok()?.join(KEY_FILE)).ok()?;
-    let raw = crate::platform::keystore::dpapi_unprotect(&sealed).ok()?;
-    String::from_utf8(raw).ok().filter(|key| !key.is_empty())
+    load_key_for(app, &load_settings(app).base_url)
 }
 
 fn load_live_key(app: &AppHandle) -> Option<String> {
@@ -947,17 +940,19 @@ fn save(app: &AppHandle, settings: &BrainSettings, key: Option<&str>) -> Result<
     use crate::platform::keystore::{atomic_write, dpapi_protect, restrict_file_acl};
     let dir = data_dir(app)?;
     let path = dir.join(KEY_FILE);
-    match key {
-        Some(key) => {
-            let sealed = dpapi_protect(key.trim().as_bytes()).map_err(|e| format!("{e:?}"))?;
+    // Store keys keyed by origin so switching providers never deletes another provider's key
+    // while still ensuring a key is only ever sent to the host it was saved for.
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        // A key with no parseable address would be dropped silently and look saved; refuse instead.
+        let orig = origin(&settings.base_url).ok_or("Set a valid address before saving a key.")?;
+        {
+            let mut store = load_key_store(app);
+            store.insert(orig, key.to_string());
+            let encoded = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
+            let sealed = dpapi_protect(&encoded).map_err(|e| format!("{e:?}"))?;
             atomic_write(&path, &sealed).map_err(|e| format!("{e:?}"))?;
             restrict_file_acl(&path)?;
         }
-        // A key belongs to the host it was entered for; moving to another host forgets it rather than sending it there.
-        None if origin(&load_settings(app).base_url) != origin(&settings.base_url) => {
-            let _ = std::fs::remove_file(&path);
-        }
-        None => {}
     }
     let json = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     atomic_write(&dir.join(SETTINGS_FILE), &json).map_err(|e| format!("{e:?}"))?;
@@ -1066,7 +1061,35 @@ pub(crate) fn parse_grid_cell(content: &str, cells: u32) -> Result<u32, String> 
     Ok(cell)
 }
 
-/// Asks the configured cloud or local OpenAI-compatible vision brain which numbered grid cell holds the target.
+/// Chosen OpenAI-compatible endpoint, model, optional API key, and whether it came from the pointer model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridEndpoint {
+    base: String,
+    model: String,
+    key: Option<String>,
+    is_pointer: bool,
+}
+
+fn grid_endpoint(settings: &BrainSettings, saved_key: impl FnOnce() -> Option<String>) -> Result<GridEndpoint, String> {
+    let pointer_url = settings.pointer_url.trim();
+    let pointer_model = settings.pointer_model.trim();
+    if !pointer_url.is_empty() && !pointer_model.is_empty() {
+        let base = endpoint(pointer_url)?;
+        return Ok(GridEndpoint { base, model: pointer_model.to_string(), key: None, is_pointer: true });
+    }
+    if settings.provider != Provider::Compatible || !matches!(settings.brain_kind, BrainKind::Cloud | BrainKind::Local) {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let model = settings.model.trim();
+    if model.is_empty() || settings.base_url.trim().is_empty() {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let base = endpoint(&settings.base_url)?;
+    let key = (origin(&settings.base_url) == origin(&base)).then(saved_key).flatten();
+    Ok(GridEndpoint { base, model: model.to_string(), key, is_pointer: false })
+}
+
+/// Asks the configured pointer model, or else the cloud/local OpenAI-compatible vision brain, which numbered grid cell holds the target.
 pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: &[u8]) -> Result<u32, String> {
     let cells = columns
         .checked_mul(rows)
@@ -1077,15 +1100,11 @@ pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: 
     }
     let app = crate::app_handle().ok_or("the brain is not available")?;
     let settings = load_settings(app);
-    if settings.provider != Provider::Compatible || !matches!(settings.brain_kind, BrainKind::Cloud | BrainKind::Local) {
-        return Err("the configured brain cannot pick a picture grid cell".into());
-    }
-    let model = settings.model.trim();
-    if model.is_empty() || settings.base_url.trim().is_empty() {
-        return Err("the configured brain cannot pick a picture grid cell".into());
-    }
-    let base = endpoint(&settings.base_url)?;
-    let key = (origin(&settings.base_url) == origin(&base)).then(|| load_key(app)).flatten();
+    let chosen = grid_endpoint(&settings, || load_key(app))?;
+    let base = chosen.base;
+    let model = chosen.model;
+    let key = chosen.key;
+    let is_pointer = chosen.is_pointer;
     let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let prompt = format!(
         "The image shows a target window with a numbered grid of {columns} columns and {rows} rows. Cells are numbered 1 to {cells}, left to right, top to bottom. Which single numbered cell contains \"{}\"? Reply with only that cell number.",
@@ -1119,23 +1138,149 @@ pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: 
         .timeout(std::time::Duration::from_secs(15))
         .json(&body);
     let request = with_key(request, key, &base);
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("could not reach the brain: {}", redact(&error.to_string())))?;
+    let response = request.send().await.map_err(|error| {
+        if is_pointer {
+            format!("the pointer model is unavailable: {}", redact(&error.to_string()))
+        } else {
+            format!("could not reach the brain: {}", redact(&error.to_string()))
+        }
+    })?;
     if !response.status().is_success() {
-        return Err(refusal(response).await.message);
+        let message = refusal(response).await.message;
+        return Err(if is_pointer {
+            format!("the pointer model is unavailable: {message}")
+        } else {
+            message
+        });
     }
-    let reply: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("the brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let reply: Value = response.json().await.map_err(|error| {
+        if is_pointer {
+            format!("the pointer model is unavailable: {}", redact(&error.to_string()))
+        } else {
+            format!("the brain answered unreadable JSON: {}", redact(&error.to_string()))
+        }
+    })?;
     let content = reply
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
-        .ok_or_else(|| "the brain did not answer with a grid cell".to_string())?;
+        .ok_or_else(|| {
+            if is_pointer {
+                "the pointer model is unavailable: did not answer with a grid cell".to_string()
+            } else {
+                "the brain did not answer with a grid cell".to_string()
+            }
+        })?;
     parse_grid_cell(content, cells)
+}
+
+/// Parses a pointer model's 0..=1000 coordinate reply: UI-TARS `click(start_box='(x,y)')` or plain `(x,y)`.
+pub(crate) fn parse_pointer_point(reply: &str) -> Option<(f64, f64)> {
+    let text = reply.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Prefer an explicit start_box='(x,y)' / start_box="(x,y)" payload when present.
+    let candidate = if let Some(idx) = text.find("start_box") {
+        let after = &text[idx + "start_box".len()..];
+        extract_paren_pair(after)
+    } else {
+        extract_paren_pair(text)
+    }?;
+    let mut parts = candidate.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if x.is_finite() && y.is_finite() && (0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y) {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+fn extract_paren_pair(text: &str) -> Option<&str> {
+    let start = text.find('(')?;
+    let rest = &text[start + 1..];
+    let end = rest.find(')')?;
+    Some(rest[..end].trim())
+}
+
+/// True when both `pointer_url` and `pointer_model` are configured in brain settings.
+pub(crate) fn pointer_model_configured() -> bool {
+    let Some(app) = crate::app_handle() else {
+        return false;
+    };
+    let settings = load_settings(app);
+    !settings.pointer_url.trim().is_empty() && !settings.pointer_model.trim().is_empty()
+}
+
+/// Asks only the explicitly configured pointer model for the exact 0..=1000 point of `target` inside a cropped frame.
+pub(crate) async fn refine_pointer_point(
+    target: &str,
+    jpeg: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(f64, f64), String> {
+    if jpeg.is_empty() {
+        return Err("no crop screenshot is available".into());
+    }
+    let app = crate::app_handle().ok_or("the brain is not available")?;
+    let settings = load_settings(app);
+    let chosen = grid_endpoint(&settings, || None)?;
+    if !chosen.is_pointer {
+        return Err("no pointer model is configured".into());
+    }
+    let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let prompt = format!(
+        "Locate \"{}\". Reply with only click(start_box='(x,y)') using coordinates from 0 to 1000 inside this image.",
+        target.trim()
+    );
+    let mut body = json!({
+        "model": chosen.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Find the exact center of the described target in the cropped image. Reply with only click(start_box='(x,y)') in 0-1000 coordinates."
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+                ]
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 64,
+        "stream": false
+    });
+    if is_local_endpoint(&chosen.base) {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let request = http()
+        .post(format!("{}/chat/completions", chosen.base))
+        .timeout(timeout)
+        .json(&body);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    if !response.status().is_success() {
+        let message = refusal(response).await.message;
+        return Err(format!("the pointer model is unavailable: {message}"));
+    }
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .ok_or_else(|| "the pointer model did not answer with coordinates".to_string())?;
+    parse_pointer_point(content).ok_or_else(|| "the pointer model did not answer with valid coordinates".to_string())
 }
 
 /// Builds the user message parts after an act round, gated so an unchanged screen sends text only.
@@ -1344,7 +1489,7 @@ where
                 let done = if said.trim().is_empty() { "did what I could" } else { said.trim() };
                 let report = crate::act::round_cap_report(done, &leftover);
                 spoken += 1;
-                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                on_line(Line { say: report, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
             }
             break;
         }
@@ -1382,12 +1527,37 @@ Keep to 1 to 8 steps for the current sub-goal. Optional per-step \"expect\" is t
 Add \"need_data\":[\"field\"] when form fields are still needed. \
 Never plan typing a password, card number or CAPTCHA; return {\"steps\":[],\"needs_manual\":true} instead.";
 
-/// Asks the active text brain (or Gemini Live's configured backup brain) for the next few task steps.
+/// Gemini text model used when the task brain is rate-limited and a Gemini Live key is saved.
+const TASK_FALLBACK_MODEL: &str = "gemini-2.5-flash";
+
+/// Pure: whether a brain error is a rate limit or spent quota, where another brain can still answer.
+pub(crate) fn is_rate_limited(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["429", "too many requests", "rate limit", "quota", "usage limit", "limit reached"].iter().any(|hint| lower.contains(hint))
+}
+
+/// Asks the active text brain (or Gemini Live's configured backup brain) for the next few task steps; when that
+/// brain is rate-limited, Gemini answers with the saved Live key instead of failing the task.
 pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<String, String> {
     let settings = load_settings(app);
+    let error = match plan_with_brain(app, &settings, prompt).await {
+        Err(error) if is_rate_limited(&error) => error,
+        answered => return answered,
+    };
+    let already_gemini = origin(&settings.base_url) == origin(GOOGLE);
+    let Some(key) = load_live_key(app).filter(|_| !already_gemini) else {
+        return Err(error);
+    };
+    let base = format!("{GOOGLE}/v1beta/openai");
+    plan_compatible(&base, TASK_FALLBACK_MODEL, Some(key), false, prompt)
+        .await
+        .map_err(|fallback| format!("{error} Gemini could not take over either: {fallback}"))
+}
+
+async fn plan_with_brain(app: &AppHandle, settings: &BrainSettings, prompt: &str) -> Result<String, String> {
     let mut effective = settings.clone();
     if effective.brain_kind == BrainKind::GeminiLive {
-        let choice = adapter::configured_backup(&settings).ok_or_else(|| {
+        let choice = adapter::configured_backup(settings).ok_or_else(|| {
             "Long tasks need a backup brain: choose one in Settings, Brain, Long tasks and backup.".to_string()
         })?;
         effective.brain_kind = choice.kind;
@@ -1403,37 +1573,7 @@ pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<
             }
             let key = (origin(&effective.base_url) == origin(&base)).then(|| load_key(app)).flatten();
             let local = is_local_endpoint(&base) || effective.brain_kind == BrainKind::Local;
-            let mut body = json!({
-                "model": effective.model,
-                "messages": [
-                    { "role": "system", "content": TASK_PLANNER_SYSTEM },
-                    { "role": "user", "content": prompt },
-                ],
-                "max_tokens": if local { 700 } else { 1200 },
-                "stream": false,
-                "temperature": 0,
-            });
-            if local {
-                body["reasoning_effort"] = json!("none");
-                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-            }
-            let timeout = std::time::Duration::from_secs(if local { 30 } else { 45 });
-            let request = http().post(format!("{base}/chat/completions")).timeout(timeout).json(&body);
-            let response = with_key(request, key, &base)
-                .send()
-                .await
-                .map_err(|error| format!("Could not reach the brain: {}", redact(&error.to_string())))?;
-            let response = checked(response).await?;
-            let reply: Value = response
-                .json()
-                .await
-                .map_err(|error| format!("The brain answered unreadable JSON: {}", redact(&error.to_string())))?;
-            let content = reply
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
-                .ok_or_else(|| "The brain did not answer with a task plan.".to_string())?;
-            Ok(content.to_string())
+            plan_compatible(&base, &effective.model, key, local, prompt).await
         }
         BrainKind::Cli => {
             if effective.provider == Provider::Compatible {
@@ -1448,17 +1588,89 @@ pub(crate) async fn complete_task_plan(app: &AppHandle, prompt: &str) -> Result<
     }
 }
 
-/// Classic voice transcript: one local STT pass before any brain request.
+/// One task-plan request to an OpenAI-compatible endpoint.
+async fn plan_compatible(base: &str, model: &str, key: Option<String>, local: bool, prompt: &str) -> Result<String, String> {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": TASK_PLANNER_SYSTEM },
+            { "role": "user", "content": prompt },
+        ],
+        "max_tokens": if local { 700 } else { 1200 },
+        "stream": false,
+        "temperature": 0,
+    });
+    if local {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let timeout = std::time::Duration::from_secs(if local { 30 } else { 45 });
+    let request = http().post(format!("{base}/chat/completions")).timeout(timeout).json(&body);
+    let response = with_key(request, key, base)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the brain: {}", redact(&error.to_string())))?;
+    let response = checked(response).await?;
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("The brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .ok_or_else(|| "The brain did not answer with a task plan.".to_string())?;
+    Ok(content.to_string())
+}
+
+/// Returns the last 3 characters of a saved key for display, or None when empty.
+pub(crate) fn key_tail(key: Option<&str>) -> Option<String> {
+    let trimmed = key?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = chars.len().saturating_sub(3);
+    Some(chars[start..].iter().collect())
+}
+
+/// Pure: drops transcripts that are empty, under 2 real words (except known voice commands), or mostly non-letters before they reach any brain.
+pub(crate) fn clean_transcript(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if crate::listen::parse_voice_command(trimmed).is_some() {
+        return Some(trimmed.to_string());
+    }
+    let real_words = trimmed.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).count();
+    if real_words < 2 {
+        return None;
+    }
+    let mut letters = 0usize;
+    let mut non_space = 0usize;
+    for ch in trimmed.chars() {
+        if !ch.is_whitespace() {
+            non_space += 1;
+            if ch.is_alphabetic() {
+                letters += 1;
+            }
+        }
+    }
+    if non_space == 0 || letters * 2 <= non_space {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Classic voice transcript: one local STT pass, word-fix dictionary, then noise filtering before any brain request.
 pub(crate) async fn transcribe_wav(wav: Vec<u8>) -> Result<String, String> {
     if !crate::voice::stt_installed() {
         return Err("Download local speech-to-text in Settings → Downloads to ask by voice.".into());
     }
     let text = tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe_wav(&wav)).await.map_err(|error| error.to_string())??;
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("I couldn't make out the question; try again a little closer to the microphone.".into());
-    }
-    Ok(text)
+    let fixed = crate::dictation::apply_word_fixes(&text);
+    clean_transcript(&fixed).ok_or_else(|| "I couldn't make out the question; try again a little closer to the microphone.".into())
 }
 
 #[derive(Serialize)]
@@ -1467,13 +1679,29 @@ pub struct BrainView {
     settings: BrainSettings,
     has_key: bool,
     has_live_key: bool,
+    key_tail: Option<String>,
+    live_key_tail: Option<String>,
+    key_tails: std::collections::BTreeMap<String, String>,
 }
 
 #[tauri::command]
 pub fn brain_settings(app: AppHandle) -> BrainView {
     let settings = load_settings(&app);
-    let has_live_key = load_live_key(&app).is_some() || (origin(&settings.base_url).as_deref() == Some(GOOGLE) && load_key(&app).is_some());
-    BrainView { settings, has_key: load_key(&app).is_some(), has_live_key }
+    let store = load_key_store(&app);
+    let key = origin(&settings.base_url).and_then(|o| store.get(&o).cloned()).filter(|k| !k.is_empty());
+    let live_key = load_live_key(&app).or_else(|| store.get(GOOGLE).cloned().filter(|k| !k.is_empty()));
+    let key_tails = store
+        .into_iter()
+        .filter_map(|(orig, val)| key_tail(Some(&val)).map(|tail| (orig, tail)))
+        .collect();
+    BrainView {
+        settings,
+        has_key: key.is_some(),
+        has_live_key: live_key.is_some(),
+        key_tail: key_tail(key.as_deref()),
+        live_key_tail: key_tail(live_key.as_deref()),
+        key_tails,
+    }
 }
 
 /// The endpoint URL hidden for Gemini Live and CLI keeps the previous valid URL instead of an invalid page value.
@@ -1514,10 +1742,24 @@ pub fn brain_save(
     live_screen: Option<String>,
     audio_output: Option<String>,
     delegate_hermes: Option<bool>,
+    pointer_url: Option<String>,
+    pointer_model: Option<String>,
 ) -> Result<(), String> {
     crate::require_window(&window, &["island", "onboarding"])?;
     let previous = load_settings(&app);
     let base_url = resolve_base_url(&previous.base_url, &base_url, brain_kind, provider)?;
+    let pointer_url = match pointer_url {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                endpoint(trimmed)?
+            }
+        }
+        None => previous.pointer_url,
+    };
+    let pointer_model = pointer_model.map(|value| value.trim().to_string()).unwrap_or(previous.pointer_model);
     if let Some(live) = live_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         save_live_key(&app, live)?;
     }
@@ -1544,9 +1786,79 @@ pub fn brain_save(
         live_screen: live_screen.as_deref().map_or(previous.live_screen, |value| normalize_live_screen(Some(value))),
         audio_output: audio_output.as_deref().map_or(previous.audio_output, |value| normalize_audio_output(Some(value))),
         delegate_hermes: delegate_hermes.unwrap_or(previous.delegate_hermes),
+        pointer_url,
+        pointer_model,
         mode: brain_kind.legacy_mode(),
     };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
+}
+
+/// Sends a tiny 1x1 JPEG prompt to the pointer model endpoint with a 5 s timeout.
+#[tauri::command]
+pub async fn pointer_model_test(url: String, model: String) -> PingResult {
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let trimmed_url = url.trim();
+    let trimmed_model = model.trim();
+    if trimmed_url.is_empty() || trimmed_model.is_empty() {
+        return PingResult::failed(0, "Enter both a pointer model URL and model name.");
+    }
+    let base = match endpoint(trimmed_url) {
+        Ok(base) => base,
+        Err(error) => return PingResult::failed(elapsed(), error),
+    };
+    let rgba = [128u8, 128, 128, 255];
+    let jpeg = match crate::platform::capture_dxgi::jpeg_encode_rgba(&rgba, 1, 1) {
+        Ok(jpeg) => jpeg,
+        Err(error) => return PingResult::failed(elapsed(), error),
+    };
+    let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut body = json!({
+        "model": trimmed_model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "reply OK" },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+                ]
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 8,
+        "stream": false
+    });
+    if is_local_endpoint(&base) {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let response = match http()
+        .post(format!("{base}/chat/completions"))
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return PingResult::failed(elapsed(), format!("the pointer model is unavailable: {}", redact(&error.to_string()))),
+    };
+    if !response.status().is_success() {
+        return PingResult::failed(elapsed(), format!("the pointer model is unavailable: {}", refusal(response).await.message));
+    }
+    let reply: Value = match response.json().await {
+        Ok(reply) => reply,
+        Err(error) => return PingResult::failed(elapsed(), format!("the pointer model answered unreadable JSON: {}", redact(&error.to_string()))),
+    };
+    let has_content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .map(str::trim)
+        .is_some_and(|text| !text.is_empty());
+    if !has_content {
+        return PingResult::failed(elapsed(), "the pointer model did not return a reply");
+    }
+    PingResult { ok: true, ms: elapsed(), error: None }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1590,7 +1902,7 @@ pub async fn brain_ping(app: AppHandle, base_url: String, key: Option<String>, m
     if model.is_empty() {
         return PingResult::failed(elapsed(), "Pick a model first.");
     }
-    let saved = (origin(&load_settings(&app).base_url) == origin(&base)).then(|| load_key(&app)).flatten();
+    let saved = load_key_for(&app, &base);
     let key = key.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).or(saved);
     let body = ping_body(model, is_local_endpoint(&base));
     let request = http().post(format!("{base}/chat/completions")).timeout(std::time::Duration::from_secs(15)).json(&body);
@@ -1611,7 +1923,7 @@ pub async fn brain_ping(app: AppHandle, base_url: String, key: Option<String>, m
 pub async fn brain_models(app: AppHandle, base_url: String, key: Option<String>) -> Result<Vec<String>, String> {
     // Uses the key typed on the page, else the saved key only when it was saved for this same host.
     let base = endpoint(&base_url)?;
-    let saved = (origin(&load_settings(&app).base_url) == origin(&base)).then(|| load_key(&app)).flatten();
+    let saved = load_key_for(&app, &base);
     let key = key.filter(|k| !k.trim().is_empty()).or(saved);
     let sent = with_key(http().get(format!("{base}/models")), key, &base).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
     let body: Value = checked(sent).await?.json().await.map_err(|e| e.to_string())?;
@@ -1695,6 +2007,14 @@ mod tests {
     }
 
     #[test]
+    fn rate_limits_and_spent_quota_hand_long_tasks_to_gemini() {
+        assert!(is_rate_limited("The brain answered 429 Too Many Requests. OpenCode Go usage limit reached (weekly)."));
+        assert!(is_rate_limited("Quota exceeded for this key"));
+        assert!(!is_rate_limited("Could not reach the brain: connection refused"));
+        assert!(!is_rate_limited("The brain did not answer with a task plan."));
+    }
+
+    #[test]
     fn prose_is_spoken_and_fences_or_broken_json_are_dropped() {
         assert_eq!(parse_line("Sure, here it is.").unwrap().say, "Sure, here it is.");
         assert!(parse_line("```json").is_none());
@@ -1717,16 +2037,10 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_only_line_is_still_visible_but_an_act_only_line_is_not() {
-        let mut lines = Lines::default();
-        let got = lines.push("{\"scene3d\":[{\"parts\":[{\"shape\":\"box\"}]}]}\n");
-        assert_eq!(got.len(), 1);
-        assert!(got[0].say.is_empty() && got[0].draw.is_empty());
-        assert_eq!(got[0].scene.len(), 1);
-        assert!(has_visible_output(&got[0]));
-        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+    fn a_marks_only_line_is_visible_but_an_act_only_line_is_not() {
+        let act_only = Line { say: String::new(), draw: Vec::new(), act: vec![json!({"action": "look"})], next: Vec::new(), task: None };
         assert!(!has_visible_output(&act_only));
-        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+        let marks_only = Line { say: String::new(), draw: vec![json!({"kind": "circle", "x": 10, "y": 10, "w": 20, "h": 20})].into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(), act: Vec::new(), next: Vec::new(), task: None };
         assert!(has_visible_output(&marks_only));
     }
 
@@ -1872,6 +2186,7 @@ mod tests {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         };
         let content = round_content_with(&mut gate, &fresh, false, false, false);
         assert!(content.iter().all(|part| part["type"] == "text"), "unchanged round must not attach an image: {content:?}");
@@ -1896,6 +2211,7 @@ mod tests {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         };
         let content = round_content_with(&mut gate, &fresh, true, true, false);
         let text = content[0]["text"].as_str().unwrap();
@@ -2014,14 +2330,14 @@ mod tests {
             "Closing apps by keyboard",
             "it is their turn",
             "up to 10 steps",
-            "Draw or point only when the user asks",
-            "1280x720 canvas over the screenshot",
             "item id",
         ];
         for phrase in shared {
             assert!(PROMPT.contains(phrase), "brain prompt missing shared rule: {phrase}");
             assert!(crate::live::PROMPT.contains(phrase), "live prompt missing shared rule: {phrase}");
         }
+        assert!(PROMPT.contains("Point only when the user asks"));
+        assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
         assert!(PROMPT.contains("never invent x,y coordinates for clicks"));
         assert!(PROMPT.contains("use assist search for current facts (weather, news, prices, scores)"));
         assert!(crate::live::PROMPT.contains("use assist search for current facts (weather, news, prices, scores)"));
@@ -2035,9 +2351,12 @@ mod tests {
             for phrase in [
                 "Never say \"I can't\" or \"I don't have access\" for anything a tool, act, explore, learned skill or delegate can do",
                 "check the \"What I can do on this PC\" lines before claiming a limit",
-                "When unsure how: look at the screen, recall learned how-tos, explore, try, verify with `check` when available, and learn the working steps (a verified plan is saved as a skill), then do it",
+                "When unsure how: look at the screen, recall learned how-tos, explore, try, confirm on the next screen, and learn the working steps (a verified plan is saved as a skill), then do it",
                 "retry another way (different op, act or delegate) up to twice before reporting",
                 "Only the fixed block list and hard stops (password, CAPTCHA, card, UAC) stop you; then say so in one short line and hand over",
+                "hold for the whole task: never take a shortcut that breaks one",
+                "Never hand an unfinished task back to the user",
+                "A new request replaces the old task",
             ] {
                 assert!(prompt.contains(phrase), "prompt missing get-it-done rule: {phrase}");
             }
@@ -2142,9 +2461,10 @@ mod tests {
         assert_eq!(format["type"], "json_schema");
         assert_eq!(format["json_schema"]["strict"], true);
         let schema = &format["json_schema"]["schema"];
-        for key in ["say", "draw", "scene3d", "act", "next"] {
+        for key in ["say", "draw", "act", "next"] {
             assert!(schema["properties"].get(key).is_some(), "schema missing {key}");
         }
+        assert!(schema["properties"].get("scene3d").is_none(), "schema must not expose removed scene3d");
         let actions = schema["properties"]["act"]["items"]["properties"]["action"]["enum"].as_array().unwrap();
         for action in ["look", "click", "type", "drag", "learn"] {
             assert!(actions.iter().any(|value| value == action), "schema missing action {action}");
@@ -2191,6 +2511,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_pointer_point_handles_uitars_and_plain_coords() {
+        assert_eq!(parse_pointer_point("click(start_box='(420, 680)')"), Some((420.0, 680.0)));
+        assert_eq!(parse_pointer_point("click(start_box=\"(125.5,333.2)\")"), Some((125.5, 333.2)));
+        assert_eq!(parse_pointer_point("(500, 500)"), Some((500.0, 500.0)));
+        assert_eq!(parse_pointer_point("Thought: center.\nAction: click(start_box='(0,1000)')"), Some((0.0, 1000.0)));
+        assert_eq!(parse_pointer_point("click(start_box='(1050, 200)')"), None);
+        assert_eq!(parse_pointer_point("click(start_box='(-10, 200)')"), None);
+        assert_eq!(parse_pointer_point("no coordinates here"), None);
+        assert_eq!(parse_pointer_point(""), None);
+    }
+
+    #[test]
     fn local_requests_cap_tokens_history_items_and_time() {
         let body = request_body_for("google/gemma-4-e2b", &[], false, true);
         assert_eq!(body["max_tokens"], 400);
@@ -2221,5 +2553,186 @@ mod tests {
         assert_eq!(turn_deadline(false).as_secs(), 45);
         let error = deadline_error(true);
         assert!(error.contains("30 seconds") && error.contains("The brain did not finish answering"), "{error}");
+    }
+
+    #[test]
+    fn old_settings_without_pointer_fields_default_empty() {
+        let parsed = parse_settings(br#"{"base_url":"http://127.0.0.1:1234/v1","model":"m","brain_kind":"local"}"#, false, false).unwrap();
+        assert_eq!(parsed.pointer_url, "");
+        assert_eq!(parsed.pointer_model, "");
+    }
+
+    #[test]
+    fn grid_endpoint_prefers_pointer_model_when_both_set() {
+        let live = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            pointer_url: "http://127.0.0.1:1234/v1/".into(),
+            pointer_model: "google/gemma-4-e2b".into(),
+            ..Default::default()
+        };
+        let chosen = grid_endpoint(&live, || Some("secret-key".into())).unwrap();
+        assert_eq!(
+            chosen,
+            GridEndpoint {
+                base: "http://127.0.0.1:1234/v1".into(),
+                model: "google/gemma-4-e2b".into(),
+                key: None,
+                is_pointer: true,
+            }
+        );
+
+        let partial = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            pointer_url: "http://127.0.0.1:1234/v1".into(),
+            pointer_model: "".into(),
+            ..Default::default()
+        };
+        assert!(grid_endpoint(&partial, || None).is_err());
+
+        let fallback = BrainSettings {
+            brain_kind: BrainKind::Cloud,
+            provider: Provider::Compatible,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            pointer_url: "http://127.0.0.1:1234/v1".into(),
+            pointer_model: "  ".into(),
+            ..Default::default()
+        };
+        let chosen = grid_endpoint(&fallback, || Some("main-key".into())).unwrap();
+        assert_eq!(
+            chosen,
+            GridEndpoint {
+                base: "https://api.openai.com/v1".into(),
+                model: "gpt-4o".into(),
+                key: Some("main-key".into()),
+                is_pointer: false,
+            }
+        );
+
+        let insecure = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            pointer_url: "http://example.com/v1".into(),
+            pointer_model: "google/gemma-4-e2b".into(),
+            ..Default::default()
+        };
+        assert!(grid_endpoint(&insecure, || None).is_err());
+    }
+
+    #[test]
+    fn key_tail_returns_at_most_last_three_chars() {
+        assert_eq!(key_tail(None), None);
+        assert_eq!(key_tail(Some("")), None);
+        assert_eq!(key_tail(Some("   ")), None);
+        assert_eq!(key_tail(Some("a")), Some("a".into()));
+        assert_eq!(key_tail(Some("ab")), Some("ab".into()));
+        assert_eq!(key_tail(Some("abc")), Some("abc".into()));
+        assert_eq!(key_tail(Some("sk-secret-xyz")), Some("xyz".into()));
+        assert_eq!(key_tail(Some("  sk-1234  ")), Some("234".into()));
+        assert_eq!(key_tail(Some("key-αβγδ")), Some("βγδ".into()));
+    }
+
+    #[test]
+    fn clean_transcript_drops_empty_short_and_non_letter_noise() {
+        assert_eq!(clean_transcript(""), None);
+        assert_eq!(clean_transcript("   "), None);
+        assert_eq!(clean_transcript("hello"), None);
+        assert_eq!(clean_transcript("Thank."), None);
+        assert_eq!(clean_transcript("[BLANK_AUDIO]"), None);
+        assert_eq!(clean_transcript("... ??? !!!"), None);
+        assert_eq!(clean_transcript("123 456 hi"), None);
+        assert_eq!(clean_transcript("uh... ??? ..."), None);
+        assert_eq!(clean_transcript("hello world"), Some("hello world".into()));
+        assert_eq!(clean_transcript("  Open notepad please?  "), Some("Open notepad please?".into()));
+        assert_eq!(clean_transcript("stop"), Some("stop".into()));
+        assert_eq!(clean_transcript("Cancel."), Some("Cancel.".into()));
+    }
+
+    #[test]
+    fn sanitize_and_parse_line_never_speak_markup_json_or_options() {
+        assert!(parse_line("\"say\": \"broken\"").is_none());
+        assert!(parse_line("\"next\": [\"Open Notepad\"]").is_none());
+        assert!(parse_line("] }").is_none());
+        assert!(parse_line("- [ ] Option one").is_none());
+        assert!(parse_line("<|im_end|>").is_none());
+        let parsed = parse_line(r#"{"say": "Hello <tool_call>x</tool_call> world!", "next": ["<b>Ask</b>"]}"#).unwrap();
+        assert_eq!(parsed.say, "Hello x world!");
+        assert_eq!(parsed.next, vec!["Ask"]);
+        assert_eq!(sanitize_say_text("Hi ```json {\"action\":\"click\"}``` there."), "Hi there.");
+    }
+
+    #[test]
+    fn local_messages_use_compact_prompt_with_language_rule() {
+        let input = TurnInput {
+            history: Vec::new(),
+            text: Some("What is on screen?".into()),
+            wav: None,
+            jpeg: None,
+            circled: None,
+            items: None,
+            pixel_signature: None,
+            screen: None,
+            streamed: false,
+            read_only: false,
+            notices: Vec::new(),
+        };
+        let local = messages_for(&input, "", "", "", true);
+        let local_system = local[0]["content"].as_str().unwrap();
+        assert!(local_system.len() < PROMPT.len() / 2, "compact prompt should be much smaller than full prompt");
+        assert!(local_system.contains("Always reply in language code '"));
+        assert!(local_system.contains("passwords, CAPTCHAs"));
+        let cloud = messages_for(&input, "", "", "", false);
+        let cloud_system = cloud[0]["content"].as_str().unwrap();
+        assert!(cloud_system.contains("Always reply in the user's language"));
+    }
+
+    #[test]
+    #[ignore = "hits local LM Studio at http://127.0.0.1:1234/v1 with lfm3-omni-2b"]
+    fn repro_classic_local_lm_studio_reply() {
+        let input = TurnInput {
+            history: Vec::new(),
+            text: Some("What apps are on my screen? Give me 3 follow-up ideas.".into()),
+            wav: None,
+            jpeg: None,
+            circled: None,
+            items: Some("[1] Chrome (window)\n[2] Notepad (window)\n[3] Save (button)".into()),
+            pixel_signature: None,
+            screen: None,
+            streamed: false,
+            read_only: false,
+            notices: Vec::new(),
+        };
+        let messages = messages_for(&input, "", "", "", true);
+        let mut body = request_body_for("lfm3-omni-2b", &messages, false, true);
+        body["stream"] = json!(false);
+        let json: Value = tauri::async_runtime::block_on(async {
+            let response = http()
+                .post("http://127.0.0.1:1234/v1/chat/completions")
+                .json(&body)
+                .send()
+                .await
+                .expect("LM Studio request failed");
+            response.json().await.expect("invalid JSON response")
+        });
+        let raw = json.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("");
+        let parsed = reply_lines(raw);
+        let spoken: Vec<String> = parsed.iter().map(|line| line.say.clone()).filter(|s| !s.is_empty()).collect();
+        println!("prompt_tokens={:?}", json.pointer("/usage/prompt_tokens"));
+        println!("raw={raw}");
+        println!("parsed_count={}", parsed.len());
+        println!("spoken={spoken:?}");
+        assert!(!spoken.is_empty(), "expected spoken say text");
+        assert!(spoken.iter().all(|s| !s.contains('{') && !s.contains("\"say\"")));
+    }
+
+    #[test]
+    fn key_store_parses_origin_map_and_migrates_legacy_key() {
+        let map = parse_key_store(r#"{"https://opencode.ai":"sk-go-xyz","http://127.0.0.1:1234":"  "}"#, None);
+        assert_eq!(map.get("https://opencode.ai").map(String::as_str), Some("sk-go-xyz"));
+        assert!(!map.contains_key("http://127.0.0.1:1234"));
+        let legacy = parse_key_store("  sk-legacy-123  ", Some("https://api.openai.com"));
+        assert_eq!(legacy.get("https://api.openai.com").map(String::as_str), Some("sk-legacy-123"));
+        assert!(parse_key_store("   ", Some("https://api.openai.com")).is_empty());
     }
 }

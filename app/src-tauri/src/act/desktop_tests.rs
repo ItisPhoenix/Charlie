@@ -1,4 +1,5 @@
 use super::*;
+use crate::act::typing::{inserted_keystrokes, typed_appeared};
 
 fn step(action: &str) -> Step {
     serde_json::from_value(json!({ "action": action })).unwrap()
@@ -291,11 +292,11 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     assert!(!click_alignment(Some(9), 7));
 }
 
-#[test] fn partial_coordinates_are_rejected_for_typing() {
+#[test] fn stray_partial_coordinates_on_typing_are_ignored() {
     let mut partial = step("type");
     partial.text = Some("hi".into());
     partial.x = Some(500.0);
-    assert!(validate(&partial).unwrap_err().contains("x and y must be given together"));
+    assert!(validate(&partial).is_ok(), "a lone x on a type step must not reject the whole batch");
     partial.y = Some(250.0);
     assert!(validate(&partial).is_ok());
 }
@@ -329,7 +330,7 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     open.app = Some("Notepad".into());
     assert!(validate(&open).is_ok());
     assert_eq!(
-        run_reporting_traced(&[step("wait")], &|| true, &mut |_, _| Ok(()), &mut |_| {}).0,
+        run_reporting_traced(&[step("wait")], &|| true, &mut |_, _| Ok(()), &|_| {}, &mut |_| {}).0,
         Err("stopped".into())
     );
 }
@@ -808,10 +809,10 @@ fn stale_id_no_match_is_target_lost() {
     let mut stale = element("button", "Save", "", (10, 10, 110, 50));
     stale.runtime_id = Some("7,1".into());
     let snapshot = snapshot_of(vec![stale]);
-    let mut other = element("button", "Save", "", (10, 10, 110, 50));
-    other.runtime_id = Some("7,9".into());
-    let error = ground_element_with(&snapshot, 1, true, |_| Ok(vec![other])).unwrap_err();
-    assert!(error.contains("target_lost") && error.contains("look again"), "{error}");
+    let mut moved = element("button", "Save", "", (400, 300, 520, 360));
+    moved.runtime_id = Some("7,9".into());
+    let error = ground_element_with(&snapshot, 1, true, |_| Ok(vec![moved])).unwrap_err();
+    assert!(error.contains("target_lost") && error.contains("look again"), "a new id somewhere else is not the target: {error}");
 
     let mut stale = element("button", "Save", "", (0, 0, 100, 100));
     stale.runtime_id = None;
@@ -830,6 +831,19 @@ fn stale_id_no_match_is_target_lost() {
     overlapping.runtime_id = None;
     let matched = rematch_element(&old, &[overlapping]).expect("same role+name with IoU >= 0.5");
     assert_eq!(matched.rect, (0, 0, 80, 100));
+}
+
+#[test]
+fn a_rebuilt_web_control_with_a_new_runtime_id_is_found_by_role_name_and_place() {
+    let mut old = element("button", " Generate Admit Card", "", (0, 0, 100, 40));
+    old.runtime_id = Some("42.1".into());
+    let mut rebuilt = element("button", " Generate Admit Card", "", (0, 0, 100, 40));
+    rebuilt.runtime_id = Some("42.9".into());
+    let matched = rematch_element(&old, &[rebuilt]).expect("a re-rendered control is still the target");
+    assert_eq!(matched.runtime_id.as_deref(), Some("42.9"));
+    let mut elsewhere = element("button", "Cancel", "", (0, 0, 100, 40));
+    elsewhere.runtime_id = Some("42.9".into());
+    assert!(rematch_element(&old, &[elsewhere]).is_none(), "a different control in the same place is not the target");
 }
 
 #[test]
@@ -951,8 +965,49 @@ fn change_elsewhere_is_not_success() {
     let overlapping = crate::frame_gate::ChangedBox { left: 120, top: 110, right: 160, bottom: 130 };
     let changed = verify_step(&step, Some("Save"), &before, &after, None, Some(overlapping), |_, _, _, _, _| false);
     assert_eq!(changed, VerifyOutcome::Changed);
-    let policy = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true);
-    assert_eq!(policy, crate::act::StepDecision::RetryViaUiaInvoke);
+    let policy_real = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, false, true);
+    assert_eq!(policy_real, crate::act::StepDecision::RetryViaPattern);
+    let policy_pattern = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true, true);
+    assert_eq!(policy_pattern, crate::act::StepDecision::RetryViaRealInput);
+}
+
+#[test]
+fn non_uia_sources_never_attach_pattern_target() {
+    for source in [ItemSource::Ocr, ItemSource::Icon, ItemSource::Ground] {
+        let element = Element {
+            id: 1,
+            role: "button",
+            name: "Save".into(),
+            value: String::new(),
+            rect: (10, 10, 90, 40),
+            window: 7,
+            window_title: "App".into(),
+            source,
+            runtime_id: Some("7,42".into()),
+            password: false,
+            enabled: true,
+            offscreen: false,
+        };
+        assert!(ResolvedTarget::from_element(&element).uia.is_none(), "{source:?} must never use UIA patterns");
+    }
+    let uia_element = Element {
+        id: 2,
+        role: "button",
+        name: "Save".into(),
+        value: String::new(),
+        rect: (10, 10, 90, 40),
+        window: 7,
+        window_title: "App".into(),
+        source: ItemSource::Uia,
+        runtime_id: Some("7,42".into()),
+        password: false,
+        enabled: true,
+        offscreen: false,
+    };
+    let resolved = ResolvedTarget::from_element(&uia_element);
+    let bg = resolved.uia.expect("UIA element with runtime id attaches pattern target");
+    assert_eq!(bg.runtime_id, "7,42");
+    assert_eq!(bg.rect, (10, 10, 90, 40));
 }
 
 #[test]
@@ -1335,7 +1390,8 @@ fn a_watch_needs_a_spot_and_marks_the_next_step_as_the_reaction() {
 #[test]
 fn wide_tabs_are_clicked_near_their_start() {
     assert_eq!(aim_point("tab", (0, 100, 240, 132)), (32, 116), "vertical tab: near the icon, not the middle");
-    assert_eq!(aim_point("tab", (0, 0, 80, 32)), (40, 16), "narrow tab keeps its centre");
+    assert_eq!(aim_point("tab", (0, 0, 80, 32)), (20, 16), "narrow tab: left quarter, never the mute icon in its middle");
+    assert_eq!(aim_point("tab", (0, 0, 40, 32)), (10, 16), "squeezed tab still left of centre");
     assert_eq!(aim_point("button", (0, 0, 240, 32)), (120, 16));
 }
 
@@ -1392,6 +1448,7 @@ fn assist_and_system_steps_return_their_tool_report_without_screen_verification(
         &[step(json!({"action": "system", "args": {"op": "nope"}}))],
         &|| false,
         &mut |_, _| Ok(()),
+        &|_| {},
         &mut |_| {},
     )
     .0
@@ -1782,7 +1839,7 @@ fn step_validation_bounds_nan_unicode_and_empty_values() {
     assert!(valid(json!({"action": "wait", "text": "é".repeat(200), "state": "appear"})));
     assert!(invalid(json!({"action": "wait", "text": format!("{}é", "é".repeat(200)), "state": "appear"})));
     assert!(invalid(json!({"action": "wait", "text": "Done\nNow", "state": "appear"})));
-    assert!(invalid(json!({"action": "wait", "text": "Done", "state": "disappear", "x": 1})));
+    assert!(valid(json!({"action": "wait", "text": "Done", "state": "disappear", "x": 1})), "stray geometry on a text wait is ignored");
 
     assert!(valid(json!({"action": "wait", "state": "color", "color": "00FF80", "x": 100, "y": 100, "w": 10, "h": 10, "tolerance": 0})));
     assert!(valid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": 255})));
@@ -1790,7 +1847,7 @@ fn step_validation_bounds_nan_unicode_and_empty_values() {
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff8", "x": 100, "y": 100})));
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": -1})));
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100.5, "y": 100, "w": 1000, "h": 1})));
-    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "w": 10})));
+    assert!(valid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "w": 10})), "a lone w falls back to the default sample box");
     assert!(invalid(json!({"action": "wait", "state": "sound", "amount": -1})));
     assert!(invalid(json!({"action": "wait", "state": "sound", "amount": 4294967296.0})));
 
@@ -1826,3 +1883,606 @@ fn a_click_point_sent_as_at_becomes_the_steps_point() {
     let track: Step = serde_json::from_value(serde_json::json!({ "action": "track", "at": { "x": 500 } })).unwrap();
     assert!(lift_point(track).at.is_some());
 }
+
+#[test]
+fn a_repeated_ambiguous_name_takes_the_top_most_clickable_match() {
+    let elements = vec![
+        element("text", "Musa", "", (0, 10, 50, 20)),
+        element("link", "Musa", "", (0, 300, 50, 310)),
+        element("link", "Musa", "", (0, 100, 50, 110)),
+    ];
+    assert_eq!(first_clickable(&elements, &[0, 1, 2]), 2, "the top-most link, not the plain text above it");
+    assert_eq!(first_clickable(&elements, &[0]), 0, "no clickable match falls back to the top-most");
+}
+
+#[test]
+fn url_opens_in_named_or_front_browser_and_report_is_honest() {
+    assert_eq!(url_browser("Chrome", "brave.exe"), "Chrome", "a named browser wins");
+    assert_eq!(url_browser("", "Brave.exe"), "brave", "no name uses the browser in front");
+    assert_eq!(url_browser("browser", "notepad.exe"), "", "no browser in front uses the default");
+    assert_eq!(
+        opened_url_report("https://a.b", "brave", "A - Brave", "brave.exe"),
+        "Opened https://a.b in brave; \"A - Brave\" (brave.exe) is in front."
+    );
+    assert!(opened_url_report("https://a.b", "chrome", "A - Brave", "brave.exe").starts_with("Asked chrome to open https://a.b, but"));
+    assert!(opened_url_report("https://a.b", "", "Doc", "notepad.exe").contains("still in front"));
+    assert!(opened_url_report("https://a.b", "", "A", "msedge.exe").starts_with("Opened https://a.b in the default browser"));
+}
+
+#[test]
+fn reaction_click_is_a_point_click_armed_before_the_watch() {
+    let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+    assert!(is_point_click(&step(json!({ "action": "click", "x": 500, "y": 250 }))));
+    assert!(!is_point_click(&step(json!({ "action": "click", "id": 3, "name": "Go" }))));
+    assert!(!is_point_click(&step(json!({ "action": "key", "keys": ["space"] }))));
+}
+
+#[test]
+fn a_stale_id_with_an_ambiguous_name_takes_the_match_listed_nearest_it() {
+    let elements = vec![
+        element("link", "Image", "", (0, 10, 50, 20)),
+        element("button", "Other", "", (0, 30, 50, 40)),
+        element("image", "Image", "", (0, 50, 50, 60)),
+        element("link", "Image", "", (0, 70, 50, 80)),
+    ];
+    assert_eq!(nearest_listed(&elements, &[0, 2, 3], 3), Some(2), "id 3 is listed exactly");
+    assert_eq!(nearest_listed(&elements, &[0, 2, 3], 9), Some(3), "a drifted id takes the closest listing");
+    assert_eq!(nearest_listed(&[element("image", "A", "", (0, 0, 1, 1)), element("link", "A", "", (0, 9, 1, 10))], &[0, 1], 1), Some(0));
+    assert_eq!(nearest_listed(&elements, &[], 3), None);
+}
+
+#[test]
+fn a_background_frame_read_never_renumbers_the_list_the_model_holds() {
+    let listed = |name: &str| Items { text: format!("[1] button \"{name}\""), snapshot: snapshot_with("app.exe".into(), 7, 1, vec![element("button", name, "", (0, 0, 10, 10))]) };
+    let mut held = None;
+    assert_eq!(offer_into(&mut held, Some(listed("Play"))).as_deref(), Some("[1] button \"Play\""));
+    assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "with no list held, the frame's list is installed");
+    let text = offer_into(&mut held, Some(listed("Ad")));
+    assert_eq!(text.as_deref(), Some("[1] button \"Ad\""));
+    assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "the model's ids keep pointing at the list it saw");
+}
+
+#[test]
+fn window_caption_buttons_are_named_as_window_buttons() {
+    let window = (0, 0, 1920, 1080);
+    assert_eq!(caption_button_name("button", "Close", (1874, 0, 1920, 40), window).as_deref(), Some("Close window"));
+    assert_eq!(caption_button_name("button", "Minimize", (1782, 0, 1828, 40), window).as_deref(), Some("Minimize window"));
+    assert_eq!(caption_button_name("button", "Close", (900, 500, 960, 530), window), None, "a dialog's own Close stays");
+    assert_eq!(caption_button_name("tab", "Close", (1874, 0, 1920, 40), window), None);
+    assert_eq!(caption_button_name("button", "Close tab", (1874, 0, 1920, 40), window), None);
+}
+
+fn bench_item_id(look_text: &str, wanted: &str) -> Option<u32> {
+    let needle = wanted.to_ascii_lowercase();
+    let mut partial = None;
+    for line in look_text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('[') else { continue };
+        let Some((id_text, after_id)) = rest.split_once(']') else { continue };
+        let Ok(id) = id_text.parse::<u32>() else { continue };
+        let Some((_, quoted)) = after_id.split_once('"') else { continue };
+        let Some((name, _)) = quoted.split_once('"') else { continue };
+        let lower = name.to_ascii_lowercase();
+        if lower == needle {
+            return Some(id);
+        }
+        if partial.is_none() && lower.contains(&needle) {
+            partial = Some(id);
+        }
+    }
+    partial
+}
+
+fn bench_run_chunk(
+    steps: Vec<Step>,
+    start_index: usize,
+) -> (Result<String, String>, Vec<(usize, String, crate::act::stages::StageMs)>) {
+    let actions: Vec<String> = steps.iter().map(|s| s.action.clone()).collect();
+    crate::platform::com::on_com_thread(move || {
+        crate::act::take_back::start();
+        let stop = || false;
+        let mut before = |step: &Step, _inner: bool| -> Result<(), String> {
+            crate::act::take_back::check()?;
+            if matches!(
+                step.action.as_str(),
+                "click" | "double_click" | "right_click" | "type" | "key" | "press" | "drag" | "scroll"
+            ) {
+                focus_item_window(step)?;
+                let target = match crate::act::stages::timed(crate::act::stages::Stage::Resolve, || resolve_target(step)) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if error.starts_with("target_lost") {
+                            reread_after_target_lost();
+                        }
+                        if let Some(route) = step.name.as_deref().and_then(keyboard_route_for) {
+                            return Err(route.offer());
+                        }
+                        return Err(error);
+                    }
+                };
+                let aimed = target.as_ref().map(|target| target.name.clone());
+                let point = target.as_ref().map(|target| target.point).or_else(foreground_center);
+                let front = match point {
+                    Some(point) => crate::act::stops::front_under_point(point, root_window_under_point, |hwnd| {
+                        window_front_for(hwnd, &step.action, aimed.as_deref())
+                    }),
+                    None => crate::act::stops::Front::default(),
+                };
+                if let Some(hard) = crate::act::stops::classify(&front, &step.action, aimed.as_deref()) {
+                    return Err(crate::act::stops::refusal(hard));
+                }
+                if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
+                    return Err(format!("{} was not done: {reason}.", crate::act::describe(step)));
+                }
+                cache_resolved_target(target);
+            }
+            Ok(())
+        };
+        let (result, trace) = run_reporting_traced(&steps, &stop, &mut before, &|_| {}, &mut |_| {});
+        let rows = trace
+            .step_ms
+            .into_iter()
+            .enumerate()
+            .map(|(offset, ms)| {
+                let action = actions.get(offset).cloned().unwrap_or_default();
+                (start_index + offset, action, ms)
+            })
+            .collect();
+        (result, rows)
+    })
+}
+
+fn bench_append_jsonl(rows: &[serde_json::Value]) {
+    use std::io::Write;
+    let dir = crate::downloads::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("bench.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("open bench.jsonl");
+    for row in rows {
+        writeln!(file, "{row}").expect("write bench.jsonl row");
+    }
+}
+
+fn bench_report_plan(plan: &str, label: &str, rows: &[(usize, String, crate::act::stages::StageMs)]) {
+    let mut json_rows = Vec::with_capacity(rows.len() + 2);
+    let (mut see, mut read, mut resolve, mut act, mut check, mut settle, mut total) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut max_total = 0u64;
+    for (index, action, ms) in rows {
+        println!(
+            "plan={plan} index={index} action={action} see={} read={} resolve={} act={} check={} settle={} total={}",
+            ms.see, ms.read, ms.resolve, ms.act, ms.check, ms.settle, ms.total
+        );
+        json_rows.push(json!({
+            "label": label,
+            "plan": plan,
+            "index": index,
+            "action": action,
+            "see": ms.see,
+            "read": ms.read,
+            "resolve": ms.resolve,
+            "act": ms.act,
+            "check": ms.check,
+            "settle": ms.settle,
+            "total": ms.total,
+        }));
+        see += ms.see;
+        read += ms.read;
+        resolve += ms.resolve;
+        act += ms.act;
+        check += ms.check;
+        settle += ms.settle;
+        total += ms.total;
+        max_total = max_total.max(ms.total);
+    }
+    let count = rows.len().max(1) as u64;
+    let avg = (see / count, read / count, resolve / count, act / count, check / count, settle / count, total / count);
+    println!(
+        "plan={plan} avg see={} read={} resolve={} act={} check={} settle={} total={} max_total={max_total}",
+        avg.0, avg.1, avg.2, avg.3, avg.4, avg.5, avg.6
+    );
+    json_rows.push(json!({
+        "label": label,
+        "plan": plan,
+        "row": "avg",
+        "see": avg.0,
+        "read": avg.1,
+        "resolve": avg.2,
+        "act": avg.3,
+        "check": avg.4,
+        "settle": avg.5,
+        "total": avg.6,
+    }));
+    json_rows.push(json!({
+        "label": label,
+        "plan": plan,
+        "row": "max",
+        "total": max_total,
+    }));
+    bench_append_jsonl(&json_rows);
+}
+
+fn bench_click_step(look_text: &str, name: &str) -> Step {
+    let value = match bench_item_id(look_text, name) {
+        Some(id) => json!({ "action": "click", "id": id, "name": name }),
+        None => json!({ "action": "click", "name": name }),
+    };
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+#[ignore = "live benchmark: drives Notepad and Edge on the owner desktop"]
+fn bench_notepad_and_edge_steps() {
+    let label = std::env::var("CHARLIE_BENCH_LABEL").unwrap_or_else(|_| "run".into());
+    let html_path = std::env::temp_dir().join("charlie-bench.html");
+    let paragraphs: String = (1..=30)
+        .map(|i| format!("<p>Paragraph {i}: local benchmark filler text for scrolling without network access.</p>\n"))
+        .collect();
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Charlie Bench</title></head>\n\
+        <body><h1>Charlie Live Benchmark</h1>\n\
+        <label for=\"name\">Name</label><input id=\"name\" type=\"text\">\n\
+        <button id=\"add\" type=\"button\">Add</button>\n\
+        <ul id=\"items\"></ul>\n\
+        <label><input id=\"done\" type=\"checkbox\">Done</label>\n\
+        {paragraphs}\n\
+        <script>document.getElementById('add').addEventListener('click',()=>{{const input=document.getElementById('name');const li=document.createElement('li');li.textContent=input.value;document.getElementById('items').appendChild(li);input.value='';}});</script>\n\
+        </body></html>\n"
+    );
+    std::fs::write(&html_path, html).expect("write charlie-bench.html");
+    // Charlie opens only http(s) links, so the page is served from a one-file server on localhost.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind bench server");
+    let file_url = format!("http://127.0.0.1:{}/charlie-bench.html", listener.local_addr().unwrap().port());
+    let page = std::fs::read(&html_path).expect("read charlie-bench.html");
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
+            let _ = stream.write_all(&page);
+        }
+    });
+
+    let parse = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
+
+    let notepad_steps = vec![
+        parse(json!({ "action": "open", "app": "notepad" })),
+        parse(json!({ "action": "wait", "amount": 500 })),
+        parse(json!({ "action": "type", "text": "First benchmark line.\nSecond benchmark line." })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "a"] })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "c"] })),
+        parse(json!({ "action": "key", "keys": ["end"] })),
+        parse(json!({ "action": "type", "text": " More text.", "state": "append" })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "z"] })),
+        parse(json!({ "action": "look" })),
+        parse(json!({ "action": "key", "keys": ["escape"] })),
+    ];
+    let (notepad_result, notepad_rows) = bench_run_chunk(notepad_steps, 1);
+    bench_report_plan("notepad", &label, &notepad_rows);
+    let notepad_report = notepad_result.unwrap_or_else(|error| panic!("notepad plan error: {error}"));
+    println!("notepad report:\n{notepad_report}");
+    assert!(!notepad_report.contains("failed") && !notepad_report.contains("Stopped"), "notepad report had failure:\n{notepad_report}");
+
+    let edge_open_steps = vec![
+        parse(json!({ "action": "open", "app": "msedge", "text": file_url })),
+        parse(json!({ "action": "look" })),
+    ];
+    let (edge_open_result, mut edge_rows) = bench_run_chunk(edge_open_steps, 1);
+    let edge_open_report = match edge_open_result {
+        Ok(report) => report,
+        Err(error) => {
+            bench_report_plan("edge", &label, &edge_rows);
+            panic!("edge open/look error: {error}");
+        }
+    };
+    let edge_rest_steps = vec![
+        bench_click_step(&edge_open_report, "Name"),
+        parse(json!({ "action": "type", "text": "Ada" })),
+        bench_click_step(&edge_open_report, "Add"),
+        bench_click_step(&edge_open_report, "Done"),
+        parse(json!({ "action": "scroll", "direction": "down" })),
+        parse(json!({ "action": "scroll", "direction": "up" })),
+        parse(json!({ "action": "look" })),
+        parse(json!({ "action": "key", "keys": ["ctrl", "w"] })),
+    ];
+    let (edge_rest_result, edge_rest_rows) = bench_run_chunk(edge_rest_steps, 3);
+    edge_rows.extend(edge_rest_rows);
+    bench_report_plan("edge", &label, &edge_rows);
+    let edge_rest_report = edge_rest_result.unwrap_or_else(|error| panic!("edge plan error: {error}"));
+    let edge_report = format!("{edge_open_report}\n{edge_rest_report}");
+    println!("edge report:\n{edge_report}");
+    assert!(!edge_report.contains("failed") && !edge_report.contains("Stopped"), "edge report had failure:\n{edge_report}");
+}
+
+#[test]
+fn runtime_id_formatting_matches_safearray_path() {
+    let sample = [42, 1001, -7, 0];
+    let formatted = format_runtime_id(&sample);
+    assert_eq!(formatted.as_deref(), Some("42,1001,-7,0"));
+    assert_eq!(format_runtime_id(&[]), None);
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Com::SAFEARRAYBOUND;
+        use windows::Win32::System::Ole::{SafeArrayCreate, SafeArrayDestroy, SafeArrayPutElement};
+        use windows::Win32::System::Variant::VT_I4;
+        unsafe {
+            let bounds = SAFEARRAYBOUND { cElements: sample.len() as u32, lLbound: 0 };
+            let array = SafeArrayCreate(VT_I4, 1, &bounds);
+            assert!(!array.is_null());
+            for (i, val) in sample.iter().enumerate() {
+                let index = i as i32;
+                let hr = SafeArrayPutElement(array, &index, val as *const i32 as *const core::ffi::c_void);
+                assert!(hr.is_ok(), "SafeArrayPutElement failed: {hr:?}");
+            }
+            let from_array = read_safearray_i32(array as *const _);
+            let _ = SafeArrayDestroy(array);
+            assert_eq!(from_array, formatted);
+        }
+    }
+}
+
+#[test]
+fn point_element_acceptance_rule() {
+    let target_rect = (100, 100, 200, 140); // area 4000
+    let ids = |slice: &[&str]| slice.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    // Exact match.
+    assert!(point_element_matches("t", target_rect, &ids(&["t"]), &ids(&["t"]), target_rect));
+
+    // Point element is a descendant of target within 5 parent hops.
+    assert!(point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["p0", "p1", "p2", "p3", "p4", "t"]),
+        &ids(&["t"]),
+        (110, 110, 150, 130),
+    ));
+
+    // Beyond 5 parent hops is rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["p0", "p1", "p2", "p3", "p4", "p5", "t"]),
+        &ids(&["t"]),
+        (110, 110, 150, 130),
+    ));
+
+    // Target is a descendant of point element within 2x target area -> accepted.
+    assert!(point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["parent"]),
+        &ids(&["t", "parent"]),
+        (90, 90, 210, 150), // 120 * 60 = 7200 <= 8000
+    ));
+
+    // Target is a descendant of point element larger than 2x target area -> rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["parent"]),
+        &ids(&["t", "parent"]),
+        (0, 0, 300, 200), // 60000 > 8000
+    ));
+
+    // Unrelated element is rejected.
+    assert!(!point_element_matches(
+        "t",
+        target_rect,
+        &ids(&["other", "window"]),
+        &ids(&["t", "window"]),
+        target_rect,
+    ));
+}
+
+#[test]
+fn plain_point_snap_rule() {
+    let requested = (102, 105);
+    let small_button = (100, 100, 180, 140); // 80 * 40 = 3200 < 16000
+    assert_eq!(snap_plain_point(requested, "button", "Save", small_button), aim_point("button", small_button));
+
+    // Large clickable control (>= 200x80) keeps exact x,y.
+    let large_button = (0, 0, 200, 80);
+    assert_eq!(snap_plain_point(requested, "button", "Canvas", large_button), requested);
+
+    // Unnamed clickable control keeps exact x,y.
+    assert_eq!(snap_plain_point(requested, "button", "   ", small_button), requested);
+
+    // Small non-clickable control keeps exact x,y.
+    assert_eq!(snap_plain_point(requested, "document", "Editor", small_button), requested);
+
+    // Ground/OCR/icon point check rejects a different named control and never snaps.
+    assert!(check_ground_point_name("Save", "button", "Save").is_ok());
+    assert!(check_ground_point_name("Save", "pane", "").is_ok());
+    let mismatch = check_ground_point_name("Save", "button", "Delete").unwrap_err();
+    assert!(mismatch.starts_with("aim_missed:"), "{mismatch}");
+}
+
+#[test]
+fn settle_timing_rule() {
+    let start = Instant::now();
+    assert!(!settle_complete(start, start, start, false));
+    assert!(!settle_complete(start, start, start + Duration::from_millis(49), false));
+    assert!(settle_complete(start, start, start + Duration::from_millis(50), false));
+
+    // Activity every 30 ms prevents settling until the 350 ms cap (normal).
+    let active_320 = start + Duration::from_millis(320);
+    assert!(!settle_complete(start, active_320, start + Duration::from_millis(349), false));
+    assert!(settle_complete(start, active_320, start + Duration::from_millis(350), false));
+
+    // Navigating stays waiting past 350 ms while active, settles at 3000 ms cap or after 50 ms quiet.
+    assert!(!settle_complete(start, active_320, start + Duration::from_millis(350), true));
+    assert!(settle_complete(start, active_320, start + Duration::from_millis(370), true));
+    let active_2980 = start + Duration::from_millis(2980);
+    assert!(!settle_complete(start, active_2980, start + Duration::from_millis(2999), true));
+    assert!(settle_complete(start, active_2980, start + Duration::from_millis(3000), true));
+}
+
+#[test]
+fn settle_ignores_endless_repaints_after_the_base_cap() {
+    assert!(settle_activity(Duration::from_millis(100), false, true));
+    assert!(!settle_activity(SETTLE_CAP, false, true), "a video or animation must not hold a click for 3 s");
+    assert!(settle_activity(Duration::from_millis(2000), true, false), "a page that is still loading keeps settling");
+}
+
+#[test]
+fn aim_missed_counts_as_failure() {
+    assert!(crate::act::is_step_failure("aim_missed: expected button \"Save\""));
+    assert!(!crate::act::is_step_failure("target_lost: button \"Save\" is gone"));
+    let second = crate::act::failure_policy(
+        crate::behavior::ControlMode::Drive,
+        "click",
+        "Save",
+        VerifyOutcome::NoChange,
+        2,
+        false,
+        false,
+    );
+    match second {
+        crate::act::StepDecision::StopAndAsk { prompt } => assert!(prompt.contains("failed twice"), "{prompt}"),
+        other => panic!("expected StopAndAsk, got {other:?}"),
+    }
+}
+
+#[test]
+fn expand_state_change_is_verified() {
+    let step = click_step();
+    let before = StepSignals {
+        target_present: true,
+        target_name: Some("More".into()),
+        target_expanded: Some(false),
+        ..Default::default()
+    };
+    let after = StepSignals {
+        target_present: true,
+        target_name: Some("More".into()),
+        target_expanded: Some(true),
+        ..Default::default()
+    };
+    assert!(uia_evidence(&step, &before, &after, "More", None).contains(&"expand_state_changed"));
+    let outcome = verify_step(&step, Some("More"), &before, &after, None, None, |_, _, _, _, _| {
+        panic!("judge.done must not run when expand state changed");
+    });
+    assert_eq!(outcome, VerifyOutcome::Changed);
+}
+
+#[test]
+fn stray_geometry_is_ignored_on_non_geometric_and_wait_steps() {
+    let parse = |value: serde_json::Value| -> Step { lift_point(serde_json::from_value(value).unwrap()) };
+    // The exact failure pattern from act.jsonl: wait change with x, y, and stray w without h.
+    let wait_change = parse(json!({"action": "wait", "amount": 5000, "state": "change", "w": 200, "x": 500, "y": 200}));
+    assert!(validate(&wait_change).is_ok());
+    assert_eq!((wait_change.x, wait_change.y, wait_change.w, wait_change.h), (Some(500.0), Some(200.0), None, None));
+
+    // Actions ignoring geometry drop stray x/y/w/h instead of rejecting the batch.
+    for step in [
+        parse(json!({"action": "wait", "amount": 200, "x": 100, "w": 50})),
+        parse(json!({"action": "key", "keys": ["esc"], "x": 500, "y": 400, "w": 100})),
+        parse(json!({"action": "press", "keys": ["space"], "w": 200})),
+        parse(json!({"action": "type", "text": "hello", "x": 100, "w": 200})),
+    ] {
+        assert!(validate(&step).is_ok(), "expected {:?} to validate", step.action);
+    }
+
+    // Track still strictly requires paired w and h.
+    let bad_track = parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "then": "report"}));
+    assert!(validate(&bad_track).unwrap_err().contains("w and h must be given together"));
+}
+
+#[test]
+fn already_selected_item_click_is_success() {
+    let step = click_step();
+    let before = StepSignals {
+        target_present: true,
+        target_name: Some("Inbox".into()),
+        target_selected: Some(true),
+        ..Default::default()
+    };
+    let after = StepSignals {
+        target_present: true,
+        target_name: Some("Inbox".into()),
+        target_selected: Some(true),
+        ..Default::default()
+    };
+    assert!(is_already_selected_click(&step, &before, &after));
+    assert!(uia_evidence(&step, &before, &after, "Inbox", None).contains(&"already_selected"));
+    let outcome = verify_step(&step, Some("Inbox"), &before, &after, None, None, |_, _, _, _, _| {
+        panic!("judge.done must not run for an already-selected click");
+    });
+    assert_eq!(outcome, VerifyOutcome::Changed);
+
+    // A non-selected item with no change is still NoChange.
+    let unselected_before = StepSignals { target_selected: Some(false), ..before.clone() };
+    let unselected_after = StepSignals { target_selected: Some(false), ..after.clone() };
+    assert!(!is_already_selected_click(&step, &unselected_before, &unselected_after));
+    assert_eq!(verify_step(&step, Some("Inbox"), &unselected_before, &unselected_after, None, None, |_, _, _, _, _| false), VerifyOutcome::NoChange);
+}
+
+#[test]
+fn tolerant_prefix_matching_requires_boundary_min_len_and_uniqueness() {
+    let make = |id: usize, role: &'static str, name: &str| Element {
+        id,
+        role,
+        name: name.into(),
+        value: String::new(),
+        rect: (10, 10, 110, 40),
+        window: 1,
+        window_title: String::new(),
+        source: ItemSource::Uia,
+        runtime_id: None,
+        password: false,
+        enabled: true,
+        offscreen: false,
+    };
+    // Hover suffix appended to a tab name still matches uniquely in both directions.
+    assert!(prefix_name_matches("Project Dashboard - Memory usage - 99.8 MB", "Project Dashboard"));
+    assert!(prefix_name_matches("Project Dashboard", "Project Dashboard - Memory usage - 99.8 MB"));
+    // Shorter than 8 chars or non-boundary does not match.
+    assert!(!prefix_name_matches("Settings page", "Setting"));
+    assert!(!prefix_name_matches("Dashboarding", "Dashboard"));
+    assert!(!prefix_name_matches("Short", "Short - extra"));
+
+    // Unique match succeeds; ambiguous prefix returns empty.
+    let unique = vec![make(1, "tab", "Project Dashboard - Memory usage - 99.8 MB"), make(2, "tab", "Other Page")];
+    assert_eq!(tolerant_prefix_match_indices(&unique, "Project Dashboard", Some("tab")), vec![0]);
+
+    let ambiguous = vec![
+        make(1, "tab", "Project Dashboard - One"),
+        make(2, "tab", "Project Dashboard - Two"),
+    ];
+    assert!(tolerant_prefix_match_indices(&ambiguous, "Project Dashboard", Some("tab")).is_empty());
+
+    // rematch_element re-acquires a tab whose label grew a suffix at the same rect.
+    let stale = make(1, "tab", "Project Dashboard");
+    assert_eq!(rematch_element(&stale, &unique).map(|e| e.name), Some("Project Dashboard - Memory usage - 99.8 MB".into()));
+}
+
+#[test]
+fn pointer_crop_and_skip_rules_work_purely() {
+    // Skip empty, document, and repeated batches.
+    assert!(!should_refine_plain_click("", false));
+    assert!(!should_refine_plain_click("document", false));
+    assert!(!should_refine_plain_click("document \"Some Page\"", false));
+    assert!(!should_refine_plain_click("button \"Save\"", true));
+    assert!(should_refine_plain_click("button \"Save\"", false));
+
+    // Crop clamps cleanly inside frame bounds.
+    assert_eq!(pointer_crop_bounds(500, 400, 1920, 1080, 600), Some((200, 100, 800, 700)));
+    assert_eq!(pointer_crop_bounds(50, 50, 1920, 1080, 600), Some((0, 0, 600, 600)));
+    assert_eq!(pointer_crop_bounds(1900, 1060, 1920, 1080, 600), Some((1320, 480, 1920, 1080)));
+    assert_eq!(pointer_crop_bounds(10, 10, 0, 1080, 600), None);
+
+    // 0..=1000 crop coord maps back to physical desktop pixels inside the crop.
+    let crop = (200, 100, 800, 700);
+    assert_eq!(map_pointer_crop_point(crop, 500.0, 500.0, 0, 0), Some((500, 400)));
+    assert_eq!(map_pointer_crop_point(crop, 0.0, 0.0, -1920, 0), Some((-1720, 100)));
+    assert_eq!(map_pointer_crop_point(crop, 1000.0, 1000.0, 0, 0), Some((800, 700)));
+    assert_eq!(map_pointer_crop_point(crop, 1001.0, 500.0, 0, 0), None);
+    assert_eq!(map_pointer_crop_point(crop, -1.0, 500.0, 0, 0), None);
+    assert_eq!(map_pointer_crop_point(crop, f64::NAN, 500.0, 0, 0), None);
+}
+

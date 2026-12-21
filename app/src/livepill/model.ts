@@ -1,9 +1,20 @@
 import { mmss } from "../island/model";
 import { liveButtonsHtml, pillView } from "../notch/pills";
 import { listeningStatusSummary, type LiveStatusState, type NotchState } from "../notch/model";
+import { ambientTintHtml } from "../ui/themeMode";
 
-export type LiveListenState = Extract<NotchState, { kind: "listen" }>;
+export type LiveListenState = Extract<NotchState, { kind: "listen" }> & { goal?: GoalView };
 export type LivePillStatus = LiveStatusState;
+
+/** The multi-part to-do list a Live goal carries, as `listen_state` serializes it. */
+export interface GoalView {
+  items: string[];
+  /** Indices of finished items. */
+  done: number[];
+  /** Index of the item being worked on; equals items.length when everything is done. */
+  current: number;
+  paused?: boolean;
+}
 
 /** One jobs.rs job as `jobs_list` serializes it. */
 export interface Job {
@@ -109,16 +120,34 @@ function statusRowView(listen: LiveListenState | null, status: LivePillStatus, e
 }
 
 /** The full reason shown under the pill after tapping the status text; hover shows the same title. */
-function statusDetailView(status: LivePillStatus): string {
+function statusDetailView(status: LivePillStatus, ambient = false): string {
   const summary = listeningStatusSummary(status);
-  return `<div class="livepill-status-detail" role="note" data-tauri-drag-region="deep">${esc(summary.full)}</div>`;
+  return `<div class="livepill-status-detail" role="note" data-tauri-drag-region="deep">${ambientTintHtml(ambient)}<span>${esc(summary.full)}</span></div>`;
 }
 
-/** The pill's HTML: live listening controls (or a listening status row) when active, then a second row for the newest running job. */
-export function livePillHtml(listen: LiveListenState | null, job: Job | null, nowMs: number, status: LivePillStatus | null = null, statusExpanded = false): string {
+/** The multi-part to-do list: done items ticked, the current one highlighted, the rest dimmed; paused keeps it. */
+function goalListHtml(goal: GoalView): string {
+  if (!goal.items.length) return "";
+  const done = new Set(goal.done);
+  const current = goal.paused ? -1 : goal.current;
+  const rows = goal.items
+    .map((item, index) => {
+      const state = done.has(index) ? "is-done" : index === current ? "is-current" : "is-todo";
+      const mark = done.has(index) ? "✓" : index === current ? "▸" : "";
+      return `<li class="pill-goal-item ${state}"><span class="pill-goal-mark" aria-hidden="true">${mark}</span><span class="pill-goal-text" title="${attr(item)}">${esc(item)}</span></li>`;
+    })
+    .join("");
+  const label = goal.paused ? `Goal paused, ${done.size} of ${goal.items.length} done` : `Goal ${done.size} of ${goal.items.length} done`;
+  return `<ol class="pill-goal${goal.paused ? " is-paused" : ""}" aria-label="${attr(label)}">${rows}</ol>`;
+}
+
+/** The pill's HTML: live listening controls (or a listening status row) when active, then the goal list, then the newest running job. */
+export function livePillHtml(listen: LiveListenState | null, job: Job | null, nowMs: number, status: LivePillStatus | null = null, statusExpanded = false, ambient = false): string {
+  const tint = ambientTintHtml(ambient);
   const controls = status ? statusRowView(listen, status, statusExpanded) : listen ? (pillView(listen)?.html ?? "") : "";
-  const controlsHtml = controls ? `<div class="livepill-controls" data-tauri-drag-region="deep">${controls}</div>` : "";
-  const detailHtml = status && statusExpanded ? statusDetailView(status) : "";
-  const jobHtml = job ? `<div class="livepill-job" data-tauri-drag-region="deep">${jobRowView(job, nowMs)}</div>` : "";
-  return controlsHtml + detailHtml + jobHtml;
+  const controlsHtml = controls ? `<div class="livepill-controls" data-tauri-drag-region="deep">${tint}${controls}</div>` : "";
+  const goalHtml = listen?.goal ? `<div class="livepill-goal" data-tauri-drag-region="deep">${tint}${goalListHtml(listen.goal)}</div>` : "";
+  const detailHtml = status && statusExpanded ? statusDetailView(status, ambient) : "";
+  const jobHtml = job ? `<div class="livepill-job" data-tauri-drag-region="deep">${tint}${jobRowView(job, nowMs)}</div>` : "";
+  return controlsHtml + goalHtml + detailHtml + jobHtml;
 }

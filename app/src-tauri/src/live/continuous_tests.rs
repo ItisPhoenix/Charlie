@@ -1,43 +1,26 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
-use crate::draw::draw_ops::{validate_scene_3d, RawScene3d};
+use crate::live::early_lane::{fast_spoken_steps, fast_spoken_steps_for};
 use crate::live::guards::delegate_result;
 use crate::tts_text::SpeechGuard;
 
 #[test]
-fn hands_free_graphics_payloads_carry_marks_and_3d_for_the_overlay() {
+fn hands_free_graphics_payloads_carry_marks_for_the_overlay() {
     let mark = Line {
         say: String::new(),
         draw: vec![serde_json::from_value(json!({"kind": "circle", "x": 640, "y": 360, "w": 80, "h": 80, "ttl_ms": 20000})).unwrap()],
         act: Vec::new(),
-        scene: Vec::new(),
-        ui: Vec::new(),
         next: Vec::new(),
         task: None,
     };
     let draw = crate::brain::draw_payload(mark.draw.clone(), "live-7-0").expect("valid mark payload");
-    let payload = line_payload(7, &mark, Some(draw), Vec::new());
+    let payload = line_payload(7, &mark, Some(draw));
     assert_eq!(payload["voiced"], true);
     assert_eq!(payload["hands_free"], true);
     assert_eq!(payload["draw"]["canvasWidth"], 1280.0);
     assert_eq!(payload["draw"]["canvasHeight"], 720.0);
     assert_eq!(payload["draw"]["ops"][0]["kind"], "circle");
-    assert!(payload["scene"].as_array().is_some_and(|scenes| scenes.is_empty()));
-
-    // Same validation path as the draw3d tool call handler in handle_tool_calls.
-    let args = json!({"scene": {"parts": [{"shape": "box", "color": "cyan"}], "labels": [{"pos": [0, 1, 0], "text": "Box"}], "title": "Demo", "ttl_ms": 30000}});
-    let recipe = args.get("scene").cloned().unwrap_or_else(|| args.clone());
-    let validated = serde_json::from_value::<RawScene3d>(recipe).ok().and_then(|raw| validate_scene_3d(raw).ok()).expect("valid scene");
-    let built = build_draw3d_payload(&validated, "live-7-0-3d-0");
-    let scene_line = Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![validated], ui: Vec::new(), next: Vec::new(), task: None };
-    let payload = line_payload(7, &scene_line, None, vec![built]);
-    assert_eq!(payload["scene"][0]["canvasWidth"], 1280.0);
-    assert_eq!(payload["scene"][0]["scene"]["parts"][0]["shape"], "box");
-    assert_eq!(payload["scene"][0]["scene"]["title"], "Demo");
-    assert_eq!(payload["scene"][0]["scene"]["ttl_ms"], 30000);
-    assert!(validate_scene_3d(serde_json::from_value(json!({"parts": []})).unwrap()).is_err());
-    assert!(serde_json::from_value::<RawScene3d>(json!({"parts": [{"shape": "lathe", "profile": [[0, 0]]}]})).ok().and_then(|raw| validate_scene_3d(raw).ok()).is_none());
 }
 
 #[test]
@@ -45,6 +28,7 @@ fn hands_free_setup_enables_server_voice_detection() {
     let live = setup("gemini-4-live", None, true);
     let input = &live["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
     assert_eq!(input["disabled"], false);
+    assert_eq!(input["startOfSpeechSensitivity"], "START_SENSITIVITY_HIGH", "barge-in needs a quick start of speech");
     assert_eq!(input["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW");
     assert_eq!(input["silenceDurationMs"], 700);
     assert_eq!(live["setup"]["realtimeInputConfig"]["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
@@ -52,14 +36,6 @@ fn hands_free_setup_enables_server_voice_detection() {
     let push = setup("gemini-4-live", None, false);
     assert_eq!(push["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"], true);
     assert!(push["setup"]["inputAudioTranscription"].is_null());
-}
-
-#[test]
-fn item_id_connects_survive_the_mark_gate_but_malformed_marks_do_not() {
-    let args = json!({ "marks": [{ "kind": "connect", "to_id": 2 }, { "kind": "label" }, { "kind": "path", "points": [[1, 1]] }, { "kind": "circle", "id": 1 }] });
-    let valid = marks(&args);
-    assert_eq!(valid.len(), 2);
-    assert!(valid.iter().any(|op| op.kind == crate::draw::draw_ops::DrawOpKind::Connect && op.to_id == Some(2)));
 }
 
 #[test]
@@ -449,17 +425,12 @@ fn spoken_commands_stay_silent_while_conversation_is_spoken() {
 }
 
 #[test]
-fn frames_paused_while_speaking() {
+fn finishing_an_action_requests_a_fresh_screen() {
     let activity = Arc::new(Activity::default());
-    assert!(!activity.paused_for_screen());
-    activity.set_speaking(true);
-    assert!(activity.paused_for_screen());
-    activity.set_speaking(false);
-    {
-        let _acting = activity.start_acting();
-        assert!(activity.paused_for_screen());
-    }
-    assert!(!activity.paused_for_screen());
+    let acting = activity.start_acting();
+    super::screen::take_screen_request();
+    drop(acting);
+    assert!(super::screen::take_screen_request(), "the frame after an action must be sent at once");
 }
 
 #[test]
@@ -513,6 +484,32 @@ fn spoken_steps_run_clear_commands_quickly() {
     assert_eq!(fast_spoken_steps("click the Save button", true), vec![json!({ "action": "click", "name": "Save" })]);
     assert_eq!(fast_spoken_steps("press ctrl+s", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
     assert_eq!(fast_spoken_steps("scroll up", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down a bit", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll down more", true), vec![json!({ "action": "scroll", "direction": "down", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll up a bit", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(fast_spoken_steps("scroll up more", true), vec![json!({ "action": "scroll", "direction": "up", "amount": 5 })]);
+    assert_eq!(
+        fast_spoken_steps("scroll down then copy", true),
+        vec![json!({ "action": "scroll", "direction": "down", "amount": 5 }), json!({ "action": "key", "keys": ["ctrl", "c"] })]
+    );
+    assert_eq!(fast_spoken_steps("volume up", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("turn it up", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("louder", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert_eq!(fast_spoken_steps("volume down", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("turn it down", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("quieter", true), vec![json!({ "action": "key", "keys": ["volumedown"] })]);
+    assert_eq!(fast_spoken_steps("mute", true), vec![json!({ "action": "key", "keys": ["volumemute"] })]);
+    assert_eq!(fast_spoken_steps("unmute", true), vec![json!({ "action": "key", "keys": ["volumemute"] })]);
+    assert_eq!(fast_spoken_steps("press volumeup", true), vec![json!({ "action": "key", "keys": ["volumeup"] })]);
+    assert!(fast_spoken_steps("volume up", false).is_empty(), "partial volume waits until settled");
+    assert!(fast_spoken_steps("mute", false).is_empty(), "partial mute waits until settled");
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumeup".into()]), Ok(vec![0xAF]));
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumedown".into()]), Ok(vec![0xAE]));
+    assert_eq!(crate::act::input::global_hotkey_vks(&["volumemute".into()]), Ok(vec![0xAD]));
+    assert!(crate::confirm::blocked("key", None, None, &["volumeup".into()], "Notes", "notepad.exe").is_none());
+    assert!(crate::confirm::blocked("key", None, None, &["volumedown".into()], "Notes", "notepad.exe").is_none());
+    assert!(crate::confirm::blocked("key", None, None, &["volumemute".into()], "Notes", "notepad.exe").is_none());
     assert_eq!(fast_spoken_steps("save", true), vec![json!({ "action": "key", "keys": ["ctrl", "s"] })]);
     assert_eq!(fast_spoken_steps("select all", true), vec![json!({ "action": "key", "keys": ["ctrl", "a"] })]);
     assert_eq!(fast_spoken_steps("copy that", true), vec![json!({ "action": "key", "keys": ["ctrl", "c"] })]);
@@ -531,11 +528,11 @@ fn spoken_steps_run_clear_commands_quickly() {
     assert!(is_browser_process("brave.exe"));
     assert!(is_browser_process("msedge.exe"));
     assert!(!is_browser_process("Code.exe"));
-    assert!(fast_spoken_steps_for("reload this page", true, false).is_empty(), "ctrl+r must not fire outside a browser");
-    assert_eq!(fast_spoken_steps_for("reload this page", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
-    assert_eq!(fast_spoken_steps_for("next tab", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
-    assert_eq!(fast_spoken_steps_for("snap left", true, false), vec![json!({ "action": "snap", "state": "left" })]);
-    assert_eq!(fast_spoken_steps_for("maximize", true, false), vec![json!({ "action": "snap", "state": "maximize" })]);
+    assert!(fast_spoken_steps_for("reload this page", true, false, &[]).is_empty(), "ctrl+r must not fire outside a browser");
+    assert_eq!(fast_spoken_steps_for("reload this page", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
+    assert_eq!(fast_spoken_steps_for("next tab", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
+    assert_eq!(fast_spoken_steps_for("snap left", true, false, &[]), vec![json!({ "action": "snap", "state": "left" })]);
+    assert_eq!(fast_spoken_steps_for("maximize", true, false, &[]), vec![json!({ "action": "snap", "state": "maximize" })]);
     let mut cache = BrowserFrontCache::default();
     let mut lookups = 0;
     assert!(cached_browser_front(&mut cache, 42, || {
@@ -579,6 +576,10 @@ fn live_tools_report_failed_and_same_step_match_correctly() {
         &json!({ "action": "click", "name": "Save" }),
         &json!({ "action": "click", "name": "Cancel" })
     ));
+    assert!(
+        tools::same_step(&json!({ "action": "click", "id": 3, "name": "Save" }), &json!({ "action": "click", "name": "Save" })),
+        "a name-only repeat of the early lane's id+name click is the same step"
+    );
     assert!(should_suppress_post_tool(
         &[json!({ "name": "act", "args": { "steps": [{ "action": "snap", "window": "Brave", "state": "right" }] } })],
         "snap brave to the right",
@@ -628,34 +629,14 @@ fn listen_state_carries_style_cloud_audio_and_screen_pause() {
 }
 
 #[test]
-fn live_check_tool_schema_valid() {
-    let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
-    let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
-    let check = tools
-        .iter()
-        .find(|tool| tool["name"] == "check")
-        .expect("check tool declared");
-    assert!(check["description"].as_str().is_some_and(|description| !description.trim().is_empty()));
-    let parameters = &check["parameters"];
-    assert_eq!(parameters["type"], "OBJECT");
-    let properties = parameters["properties"].as_object().expect("check properties");
-    let required: Vec<&str> = parameters["required"]
-        .as_array()
-        .expect("check required")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    for field in ["goal", "step", "before", "after", "evidence", "plan"] {
-        assert_eq!(properties.get(field).expect(field)["type"], "STRING", "{field} schema");
-        assert!(required.contains(&field), "{field} must be required");
+fn live_never_offers_a_self_graded_check_tool() {
+    // The model filled `check` with its own before/after/evidence text, and the judge marked that done.
+    for value in [setup_with("gemini-4-live", None, true, &SetupOptions::default()), setup("gemini-4-live", None, true)] {
+        let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
+        assert!(tools.iter().all(|tool| tool["name"] != "check"));
+        let acts = tools.iter().find(|tool| tool["name"] == "act").expect("act tool");
+        assert_eq!(acts["parameters"]["required"][0], "steps");
     }
-    assert_eq!(required.len(), 6);
-    let acts = tools.iter().find(|tool| tool["name"] == "act").expect("act tool");
-    assert_eq!(acts["parameters"]["required"][0], "steps");
-    assert!(tools.iter().any(|tool| tool["name"] == "draw"));
-    let continuous = setup("gemini-4-live", None, true);
-    let continuous_tools = continuous["setup"]["tools"][0]["functionDeclarations"].as_array().expect("tools array");
-    assert!(continuous_tools.iter().any(|tool| tool["name"] == "check"));
 }
 
 #[test]
@@ -663,7 +644,7 @@ fn failure_backoff_clears_when_live_config_changes() {
     let mut state = FailureState::default();
     let base = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&base), None);
-    assert_eq!(state.record(base.clone(), false), 1);
+    assert_eq!(state.record(base.clone(), false, "Gemini Live did not answer.".into()), 1);
     assert!(state.backoff_remaining(&base).is_some(), "same config keeps backing off");
     let updated_revision = (2, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&updated_revision), None, "changed settings revision retries immediately");
@@ -713,7 +694,7 @@ fn failed_fast_steps_are_given_back_and_others_stay_taken() {
 
 #[test]
 fn act_log_keeps_typed_text_out() {
-    let entry = super::guards::act_log_entry(&json!([{ "action": "type", "text": "my secret note" }, { "action": "click", "name": "Save" }]), "Typed.", 42);
+    let entry = super::guards::act_log_entry(&json!([{ "action": "type", "text": "my secret note" }, { "action": "click", "name": "Save" }]), "Typed.", 42, None, &[]);
     let line = entry.to_string();
     assert!(!line.contains("secret"), "{line}");
     assert!(line.contains("<14 chars>") && line.contains("Save") && line.contains("\"act_ms\":42"), "{line}");
@@ -725,11 +706,34 @@ fn act_log_keeps_typed_text_out() {
         ]),
         "my password is hunter2",
         7,
+        None,
+        &[],
     );
     let line = nested.to_string();
     assert!(!line.contains("hunter2") && !line.contains("sk-abcdef"), "{line}");
     assert!(line.contains("<22 chars>") && line.contains("<sensitive report>"), "{line}");
     assert!(line.contains("~/notes.txt"), "non-secret metadata stays for tracing: {line}");
+}
+
+#[test]
+fn act_log_includes_brain_and_step_stage_timings() {
+    let stages = [crate::act::stages::StageMs {
+        see: 12,
+        read: 18,
+        resolve: 3,
+        pointer_ms: 0,
+        act: 45,
+        check: 21,
+        settle: 40,
+        total: 139,
+    }];
+    let entry = super::guards::act_log_entry(&json!([{ "action": "click", "name": "OK" }]), "Clicked.", 150, Some(310), &stages);
+    assert_eq!(entry["act_ms"], 150);
+    assert_eq!(entry["brain_ms"], 310);
+    assert_eq!(
+        entry["step_ms"],
+        json!([{ "see": 12, "read": 18, "resolve": 3, "pointer_ms": 0, "act": 45, "check": 21, "settle": 40, "total": 139 }])
+    );
 }
 
 
@@ -801,4 +805,18 @@ fn a_stale_close_after_a_resumed_socket_reconnects_fresh_without_failing() {
         super::SessionNext::Rotate(Some("h-new".into()))
     );
     assert_eq!(super::next_session(Ok(super::ConnectionEnd::Stopped), true), super::SessionNext::Stopped);
+}
+
+#[test]
+fn failure_state_keeps_error_caption_after_three_consecutive_failures() {
+    let mut state = super::FailureState::default();
+    let cfg = (1, "gemini-live".into(), LiveOptions::default(), ListenStyle::Always);
+    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 1);
+    assert_eq!(state.sticky_error(), None);
+    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 2);
+    assert_eq!(state.sticky_error(), None);
+    assert_eq!(state.record(cfg, false, "Gemini Live did not answer.".into()), 3);
+    assert_eq!(state.sticky_error(), Some("Gemini Live did not answer."));
+    state.reset();
+    assert_eq!(state.sticky_error(), None);
 }

@@ -72,9 +72,69 @@ pub(crate) trait Uia {
     fn front(&self, root: isize) -> Front;
     fn invoke_supported(&self, root: isize, runtime_id: &str) -> bool;
     fn invoke(&self, root: isize, runtime_id: &str) -> Result<String, String>;
+    fn value_writable(&self, _root: isize, _runtime_id: &str) -> bool {
+        false
+    }
     fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<(), String>;
     fn scroll_once(&self, root: isize, runtime_id: Option<&str>, action: ScrollAction) -> Result<String, String>;
     fn state(&self, root: isize, runtime_id: &str) -> Option<TargetState>;
+}
+
+/// Outcome of attempting a Drive-mode ValuePattern write before falling back to paced keyboard input.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DriveTypeOutcome {
+    /// Filled through ValuePattern and read back with the exact text.
+    Filled(String),
+    /// Hard stop (password, credential, card, UAC): never fall back to keyboard typing.
+    Stop { stop: Stop, at: Option<Rect> },
+    /// Not eligible or ValuePattern failed / read-back mismatched; caller falls back to paced keyboard input.
+    FallbackToKeyboard { cleared: bool, reason: Option<String> },
+}
+
+/// Pure/injectable: true when a Drive-mode left single click should try a UIA pattern before real input.
+pub(crate) fn drive_click_eligible(step: &Step, target: &ResolvedTarget, uia: &dyn Uia) -> bool {
+    step.action == "click"
+        && target.root != 0
+        && !target.runtime_id.trim().is_empty()
+        && !target.password
+        && uia.invoke_supported(target.root, &target.runtime_id)
+}
+
+/// Pure/injectable: Drive-mode ValuePattern typing. Uses ValuePattern only when the field is writable, not a
+/// password/credential field, and either currently empty or the step explicitly specifies `state: "replace"`.
+/// If ValuePattern fails or read-back mismatches on a field that started empty, clears it via `SetValue("")`.
+pub(crate) fn drive_type_value(step: &Step, target: &ResolvedTarget, uia: &dyn Uia) -> DriveTypeOutcome {
+    if step.action != "type" || target.root == 0 || target.runtime_id.trim().is_empty() {
+        return DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None };
+    }
+    let front = uia.front(target.root);
+    if let Some(stop) = type_stop(target, &front) {
+        let at = stops::target(&front, stop, "type", Some(&target.name)).or(Some(target.rect));
+        return DriveTypeOutcome::Stop { stop, at };
+    }
+    if !uia.value_writable(target.root, &target.runtime_id) {
+        return DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None };
+    }
+    let Some(before_state) = uia.state(target.root, &target.runtime_id) else {
+        return DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None };
+    };
+    let was_empty = before_state.value.is_empty();
+    let explicit_replace = step.state.as_deref() == Some("replace");
+    if !was_empty && !explicit_replace {
+        return DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None };
+    }
+    match set_value_target(step, target, uia) {
+        Ok(line) => DriveTypeOutcome::Filled(line),
+        Err(BackgroundFailure::Stop { stop, at }) => DriveTypeOutcome::Stop { stop, at },
+        Err(BackgroundFailure::Failed(reason)) => {
+            let cleared = if was_empty {
+                uia.set_value(target.root, &target.runtime_id, "").is_ok()
+            } else {
+                false
+            };
+            DriveTypeOutcome::FallbackToKeyboard { cleared, reason: Some(reason) }
+        }
+    }
 }
 
 fn resolved_from(element: &BgElement, root: isize) -> Result<ResolvedTarget, String> {
@@ -132,13 +192,25 @@ pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_
     }
     if let Some(name) = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         if !snapshot.is_empty() {
-            let snapshot_matches: Vec<&SnapshotItem> = snapshot
+            let exact: Vec<&SnapshotItem> = snapshot
                 .iter()
                 .filter(|item| {
                     item.name.trim().eq_ignore_ascii_case(name)
                         && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
                 })
                 .collect();
+            let snapshot_matches = if !exact.is_empty() {
+                exact
+            } else {
+                let prefix: Vec<&SnapshotItem> = snapshot
+                    .iter()
+                    .filter(|item| {
+                        super::desktop::prefix_name_matches(&item.name, name)
+                            && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
+                    })
+                    .collect();
+                if prefix.len() == 1 { prefix } else { exact }
+            };
             return match snapshot_matches.as_slice() {
                 [item] => resolve_snapshot_item(item, uia),
                 [] => Err(format!(
@@ -156,13 +228,25 @@ pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_
         let fresh = uia
             .read_root(foreground_root)
             .map_err(|error| format!("target_lost: could not re-read the front window: {error}"))?;
-        let matches: Vec<&BgElement> = fresh
+        let exact: Vec<&BgElement> = fresh
             .iter()
             .filter(|element| {
                 element.name.trim().eq_ignore_ascii_case(name)
                     && step.role.as_deref().is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
             })
             .collect();
+        let matches = if !exact.is_empty() {
+            exact
+        } else {
+            let prefix: Vec<&BgElement> = fresh
+                .iter()
+                .filter(|element| {
+                    super::desktop::prefix_name_matches(&element.name, name)
+                        && step.role.as_deref().is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
+                })
+                .collect();
+            if prefix.len() == 1 { prefix } else { exact }
+        };
         return match matches.as_slice() {
             [element] => resolved_from(element, foreground_root),
             [] => Err(format!(
@@ -309,6 +393,9 @@ mod tests {
         invocations: RefCell<Vec<(isize, String)>>,
         set_values: RefCell<Vec<(isize, String, String)>>,
         scrolls: RefCell<Vec<(isize, Option<String>, ScrollAction)>>,
+        invoke_ok: bool,
+        value_writable: bool,
+        mismatch_readback: bool,
     }
 
     impl FakeUia {
@@ -322,6 +409,9 @@ mod tests {
                 invocations: RefCell::new(Vec::new()),
                 set_values: RefCell::new(Vec::new()),
                 scrolls: RefCell::new(Vec::new()),
+                invoke_ok: true,
+                value_writable: true,
+                mismatch_readback: false,
             }
         }
     }
@@ -338,7 +428,7 @@ mod tests {
         }
 
         fn invoke_supported(&self, _root: isize, _runtime_id: &str) -> bool {
-            true
+            self.invoke_ok
         }
 
         fn invoke(&self, root: isize, runtime_id: &str) -> Result<String, String> {
@@ -346,9 +436,17 @@ mod tests {
             Ok(format!("Activated {runtime_id}."))
         }
 
+        fn value_writable(&self, _root: isize, _runtime_id: &str) -> bool {
+            self.value_writable
+        }
+
         fn set_value(&self, root: isize, runtime_id: &str, text: &str) -> Result<(), String> {
             self.set_values.borrow_mut().push((root, runtime_id.to_string(), text.to_string()));
-            *self.current_value.borrow_mut() = text.to_string();
+            *self.current_value.borrow_mut() = if self.mismatch_readback && !text.is_empty() {
+                "garbled".to_string()
+            } else {
+                text.to_string()
+            };
             Ok(())
         }
 
@@ -477,5 +575,127 @@ mod tests {
             password: false,
         };
         assert_eq!(type_stop(&named, &Front::default()), Some(Stop::Password));
+    }
+
+    #[test]
+    fn drive_click_eligibility_respects_action_password_and_pattern() {
+        let target = ResolvedTarget {
+            root: 7,
+            runtime_id: "7,42".into(),
+            role: "button".into(),
+            name: "Save".into(),
+            rect: (10, 10, 90, 40),
+            password: false,
+        };
+        let fake = FakeUia::new(vec![]);
+        assert!(drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &target, &fake));
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "double_click", "id": 1})), &target, &fake));
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "right_click", "id": 1})), &target, &fake));
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "drag", "id": 1})), &target, &fake));
+
+        let password = ResolvedTarget { password: true, ..target.clone() };
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &password, &fake));
+
+        let mut unsupported = FakeUia::new(vec![]);
+        unsupported.invoke_ok = false;
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &target, &unsupported));
+    }
+
+    #[test]
+    fn drive_type_empty_field_uses_value_pattern() {
+        let target = ResolvedTarget {
+            root: 7,
+            runtime_id: "7,9".into(),
+            role: "edit".into(),
+            name: "Search".into(),
+            rect: (10, 10, 200, 40),
+            password: false,
+        };
+        let fake = FakeUia::new(vec![]);
+        let step = parse_step(json!({"action": "type", "id": 1, "text": "hello"}));
+        match drive_type_value(&step, &target, &fake) {
+            DriveTypeOutcome::Filled(line) => assert!(line.contains("Typed 5 characters"), "{line}"),
+            other => panic!("expected ValuePattern fill, got {other:?}"),
+        }
+        assert_eq!(fake.set_values.borrow().as_slice(), [(7, "7,9".to_string(), "hello".to_string())]);
+    }
+
+    #[test]
+    fn drive_type_non_empty_field_keeps_keyboard_unless_explicit_replace() {
+        let target = ResolvedTarget {
+            root: 7,
+            runtime_id: "7,9".into(),
+            role: "edit".into(),
+            name: "Note".into(),
+            rect: (10, 10, 200, 40),
+            password: false,
+        };
+        let fake = FakeUia::new(vec![]);
+        *fake.current_value.borrow_mut() = "existing".into();
+        let implicit = parse_step(json!({"action": "type", "id": 1, "text": "new"}));
+        assert_eq!(
+            drive_type_value(&implicit, &target, &fake),
+            DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None }
+        );
+        assert!(fake.set_values.borrow().is_empty());
+
+        let append = parse_step(json!({"action": "type", "id": 1, "text": " more", "state": "append"}));
+        assert_eq!(
+            drive_type_value(&append, &target, &fake),
+            DriveTypeOutcome::FallbackToKeyboard { cleared: false, reason: None }
+        );
+        assert!(fake.set_values.borrow().is_empty());
+
+        let explicit = parse_step(json!({"action": "type", "id": 1, "text": "new", "state": "replace"}));
+        assert!(matches!(drive_type_value(&explicit, &target, &fake), DriveTypeOutcome::Filled(_)));
+        assert_eq!(fake.set_values.borrow().as_slice(), [(7, "7,9".to_string(), "new".to_string())]);
+    }
+
+    #[test]
+    fn drive_type_password_field_stops_never_uses_value_pattern() {
+        let target = ResolvedTarget {
+            root: 7,
+            runtime_id: "7,11".into(),
+            role: "edit".into(),
+            name: "Password".into(),
+            rect: (10, 10, 200, 40),
+            password: true,
+        };
+        let fake = FakeUia::new(vec![]);
+        let step = parse_step(json!({"action": "type", "id": 1, "text": "secret"}));
+        match drive_type_value(&step, &target, &fake) {
+            DriveTypeOutcome::Stop { stop, .. } => assert_eq!(stop, Stop::Password),
+            other => panic!("expected password stop, got {other:?}"),
+        }
+        assert!(fake.set_values.borrow().is_empty());
+    }
+
+    #[test]
+    fn drive_type_readback_mismatch_clears_and_falls_back() {
+        let target = ResolvedTarget {
+            root: 7,
+            runtime_id: "7,9".into(),
+            role: "edit".into(),
+            name: "Search".into(),
+            rect: (10, 10, 200, 40),
+            password: false,
+        };
+        let mut fake = FakeUia::new(vec![]);
+        fake.mismatch_readback = true;
+        let step = parse_step(json!({"action": "type", "id": 1, "text": "hello"}));
+        match drive_type_value(&step, &target, &fake) {
+            DriveTypeOutcome::FallbackToKeyboard { cleared, reason } => {
+                assert!(cleared, "empty field must be cleared before keyboard fallback");
+                assert!(reason.is_some());
+            }
+            other => panic!("expected keyboard fallback, got {other:?}"),
+        }
+        assert_eq!(
+            fake.set_values.borrow().as_slice(),
+            [
+                (7, "7,9".to_string(), "hello".to_string()),
+                (7, "7,9".to_string(), String::new()),
+            ]
+        );
     }
 }

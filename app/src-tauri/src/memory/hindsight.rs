@@ -754,6 +754,7 @@ fn build_status(config: Option<HindsightConfig>, saved: bool, pending: u64, coun
     );
     let upload_prompt = saved && config.as_ref().is_some_and(|config| config.upload_on_connect == "ask");
     let key_saved = saved && config.as_ref().is_some_and(|config| !config.key.is_empty());
+    let key_tail = if key_saved { crate::brain::key_tail(config.as_ref().map(|config| config.key.as_str())) } else { None };
     HindsightStatus {
         connected: config.is_some(),
         endpoint: config.as_ref().map(|config| config.endpoint.clone()),
@@ -762,6 +763,7 @@ fn build_status(config: Option<HindsightConfig>, saved: bool, pending: u64, coun
         ms,
         saved,
         key_saved,
+        key_tail,
         upload_prompt,
         upload_counts: counts,
         settings,

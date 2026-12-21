@@ -6,6 +6,7 @@ pub(crate) mod background;
 pub(crate) mod input;
 pub(crate) mod refine;
 pub(crate) mod safety;
+pub(crate) mod stages;
 pub(crate) mod stops;
 pub(crate) mod track;
 pub(crate) mod typing;
@@ -23,8 +24,10 @@ pub(crate) const STATES: &[&str] = &["appear", "disappear", "change", "color", "
 pub(crate) use desktop::item_line;
 pub(crate) use desktop::screen_items;
 pub(crate) use desktop::desktop_map;
-pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, item_rect, item_soft, focus_window, named_rect, open_app, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
-pub(crate) use refine::{place_highlight_ops, refined_item_rect, resolve_highlight_rect};
+pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, focus_window, open_app, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
+pub(crate) use refine::place_highlight_ops;
+#[cfg(test)]
+pub(crate) use desktop::item_rect;
 #[cfg(test)]
 pub(crate) use desktop::item_candidates;
 pub(crate) use desktop::note_frame_change;
@@ -46,6 +49,8 @@ pub(crate) struct HandBack {
 pub(crate) enum PointerHint {
     Move { at: Rect, action: String },
     Click { at: Rect, action: String },
+    /// Flies the comet pointer to a target rect before a Hands-on UIA pattern action.
+    FlyTo { at: Rect },
     Clear,
 }
 
@@ -78,7 +83,15 @@ pub(crate) mod take_back {
 
     /// Movement smaller than this is a hand resting on the mouse, not taking it back.
     const SLACK: i32 = 4;
-    static PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+    /// Where Charlie's pointer is: the last spot it placed, and where its own move in flight will land.
+    #[derive(Clone, Copy)]
+    struct Position {
+        placed: Option<(i32, i32)>,
+        pending: Option<(i32, i32)>,
+    }
+
+    static POSITION: Mutex<Position> = Mutex::new(Position { placed: None, pending: None });
     static STOPPED: AtomicBool = AtomicBool::new(false);
 
     /// Pure: whether the pointer has left where Charlie put it.
@@ -86,18 +99,35 @@ pub(crate) mod take_back {
         (placed.0 - now.0).abs() > SLACK || (placed.1 - now.1).abs() > SLACK
     }
 
+    /// Pure: whether `now` is somewhere Charlie did not put the pointer. A move in flight is Charlie's
+    /// too, so its own travel never reads as the user taking back.
+    pub(super) fn taken(placed: Option<(i32, i32)>, pending: Option<(i32, i32)>, now: (i32, i32)) -> bool {
+        match placed {
+            Some(placed) => moved(placed, now) && pending.is_none_or(|pending| moved(pending, now)),
+            None => false,
+        }
+    }
+
     pub(crate) fn start() {
         STOPPED.store(false, Ordering::Release);
-        *crate::lock_recovering(&PLACED) = cursor();
+        let at = cursor();
+        *crate::lock_recovering(&POSITION) = Position { placed: at, pending: None };
     }
 
     pub(crate) fn placed(x: i32, y: i32) {
-        *crate::lock_recovering(&PLACED) = Some((x, y));
+        *crate::lock_recovering(&POSITION) = Position { placed: Some((x, y)), pending: None };
+    }
+
+    /// Records where Charlie's own move will land, before it is sent: a check while it is in flight
+    /// accepts either end.
+    pub(crate) fn landing(x: i32, y: i32) {
+        crate::lock_recovering(&POSITION).pending = Some((x, y));
     }
 
     pub(crate) fn check() -> Result<(), String> {
-        match (*crate::lock_recovering(&PLACED), cursor()) {
-            (Some(placed), Some(now)) if moved(placed, now) => {
+        let position = *crate::lock_recovering(&POSITION);
+        match cursor() {
+            Some(now) if taken(position.placed, position.pending, now) => {
                 STOPPED.store(true, Ordering::Release);
                 Err("you moved the mouse, so Charlie stopped".into())
             }
@@ -183,9 +213,17 @@ fn map_step_in_space(step: &mut Step, monitor: (i32, i32, u32, u32), vs: input::
     }
 }
 
-/// The model points at the screenshot it saw; its x,y move onto the desktop scale for the monitor that screenshot came from.
+/// Re-reads the live physical rect of the monitor containing `frame`'s centre, falling back to `frame` when unavailable.
+fn live_monitor_rect(frame: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let cx = frame.0.saturating_add((frame.2 / 2) as i32);
+    let cy = frame.1.saturating_add((frame.3 / 2) as i32);
+    crate::platform::monitors::monitor_rect_for_point(cx, cy).unwrap_or(frame)
+}
+
+/// The model points at the screenshot it saw; its x,y move onto the desktop scale for the live rect of the monitor that screenshot came from.
 pub(crate) fn on_monitor(mut steps: Vec<Step>, monitor: (i32, i32, u32, u32)) -> Vec<Step> {
     let Some(vs) = input::virtual_screen() else { return steps };
+    let monitor = live_monitor_rect(monitor);
     for step in &mut steps {
         map_step_in_space(step, monitor, vs);
     }
@@ -253,6 +291,7 @@ pub(crate) struct ActResult {
     pub judge_ms: u64,
     pub act_ms: u64,
     pub verify_ms: u64,
+    pub step_ms: Vec<stages::StageMs>,
 }
 
 impl ActResult {
@@ -267,6 +306,7 @@ impl ActResult {
             judge_ms: 0,
             act_ms: 0,
             verify_ms: 0,
+            step_ms: Vec::new(),
         }
     }
 }
@@ -280,6 +320,7 @@ pub(crate) struct ActMetrics {
     pub verify_ms: u64,
     pub outcome: Option<VerifyOutcome>,
     pub calls: usize,
+    pub step_ms: Vec<stages::StageMs>,
 }
 
 impl ActMetrics {
@@ -295,6 +336,7 @@ impl ActMetrics {
             self.outcome = other.outcome;
         }
         self.calls += other.calls;
+        self.step_ms.extend_from_slice(&other.step_ms);
     }
 }
 
@@ -608,6 +650,9 @@ where
         if let Err(error) = desktop::validate(step) {
             return ActResult::report_only(error);
         }
+        if step.action == "key" && safety::unasked_discard(&step.keys, goal) {
+            return ActResult::report_only(safety::UNASKED_DISCARD_NOTE.to_string());
+        }
     }
     let steps = on_monitor(steps, hands.monitor);
     let (status, monitor) = (hands.status.clone(), hands.monitor);
@@ -652,6 +697,7 @@ where
                 judge_ms: metrics.judge_ms,
                 act_ms: metrics.act_ms,
                 verify_ms: metrics.verify_ms,
+                step_ms: metrics.step_ms,
             }
         }
         Ok((Err(error), metrics, photo, pixel_signature, screen)) => {
@@ -667,6 +713,7 @@ where
                 judge_ms: metrics.judge_ms,
                 act_ms: metrics.act_ms,
                 verify_ms: metrics.verify_ms,
+                step_ms: metrics.step_ms,
             }
         }
         Err(error) => {
@@ -680,6 +727,12 @@ where
 pub(crate) fn use_items_with_summary(items: Option<desktop::Items>) -> (Option<String>, Option<ScreenSummary>) {
     let summary = items.as_ref().map(desktop::Items::summary);
     (use_items(items), summary)
+}
+
+/// Like `use_items_with_summary` for background frame reads: never replaces a list the model holds ids for.
+pub(crate) fn offer_items_with_summary(items: Option<desktop::Items>) -> (Option<String>, Option<ScreenSummary>) {
+    let summary = items.as_ref().map(desktop::Items::summary);
+    (desktop::offer_items(items), summary)
 }
 
 /// Steps that touch the front window, and so pass the hard-stop check first.
@@ -730,21 +783,24 @@ pub(crate) struct LeftWork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StepDecision {
     Continue,
-    RetryViaUiaInvoke,
+    RetryViaPattern,
+    RetryViaRealInput,
     AskHandsOn { prompt: String },
     StopAndAsk { prompt: String },
     ReportTargetLost { message: String },
 }
 
-/// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed step retries once via
-/// UIA Invoke in Drive or asks Hands on in Background, and the same step failing twice stops and asks.
+/// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed pattern press in
+/// Drive retries with real input, a failed real-input press retries via pattern on the resolved runtime id
+/// when supported, Background asks Hands on, and the same step failing twice stops and asks.
 pub(crate) fn failure_policy(
     mode: crate::behavior::ControlMode,
     action: &str,
     target: &str,
     outcome: desktop::VerifyOutcome,
     failures: u32,
-    uia_invoke_supported: bool,
+    pattern_tried: bool,
+    pattern_supported: bool,
 ) -> StepDecision {
     let verb = action.replace('_', " ");
     match outcome {
@@ -763,14 +819,24 @@ pub(crate) fn failure_policy(
                     prompt: format!("Nothing changed after {verb} \"{target}\". Do this step Hands on?"),
                 };
             }
-            if mode == crate::behavior::ControlMode::Drive && uia_invoke_supported {
-                return StepDecision::RetryViaUiaInvoke;
+            if mode == crate::behavior::ControlMode::Drive {
+                if pattern_tried {
+                    return StepDecision::RetryViaRealInput;
+                }
+                if pattern_supported {
+                    return StepDecision::RetryViaPattern;
+                }
             }
             StepDecision::StopAndAsk {
                 prompt: format!("Nothing changed after {verb} \"{target}\"; try a different way (another id, a shortcut, or look again)."),
             }
         }
     }
+}
+
+/// Whether a step error counts as a failure toward `failure_policy`'s two-failures stop.
+pub(crate) fn is_step_failure(error: &str) -> bool {
+    error.starts_with("aim_missed:")
 }
 
 fn one_line(text: &str) -> String {
@@ -882,10 +948,6 @@ fn background_gate(
     match crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
         Some(reason) => Err(format!("{} was not done: {reason}.", describe(step))),
         None => {
-            if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
-                return Err(format!("{} was not done: {reason}.", describe(step)));
-            }
-            crate::awareness::note_charlie_input();
             Ok(())
         }
     }
@@ -908,8 +970,8 @@ fn background_outcome(
     if outcome.is_changed() {
         return Ok(());
     }
-    match failure_policy(crate::behavior::ControlMode::Background, &step.action, target_name, outcome, 1, false) {
-        StepDecision::Continue | StepDecision::RetryViaUiaInvoke => Ok(()),
+    match failure_policy(crate::behavior::ControlMode::Background, &step.action, target_name, outcome, 1, false, false) {
+        StepDecision::Continue | StepDecision::RetryViaPattern | StepDecision::RetryViaRealInput => Ok(()),
         StepDecision::AskHandsOn { prompt } | StepDecision::StopAndAsk { prompt } => {
             status(Status::HandBack(HandBack { why: prompt.clone(), at, resume: false }));
             Err(prompt)
@@ -1087,6 +1149,7 @@ fn run_background_steps(
         verify_ms: trace.verify_ms,
         outcome: trace.outcome,
         calls,
+        step_ms: trace.step_ms,
     };
     (result, metrics)
 }
@@ -1260,7 +1323,7 @@ fn run_with_behavior(
         if touches_window(step) {
             desktop::focus_item_window(step)?;
             let judge_started = std::time::Instant::now();
-            let target_result = desktop::resolve_target(step);
+            let target_result = stages::timed(stages::Stage::Resolve, || desktop::resolve_target(step));
             if behavior.judge_enabled {
                 extra_judge_ms = extra_judge_ms.saturating_add(crate::turns::elapsed_ms(judge_started));
             }
@@ -1292,10 +1355,6 @@ fn run_with_behavior(
             if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
                 return Err(format!("{} was not done: {reason}.", describe(step)));
             }
-            if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
-                return Err(format!("{} was not done: {reason}.", describe(step)));
-            }
-            crate::awareness::note_charlie_input();
             desktop::cache_resolved_target(target);
         }
         status(Status::Doing(describe(step)));
@@ -1308,7 +1367,14 @@ fn run_with_behavior(
             slot.borrow_mut().take();
         }
     };
-    let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &mut emit_step);
+    // Where the comet flies in Hands on, the real cursor rides along: the same lifted Bezier at the
+    // same 50-90 ms, so a pattern press lands with the pointer already on the target.
+    let on_point = |rect: Rect| {
+        status(Status::Pointer(PointerHint::FlyTo { at: rect }));
+        let centre = (((rect.0 as i64 + rect.2 as i64) / 2) as i32, ((rect.1 as i64 + rect.3 as i64) / 2) as i32);
+        let _ = input::travel_cursor_to(centre.0, centre.1, &|| stop());
+    };
+    let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &on_point, &mut emit_step);
     if handed_back.is_none() && take_back::stopped() {
         let index = attempted.unwrap_or(0);
         remember_resume(remaining_after(steps, index));
@@ -1327,6 +1393,7 @@ fn run_with_behavior(
         verify_ms: trace.verify_ms,
         outcome: trace.outcome,
         calls: if steps.is_empty() { 0 } else { 1 },
+        step_ms: trace.step_ms,
     };
     (report, metrics)
 }
@@ -1434,6 +1501,21 @@ mod tests {
     }
 
     #[test]
+    fn secondary_negative_monitor_maps_centre_using_fresh_rect() {
+        let vs = input::VirtualScreen { x: -2560, y: 0, width: 4480, height: 1440 };
+        let fresh_secondary = (-2560, 0, 2560, 1440);
+        let mapped = space_to_desktop((500.0, 500.0), fresh_secondary, vs);
+        let px = vs.x as f64 + mapped.0 * f64::from(vs.width) / 1000.0;
+        let py = vs.y as f64 + mapped.1 * f64::from(vs.height) / 1000.0;
+        assert!((px - (-1280.0)).abs() < 0.001 && (py - 720.0).abs() < 0.001, "{mapped:?} -> ({px},{py})");
+        let mut step: Step = serde_json::from_value(serde_json::json!({ "action": "click", "x": 500, "y": 500 })).unwrap();
+        map_step_in_space(&mut step, fresh_secondary, vs);
+        let step_px = vs.x as f64 + step.x.unwrap() * f64::from(vs.width) / 1000.0;
+        let step_py = vs.y as f64 + step.y.unwrap() * f64::from(vs.height) / 1000.0;
+        assert!((step_px - (-1280.0)).abs() < 0.001 && (step_py - 720.0).abs() < 0.001, "{step_px},{step_py}");
+    }
+
+    #[test]
     fn negative_origin_mapping() {
         let vs = input::VirtualScreen { x: -1920, y: -1080, width: 3840, height: 2160 };
         let upper_left = (-1920, -1080, 1920, 1080);
@@ -1451,6 +1533,18 @@ mod tests {
     fn the_mouse_is_taken_back_only_by_real_movement() {
         assert!(!take_back::moved((100, 100), (103, 98)));
         assert!(take_back::moved((100, 100), (130, 100)));
+    }
+
+    #[test]
+    fn charlie_own_moves_never_read_as_take_back() {
+        assert!(!take_back::taken(Some((100, 100)), None, (103, 98)), "a resting hand is not a take-back");
+        // A move in flight may be seen at either end.
+        assert!(!take_back::taken(Some((100, 100)), Some((300, 160)), (100, 100)));
+        assert!(!take_back::taken(Some((100, 100)), Some((300, 160)), (300, 160)));
+        // Landed: the new spot is Charlie's.
+        assert!(!take_back::taken(Some((300, 160)), None, (300, 160)));
+        assert!(take_back::taken(Some((300, 160)), None, (160, 120)), "real user movement still takes the mouse back");
+        assert!(!take_back::taken(None, None, (500, 500)), "nothing placed yet is never a take-back");
     }
 
     #[test]
@@ -1535,6 +1629,7 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::NoChange,
             1,
+            false,
             true,
         );
         match decision {
@@ -1547,30 +1642,54 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::ChangedElsewhere,
             1,
+            false,
             true,
         );
         assert!(matches!(elsewhere, StepDecision::AskHandsOn { .. }));
-        assert_ne!(elsewhere, StepDecision::RetryViaUiaInvoke);
+        assert_ne!(elsewhere, StepDecision::RetryViaPattern);
+        assert_ne!(elsewhere, StepDecision::RetryViaRealInput);
         assert_ne!(elsewhere, StepDecision::Continue);
     }
 
     #[test]
     fn two_failures_stop() {
-        let first = failure_policy(
+        let pattern_first = failure_policy(
             crate::behavior::ControlMode::Drive,
             "click",
             "Save",
             desktop::VerifyOutcome::NoChange,
             1,
             true,
+            true,
         );
-        assert_eq!(first, StepDecision::RetryViaUiaInvoke);
+        assert_eq!(pattern_first, StepDecision::RetryViaRealInput);
+        let real_first = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            false,
+            true,
+        );
+        assert_eq!(real_first, StepDecision::RetryViaPattern);
+        let real_unsupported = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            false,
+            false,
+        );
+        assert!(matches!(real_unsupported, StepDecision::StopAndAsk { .. }));
         let second = failure_policy(
             crate::behavior::ControlMode::Drive,
             "click",
             "Save",
             desktop::VerifyOutcome::NoChange,
             2,
+            true,
             true,
         );
         match second {
@@ -1584,6 +1703,7 @@ mod tests {
             desktop::VerifyOutcome::ChangedElsewhere,
             2,
             true,
+            true,
         );
         assert!(matches!(elsewhere_second, StepDecision::StopAndAsk { .. }));
         let lost = failure_policy(
@@ -1592,6 +1712,7 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::TargetLost,
             1,
+            false,
             true,
         );
         match lost {

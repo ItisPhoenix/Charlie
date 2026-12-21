@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { UiPrefs } from "../notch/model";
 import { createLiveControls } from "../notch/liveControls";
-import { applyGlass, applyTheme } from "../ui/themeMode";
+import { applyAmbient, applyGlass, applyTheme } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../notch/notch.css";
 import "./livepill.css";
@@ -25,19 +25,31 @@ export function startLivePill(): void {
   let job: Job | null = null;
   let jobsBusy = false;
   let pollTimer = 0;
+  let ambientCover: string | null = null;
+  let ambientPref = true;
+  let ambientPlaying = false;
   let shownKey = "";
+
+  const isAmbientOn = (): boolean => ambientPref && ambientPlaying && Boolean(ambientCover);
+
+  const syncAmbient = (): void => {
+    const on = isAmbientOn();
+    root.dataset.ambient = on ? "on" : "off";
+    applyAmbient(on, ambientCover);
+  };
 
   const statusKey = (status: LivePillStatus | null): string => (status ? JSON.stringify(status) : "");
 
   const render = (): void => {
-    const key = `${JSON.stringify(liveState)}\n${statusKey(statusState)}\n${statusOpen ? "1" : "0"}\n${job ? `${job.id}\n${job.task}\n${job.status}\n${job.output ?? ""}\n${job.runner ?? ""}\n${job.updated_at ?? ""}\n${job.progress ?? ""}\n${job.pending_question ?? ""}` : ""}`;
+    const ambientOn = isAmbientOn();
+    const key = `${ambientOn ? "1" : "0"}\n${JSON.stringify(liveState)}\n${statusKey(statusState)}\n${statusOpen ? "1" : "0"}\n${job ? `${job.id}\n${job.task}\n${job.status}\n${job.output ?? ""}\n${job.runner ?? ""}\n${job.updated_at ?? ""}\n${job.progress ?? ""}\n${job.pending_question ?? ""}` : ""}`;
     if (key === shownKey) {
       const elapsed = root.querySelector<HTMLElement>(".pill-job-elapsed");
       if (elapsed && job?.status === "running") elapsed.textContent = jobElapsed(job, Date.now());
       return;
     }
     shownKey = key;
-    root.innerHTML = livePillHtml(liveState, job, Date.now(), statusState, statusOpen);
+    root.innerHTML = livePillHtml(liveState, job, Date.now(), statusState, statusOpen, ambientOn);
     fit();
   };
 
@@ -110,11 +122,20 @@ export function startLivePill(): void {
 
   const applyPrefs = (next: UiPrefs): void => {
     root.dataset.surface = next.glassNotch ? "glass" : "solid";
+    ambientPref = next.ambientArt !== false;
     applyGlass(next.glassNotch);
     applyTheme(next.theme);
+    syncAmbient();
+    render();
   };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
   void listen<UiPrefs>("ui://prefs", ({ payload }) => applyPrefs(payload));
+  void listen<{ playing: boolean; cover: string | null }>("ui://ambient", ({ payload }) => {
+    ambientPlaying = Boolean(payload?.playing);
+    ambientCover = payload?.cover ?? null;
+    syncAmbient();
+    render();
+  });
 
   const applyPillState = (next: LivePillState): void => {
     if (statusKey(next.status) !== statusKey(statusState)) statusOpen = false;

@@ -31,6 +31,7 @@ export interface IslandInput {
   timer?: { remainingMs: number; paused: boolean } | null;
   micLive?: boolean;
   expandPlayer?: boolean;
+  ambientArt?: boolean;
   listeningStyle?: "hold" | "wake" | "always";
   configuredListen?: "hold" | "wake" | "always";
   listeningStopped?: boolean;
@@ -59,6 +60,7 @@ interface IslandHost {
   bridge: Omit<IslandBridge, "mediaState" | "mediaControl">;
   onAction(action: string): void;
   onChange(): void;
+  onCoverChange?(cover: string | null): void;
 }
 
 interface IslandRect {
@@ -390,6 +392,12 @@ export class Island {
   private setMode(mode: Mode): void {
     this.mode = mode;
     if (mode !== "open") this.highlight(Number.NaN, 0);
+    if (mode === "hidden") {
+      // Hiding the island (e.g. when Settings opens) drops any pending hover/open state so it stays closed afterwards.
+      this.hover = false;
+      this.announced = false;
+      this.dragging = false;
+    }
     this.lastKey = "";
     if (mode === "open" && this.tab === "dock") void this.loadDock();
     if (mode === "open") void this.loadVolume();
@@ -438,6 +446,7 @@ export class Island {
     if (this.coverFor !== key) return;
     if (cover?.startsWith("data:image/") && cover !== previous) {
       this.cover = cover;
+      this.host.onCoverChange?.(cover);
       if (this.ambReset) {
         clearTimeout(this.ambReset);
         this.ambReset = null;
@@ -581,7 +590,8 @@ export class Island {
   private renderAmbience(input: IslandInput): void {
     const surface = this.mode === "open" || this.mode === "live";
     const playing = Boolean(input.media.available && input.media.title && input.media.playing);
-    if (!surface || !playing) {
+    const enabled = input.ambientArt !== false;
+    if (!enabled || !surface || !playing) {
       this.amb.classList.remove("on");
       this.el.dataset.ambient = "off";
       return;
@@ -609,6 +619,7 @@ export class Island {
     this.amb.classList.remove("on");
     this.ambCover = null;
     this.el.dataset.ambient = "off";
+    this.host.onCoverChange?.(null);
   }
 
   private render(): void {

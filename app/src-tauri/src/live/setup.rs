@@ -7,6 +7,13 @@ use serde_json::{json, Value};
 
 pub(super) const DEFAULT_LIVE_SILENCE_MS: u32 = 700;
 pub(super) const DEFAULT_LIVE_SENSITIVITY: &str = "low";
+/// Explicit default prebuilt voice so reconnects and resumptions keep one voice even when live_voice is unset.
+pub(super) const DEFAULT_LIVE_VOICE: &str = "Puck";
+
+/// Pure: Gemini Live native-audio models support `proactivity: { proactiveAudio: true }`.
+pub(super) fn supports_proactivity(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("native-audio")
+}
 
 /// Settings threaded into every Live socket setup and tool decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +25,7 @@ pub(crate) struct LiveOptions {
     pub(crate) silence_ms: u32,
     pub(crate) sensitivity: String,
     pub(crate) screen: String,
+    pub(crate) proactive: bool,
 }
 
 impl Default for LiveOptions {
@@ -30,6 +38,7 @@ impl Default for LiveOptions {
             silence_ms: DEFAULT_LIVE_SILENCE_MS,
             sensitivity: DEFAULT_LIVE_SENSITIVITY.to_string(),
             screen: "frames".to_string(),
+            proactive: true,
         }
     }
 }
@@ -45,6 +54,7 @@ impl LiveOptions {
             silence_ms: settings.live_silence_ms,
             sensitivity: settings.live_sensitivity.clone(),
             screen: settings.live_screen.clone(),
+            proactive: true,
         }
     }
 }
@@ -56,8 +66,12 @@ pub(super) struct SetupOptions<'a> {
     pub(super) control_mode: ControlMode,
     pub(super) silence_ms: u32,
     pub(super) sensitivity: &'a str,
+    /// Start-of-speech VAD sensitivity; barge-in-capable output keeps it HIGH so the user can talk over Charlie.
+    pub(super) start_sensitivity: &'a str,
     /// Declare the async tools NON_BLOCKING; setup retries without it for servers/models that reject it.
     pub(super) non_blocking: bool,
+    /// Request proactive audio on native-audio models; setup retries without it if rejected.
+    pub(super) proactive: bool,
     /// The exact capability block sent in the system instruction, reused to dedupe live status updates.
     pub(super) status_block: Option<String>,
 }
@@ -71,7 +85,9 @@ impl Default for SetupOptions<'_> {
             control_mode: ControlMode::default(),
             silence_ms: DEFAULT_LIVE_SILENCE_MS,
             sensitivity: DEFAULT_LIVE_SENSITIVITY,
+            start_sensitivity: "START_SENSITIVITY_HIGH",
             non_blocking: true,
+            proactive: true,
             status_block: None,
         }
     }
@@ -86,7 +102,9 @@ impl<'a> SetupOptions<'a> {
             control_mode: options.control_mode,
             silence_ms: options.silence_ms,
             sensitivity: &options.sensitivity,
+            start_sensitivity: "START_SENSITIVITY_HIGH",
             non_blocking: true,
+            proactive: options.proactive,
             status_block: None,
         }
     }
@@ -106,25 +124,22 @@ pub(super) fn status_block() -> String {
 /// Tool text follows the active Control mode instead of always claiming real mouse control.
 fn act_description(mode: ControlMode) -> &'static str {
     match mode {
-        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y from 0 to 1000 across the screenshot.",
-        ControlMode::Background => "Operates the PC with UI Automation controls without moving the user's mouse (clicks only), step by step, and reports what happened with the fresh screen controls afterwards.",
+        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y from 0 to 1000 across the screenshot. For x,y clicks, put a short description of what is clicked in target (e.g. \"tile grid\", \"Start button\") so the point can be refined.",
+        ControlMode::Background => "Operates the PC with UI Automation controls without moving the user's mouse (clicks only), step by step, and reports what happened with the fresh screen controls afterwards. For x,y clicks, put a short description of what is clicked in target (e.g. \"tile grid\", \"Start button\") so the point can be refined.",
     }
 }
 
-fn speech_config(voice: &str, language: &str) -> Option<Value> {
+fn speech_config(voice: &str, language: &str) -> Value {
     let voice = voice.trim();
+    let voice = if voice.is_empty() { DEFAULT_LIVE_VOICE } else { voice };
+    let mut config = json!({
+        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } }
+    });
     let language = language.trim();
-    if voice.is_empty() && language.is_empty() {
-        return None;
-    }
-    let mut config = json!({});
-    if !voice.is_empty() {
-        config["voiceConfig"] = json!({ "prebuiltVoiceConfig": { "voiceName": voice } });
-    }
     if !language.is_empty() {
         config["languageCode"] = json!(language);
     }
-    Some(config)
+    config
 }
 
 /// Test helper matching the former defaults; production builds `SetupOptions` from `LiveOptions`.
@@ -135,21 +150,6 @@ pub(super) fn setup(model: &str, resumption: Option<&str>, continuous: bool) -> 
 
 pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool, options: &SetupOptions<'_>) -> Value {
     let number = json!({ "type": "NUMBER" });
-    let mark = json!({
-        "type": "OBJECT",
-        "properties": {
-            "kind": { "type": "STRING", "enum": ["circle", "arrow", "underline", "frame", "label", "target", "point", "check", "cross", "path", "connect", "write", "clear"] },
-            "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "monitor": { "type": "INTEGER" },
-            "x": number, "y": number, "w": number, "h": number, "to_x": number, "to_y": number,
-            "text": { "type": "STRING" },
-            "color": { "type": "STRING" },
-            "points": { "type": "ARRAY", "items": { "type": "ARRAY", "items": { "type": "NUMBER" } } },
-            "element": { "type": "STRING" }, "to_element": { "type": "STRING" },
-            "ttl_ms": { "type": "INTEGER" }, "delay_ms": { "type": "INTEGER" },
-            "line_width": { "type": "NUMBER" }, "closed": { "type": "BOOLEAN" },
-        },
-        "required": ["kind"],
-    });
     let text = json!({ "type": "STRING" });
     let actions = crate::act::ACTIONS;
     let states = crate::act::STATES;
@@ -207,110 +207,18 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     let activity = if continuous {
         let sensitivity = if options.sensitivity == "high" { "END_SENSITIVITY_HIGH" } else { "END_SENSITIVITY_LOW" };
         json!({
-            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": sensitivity, "silenceDurationMs": options.silence_ms },
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": options.start_sensitivity,
+                "endOfSpeechSensitivity": sensitivity,
+                "silenceDurationMs": options.silence_ms
+            },
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
         })
     } else {
         json!({ "automaticActivityDetection": { "disabled": true }, "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" })
     };
-    let vec3 = json!({ "type": "ARRAY", "items": { "type": "NUMBER" } });
-    let pair = json!({ "type": "ARRAY", "items": { "type": "NUMBER" } });
-    let hole = json!({
-        "type": "OBJECT",
-        "properties": { "x": number, "y": number, "r": number, "points": { "type": "ARRAY", "items": pair } },
-    });
-    let outline_step = json!({
-        "type": "OBJECT",
-        "properties": {
-            "x": number, "y": number,
-            "arc": { "type": "OBJECT", "properties": { "x": number, "y": number, "r": number, "from": number, "to": number } },
-        },
-    });
-    let part = json!({
-        "type": "OBJECT",
-        "properties": {
-            "shape": { "type": "STRING", "enum": ["cylinder", "cone", "box", "sphere", "torus", "lathe", "extrude", "tube", "rounded_box", "capsule", "gear", "shape"] },
-            "pos": vec3.clone(), "rot": vec3.clone(), "scale": vec3.clone(),
-            "color": text, "outline": { "type": "BOOLEAN" },
-            "material": { "type": "STRING", "enum": ["metal", "brushed", "plastic", "gloss", "glass", "rubber", "matte", "glow"] },
-            "profile": { "type": "ARRAY", "items": pair.clone() },
-            "path": { "type": "ARRAY", "items": vec3.clone() },
-            "holes": { "type": "ARRAY", "items": hole.clone() },
-            "bevel": { "type": "OBJECT", "properties": { "size": number, "segments": { "type": "INTEGER" } } },
-            "depth": number, "radius": number, "teeth": { "type": "INTEGER" },
-            "outer_radius": number, "inner_radius": number, "hole_radius": number,
-            "outline2d": { "type": "ARRAY", "items": outline_step.clone() },
-            "lathe": { "type": "BOOLEAN" }, "parent": { "type": "INTEGER" }, "subtract": { "type": "BOOLEAN" },
-        },
-        "required": ["shape"],
-    });
-    let scene_label = json!({
-        "type": "OBJECT",
-        "properties": { "pos": vec3.clone(), "text": text, "part": { "type": "INTEGER" }, "say": text },
-        "required": ["text"],
-    });
-    let scene_schema = json!({
-        "type": "OBJECT",
-        "properties": {
-            "parts": { "type": "ARRAY", "items": part.clone() },
-            "labels": { "type": "ARRAY", "items": scene_label.clone() },
-            "title": text, "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
-            "x": number, "y": number, "w": number, "h": number,
-            "anchor": { "type": "OBJECT", "properties": { "id": { "type": "INTEGER" }, "x": number, "y": number, "w": number, "h": number } },
-            "spin_y": number, "ttl_ms": { "type": "INTEGER" }, "clear": { "type": "BOOLEAN" },
-        },
-        "required": ["parts"],
-    });
-    let ui_step = json!({ "type": "OBJECT", "properties": { "text": text, "detail": text }, "required": ["text"] });
-    let ui_check = json!({ "type": "OBJECT", "properties": { "text": text, "done": { "type": "BOOLEAN" } }, "required": ["text"] });
-    let ui_row = json!({ "type": "OBJECT", "properties": { "label": text, "value": text } });
-    let ui_image = json!({ "type": "OBJECT", "properties": { "x": number, "y": number, "w": number, "h": number }, "required": ["x", "y", "w", "h"] });
-    let ui_data = json!({
-        "type": "OBJECT",
-        "properties": {
-            "title": text, "text": text,
-            "bullets": { "type": "ARRAY", "items": text },
-            "checklist": { "type": "ARRAY", "items": ui_check },
-            "pinned": { "type": "BOOLEAN" },
-            "rows": { "type": "ARRAY", "items": ui_row },
-            "image": ui_image,
-            "sources": { "type": "ARRAY", "items": text },
-            "kind": { "type": "STRING", "enum": ["bar", "line", "pie", "donut", "area"] },
-            "labels": { "type": "ARRAY", "items": scene_label },
-            "values": { "type": "ARRAY", "items": number },
-            "units": text,
-            "steps": { "type": "ARRAY", "items": ui_step },
-            "parts": { "type": "ARRAY", "items": part },
-            "mode": { "type": "STRING", "enum": ["studio", "davinci"] },
-            "spin_y": number,
-        },
-    });
-    let ui_op = json!({
-        "type": "OBJECT",
-        "properties": {
-            "op": { "type": "STRING", "enum": ["create", "update", "append", "remove", "focus"] },
-            "id": text,
-            "component": { "type": "STRING", "enum": ["note", "card", "chart", "steps", "object3d"] },
-            "data": ui_data,
-        },
-        "required": ["op", "id", "component"],
-    });
     let mut tools = vec![
-        json!({
-            "name": "draw",
-            "description": "Shows marks on the user's screen while you talk about them.",
-            "parameters": { "type": "OBJECT", "properties": { "marks": { "type": "ARRAY", "items": mark } }, "required": ["marks"] },
-        }),
-        json!({
-            "name": "draw3d",
-            "description": "Shows a labelled 3D figure on the user's screen while you talk about it.",
-            "parameters": { "type": "OBJECT", "properties": { "scene": scene_schema }, "required": ["scene"] },
-        }),
-        json!({
-            "name": "ui",
-            "description": "Shows a live UI kit item on screen: note, card, chart, steps or object3d. Ops create, update, append, remove and focus edit items by id.",
-            "parameters": { "type": "OBJECT", "properties": { "ops": { "type": "ARRAY", "items": ui_op } }, "required": ["ops"] },
-        }),
         json!({
             "name": "act",
             "description": act_description(options.control_mode),
@@ -318,7 +226,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }),
         json!({
             "name": "task",
-            "description": "Runs a long multi-step UI job (forms, many clicks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick single actions stay on act.",
+            "description": "Runs a long, slow, many-screen UI job (long forms, multi-page tasks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick actions stay on act.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -330,19 +238,18 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             },
         }),
         json!({
-            "name": "check",
-            "description": "Checks locally whether an action is done and whether a plan is stale before acting again.",
+            "name": "goal",
+            "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal (optional ordered items for a multi-part request), step ticks an item done or moves the current one, met or stop clears it. Quick 1-4 action requests need no goal.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "goal": text,
-                    "step": text,
-                    "before": text,
-                    "after": text,
-                    "evidence": text,
-                    "plan": text,
+                    "state": { "type": "STRING", "enum": ["open", "step", "met", "stop"] },
+                    "text": { "type": "STRING", "description": "The open-ended goal to keep going on, or a short label when closing it." },
+                    "items": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "For open: the request's parts in order, at most 20." },
+                    "done": { "type": "INTEGER", "description": "For step: 1-based item number that is now done." },
+                    "current": { "type": "INTEGER", "description": "For step: 1-based item number to work on now." },
                 },
-                "required": ["goal", "step", "before", "after", "evidence", "plan"],
+                "required": ["state"],
             },
         }),
         json!({
@@ -416,15 +323,15 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     }));
     if options.non_blocking {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("draw" | "draw3d" | "delegate" | "task")) {
+            if matches!(tool["name"].as_str(), Some("delegate" | "task" | "goal")) {
                 tool["behavior"] = json!("NON_BLOCKING");
             }
         }
     }
-    let mut generation = json!({ "responseModalities": ["AUDIO"] });
-    if let Some(speech) = speech_config(options.voice, options.language) {
-        generation["speechConfig"] = speech;
-    }
+    let generation = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": speech_config(options.voice, options.language),
+    });
     let capabilities = options.status_block.clone().unwrap_or_else(status_block);
     let system = format!("{PROMPT}\n\n{capabilities}");
     let mut body = json!({ "setup": {
@@ -441,6 +348,9 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     if continuous {
         // Hands-free input transcription lets the local early lane act on a settled explicit command while the user is still talking.
         body["setup"]["inputAudioTranscription"] = json!({});
+        if options.proactive && supports_proactivity(model) {
+            body["setup"]["proactivity"] = json!({ "proactiveAudio": true });
+        }
     }
     body
 }

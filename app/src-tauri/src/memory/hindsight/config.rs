@@ -385,6 +385,7 @@ pub struct HindsightStatus {
     pub ms: Option<u64>,
     pub saved: bool,
     pub key_saved: bool,
+    pub key_tail: Option<String>,
     pub upload_prompt: bool,
     pub upload_counts: UploadCounts,
     pub settings: HindsightSettingsView,
@@ -440,6 +441,10 @@ pub(crate) fn config_snapshot() -> (Option<HindsightConfig>, bool) {
 }
 
 pub(crate) fn load_hindsight() -> Option<HindsightConfig> {
+    // Tests never retain to the user's real Hindsight server.
+    if cfg!(test) {
+        return None;
+    }
     let (config, _) = config_snapshot();
     config
 }

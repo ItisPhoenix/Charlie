@@ -20,6 +20,7 @@ import { IslandPage } from "./pages/IslandPage";
 import { ShortcutsPage } from "./pages/ShortcutsPage";
 import { VoicePage } from "./pages/VoicePage";
 import { PAGES, type PageId } from "./settingsModel";
+import { readCachedUiPrefs, writeCachedUiPrefs } from "./settingsCache";
 
 const BODY: Record<PageId, () => ReactNode> = {
   brain: BrainPage,
@@ -35,16 +36,37 @@ const BODY: Record<PageId, () => ReactNode> = {
 };
 
 const MARK = (
-  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-    <path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#c4b5fd" /><stop offset="1" stopColor="#a5f3d0" /></linearGradient></defs>
+    <path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
   </svg>
 );
 
-export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => void; initialPage?: PageId }) {
-  const [page, setPage] = useState<PageId>(initialPage);
+const LAST_PAGE_KEY = "charlie.settings.page";
+
+function readLastPage(fallback: PageId): PageId {
+  try {
+    const saved = window.localStorage.getItem(LAST_PAGE_KEY);
+    if (saved && PAGES.some((item) => item.id === saved)) return saved as PageId;
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  return fallback;
+}
+
+export function Settings({ onClose, initialPage }: { onClose?: () => void; initialPage?: PageId }) {
+  const [page, setPage] = useState<PageId>(() => initialPage ?? readLastPage("brain"));
   const [saved, setSaved] = useState(false);
   const [version, setVersion] = useState("");
   const timer = useRef(0);
+
+  const selectPage = useCallback((next: PageId) => {
+    setPage(next);
+    try {
+      window.localStorage.setItem(LAST_PAGE_KEY, next);
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -68,15 +90,22 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
 
   useEffect(() => {
     let alive = true;
+    const cached = readCachedUiPrefs();
+    if (cached) {
+      applyTheme(cached.theme);
+      applyGlass(cached.glassNotch);
+    }
     void invoke<UiPrefs>("ui_prefs").then(
       (prefs) => {
         if (!alive) return;
+        writeCachedUiPrefs(prefs);
         applyTheme(prefs.theme);
         applyGlass(prefs.glassNotch);
       },
       () => undefined,
     );
     const stop = listen<UiPrefs>("ui://prefs", ({ payload }) => {
+      writeCachedUiPrefs(payload);
       applyTheme(payload.theme);
       applyGlass(payload.glassNotch);
     });
@@ -128,7 +157,7 @@ export function Settings({ onClose, initialPage = "brain" }: { onClose?: () => v
         </header>
         <nav className="side" aria-label="Settings sections">
           {PAGES.map((item) => (
-            <button key={item.id} type="button" className={page === item.id ? "on" : ""} aria-current={page === item.id ? "page" : undefined} onClick={() => setPage(item.id)}>
+            <button key={item.id} type="button" className={page === item.id ? "on" : ""} aria-current={page === item.id ? "page" : undefined} onClick={() => selectPage(item.id)}>
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d={item.icon} />
               </svg>

@@ -120,10 +120,21 @@ fn backup_name(settings: &BrainSettings, kind: BrainKind) -> Option<&'static str
         BrainKind::Cli => match settings.provider {
             Provider::Codex => Some("Codex"),
             Provider::Claude => Some("Claude"),
+            Provider::Antigravity => Some("Antigravity"),
+            Provider::Grok => Some("Grok"),
             Provider::Compatible => None,
         },
         BrainKind::GeminiLive => None,
     }
+}
+
+/// Pure: while Gemini Live is down, the backup brain answers only explicit requests
+/// (push-to-talk, typed chat, or the local wake word), never free always-listening audio.
+pub fn backup_request_allowed(style: crate::listen::ListenStyle, source: &str, hands_free: bool) -> bool {
+    if source != "voice" || !hands_free {
+        return true;
+    }
+    !matches!(style, crate::listen::ListenStyle::Always)
 }
 
 /// The configured text brain that takes over when Gemini Live is selected, whether or not Live is currently connected.
@@ -280,8 +291,20 @@ mod tests {
         };
         assert_eq!(configured_backup(&cli).unwrap().name, "Codex");
         assert_eq!(configured_backup(&BrainSettings { provider: Provider::Claude, connected: vec![Provider::Claude], ..cli.clone() }).unwrap().name, "Claude");
+        assert_eq!(configured_backup(&BrainSettings { provider: Provider::Antigravity, connected: vec![Provider::Antigravity], ..cli.clone() }).unwrap().name, "Antigravity");
+        assert_eq!(configured_backup(&BrainSettings { provider: Provider::Grok, connected: vec![Provider::Grok], ..cli.clone() }).unwrap().name, "Grok");
         assert!(configured_backup(&BrainSettings { connected: Vec::new(), ..cli }).is_none());
         assert!(configured_backup(&settings(BrainKind::Cloud)).is_none());
         assert!(configured_backup(&BrainSettings { backup_brain: Some("none".into()), ..cloud }).is_none());
+    }
+
+    #[test]
+    fn backup_rejects_free_always_listening_audio_when_live_is_down() {
+        use crate::listen::ListenStyle;
+        assert!(!backup_request_allowed(ListenStyle::Always, "voice", true));
+        assert!(backup_request_allowed(ListenStyle::Wake, "voice", true));
+        assert!(backup_request_allowed(ListenStyle::Always, "voice", false));
+        assert!(backup_request_allowed(ListenStyle::Always, "text", false));
+        assert!(backup_request_allowed(ListenStyle::Hold, "voice", false));
     }
 }

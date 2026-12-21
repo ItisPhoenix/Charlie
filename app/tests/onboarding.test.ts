@@ -20,7 +20,7 @@ describe("welcome card", () => {
     expect(brainForm).toContain('variant = "settings"');
     expect(brainForm).toContain('variant === "settings"');
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
-    expect(brainForm).toContain("Coding apps as the brain");
+    expect(brainForm).toContain("Sign-in apps");
     expect(brainForm).not.toContain("Skip for now");
     expect(onboardingSource).toContain("Skip for now");
   });

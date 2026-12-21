@@ -1,5 +1,6 @@
 /* Settings sits inside the Ink panel shell; the header, nav and page body follow the approved mockup. */
 .settings {
+  position: relative;
   display: grid;
   grid-template-columns: 206px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
@@ -14,6 +15,7 @@
   text-align: left;
   -webkit-font-smoothing: antialiased;
 }
+html[data-ambient="on"] .settings { background: transparent; }
 .settings * { box-sizing: border-box; }
 .settings button:focus-visible, .settings input:focus-visible, .settings textarea:focus-visible {
   outline: 2px solid var(--ink-focus);

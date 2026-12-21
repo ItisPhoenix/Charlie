@@ -16,7 +16,8 @@
 
 :root {
   /* Margin notes brand */
-  --brand-highlight: #ffd84d;
+  --brand-highlight: #c4b5fd;
+  --brand-highlight2: #a5f3d0;
   --brand-pencil: #e5484d;
   --brand-support: #8a877f;
   --brand-ground: #18181a;
@@ -29,6 +30,12 @@
   --ink-desk: #18181a;
   --ink-deskFg: #f4f1ea;
   --ink-pBg: #18181a;
+  --ink-islandBg: #202023;
+  --ink-hair: #35353b;
+  --ink-meBg: #f4f1ea;
+  --ink-meFg: #18181a;
+  --ink-turnBg: #f4b860;
+  --ink-turnFg: #211708;
   --ink-pTop: #18181a;
   --ink-nBgSolid: #202023;
   --ink-pFg: #f4f1ea;
@@ -37,8 +44,14 @@
   --ink-pBd: 1px solid #35353b;
   --ink-pSh: 0 24px 60px rgba(0,0,0,.55);
   --ink-nSh: 0 8px 22px rgba(0,0,0,.35);
-  --ink-pR: 28px;
-  --ink-nR: 18px;
+  /* Real notch geometry: straight sides, flat bottom, 14px corners closed and 24px open. */
+  --ink-pR: 24px;
+  --ink-nR: 14px;
+  /* Notch and island shoulders: a small square curve from the screen edge into a straight side, like a real notch. */
+  --ink-shL: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 0Q10 0 10 10V0Z'/%3E%3C/svg%3E") 0 0 / 100% 100% no-repeat;
+  --ink-shR: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M10 0Q0 0 0 10V0Z'/%3E%3C/svg%3E") 0 0 / 100% 100% no-repeat;
+  --ink-shW: .5;
+  --ink-shH: .5;
   --ink-shN: 14px;
   --ink-shSmN: 8px;
   --ink-cBg: #202023;
@@ -55,7 +68,7 @@
   --ink-segBd: 1px solid transparent;
   --ink-segR: 12px;
   --ink-segIn: none;
-  --ink-thBg: #ffd84d;
+  --ink-thBg: #c4b5fd;
   --ink-thFg: #1a1a1a;
   --ink-thSh: none;
   --ink-thR: 9px;
@@ -92,7 +105,7 @@
   --ink-fR: 12px;
   --ink-fSh: none;
   --ink-chipR: 999px;
-  --ink-acc: #ffd84d;
+  --ink-acc: #c4b5fd;
   --ink-accSoft: rgba(255,216,77,.16);
   --ink-accFg: #1a1a1a;
   --ink-ok: #8a877f;
@@ -116,7 +129,7 @@
   --ink-sendR: 50%;
 
   /* Named colours from tokens.json plus the one danger tone used by Stop/remove controls. */
-  --ink-colour-accent: #ffd84d;
+  --ink-colour-accent: #c4b5fd;
   --ink-colour-accentSoft: rgba(255,216,77,.16);
   --ink-colour-ok: #8a877f;
   --ink-colour-amber: #f5a524;
@@ -137,17 +150,22 @@
   --ink-motion-captionTicker: ctick 12s linear infinite;
 
   /* The one hand-drawn highlighter swipe, a fixed inline SVG (never randomised or animated). */
-  --ink-hl-swipe: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20140%2044'%20preserveAspectRatio='none'%3E%3Cpath%20fill='%23ffd84d'%20d='M4%2012%20C18%205%2034%2010%2052%206%20C72%202%2092%2010%20111%206%20C124%203%20134%206%20137%209%20C140%2016%20138%2025%20134%2031%20C124%2039%20106%2033%2086%2038%20C64%2043%2042%2035%2024%2039%20C13%2041%205%2035%203%2028%20C1%2022%202%2016%204%2012%20Z'/%3E%3C/svg%3E");
+  --ink-hl-swipe: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20140%2044'%20preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient%20id='a'%20x1='0'%20x2='1'%3E%3Cstop%20stop-color='%23c4b5fd'/%3E%3Cstop%20offset='1'%20stop-color='%23a5f3d0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath%20fill='url(%23a)'%20d='M4%2012%20C18%205%2034%2010%2052%206%20C72%202%2092%2010%20111%206%20C124%203%20134%206%20137%209%20C140%2016%20138%2025%20134%2031%20C124%2039%20106%2033%2086%2038%20C64%2043%2042%2035%2024%2039%20C13%2041%205%2035%203%2028%20C1%2022%202%2016%204%2012%20Z'/%3E%3C/svg%3E");
 
-  /* Optional Glass finish: translucent graphite, 1px light hairline, faint top sheen. */
-  --ink-glassBg: rgba(24,24,26,.72);
-  --ink-glassBorder: rgba(244,241,234,.24);
-  --ink-glassHi: rgba(255,255,255,.10);
-  --ink-glassSh: 0 24px 54px rgba(6,8,18,.30);
+  /* Optional Glass finish: frosted translucent graphite, 1px inner highlight, subtle shadow. */
+  --ink-glassBg: rgba(22,22,28,.70);
+  --ink-glassBorder: rgba(244,241,234,.22);
+  --ink-glassHi: rgba(255,255,255,.16);
+  --ink-glassInner: inset 0 1px 0 rgba(255,255,255,.18), inset 0 0 0 1px rgba(244,241,234,.14);
+  --ink-glassSh: 0 24px 54px rgba(0,0,0,.42), 0 4px 14px rgba(0,0,0,.22);
+  --ink-glassBlur: blur(28px) saturate(160%);
+  --ink-amb-opacity: .35;
+  --ink-amb-scrim: rgba(0,0,0,.72);
 }
 
 html[data-theme="light"] {
-  --brand-highlight: #ffd84d;
+  --brand-highlight: #c4b5fd;
+  --brand-highlight2: #a5f3d0;
   --brand-pencil: #e5484d;
   --brand-support: #8a877f;
   --brand-ground: #f6f3ec;
@@ -158,6 +176,12 @@ html[data-theme="light"] {
   --ink-desk: #f6f3ec;
   --ink-deskFg: #1a1a1a;
   --ink-pBg: #f6f3ec;
+  --ink-islandBg: #fbf9f3;
+  --ink-hair: #ddd7cb;
+  --ink-meBg: #1a1a1a;
+  --ink-meFg: #f6f3ec;
+  --ink-turnBg: #f4b860;
+  --ink-turnFg: #211708;
   --ink-pTop: #f6f3ec;
   --ink-nBgSolid: #fbf9f3;
   --ink-pFg: #1a1a1a;
@@ -172,7 +196,7 @@ html[data-theme="light"] {
   --ink-navFg: #1a1a1a;
   --ink-navFg0: #67635b;
   --ink-segBg: #f1ede4;
-  --ink-thBg: #ffd84d;
+  --ink-thBg: #c4b5fd;
   --ink-thFg: #1a1a1a;
   --ink-segFg: #55524b;
   --ink-tOn: #1a1a1a;
@@ -189,7 +213,7 @@ html[data-theme="light"] {
   --ink-b2Bd: 1px solid #d7d1c4;
   --ink-fBg: #fbf9f3;
   --ink-fBd: 1px solid #d2ccbf;
-  --ink-acc: #ffd84d;
+  --ink-acc: #c4b5fd;
   --ink-accSoft: rgba(255,216,77,.20);
   --ink-accFg: #1a1a1a;
   --ink-ok: #67635b;
@@ -202,11 +226,14 @@ html[data-theme="light"] {
   --ink-chatBg: #fbf9f3;
   --ink-colour-ok: #67635b;
 
-  /* Paper glass is raised from the reference .64 so text keeps AA contrast over dark content. */
-  --ink-glassBg: rgba(246,243,236,.86);
-  --ink-glassBorder: rgba(255,255,255,.80);
-  --ink-glassHi: rgba(255,255,255,.48);
-  --ink-glassSh: 0 24px 54px rgba(70,45,20,.18);
+  /* Frosted paper glass stays translucent with readable ink contrast. */
+  --ink-glassBg: rgba(246,243,236,.72);
+  --ink-glassBorder: rgba(26,26,26,.14);
+  --ink-glassHi: rgba(255,255,255,.68);
+  --ink-glassInner: inset 0 1px 0 rgba(255,255,255,.82), inset 0 0 0 1px rgba(26,26,26,.10);
+  --ink-glassSh: 0 24px 54px rgba(40,30,18,.18), 0 4px 14px rgba(40,30,18,.08);
+  --ink-amb-opacity: .35;
+  --ink-amb-scrim: rgba(255,255,255,.78);
 }
 
 /* Glass finish: inner cards, controls and secondary text follow the translucent surface. */
@@ -215,38 +242,42 @@ html[data-glass="true"] {
   --ink-navFg0: #dedad0;
   --ink-ok: #dedad0;
   --ink-segFg: #dedad0;
-  --ink-cBg: rgba(18,18,20,.44);
-  --ink-cBd: 1px solid rgba(244,241,234,.20);
-  --ink-segBg: rgba(18,18,20,.40);
-  --ink-b2Bg: rgba(18,18,20,.44);
-  --ink-b2Bd: 1px solid rgba(244,241,234,.24);
-  --ink-fBg: rgba(18,18,20,.44);
-  --ink-fBd: 1px solid rgba(244,241,234,.26);
-  --ink-pLine: rgba(244,241,234,.20);
-  --ink-kbdBg: rgba(18,18,20,.44);
-  --ink-kbdBd: 1px solid rgba(244,241,234,.24);
-  --ink-pillBtn: rgba(18,18,20,.44);
+  --ink-cBg: rgba(18,18,22,.42);
+  --ink-cBd: 1px solid rgba(244,241,234,.18);
+  --ink-segBg: rgba(18,18,22,.38);
+  --ink-b2Bg: rgba(18,18,22,.42);
+  --ink-b2Bd: 1px solid rgba(244,241,234,.22);
+  --ink-fBg: rgba(18,18,22,.42);
+  --ink-fBd: 1px solid rgba(244,241,234,.24);
+  --ink-pLine: rgba(244,241,234,.18);
+  --ink-kbdBg: rgba(18,18,22,.42);
+  --ink-kbdBd: 1px solid rgba(244,241,234,.22);
+  --ink-pillBtn: rgba(18,18,22,.42);
   --ink-navBg: rgba(244,241,234,.14);
   --ink-chatBg: var(--ink-glassBg);
+  --ink-amb-opacity: .52;
+  --ink-amb-scrim: rgba(12,12,16,.48);
 }
 html[data-theme="light"][data-glass="true"] {
   --ink-pFg2: #33302b;
   --ink-navFg0: #33302b;
   --ink-ok: #33302b;
   --ink-segFg: #33302b;
-  --ink-cBg: rgba(251,249,243,.55);
+  --ink-cBg: rgba(255,255,255,.46);
   --ink-cBd: 1px solid rgba(26,26,26,.14);
-  --ink-segBg: rgba(255,255,255,.26);
-  --ink-b2Bg: rgba(255,255,255,.26);
+  --ink-segBg: rgba(255,255,255,.32);
+  --ink-b2Bg: rgba(255,255,255,.34);
   --ink-b2Bd: 1px solid rgba(26,26,26,.16);
-  --ink-fBg: rgba(255,255,255,.46);
+  --ink-fBg: rgba(255,255,255,.52);
   --ink-fBd: 1px solid rgba(26,26,26,.18);
   --ink-pLine: rgba(26,26,26,.14);
-  --ink-kbdBg: rgba(255,255,255,.46);
+  --ink-kbdBg: rgba(255,255,255,.52);
   --ink-kbdBd: 1px solid rgba(26,26,26,.18);
-  --ink-pillBtn: rgba(255,255,255,.26);
-  --ink-navBg: rgba(255,255,255,.40);
+  --ink-pillBtn: rgba(255,255,255,.34);
+  --ink-navBg: rgba(255,255,255,.44);
   --ink-chatBg: var(--ink-glassBg);
+  --ink-amb-opacity: .50;
+  --ink-amb-scrim: rgba(250,248,242,.56);
 }
 
 /* The one shared highlighter swipe behind a live word: fixed hand-drawn shape, stretched to the word. */
@@ -256,8 +287,8 @@ html[data-theme="light"][data-glass="true"] {
   isolation: isolate;
   display: inline-block;
   max-width: 100%;
-  padding: 4px 12px 5px;
-  margin: -3px -7px;
+  padding: 3px 9px 2px;
+  margin: -2px -5px;
   background: var(--ink-hl-swipe) center / 100% 100% no-repeat;
   color: var(--brand-highlightInk);
   font-weight: 600;
@@ -267,14 +298,8 @@ html[data-theme="light"][data-glass="true"] {
   text-overflow: ellipsis;
   vertical-align: bottom;
 }
-/* Text under 13px (tabs, chips, steps): the same shape as an underline at ~45% height, in ink. */
-.hl-low {
-  padding: 2px 8px 7px;
-  margin: -2px -3px;
-  background-position: left bottom;
-  background-size: 100% 45%;
-  color: var(--ink-pFg);
-}
+/* Small labels (onboarding steps): the same full swipe, tighter. */
+.hl-low { padding: 1px 7px 2px; margin: -1px -4px; }
 
 @keyframes cdrop { from{clip-path:inset(0 calc(50% - 88px) calc(100% - 36px) calc(50% - 88px) round 0 0 18px 18px)}to{clip-path:inset(0 0 0 0 round 0)} }
 @keyframes cfade { from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none} }

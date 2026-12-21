@@ -73,7 +73,7 @@ export function liveView(media: MediaWidgetState, cover: string | null, _now: Da
     : `<span class="isl-live-art" aria-hidden="true"></span>`;
   const title = media.title ?? "";
   const label = media.artist ? `${title} · ${media.artist}` : title;
-  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b><span class="hl hl-low">${esc(title)}</span></b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
+  return `<div class="isl-live" role="status" aria-label="${attr(`Playing ${title}`)}" title="${attr(label)}">${artHtml}<b><span class="hl">${esc(title)}</span></b><span class="cb isl-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>`;
 }
 
 const POPUP_ICONS: Record<string, string> = {
@@ -112,7 +112,7 @@ function tabStrip(active: Tab, shown: readonly Tab[]): string {
   const index = Math.max(0, list.findIndex((tab) => tab.name === active));
   const n = Math.max(1, list.length);
   const buttons = list
-    .map((tab) => `<button type="button" role="tab" aria-selected="${tab.name === active}" class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" data-hl title="${tab.label}">${tab.label}</button>`)
+    .map((tab) => `<button type="button" role="tab" aria-selected="${tab.name === active}" class="isl-tab${tab.name === active ? " on" : ""}" data-act="tab:${tab.name}" data-hl title="${tab.label}">${tab.name === active ? `<span class="hl">${tab.label}</span>` : tab.label}</button>`)
     .join("");
   return `<div class="isl-tabs" role="tablist" aria-label="Island" style="grid-template-columns:repeat(${n},minmax(0,1fr))"><span class="isl-thumb" aria-hidden="true" style="left:calc(3px + ${index} * (100% - 6px) / ${n});width:calc((100% - 6px) / ${n})"></span>${buttons}</div>`;
 }
@@ -136,8 +136,8 @@ function listeningLine(style?: ListenStyle, output?: string): string {
   const line = listenLine(style);
   const word = style === "always" ? "listening" : "Listening";
   const at = style === "hold" ? -1 : line.indexOf(word);
-  const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl hl-low">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
-  return `<div class="isl-now-line"><span class="cb isl-bars" aria-hidden="true" style="height:12px"><i></i><i></i><i></i></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
+  const text = at < 0 ? esc(line) : `${esc(line.slice(0, at))}<span class="hl">${esc(word)}</span>${esc(line.slice(at + word.length))}`;
+  return `<div class="isl-now-line"><span class="isl-live-dot" aria-hidden="true"></span><span class="isl-now-text">${text}</span>${audioChip(output)}</div>`;
 }
 
 /** A steady hue per track title for the fallback note tile. */
@@ -166,14 +166,14 @@ function volumeBar(volume: VolumeState | null): string {
 
 /** Cover art: the track's own picture when Windows has one, else a tinted note tile. */
 function trackArt(cover: string | null, title: string): string {
-  if (cover) return `<span class="isl-cover has-cover" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>`;
+  if (cover) return `<span class="isl-cover-glow" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span><span class="isl-cover has-cover" style="background-image:url('${attr(cover)}')" aria-hidden="true"></span>`;
   return `<span class="isl-cover" style="--h:${hue(title)}" aria-hidden="true">${svg(NOTE, 28, 1.8)}</span>`;
 }
 
 /** While dragged the bar sits where the pointer is; otherwise it runs on its own between refreshes from the current place. */
-function seekFill(percent: number, position: number | null, media: MediaWidgetState, seek: number | null, nowMs: number): string {
+function seekFill(percent: number, position: number | null, media: MediaWidgetState, seek: number | null): string {
   if (seek !== null || position === null) return `<i style="width:${percent.toFixed(2)}%"></i>`;
-  const state = `width:${percent.toFixed(2)}%;--isl-seek-ms:${Math.max(0, Math.round(media.durationMs ?? 0))}ms;--isl-seek-at:-${Math.round(Math.max(0, position))}ms;--isl-seek-run:${media.playing ? "running" : "paused"};--isl-wave-at:-${Math.round(nowMs % 1000)}ms`;
+  const state = `width:${percent.toFixed(2)}%;--isl-seek-ms:${Math.max(0, Math.round(media.durationMs ?? 0))}ms;--isl-seek-at:-${Math.round(Math.max(0, position))}ms;--isl-seek-run:${media.playing ? "running" : "paused"}`;
   return `<i style="${state}"></i>`;
 }
 
@@ -186,14 +186,14 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
   const micPaused = Boolean(input.micPaused);
   const pauseBarsIcon = svg('<path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" stroke="none"></path>', 15, 1.9);
   const playIcon = svg('<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"></path>', 15, 1.9);
-  const stopListeningIcon = svg('<path d="M6 6l12 12M18 6L6 18"></path>', 15, 2.2);
+  const stopListeningIcon = `<span class="isl-stop-mark">${svg('<rect x="6.5" y="6.5" width="11" height="11" rx="1.2" fill="currentColor" stroke="none"></rect>', 15, 1.9)}</span>`;
   const askRow = startListening
     ? `<div class="isl-ask-row">` +
-      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span><svg class="isl-ask-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 7l5 5-5 5"/></svg></button>` +
       `<button type="button" class="isl-start-btn cbtn" data-act="listening-start" aria-label="Start Charlie listening" title="Start Charlie listening"><span>Start listening</span></button>` +
       `</div>`
     : `<div class="isl-ask-row">` +
-      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span></button>` +
+      `<button type="button" class="isl-ask-btn cbtn" data-hl data-act="ask" aria-label="Ask Charlie"><span>Ask Charlie</span><svg class="isl-ask-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 7l5 5-5 5"/></svg></button>` +
       `<button type="button" class="isl-mic-btn cbtn${micPaused ? " on" : ""}" data-act="listen-mute" aria-pressed="${micPaused}" aria-label="${micPaused ? "Resume the microphone" : "Pause the microphone"}" title="${micPaused ? "Resume the microphone" : "Pause the microphone"}">${svg(micPaused ? MIC_OFF : MIC_ON, 17, 1.9)}</button>` +
       `<button type="button" class="isl-screen-btn cbtn" data-act="screen-pause" aria-label="Pause screen sharing" title="Pause screen sharing">${svg(SCREEN, 17, 1.9)}</button>` +
       `<button type="button" class="isl-stop-btn cbtn" data-act="live-quiet-toggle" aria-label="${micPaused ? "Resume listening" : "Pause listening"}" title="${micPaused ? "Resume listening" : "Pause listening"}">${micPaused ? playIcon : pauseBarsIcon}</button>` +
@@ -217,13 +217,8 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
   const percent = hasTimeline ? Math.min(100, Math.max(0, ((position ?? 0) / duration) * 100)) : 0;
   const playing = Boolean(media.playing);
   const meta =
-    artist || source
-      ? `<span class="isl-meta">` +
-        (artist ? `<span class="isl-artist" title="${attr(artist)}">${esc(artist)}</span>` : "") +
-        (artist && source ? `<span class="isl-dot" aria-hidden="true">·</span>` : "") +
-        (source ? `<span class="isl-source" title="${attr(media.sourceApp ?? source)}">${esc(source)}</span>` : "") +
-        `</span>`
-      : `<span class="isl-meta" aria-hidden="true"></span>`;
+    (artist ? `<span class="isl-artist" title="${attr(artist)}">${esc(artist)}</span>` : "") +
+    (source ? `<span class="isl-meta"><span class="isl-source" title="${attr(media.sourceApp ?? source)}">${esc(source)}</span></span>` : "");
   const coverWrap =
     `<span class="isl-cover-wrap">${trackArt(cover, title)}` +
     (playing ? `<span class="isl-cover-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>` : "") +
@@ -239,22 +234,20 @@ function nowBody(media: MediaWidgetState, cover: string | null, now: Date, volum
     `</span>`;
   const seekHtml =
     duration > 0
-      ? `<div class="isl-seek${playing && seek === null && hasTimeline ? " wave" : ""}${seek !== null ? " held" : ""}" data-slider="seek" role="slider" aria-label="Playback position" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="${Math.round(duration / 1000)}" aria-valuenow="${Math.round((position ?? 0) / 1000)}" aria-valuetext="${attr(`${mmss(position ?? 0)} of ${mmss(duration)}`)}" title="Drag to seek">${seekFill(percent, position, media, seek, now.getTime())}</div>`
+      ? `<div class="isl-seek${seek !== null ? " held" : ""}" data-slider="seek" role="slider" aria-label="Playback position" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="${Math.round(duration / 1000)}" aria-valuenow="${Math.round((position ?? 0) / 1000)}" aria-valuetext="${attr(`${mmss(position ?? 0)} of ${mmss(duration)}`)}" title="Drag to seek">${seekFill(percent, position, media, seek)}</div>`
       : "";
   const footer =
     hasTimeline || volume
-      ? `<div class="isl-times"><small>${hasTimeline ? esc(mmss(position ?? 0)) : ""}</small>${volumeBar(volume)}<small class="isl-remaining">${hasTimeline ? esc(`-${mmss(Math.max(0, duration - (position ?? 0)))}`) : ""}</small></div>`
+      ? `<div class="isl-times"><small>${hasTimeline ? esc(mmss(position ?? 0)) : ""}</small>${volumeBar(volume)}<small class="isl-remaining">${hasTimeline ? esc(mmss(duration)) : ""}</small></div>`
       : "";
   return (
     top +
     `<div class="isl-media-card isl-player-card">` +
     `<div class="isl-player${playing ? "" : " paused"}">` +
     coverWrap +
-    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b><span class="hl">${esc(title)}</span></b></span>${meta}</span>` +
+    `<span class="isl-track"><span class="isl-title" title="${attr(title)}"><b>${esc(title)}</b></span>${meta}${seekHtml}${footer}</span>` +
     controls +
     `</div>` +
-    seekHtml +
-    footer +
     `</div>` +
     askRow
   );

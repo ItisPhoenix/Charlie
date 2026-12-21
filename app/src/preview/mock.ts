@@ -92,9 +92,9 @@ export function installMock(params: URLSearchParams): void {
     theme: params.get("theme") ?? "dark",
     closedStyle: "clock",
     expandPlayer: true,
+    ambientArt: true,
     debugBoxes: false,
     glassNotch: params.get("glass") === "true",
-    real3d: true,
     livePillPos: null as [number, number] | null,
     listeningStopped: false,
   };
@@ -115,7 +115,9 @@ export function installMock(params: URLSearchParams): void {
     base_url: "http://127.0.0.1:1234/v1",
     model: "LFM3 Omni 2B",
     has_key: false,
+    key_tail: null as string | null,
     has_live_key: false,
+    live_key_tail: null as string | null,
     brain_kind: params.get("brain") === "cloud" ? "cloud" : params.get("brain") === "gemini_live" ? "gemini_live" : "local",
     live_model: "Gemini 2.5 Flash Live",
     provider: "compatible",
@@ -130,6 +132,8 @@ export function installMock(params: URLSearchParams): void {
     live_screen: "frames",
     audio_output: "auto",
     delegate_hermes: false,
+    pointer_url: "",
+    pointer_model: "",
   };
   let behavior = {
     mode: "drive",
@@ -197,9 +201,23 @@ export function installMock(params: URLSearchParams): void {
     pending: 0,
     saved: false,
     key_saved: false,
+    key_tail: null,
     upload_prompt: false,
     upload_counts: mockHindsightCounts,
     settings: mockHindsightSettings,
+  };
+  let mockTinyfish = { connected: false, key_tail: null as string | null };
+  let mockHermes = { configured: false, url: null as string | null, state: "unconfigured", message: null as string | null, key_tail: null as string | null };
+  const cliAccounts: Record<string, { installed: boolean; signed_in: boolean; connected: boolean; who: string }> = {
+    codex: { installed: true, signed_in: true, connected: false, who: "user@example.com" },
+    claude: { installed: true, signed_in: false, connected: false, who: "" },
+    antigravity: { installed: true, signed_in: true, connected: false, who: "demo@example.com (Google OAuth)" },
+    grok: { installed: false, signed_in: false, connected: false, who: "" },
+    copilot: { installed: false, signed_in: false, connected: false, who: "" },
+  };
+  const keyTail = (raw: unknown): string | null => {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    return trimmed ? trimmed.slice(-3) : null;
   };
   let update = { automatic: true, channel: "stable" };
 
@@ -219,16 +237,49 @@ export function installMock(params: URLSearchParams): void {
         brain_providers: () => providers,
         brain_settings: () => brain,
         brain_save: (input) => {
-          brain = { ...brain, ...(input as Partial<typeof brain>) };
+          const next = { ...input } as Partial<typeof brain> & { key?: string | null; liveKey?: string | null };
+          const typedKey = keyTail(next.key);
+          const typedLive = keyTail(next.liveKey);
+          brain = {
+            ...brain,
+            ...next,
+            has_key: typedKey ? true : brain.has_key,
+            key_tail: typedKey ?? brain.key_tail,
+            has_live_key: typedLive ? true : brain.has_live_key,
+            live_key_tail: typedLive ?? brain.live_key_tail,
+          };
           return null;
         },
         brain_models: () => ["LFM3 Omni 2B"],
         brain_ping: () => ({ ok: true, ms: 840 }),
+        pointer_model_test: () => ({ ok: true, ms: 42 }),
         cli_ping: () => ({ ok: true, ms: 840 }),
+        cli_models: (input) =>
+          input.provider === "antigravity"
+            ? [
+                { value: "gemini-helium-high", label: "Gemini Helium (High)" },
+                { value: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+              ]
+            : [],
         live_models: () => ["Gemini 2.5 Flash Live"],
-        brain_cli_account: () => ({ installed: false, signed_in: false, connected: false, who: "" }),
-        brain_cli_connect: () => ({ installed: true, signed_in: true, connected: true, who: "Codex" }),
-        brain_cli_disconnect: () => ({ installed: true, signed_in: true, connected: false, who: "" }),
+        brain_cli_account: (input) => {
+          const id = String(input.provider ?? "codex");
+          return cliAccounts[id] ?? { installed: false, signed_in: false, connected: false, who: "" };
+        },
+        brain_cli_connect: (input) => {
+          const id = String(input.provider ?? "codex");
+          const current = cliAccounts[id] ?? { installed: true, signed_in: true, connected: false, who: "" };
+          const next = { ...current, installed: true, signed_in: true, connected: true, who: current.who || "user@example.com" };
+          cliAccounts[id] = next;
+          return next;
+        },
+        brain_cli_disconnect: (input) => {
+          const id = String(input.provider ?? "codex");
+          const current = cliAccounts[id] ?? { installed: true, signed_in: true, connected: false, who: "" };
+          const next = { ...current, connected: false, who: "" };
+          cliAccounts[id] = next;
+          return next;
+        },
         voice_models_get: () => voice,
         voice_models_set: (input) => {
           voice = { ...voice, ...input };
@@ -269,6 +320,7 @@ export function installMock(params: URLSearchParams): void {
           return models;
         },
         voice_preview: () => null,
+        live_voice_preview: () => null,
         audio_output_state: () => ({ kind: "earphones", name: "Headphones (Bluetooth)", bluetooth: true }),
         models_choose_file: () => null,
         models_add_user: () => models[0] ?? null,
@@ -288,8 +340,6 @@ export function installMock(params: URLSearchParams): void {
           prefs = { ...prefs, ...(input.prefs as typeof prefs) };
           return null;
         },
-        models3d_find: () => ({ status: "none" }),
-        models3d_file: () => new ArrayBuffer(0),
         dock_get: () => dock,
         dock_set: (input) => {
           dock = (input.apps as string[]) ?? [];
@@ -310,35 +360,52 @@ export function installMock(params: URLSearchParams): void {
         onboarding_mic_level: () => 0.2,
         onboarding_mic_name: () => "Headset Microphone (USB)",
         onboarding_screen_check: () => ({ width: 1920, height: 1080, ms: 42, image: "" }),
-        tinyfish_status: () => ({ connected: false }),
-        tinyfish_save: () => ({ connected: true }),
+        tinyfish_status: () => mockTinyfish,
+        tinyfish_save: (input) => {
+          mockTinyfish = { connected: true, key_tail: keyTail(input.key) ?? mockTinyfish.key_tail };
+          return mockTinyfish;
+        },
         tinyfish_test: () => ({ ok: true, ms: 840 }),
-        tinyfish_disconnect: () => ({ connected: false }),
-        hermes_status: () => ({ configured: false, url: null, state: "unconfigured", message: null }),
-        hermes_save: () => ({ configured: true, url: "http://127.0.0.1:8080", state: "unverified", message: null }),
-        hermes_test: () => ({ configured: true, url: "http://127.0.0.1:8080", state: "connected", message: null, ms: 840 }),
-        hermes_disconnect: () => ({ configured: false, url: null, state: "unconfigured", message: null }),
+        tinyfish_disconnect: () => {
+          mockTinyfish = { connected: false, key_tail: null };
+          return mockTinyfish;
+        },
+        hermes_status: () => mockHermes,
+        hermes_save: (input) => {
+          const tail = keyTail(input.key);
+          mockHermes = { configured: true, url: String(input.url ?? "http://127.0.0.1:8080"), state: "unverified", message: null, key_tail: tail ?? mockHermes.key_tail };
+          return mockHermes;
+        },
+        hermes_test: () => {
+          mockHermes = { ...mockHermes, state: "connected" };
+          return { ...mockHermes, ms: 840 };
+        },
+        hermes_disconnect: () => {
+          mockHermes = { configured: false, url: null, state: "unconfigured", message: null, key_tail: null };
+          return mockHermes;
+        },
         hindsight_status: () => mockHindsight,
-        hindsight_connect: () => {
+        hindsight_connect: (input) => {
           mockHindsight = {
             ...mockHindsight,
             connected: true,
-            endpoint: "https://your-hindsight-server",
-            bank: "my-bank",
+            endpoint: String(input.endpoint ?? "https://your-hindsight-server"),
+            bank: String(input.bank ?? "my-bank"),
             pending: 0,
             saved: true,
             key_saved: true,
+            key_tail: keyTail(input.key) ?? mockHindsight.key_tail,
             upload_prompt: true,
           };
           return mockHindsight;
         },
         hindsight_test: () => ({ ...mockHindsight, connected: true, endpoint: "https://your-hindsight-server", bank: "my-bank", pending: 0, ms: 840 }),
         hindsight_disconnect: () => {
-          mockHindsight = { ...mockHindsight, connected: false, endpoint: null, bank: null, pending: 0, saved: false, key_saved: false, upload_prompt: false };
+          mockHindsight = { ...mockHindsight, connected: false, endpoint: null, bank: null, pending: 0, saved: false, key_saved: false, key_tail: null, upload_prompt: false };
           return mockHindsight;
         },
         hindsight_remove_key: () => {
-          mockHindsight = { ...mockHindsight, key_saved: false };
+          mockHindsight = { ...mockHindsight, key_saved: false, key_tail: null };
           return mockHindsight;
         },
         hindsight_save_settings: (input) => {
@@ -352,10 +419,6 @@ export function installMock(params: URLSearchParams): void {
           mockHindsight = { ...mockHindsight, upload_prompt: false, settings: { ...settings, upload_on_connect: input.choice } };
           return mockHindsight;
         },
-        routines_list: () => [],
-        routines_add: () => [],
-        routines_toggle: () => [],
-        routines_remove: () => [],
         jobs_list: () => [],
         jobs_cancel: () => [],
         live_pill_state: () => ({ visible: false, state: null }),

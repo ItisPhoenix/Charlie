@@ -8,8 +8,8 @@ export function normalizeClosedStyle(value: unknown): ClosedStyle {
   const key = typeof value === "string" ? value.trim().toLowerCase() : "";
   return key === "line" || key === "mini" || key === "minimized" ? "line" : "clock";
 }
-export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; debugBoxes: boolean; glassNotch: boolean; real3d: boolean; livePillPos: [number, number] | null; listeningStopped: boolean };
-export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, debugBoxes: false, glassNotch: false, real3d: true, livePillPos: null, listeningStopped: false };
+export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; ambientArt: boolean; debugBoxes: boolean; glassNotch: boolean; livePillPos: [number, number] | null; listeningStopped: boolean };
+export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, ambientArt: true, debugBoxes: false, glassNotch: false, livePillPos: null, listeningStopped: false };
 
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";
@@ -20,7 +20,7 @@ export type NotchState =
   | { kind: "think" }
   | { kind: "speak"; caption: string; output?: string; audio_output?: string }
   | { kind: "act"; caption: string; sub?: string; progress?: string; step?: number; total?: number; output?: string; audio_output?: string }
-  | { kind: "hand"; caption: string; resume?: boolean }
+  | { kind: "hand"; caption: string; resume?: boolean; collapsed?: boolean }
   | { kind: "paused"; caption?: string }
   | { kind: "reconnecting"; seconds?: number; caption?: string };
 /** A state as an overlay sends it, with the overlay's label so a late "idle" from a monitor that lost the turn is ignored. */
@@ -118,7 +118,7 @@ export function pillWidth(state: NotchState, captions: Place, _live = false): nu
     case "paused":
       return PAUSED_SIZE.width;
     case "hand":
-      return HAND_SIZE.width;
+      return state.collapsed ? HAND_COLLAPSED_SIZE.width : HAND_SIZE.width;
     case "listen":
       return isAlwaysListening(state) ? LIVE_PILL_WIDTH : 208;
     default:
@@ -177,9 +177,11 @@ export function showsLiveControls(liveSession: boolean, settingsOpen: boolean, r
   return liveSession && !settingsOpen && !rewindOpen && liveState;
 }
 
-/** The hand-back: the one time the notch grows on its own, until the user has had time to read it. */
+/** The hand-back: grows for 3 s, then returns to idle (resume/paused) or collapses to a small amber pill (hard stop). */
 export const HAND_SIZE = { width: 420, height: 86 };
-export const HAND_MS = 6000;
+export const HAND_COLLAPSED_SIZE = { width: 176, height: PILL_HEIGHT };
+export const HAND_MS = 3000;
+export const PAUSED_MS = 3000;
 
 /** What clicking a hand-back pill does: resume paused steps, or dismiss a hard stop. */
 export function handClick(state: NotchState): "resume" | "dismiss" | null {
@@ -187,9 +189,20 @@ export function handClick(state: NotchState): "resume" | "dismiss" | null {
   return state.resume ? "resume" : "dismiss";
 }
 
-/** How long a hand-back stands on its own; a paused plan waits until clicked. */
+/** How long a hand-back or paused state shows before timing out; collapsed hard stops stay until dismissed. */
 export function handLifetime(state: NotchState): number | null {
-  return state.kind === "hand" && state.resume ? null : HAND_MS;
+  if (state.kind === "paused") return PAUSED_MS;
+  if (state.kind === "hand") return state.collapsed ? null : HAND_MS;
+  return null;
+}
+
+/** Next notch state when the 3 s status timer fires. */
+export function afterHandTimeout(state: NotchState): NotchState | null {
+  if (state.kind === "paused") return { kind: "idle" };
+  if (state.kind === "hand" && !state.collapsed) {
+    return state.resume ? { kind: "idle" } : { ...state, collapsed: true };
+  }
+  return null;
 }
 
 /** How long one sentence takes to glide through the pill, roughly at speaking pace. */
@@ -256,9 +269,9 @@ export function listeningStatusSummary(state: LiveStatusState): ListeningStatusS
 /** Default paused caption when Charlie hands control back after a mouse touch. */
 export const PAUSED_CAPTION = 'Paused. Say "go on"';
 
-/** The settings panel shape and the larger OS window that holds its shadow. */
+/** The settings panel shape; the OS window matches the card bounds so no transparent margin swallows clicks. */
 export const SETTINGS_PANEL: Size = { width: 900, height: 620 };
-export const SETTINGS_SHADOW_PAD = { x: 60, bottom: 84 };
+export const SETTINGS_SHADOW_PAD = { x: 0, bottom: 0 };
 export const SETTINGS_SIZE: Size = {
   width: SETTINGS_PANEL.width + SETTINGS_SHADOW_PAD.x * 2,
   height: SETTINGS_PANEL.height + SETTINGS_SHADOW_PAD.bottom,

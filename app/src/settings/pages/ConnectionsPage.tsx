@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { plainError } from "../../ui/plainError";
 import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
@@ -9,19 +9,24 @@ import { Note } from "../ink/Note";
 import { Row } from "../ink/Row";
 import { useSaved } from "../ink/saved";
 import { Segmented } from "../ink/Segmented";
+import { StatusChip, type ConnectionState } from "../ink/StatusChip";
 import { Toggle } from "../ink/Toggle";
 import {
   HINDSIGHT_BUDGET_OPTIONS,
   HINDSIGHT_MEMORY_MODE_OPTIONS,
-  formatLatency,
-  hindsightStatusLine,
   joinTags,
+  savedKeyPlaceholder,
   splitTags,
 } from "../settingsModel";
+import { readCachedConnection, writeCachedConnection } from "../settingsCache";
 
-type TinyfishStatus = { connected: boolean };
+const tinyfishConfigKey = (connected: boolean): string => `tinyfish:${connected ? "1" : "0"}`;
+const hermesConfigKey = (url: string, configured: boolean): string => `hermes:${url.trim()}:${configured ? "1" : "0"}`;
+const hindsightConfigKey = (address: string, bank: string, hasKey: boolean): string => `hindsight:${address.trim()}:${bank.trim()}:${hasKey ? "1" : "0"}`;
+
+type TinyfishStatus = { connected: boolean; key_tail?: string | null };
 type TinyfishTest = { ok: boolean; ms: number; error?: string };
-type HermesStatus = { configured: boolean; url: string | null; state: string; message: string | null; ms?: number };
+type HermesStatus = { configured: boolean; url: string | null; state: string; message: string | null; ms?: number; key_tail?: string | null };
 type HindsightCounts = { facts: number; chats: number; prefs: number; skills: number; timeline: number };
 type HindsightSettings = {
   memory_mode: string;
@@ -48,6 +53,7 @@ type HindsightStatus = {
   ms?: number;
   saved?: boolean;
   key_saved?: boolean;
+  key_tail?: string | null;
   upload_prompt?: boolean;
   upload_counts?: HindsightCounts;
   settings?: HindsightSettings;
@@ -73,6 +79,10 @@ const HINDSIGHT_DEFAULTS: HindsightSettings = {
 
 const okNote = (note: string): boolean => note.startsWith("Works ·") || note === "Saved." || note === "Disconnected.";
 
+function errorText(raw: unknown, fallback: string): string {
+  return plainError(String(raw), fallback).text;
+}
+
 function ConnectionNote({ note }: { note: string }) {
   if (!note) return null;
   if (okNote(note)) return <Note tone="ok">{note}</Note>;
@@ -87,15 +97,18 @@ export function ConnectionsPage() {
   const [tinyfish, setTinyfish] = useState<TinyfishStatus | null>(null);
   const [tinyfishKey, setTinyfishKey] = useState("");
   const [tinyfishNote, setTinyfishNote] = useState("");
+  const [tinyfishChip, setTinyfishChip] = useState<ConnectionState>({ kind: "not_set" });
   const [hermes, setHermes] = useState<HermesStatus | null>(null);
   const [hermesUrl, setHermesUrl] = useState("");
   const [hermesKey, setHermesKey] = useState("");
   const [hermesNote, setHermesNote] = useState("");
+  const [hermesChip, setHermesChip] = useState<ConnectionState>({ kind: "not_set" });
   const [hindsight, setHindsight] = useState<HindsightStatus | null>(null);
   const [hindsightEndpoint, setHindsightEndpoint] = useState("");
   const [hindsightBank, setHindsightBank] = useState("");
   const [hindsightKey, setHindsightKey] = useState("");
   const [hindsightNote, setHindsightNote] = useState("");
+  const [hindsightChip, setHindsightChip] = useState<ConnectionState>({ kind: "not_set" });
   const [hindsightSettings, setHindsightSettings] = useState<HindsightSettings>(HINDSIGHT_DEFAULTS);
   const [hindsightRetainTags, setHindsightRetainTags] = useState(joinTags(HINDSIGHT_DEFAULTS.retain_tags));
   const [hindsightRecallTags, setHindsightRecallTags] = useState(joinTags(HINDSIGHT_DEFAULTS.recall_tags));
@@ -104,8 +117,14 @@ export function ConnectionsPage() {
   const [hindsightMaxTokens, setHindsightMaxTokens] = useState(String(HINDSIGHT_DEFAULTS.recall_max_tokens));
   const [hindsightMaxItems, setHindsightMaxItems] = useState(String(HINDSIGHT_DEFAULTS.recall_max_items));
   const [error, setError] = useState("");
+  const loadedTinyfish = useRef(false);
+  const loadedHermes = useRef(false);
+  const loadedHindsight = useRef(false);
+  const tinyfishSeq = useRef(0);
+  const hermesSeq = useRef(0);
+  const hindsightSeq = useRef(0);
 
-  function applyHindsight(saved: HindsightStatus): void {
+  const applyHindsight = useCallback((saved: HindsightStatus): void => {
     const settings = { ...HINDSIGHT_DEFAULTS, ...(saved.settings ?? {}) };
     setHindsight(saved);
     setHindsightEndpoint(saved.endpoint ?? "");
@@ -117,7 +136,7 @@ export function ConnectionsPage() {
     setHindsightTypes(joinTags(settings.recall_types));
     setHindsightMaxTokens(String(settings.recall_max_tokens));
     setHindsightMaxItems(String(settings.recall_max_items));
-  }
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -131,7 +150,10 @@ export function ConnectionsPage() {
     );
     void invoke<TinyfishStatus>("tinyfish_status").then(
       (saved) => {
-        if (alive) setTinyfish(saved);
+        if (!alive) return;
+        setTinyfish(saved);
+        loadedTinyfish.current = true;
+        setTinyfishChip(saved.connected ? (readCachedConnection(tinyfishConfigKey(true)) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
@@ -140,19 +162,25 @@ export function ConnectionsPage() {
         if (!alive) return;
         setHermes(saved);
         setHermesUrl(saved.url ?? "");
+        loadedHermes.current = true;
+        setHermesChip(saved.configured ? (readCachedConnection(hermesConfigKey(saved.url ?? "", true)) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
     void invoke<HindsightStatus>("hindsight_status").then(
       (saved) => {
-        if (alive) applyHindsight(saved);
+        if (!alive) return;
+        applyHindsight(saved);
+        loadedHindsight.current = true;
+        const active = Boolean(saved.connected || saved.key_saved);
+        setHindsightChip(active ? (readCachedConnection(hindsightConfigKey(saved.endpoint ?? "", saved.bank ?? "", Boolean(saved.key_saved))) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
     return () => {
       alive = false;
     };
-  }, []);
+  }, [applyHindsight]);
 
   const saveDelegate = (next: boolean): void => {
     setDelegate(next);
@@ -167,6 +195,25 @@ export function ConnectionsPage() {
     );
   };
 
+  const testTinyfish = useCallback(async (keyOverride?: string | null): Promise<void> => {
+    const seq = ++tinyfishSeq.current;
+    setTinyfishNote("");
+    setTinyfishChip({ kind: "checking" });
+    try {
+      const result = await invoke<TinyfishTest>("tinyfish_test", { key: keyOverride ?? (tinyfishKey.trim() || null) });
+      if (seq !== tinyfishSeq.current) return;
+      const next: ConnectionState = result.ok ? { kind: "connected", ms: result.ms } : { kind: "error", message: errorText(result.error ?? "Test failed.", "Couldn't reach TinyFish.") };
+      setTinyfishChip(next);
+      writeCachedConnection(tinyfishConfigKey(Boolean(tinyfish?.connected || keyOverride || tinyfishKey.trim())), next);
+    } catch (error) {
+      if (seq !== tinyfishSeq.current) return;
+      setTinyfishNote(String(error));
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach TinyFish.") };
+      setTinyfishChip(next);
+      writeCachedConnection(tinyfishConfigKey(Boolean(tinyfish?.connected || keyOverride || tinyfishKey.trim())), next);
+    }
+  }, [tinyfishKey, tinyfish]);
+
   const saveTinyfish = async (): Promise<void> => {
     const key = tinyfishKey.trim();
     if (!key) return;
@@ -175,18 +222,10 @@ export function ConnectionsPage() {
       setTinyfish(await invoke<TinyfishStatus>("tinyfish_save", { key }));
       setTinyfishKey("");
       markSaved();
+      await testTinyfish(null);
     } catch (error) {
       setTinyfishNote(String(error));
-    }
-  };
-
-  const testTinyfish = async (): Promise<void> => {
-    setTinyfishNote("");
-    try {
-      const result = await invoke<TinyfishTest>("tinyfish_test", { key: tinyfishKey.trim() || null });
-      setTinyfishNote(result.ok ? `Works · ${formatLatency(result.ms)}` : result.error ?? "Test failed.");
-    } catch (error) {
-      setTinyfishNote(String(error));
+      setTinyfishChip({ kind: "error", message: errorText(error, "Couldn't save the TinyFish key.") });
     }
   };
 
@@ -195,10 +234,32 @@ export function ConnectionsPage() {
     try {
       setTinyfish(await invoke<TinyfishStatus>("tinyfish_disconnect"));
       setTinyfishKey("");
+      setTinyfishChip({ kind: "not_set" });
     } catch (error) {
       setTinyfishNote(String(error));
     }
   };
+
+  const testHermes = useCallback(async (): Promise<void> => {
+    const seq = ++hermesSeq.current;
+    setHermesNote("");
+    setHermesChip({ kind: "checking" });
+    const cfgKey = hermesConfigKey(hermesUrl, Boolean(hermes?.configured));
+    try {
+      const saved = await invoke<HermesStatus>("hermes_test");
+      if (seq !== hermesSeq.current) return;
+      setHermes(saved);
+      const next: ConnectionState = { kind: "connected", ms: saved.ms };
+      setHermesChip(next);
+      writeCachedConnection(hermesConfigKey(saved.url ?? hermesUrl, true), next);
+    } catch (error) {
+      if (seq !== hermesSeq.current) return;
+      setHermesNote(String(error));
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach Hermes.") };
+      setHermesChip(next);
+      writeCachedConnection(cfgKey, next);
+    }
+  }, [hermesUrl, hermes]);
 
   const saveHermes = async (): Promise<void> => {
     setHermesNote("");
@@ -209,24 +270,15 @@ export function ConnectionsPage() {
       setHermesKey("");
       setHermesNote("Saved.");
       markSaved();
+      await testHermes();
     } catch (error) {
       setHermesNote(String(error));
+      setHermesChip({ kind: "error", message: errorText(error, "Couldn't save Hermes.") });
     }
   };
 
   const saveHermesOnBlur = (): void => {
     if (hermesUrl.trim() && (hermesKey.trim() || hermes?.configured)) void saveHermes();
-  };
-
-  const testHermes = async (): Promise<void> => {
-    setHermesNote("");
-    try {
-      const saved = await invoke<HermesStatus>("hermes_test");
-      setHermes(saved);
-      setHermesNote(`Works · ${formatLatency(saved.ms ?? 0)}`);
-    } catch (error) {
-      setHermesNote(String(error));
-    }
   };
 
   const disconnectHermes = async (): Promise<void> => {
@@ -235,10 +287,34 @@ export function ConnectionsPage() {
       setHermes(saved);
       setHermesKey("");
       setHermesNote("Disconnected.");
+      setHermesChip({ kind: "not_set" });
     } catch (error) {
       setHermesNote(String(error));
     }
   };
+
+  const testHindsight = useCallback(async (): Promise<void> => {
+    const seq = ++hindsightSeq.current;
+    setHindsightNote("");
+    setHindsightChip({ kind: "checking" });
+    const cfgKey = hindsightConfigKey(hindsightEndpoint, hindsightBank, Boolean(hindsight?.key_saved));
+    try {
+      const saved = await invoke<HindsightStatus>("hindsight_test");
+      if (seq !== hindsightSeq.current) return;
+      applyHindsight(saved);
+      const next: ConnectionState = { kind: "connected", ms: saved.ms };
+      setHindsightChip(next);
+      writeCachedConnection(hindsightConfigKey(saved.endpoint ?? hindsightEndpoint, saved.bank ?? hindsightBank, Boolean(saved.key_saved)), next);
+    } catch (error) {
+      if (seq !== hindsightSeq.current) return;
+      setHindsightNote(String(error));
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach Hindsight.") };
+      setHindsightChip(next);
+      writeCachedConnection(cfgKey, next);
+    }
+  }, [applyHindsight, hindsightEndpoint, hindsightBank, hindsight]);
+
+  // Tests run only on explicit Test press or right after saving a changed key/address/bank (no auto-test on open or toggle).
 
   const connectHindsight = async (): Promise<void> => {
     setHindsightNote("");
@@ -247,19 +323,10 @@ export function ConnectionsPage() {
       applyHindsight(saved);
       setHindsightKey("");
       markSaved();
+      await testHindsight();
     } catch (error) {
       setHindsightNote(String(error));
-    }
-  };
-
-  const testHindsight = async (): Promise<void> => {
-    setHindsightNote("");
-    try {
-      const saved = await invoke<HindsightStatus>("hindsight_test");
-      applyHindsight(saved);
-      setHindsightNote(`Works · ${formatLatency(saved.ms ?? 0)}`);
-    } catch (error) {
-      setHindsightNote(String(error));
+      setHindsightChip({ kind: "error", message: errorText(error, "Couldn't connect Hindsight.") });
     }
   };
 
@@ -268,6 +335,7 @@ export function ConnectionsPage() {
     try {
       applyHindsight(await invoke<HindsightStatus>("hindsight_disconnect"));
       setHindsightKey("");
+      setHindsightChip({ kind: "not_set" });
     } catch (error) {
       setHindsightNote(String(error));
     }
@@ -278,6 +346,7 @@ export function ConnectionsPage() {
     try {
       applyHindsight(await invoke<HindsightStatus>("hindsight_remove_key"));
       setHindsightKey("");
+      setHindsightChip({ kind: "not_set" });
       markSaved();
     } catch (error) {
       setHindsightNote(String(error));
@@ -332,63 +401,75 @@ export function ConnectionsPage() {
     <>
       <div className="ink-page-head">
         <h2>Connections</h2>
-        <p>Web search, Hermes and Hindsight memory.</p>
       </div>
       <Group title="Web search">
         <Field
           label="TinyFish key"
-          hint="Kept on this PC"
           type="password"
           mono
           value={tinyfishKey}
-          onChange={setTinyfishKey}
+          onChange={(next) => {
+            setTinyfishKey(next);
+            setTinyfishChip({ kind: "not_set" });
+          }}
           onBlur={() => void saveTinyfish()}
+          placeholder={tinyfish?.connected ? savedKeyPlaceholder(tinyfish.key_tail) : ""}
         />
-        <Buttons label="TinyFish connection" hint={tinyfish?.connected ? "Connected" : "Not connected"}>
+        <div className="ink-status-row">
+          <div className="ink-status-slot">
+            <StatusChip state={tinyfishChip} />
+          </div>
           <Button onClick={() => void testTinyfish()}>Test</Button>
           {tinyfish?.connected && <Button onClick={() => void disconnectTinyfish()}>Disconnect</Button>}
-        </Buttons>
+        </div>
         <ConnectionNote note={tinyfishNote} />
       </Group>
       <Group title="Hermes">
-        <Toggle label="Hand long tasks to Hermes" hint="Off by default. Without it, Charlie stops after a few steps and tells you what is left." checked={delegate} onChange={saveDelegate} />
+        <Toggle label="Hand long tasks to Hermes" checked={delegate} onChange={saveDelegate} />
         {errorInfo && <Note tone="warn" detail={errorInfo.detail}>{errorInfo.text}</Note>}
         {delegate && (
           <>
             <Field
               label="Hermes address"
-              hint="Address of the Hermes server"
               value={hermesUrl}
-              onChange={setHermesUrl}
+              onChange={(next) => {
+                setHermesUrl(next);
+                setHermesChip({ kind: "not_set" });
+              }}
               onBlur={saveHermesOnBlur}
               placeholder="http://127.0.0.1:8080"
             />
             <Field
               label="Hermes key"
-              hint="Kept on this PC"
               type="password"
               mono
               value={hermesKey}
-              onChange={setHermesKey}
+              onChange={(next) => {
+                setHermesKey(next);
+                setHermesChip({ kind: "not_set" });
+              }}
               onBlur={saveHermesOnBlur}
-              placeholder={hermes?.configured ? "Saved" : ""}
+              placeholder={hermes?.configured ? savedKeyPlaceholder(hermes.key_tail) : ""}
             />
-            <Buttons label="Hermes connection" hint={hermes?.configured ? (hermes.state === "connected" ? "Connected" : "Saved") : "Not connected"}>
+            <div className="ink-status-row">
+              <div className="ink-status-slot">
+                <StatusChip state={hermesChip} />
+              </div>
               <Button onClick={() => void testHermes()} disabled={!hermes?.configured}>
                 Test
               </Button>
               <Button onClick={() => void disconnectHermes()} disabled={!hermes?.configured}>
                 Disconnect
               </Button>
-            </Buttons>
+            </div>
             <ConnectionNote note={hermesNote} />
           </>
         )}
       </Group>
       <Group title="Hindsight memory">
-        <Field label="Hindsight address" hint="Address of the Hindsight server" value={hindsightEndpoint} onChange={setHindsightEndpoint} placeholder="https://your-hindsight-server" />
-        <Field label="Hindsight bank" hint="Bank name from Hindsight" value={hindsightBank} onChange={setHindsightBank} placeholder="my-bank" />
-        <Row label="Hindsight key" hint={hindsight?.key_saved ? "Saved" : "Kept on this PC"}>
+        <Field label="Hindsight address" value={hindsightEndpoint} onChange={(next) => { setHindsightEndpoint(next); setHindsightChip({ kind: "not_set" }); }} placeholder="https://your-hindsight-server" />
+        <Field label="Hindsight bank" value={hindsightBank} onChange={(next) => { setHindsightBank(next); setHindsightChip({ kind: "not_set" }); }} placeholder="my-bank" />
+        <Row label="Hindsight key">
           <input
             className="ink-input mono"
             aria-label="Hindsight key"
@@ -396,12 +477,18 @@ export function ConnectionsPage() {
             autoComplete="off"
             spellCheck={false}
             value={hindsightKey}
-            placeholder={hindsight?.key_saved ? "Saved" : ""}
-            onChange={(event) => setHindsightKey(event.target.value)}
+            placeholder={hindsight?.key_saved ? savedKeyPlaceholder(hindsight.key_tail) : ""}
+            onChange={(event) => {
+              setHindsightKey(event.target.value);
+              setHindsightChip({ kind: "not_set" });
+            }}
           />
           {hindsight?.key_saved && <Button onClick={() => void removeHindsightKey()}>Remove</Button>}
         </Row>
-        <Buttons label="Hindsight connection" hint={hindsightStatusLine(hindsight?.connected, hindsight?.bank, hindsight?.pending)}>
+        <div className="ink-status-row">
+          <div className="ink-status-slot">
+            <StatusChip state={hindsightChip} />
+          </div>
           <Button primary disabled={!hindsightEndpoint.trim() || !hindsightBank.trim() || !hindsightKey.trim()} onClick={() => void connectHindsight()}>
             Connect
           </Button>
@@ -411,7 +498,7 @@ export function ConnectionsPage() {
           <Button onClick={() => void disconnectHindsight()} disabled={!hindsight?.connected}>
             Disconnect
           </Button>
-        </Buttons>
+        </div>
         <ConnectionNote note={hindsightNote} />
       </Group>
       {hindsight?.upload_prompt && (

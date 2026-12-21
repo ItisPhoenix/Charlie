@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
+import { COMET_BASE_SCALE, CURSOR_VERTICES, Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
 import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
-import { Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
+import { AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
 import { DEFAULT_PREFS } from "../src/notch/model";
-import { sceneRotationY } from "../src/annotate/scene3d";
 
 describe("comet palette", () => {
   it("never picks the colour it already has", () => {
@@ -26,13 +25,13 @@ describe("comet palette", () => {
     expect(blend.colors(BLEND_MS)).toEqual(["rgb(251,191,36)", "rgb(253,230,138)"]);
   });
 
-  it("uses the highlighter pointer with an ink outline and brand state shades", () => {
-    expect(POINTER_FILL).toBe("#ffd84d");
+  it("uses the Aurora pointer with an ink outline and a pastel pair per state", () => {
+    expect(AURORA).toEqual(["#c4b5fd", "#a5f3d0"]);
+    expect(POINTER_FILL).toBe(AURORA[0]);
     expect(POINTER_OUTLINE).toBe("#1a1a1a");
-    expect(STATE_COLORS.idle).toEqual(["#ffd84d", "#ffd84d"]);
-    expect(STATE_COLORS.listen[0]).toBe("#ffd84d");
-    expect(STATE_COLORS.think[0]).toBe("#ffd84d");
-    expect(STATE_COLORS.act[0]).toBe("#ffd84d");
+    expect(STATE_COLORS.idle).toEqual(AURORA);
+    const pairs = new Set((["idle", "listen", "think", "act", "done", "hand"] as const).map((s) => STATE_COLORS[s].join()));
+    expect(pairs.size).toBe(6);
     expect(STATE_COLORS.done).toEqual([SUPPORT, INK]);
     expect(STATE_COLORS.hand).toEqual(["#fbbf24", "#fde68a"]);
   });
@@ -52,6 +51,12 @@ describe("comet follow", () => {
     expect(flightScale(0)).toBe(1);
     expect(flightScale(0.5)).toBeGreaterThan(1);
     expect(flightScale(1)).toBe(1);
+
+    // Flights stay snappy (at most 90 ms) and never block clicks.
+    expect(flightDuration(0)).toBeGreaterThanOrEqual(50);
+    expect(flightDuration(0)).toBeLessThanOrEqual(90);
+    expect(flightDuration(distance)).toBeLessThanOrEqual(90);
+    expect(flightDuration(5000)).toBeLessThanOrEqual(90);
 
     const comet = new Comet();
     comet.showTrail = false;
@@ -81,14 +86,12 @@ describe("comet follow", () => {
     // Turning reduced motion on mid-flight snaps to the final point.
     const flying = new Comet();
     flying.flyTo(280, 120, 0);
-    flying.update(100);
+    flying.update(20);
     expect(flying.x).toBeLessThan(280);
     flying.setReducedMotion(true);
     expect(flying.x).toBe(280);
     expect(flying.y).toBe(120);
     expect(flying.animating(1000)).toBe(false);
-    expect(sceneRotationY(2, 0.012, true)).toBe(0);
-    expect(sceneRotationY(2, 0.012, false)).not.toBe(0);
   });
 });
 
@@ -209,67 +212,32 @@ describe("speech failure", () => {
   });
 });
 
-describe("follow mark refresh scheduling", () => {
-  const flush = async (): Promise<void> => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-  };
-
-  it("follow_marks_idle_does_not_capture", async () => {
-    const { readFileSync } = await import("node:fs");
-    const { FollowScheduler } = await import("../src/companion/overlay");
-    const overlaySource = readFileSync("src/companion/overlay.ts", "utf8");
-    expect(overlaySource).toContain("companion://input-activity");
-    expect(overlaySource).toContain('addEventListener("wheel"');
-    expect(overlaySource).toContain('addEventListener("scroll"');
-    expect(overlaySource).not.toContain(">= 140");
-    expect(overlaySource).not.toContain("lastFollow");
-
-    let calls = 0;
-    const releases: Array<() => void> = [];
-    const scheduler = new FollowScheduler(
-      () =>
-        new Promise<void>((resolve) => {
-          calls += 1;
-          releases.push(resolve);
-        }),
-      () => true,
-    );
-    // No timer and no frame invokes refresh; an idle overlay stays idle.
-    await flush();
-    expect(calls).toBe(0);
-    scheduler.notify();
-    expect(calls).toBe(1);
-    // Activity while a refresh is in flight coalesces into one trailing refresh.
-    scheduler.notify();
-    expect(calls).toBe(1);
-    releases.shift()?.();
-    await flush();
-    expect(calls).toBe(2);
-    releases.shift()?.();
-    await flush();
-
-    let marklessCalls = 0;
-    const markless = new FollowScheduler(
-      () => {
-        marklessCalls += 1;
-        return Promise.resolve();
-      },
-      () => false,
-    );
-    markless.notify();
-    await flush();
-    expect(marklessCalls).toBe(0);
-  });
-});
-
 describe("comet on the pointer", () => {
-  it("sits exactly on the Windows pointer tip with no spring", () => {
+  it("snaps directly to the Windows pointer tip with no easing and keeps the trail setting", () => {
     const comet = new Comet();
     comet.follow(100, 100, true);
-    comet.update(16);
     expect([comet.x, comet.y]).toEqual([100, 100]);
     comet.follow(400, 250, true);
-    comet.update(32);
+    // Immediate snap before update() runs.
     expect([comet.x, comet.y]).toEqual([400, 250]);
+    expect(comet.animating(performance.now())).toBe(true);
+    comet.update(performance.now() + 16);
+    expect([comet.x, comet.y]).toEqual([400, 250]);
+
+    const noTrail = new Comet();
+    noTrail.showTrail = false;
+    noTrail.follow(50, 50, true);
+    noTrail.follow(250, 250, true);
+    expect([noTrail.x, noTrail.y]).toEqual([250, 250]);
+    expect(noTrail.animating(performance.now())).toBe(false);
+  });
+
+  it("uses a larger symmetric arrow silhouette with tip at the origin", () => {
+    expect(COMET_BASE_SCALE).toBeCloseTo(2.1, 2);
+    const [tip, leftWing, _notch, rightWing] = CURSOR_VERTICES;
+    expect(tip).toEqual([0, 0]);
+    const leftLen = Math.hypot(leftWing[0] - tip[0], leftWing[1] - tip[1]);
+    const rightLen = Math.hypot(rightWing[0] - tip[0], rightWing[1] - tip[1]);
+    expect(leftLen).toBeCloseTo(rightLen, 1);
   });
 });

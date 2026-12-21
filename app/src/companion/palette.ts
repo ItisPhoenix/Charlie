@@ -1,27 +1,28 @@
-// Brand highlighter pointer, with state pairs kept inside the Margin notes palette.
-export const POINTER_FILL = "#ffd84d";
+// Aurora brand pointer (lavender to mint) with an ink outline; each state has its own pastel pair.
+export const AURORA: readonly [string, string] = ["#c4b5fd", "#a5f3d0"];
+export const POINTER_FILL = AURORA[0];
 export const POINTER_OUTLINE = "#1a1a1a";
 export const SUPPORT = "#8a877f";
 export const INK = "#f4f1ea";
-export const HIGHLIGHT = POINTER_FILL;
-export const HIGHLIGHT_LIGHT = "#ffe680";
-export const HIGHLIGHT_DEEP = "#f0be3c";
-export const HIGHLIGHT_AMBER = "#e6b93f";
 
 export type CometState = "idle" | "listen" | "think" | "act" | "done" | "hand";
 
-/** Soft colour pairs the comet drifts between; amber is reserved for "your turn" hand-backs. */
+/** The pastel pairs the comet drifts between; amber is reserved for "your turn" hand-backs. */
 export const PALETTE: ReadonlyArray<readonly [string, string]> = [
-  [HIGHLIGHT, HIGHLIGHT_LIGHT],
-  [HIGHLIGHT, HIGHLIGHT_DEEP],
-  [HIGHLIGHT_LIGHT, HIGHLIGHT],
-  [HIGHLIGHT, HIGHLIGHT_AMBER],
+  ["#a78bfa", "#22d3ee"],
+  ["#818cf8", "#f0abfc"],
+  ["#60a5fa", "#5eead4"],
+  ["#c084fc", "#fda4af"],
+  ["#38bdf8", "#a5b4fc"],
+  ["#2dd4bf", "#93c5fd"],
+  ["#f472b6", "#c4b5fd"],
+  ["#7dd3fc", "#bef264"],
 ];
 export const STATE_COLORS: Readonly<Record<CometState, readonly [string, string]>> = {
-  idle: [HIGHLIGHT, HIGHLIGHT],
-  listen: [HIGHLIGHT, HIGHLIGHT_LIGHT],
-  think: [HIGHLIGHT, HIGHLIGHT_DEEP],
-  act: [HIGHLIGHT, HIGHLIGHT_AMBER],
+  idle: AURORA,
+  listen: ["#60a5fa", "#5eead4"],
+  think: ["#c084fc", "#fda4af"],
+  act: ["#818cf8", "#f0abfc"],
   done: [SUPPORT, INK],
   hand: ["#fbbf24", "#fde68a"],
 };

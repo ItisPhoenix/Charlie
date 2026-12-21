@@ -5,7 +5,6 @@ export function BrainPage() {
     <>
       <div className="ink-page-head">
         <h2>Brain</h2>
-        <p>Which AI thinks and answers for Charlie.</p>
       </div>
       <BrainForm />
     </>

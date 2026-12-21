@@ -84,6 +84,8 @@ pub struct UiPrefs {
     pub glass_notch: bool,
     /// Settings → Island: swap object3d figures for real free-licence models when online.
     pub real3d: bool,
+    /// Settings → Island: show blurred cover art behind the island while media plays.
+    pub ambient_art: bool,
     /// Last dragged top-left of the floating Live controls pill, in physical pixels.
     pub live_pill_pos: Option<(i32, i32)>,
     /// Always listening was stopped by the user; stays stopped until started again.
@@ -106,6 +108,7 @@ struct StoredUiPrefs {
     debug_boxes: bool,
     glass_notch: bool,
     real3d: bool,
+    ambient_art: bool,
     live_pill_pos: Option<(i32, i32)>,
     #[serde(alias = "listening_stopped")]
     listening_stopped: bool,
@@ -125,6 +128,7 @@ impl Default for StoredUiPrefs {
             debug_boxes: false,
             glass_notch: false,
             real3d: true,
+            ambient_art: true,
             live_pill_pos: None,
             listening_stopped: false,
         }
@@ -149,6 +153,7 @@ impl From<StoredUiPrefs> for UiPrefs {
             debug_boxes: stored.debug_boxes,
             glass_notch: stored.glass_notch,
             real3d: stored.real3d,
+            ambient_art: stored.ambient_art,
             live_pill_pos: stored.live_pill_pos,
             listening_stopped: stored.listening_stopped,
         }
@@ -168,6 +173,7 @@ impl Default for UiPrefs {
             debug_boxes: false,
             glass_notch: false,
             real3d: true,
+            ambient_art: true,
             live_pill_pos: None,
             listening_stopped: false,
         }
@@ -182,6 +188,7 @@ pub fn start(app: &AppHandle) {
     crate::platform::screen_capture::exclude_window_from_capture(&window);
     // A missing notch must not stop the rest of Charlie from starting. It never activates on a click; only Settings takes the keyboard.
     set_no_activate(&window, true);
+    let _ = window.set_skip_taskbar(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         crate::platform::foreground::set_notch_window(hwnd.0 as isize);
@@ -208,11 +215,17 @@ fn valid_size(width: f64, height: f64) -> bool {
     (1.0..=2000.0).contains(&width) && (1.0..=2000.0).contains(&height)
 }
 
+/// Pure: Charlie lives in the tray only, so Settings never takes a taskbar button.
+pub(crate) fn settings_skip_taskbar(_open: bool) -> bool {
+    true
+}
+
 /// Grows the notch into Settings, for the tray menu and a second launch.
 pub fn open_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.unminimize();
         let _ = window.show();
-        let _ = window.set_skip_taskbar(false);
+        let _ = window.set_skip_taskbar(settings_skip_taskbar(true));
         let _ = take_focus(&window);
     }
     let _ = app.emit_to(LABEL, "notch://settings", ());
@@ -245,11 +258,28 @@ fn take_focus(window: &tauri::WebviewWindow) -> bool {
     window.set_focus().is_ok()
 }
 
-/// The page opens or closes Settings; on Esc the keyboard goes back to the app that had it, a click elsewhere already moved it.
+/// Pure: only return focus when closing Settings if Settings itself still holds foreground and the prior window is alive and unminimized.
+pub(crate) fn should_give_back_focus(
+    give_back: bool,
+    before_hwnd: isize,
+    current_foreground: isize,
+    notch_hwnd: isize,
+    before_valid: bool,
+    before_minimized: bool,
+) -> bool {
+    give_back
+        && before_hwnd != 0
+        && before_hwnd != notch_hwnd
+        && current_foreground == notch_hwnd
+        && before_valid
+        && !before_minimized
+}
+
+/// The page opens or closes Settings; on Esc the keyboard goes back to the app that had it only if Settings still holds focus.
 #[tauri::command]
 pub fn notch_focus(window: tauri::WebviewWindow, open: bool, give_back: bool) -> Result<bool, String> {
     crate::require_window(&window, &[LABEL])?;
-    let _ = window.set_skip_taskbar(!open);
+    let _ = window.set_skip_taskbar(settings_skip_taskbar(open));
     if open {
         return Ok(take_focus(&window));
     }
@@ -257,7 +287,15 @@ pub fn notch_focus(window: tauri::WebviewWindow, open: bool, give_back: bool) ->
     let before = BEFORE_SETTINGS.swap(0, Ordering::Relaxed);
     #[cfg(windows)]
     if give_back && before != 0 {
-        crate::platform::foreground::force_foreground(before);
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow};
+        let notch_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let current = unsafe { GetForegroundWindow() } as isize;
+        let valid = unsafe { IsWindow(before as HWND) } != 0;
+        let minimized = valid && unsafe { IsIconic(before as HWND) } != 0;
+        if should_give_back_focus(give_back, before, current, notch_hwnd, valid, minimized) {
+            crate::platform::foreground::restore_foreground(before);
+        }
     }
     Ok(true)
 }
@@ -377,6 +415,7 @@ mod tests {
                 debug_boxes: false,
                 glass_notch: false,
                 real3d: true,
+                ambient_art: true,
                 live_pill_pos: None,
                 listening_stopped: false,
             }
@@ -445,6 +484,37 @@ mod tests {
         assert_eq!(saved["debugBoxes"], serde_json::json!(true));
         let parsed: UiPrefs = serde_json::from_str(r#"{"debugBoxes":true}"#).unwrap();
         assert!(parsed.debug_boxes);
+    }
+
+    #[test]
+    fn ambient_art_defaults_on_and_round_trips() {
+        assert!(UiPrefs::default().ambient_art);
+        let missing: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(missing.ambient_art);
+        let saved = serde_json::to_value(UiPrefs { ambient_art: false, ..UiPrefs::default() }).unwrap();
+        assert_eq!(saved["ambientArt"], serde_json::json!(false));
+        let parsed: UiPrefs = serde_json::from_str(r#"{"ambientArt":false}"#).unwrap();
+        assert!(!parsed.ambient_art);
+    }
+
+    #[test]
+    fn settings_never_takes_a_taskbar_button() {
+        assert!(settings_skip_taskbar(true));
+        assert!(settings_skip_taskbar(false));
+    }
+
+    #[test]
+    fn folding_settings_never_steals_focus_from_another_app() {
+        // Normal close while Settings still holds foreground returns focus to the prior window.
+        assert!(should_give_back_focus(true, 100, 200, 200, true, false));
+        // User opened LM Studio (hwnd 300) after Settings: do not restore hwnd 100.
+        assert!(!should_give_back_focus(true, 100, 300, 200, true, false));
+        // Disabled, missing, self, destroyed or minimized prior windows are skipped.
+        assert!(!should_give_back_focus(false, 100, 200, 200, true, false));
+        assert!(!should_give_back_focus(true, 0, 200, 200, true, false));
+        assert!(!should_give_back_focus(true, 200, 200, 200, true, false));
+        assert!(!should_give_back_focus(true, 100, 200, 200, false, false));
+        assert!(!should_give_back_focus(true, 100, 200, 200, true, true));
     }
 
     #[test]

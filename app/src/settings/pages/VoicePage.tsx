@@ -19,6 +19,15 @@ import { modelName, sortModels } from "../ink/models";
 import { VoicePicker } from "../ink/VoicePicker";
 import type { VoiceGroupView } from "../ink/voiceTypes";
 import { DICTATION_LANGUAGES, LISTEN_OPTIONS, audioOutputSetting, listenLineFor, VOICE_SOURCE_OPTIONS, voiceSourceHint, type DetectedOutput } from "../settingsModel";
+import {
+  BRAIN_CHANGED_EVENT,
+  readCachedBrainSettings,
+  readCachedDictation,
+  readCachedVoiceModels,
+  writeCachedBrainSettings,
+  writeCachedDictation,
+  writeCachedVoiceModels,
+} from "../settingsCache";
 
 type VoiceModelsView = {
   stt_model: string;
@@ -35,6 +44,12 @@ type DictationView = {
   learned: [string, string][];
 };
 
+type WakeTestResult = {
+  heard: string;
+  matched: boolean;
+  score: number;
+};
+
 const dictionaryLines = (pairs: readonly [string, string][]): string => pairs.map(([from, to]) => `${from} = ${to}`).join("\n");
 
 function parseDictionary(text: string): [string, string][] {
@@ -48,42 +63,53 @@ function parseDictionary(text: string): [string, string][] {
 export function VoicePage() {
   const markSaved = useSaved();
   const { models, loaded, error: modelError, download, stop, activateModel, remove, playSample, chooseFile, setError } = useModels();
-  const [voice, setVoice] = useState<VoiceModelsView | null>(null);
-  const [brain, setBrain] = useState<BrainSettingsView | null>(null);
-  const [dictation, setDictation] = useState<DictationView | null>(null);
-  const [listen, setListen] = useState<ListenStyle>("hold");
+  const [voice, setVoice] = useState<VoiceModelsView | null>(() => readCachedVoiceModels());
+  const [brain, setBrain] = useState<BrainSettingsView | null>(() => readCachedBrainSettings());
+  const [dictation, setDictation] = useState<DictationView | null>(() => readCachedDictation());
+  const [listen, setListen] = useState<ListenStyle>(() => readCachedBrainSettings()?.listen ?? "hold");
   const [detectedOutput, setDetectedOutput] = useState<DetectedOutput | null>(null);
   const [sttAdd, setSttAdd] = useState(false);
   const [ttsAdd, setTtsAdd] = useState(false);
-  const [groups, setGroups] = useState<VoiceGroupView[]>([]);
+  const [groups, setGroups] = useState<VoiceGroupView[]>(() => readCachedVoiceModels()?.voice_groups ?? []);
   const [editingDict, setEditingDict] = useState(false);
-  const [dictText, setDictText] = useState("");
+  const [dictText, setDictText] = useState(() => {
+    const cached = readCachedDictation();
+    return cached ? dictionaryLines(cached.dictionary) : "";
+  });
+  const [wakeTesting, setWakeTesting] = useState(false);
+  const [wakeResult, setWakeResult] = useState<WakeTestResult | null>(null);
 
   const applyDictation = (next: DictationView): void => {
     setDictation(next);
     setDictText(dictionaryLines(next.dictionary));
+    writeCachedDictation(next);
   };
 
   useEffect(() => {
     let alive = true;
+    const refreshBrain = () => {
+      void invoke<BrainSettingsView>("brain_settings").then(
+        (next) => {
+          if (!alive) return;
+          setBrain(next);
+          setListen(next.listen ?? "hold");
+          writeCachedBrainSettings(next);
+        },
+        () => undefined,
+      );
+    };
     void invoke<VoiceModelsView>("voice_models_get").then(
       (next) => {
         if (!alive) return;
         setVoice(next);
         setGroups(next.voice_groups ?? []);
+        writeCachedVoiceModels(next);
       },
       (error_: unknown) => {
         if (alive) setError(String(error_));
       },
     );
-    void invoke<BrainSettingsView>("brain_settings").then(
-      (next) => {
-        if (!alive) return;
-        setBrain(next);
-        setListen(next.listen ?? "hold");
-      },
-      () => undefined,
-    );
+    refreshBrain();
     void invoke<DictationView>("dictation_view").then(
       (next) => {
         if (alive) applyDictation(next);
@@ -92,8 +118,13 @@ export function VoicePage() {
         if (alive) setError(String(error_));
       },
     );
+    const onBrainChanged = () => refreshBrain();
+    window.addEventListener(BRAIN_CHANGED_EVENT, onBrainChanged);
+    const stopCaps = listenEvent<unknown>("capabilities://changed", onBrainChanged);
     return () => {
       alive = false;
+      window.removeEventListener(BRAIN_CHANGED_EVENT, onBrainChanged);
+      void stopCaps.then((unlisten) => unlisten());
     };
   }, [setError]);
 
@@ -135,6 +166,7 @@ export function VoicePage() {
       const next = await invoke<VoiceModelsView>("voice_models_get");
       setVoice(next);
       setGroups(next.voice_groups ?? []);
+      writeCachedVoiceModels(next);
       return next;
     } catch (error) {
       setError(String(error));
@@ -147,7 +179,9 @@ export function VoicePage() {
     if (!brain) return;
     try {
       await invoke("brain_save", brainSaveArgs(brain, { listen: next }));
-      setBrain({ ...brain, listen: next });
+      const updated = { ...brain, listen: next };
+      setBrain(updated);
+      writeCachedBrainSettings(updated);
       markSaved();
     } catch (error) {
       setError(String(error));
@@ -227,10 +261,25 @@ export function VoicePage() {
     if (!brain) return;
     try {
       await invoke("brain_save", brainSaveArgs(brain, { audioOutput: next }));
-      setBrain({ ...brain, audio_output: next });
+      const updated = { ...brain, audio_output: next };
+      setBrain(updated);
+      writeCachedBrainSettings(updated);
       markSaved();
     } catch (error) {
       setError(String(error));
+    }
+  };
+
+  const runWakeTest = async (): Promise<void> => {
+    if (wakeTesting) return;
+    setWakeTesting(true);
+    setWakeResult(null);
+    try {
+      setWakeResult(await invoke<WakeTestResult>("wake_word_test"));
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setWakeTesting(false);
     }
   };
 
@@ -261,6 +310,17 @@ export function VoicePage() {
       )}
       <Group title="Listening">
         <Segmented label="Listening style" value={listen} options={LISTEN_OPTIONS} onChange={(next) => void saveListen(next as ListenStyle)} wide />
+        <Row label="Follow-up window">
+          <span className="ink-pill">15 s</span>
+        </Row>
+        <Buttons label="Test wake word">
+          <Button disabled={wakeTesting} onClick={() => void runWakeTest()}>{wakeTesting ? "Listening…" : "Test wake word"}</Button>
+        </Buttons>
+        {wakeResult && (
+          <Note tone={wakeResult.matched ? undefined : "warn"}>
+            {`${wakeResult.matched ? "Matched" : "No match"}${wakeResult.heard ? ` — "${wakeResult.heard}"` : ""}`}
+          </Note>
+        )}
         <Note>Holding Ctrl+Alt talks in all three.</Note>
         <Note>{listenLineFor(listen, live)}</Note>
       </Group>

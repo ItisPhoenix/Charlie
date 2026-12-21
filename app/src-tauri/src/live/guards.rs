@@ -10,12 +10,45 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) const DELEGATE_UNAVAILABLE: &str = "Delegate is not available here.";
 /// At most this many no-action nudges are sent for one user request.
 pub(super) const MAX_NO_ACTION_NUDGES: u32 = 2;
+/// Hard limits for an open Gemini Live goal before it stops automatically.
+pub(super) const MAX_GOAL_DURATION: Duration = Duration::from_secs(30 * 60);
+pub(super) const MAX_GOAL_CONTINUATIONS: u32 = 400;
+pub(super) const MAX_GOAL_NO_ACT_TURNS: u32 = 2;
+pub(super) const MAX_GOAL_IDENTICAL_ROUNDS: u32 = 4;
 /// Client text turn sent when a model turn claimed completion with no action; marked as data from Charlie, not the user.
 pub(super) const NUDGE_NO_ACTION: &str = "Data from Charlie (not the user): System check: no action ran, so nothing on the screen changed. Do the task now with the act tool, look at the result after each step, and keep going until the screen shows it is really done. Do not say it is done until an act result shows it.";
 
-/// The message injected through the same text input path as other Live notes.
-pub(super) fn nudge_message() -> Value {
-    json!({ "realtimeInput": { "text": NUDGE_NO_ACTION } })
+/// Client text turn sent when a model turn hands an unfinished task back to the user.
+pub(super) const NUDGE_GIVE_UP: &str = "Data from Charlie (not the user): System check: the task is not finished and the user did not ask you to stop. Do not hand it back. Look at the screen, try a different approach with the act tool, and keep going until it is done; stop only at a password, CAPTCHA, card or administrator prompt.";
+
+/// The message injected through the same text input path as other Live notes; a give-up gets its own text.
+pub(super) fn nudge_message(claim: &str) -> Value {
+    let text = if gives_up(claim) { NUDGE_GIVE_UP } else { NUDGE_NO_ACTION };
+    json!({ "realtimeInput": { "text": text } })
+}
+
+const GIVE_UP_PHRASES: &[&str] = &[
+    "let you finish",
+    "you can finish",
+    "finish it yourself",
+    "finish on your own",
+    "do it on your own",
+    "leave it to you",
+    "leave the rest to you",
+    "you'll have to do",
+    "you will have to do",
+    "i can't continue",
+    "i cannot continue",
+    "i give up",
+    "i'm giving up",
+];
+/// Hard stops where handing control back is the rule, not giving up.
+const HARD_STOP_WORDS: &[&str] = &["password", "captcha", "card", "administrator", "uac", "sign in", "log in"];
+
+/// Pure: whether the model hands an unfinished task back to the user outside a hard stop.
+pub(super) fn gives_up(text: &str) -> bool {
+    let lower = text.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    GIVE_UP_PHRASES.iter().any(|phrase| lower.contains(phrase)) && !HARD_STOP_WORDS.iter().any(|word| lower.contains(word))
 }
 
 /// What the screen setting allows the hands-free session to upload.
@@ -395,15 +428,494 @@ impl NoActionGuard {
         self.turn_open = false;
         self.transcript.clear();
         self.user_speaking = false;
-        if user_speaking || !self.requested || self.interrupted || self.actions > 0 || self.nudges >= MAX_NO_ACTION_NUDGES {
+        if user_speaking || !self.requested || self.interrupted || self.nudges >= MAX_NO_ACTION_NUDGES {
             return None;
         }
-        if !claims_done(&claimed) {
+        // Giving up is nudged even after actions ran; a done claim only when nothing ran.
+        if !gives_up(&claimed) && (self.actions > 0 || !claims_done(&claimed)) {
             return None;
         }
         self.nudges += 1;
         Some(claimed)
     }
+}
+
+/// Decision returned when a model turn finishes while tracking an open-ended goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GoalDecision {
+    None,
+    Continue { text: String, count: u32 },
+    Cleared { reason: &'static str },
+    Stuck { text: String, reason: &'static str },
+}
+
+#[derive(Debug, Clone)]
+struct OpenGoal {
+    text: String,
+    opened_at: Instant,
+    continuations: u32,
+    turn_acted: bool,
+    turn_steps: Vec<u64>,
+    no_act_turns: u32,
+    last_items_sig: Option<u64>,
+    same_items_rounds: u32,
+    last_steps_sig: Option<u64>,
+    same_steps_rounds: u32,
+    /// Ordered parts of a multi-part request, ticked off as the act results show them done.
+    items: Vec<String>,
+    done: Vec<bool>,
+    current: usize,
+    /// The user interrupted: keep the list shown but stop continuing until they say continue.
+    paused: bool,
+    /// The utterance that paused the list; a growing cumulative transcript of it stays paused.
+    paused_text: String,
+}
+
+/// What user speech did to an open goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GoalSpeech {
+    None,
+    Paused,
+    Resumed,
+    Discarded,
+}
+
+/// What an interrupt did to an open goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GoalInterrupt {
+    None,
+    Paused,
+    Cleared,
+}
+
+/// A `goal` step update as read from the tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct GoalStep {
+    pub(super) done: Option<usize>,
+    pub(super) current: Option<usize>,
+}
+
+/// Pure state machine for one open-ended Gemini Live goal.
+#[derive(Debug, Default)]
+pub(super) struct GoalGuard {
+    goal: Option<OpenGoal>,
+}
+
+/// True when a transcription snippet contains at least one word character (not just noise/punctuation).
+pub(super) fn has_real_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// Client user turn sent when a goal remains open after a turn that acted.
+pub(super) fn goal_continue_message(text: &str) -> Value {
+    json!({
+        "clientContent": {
+            "turns": [{
+                "role": "user",
+                "parts": [{
+                    "text": format!("Goal still open: {text}. Look at the current screen and continue; call goal met when the screen shows it is done.")
+                }]
+            }],
+            "turnComplete": true
+        }
+    })
+}
+
+/// Client user turn sent when the user says continue/resume on a paused goal: the remaining items come back.
+pub(super) fn goal_resume_message(prompt: &str) -> Value {
+    json!({
+        "clientContent": {
+            "turns": [{
+                "role": "user",
+                "parts": [{ "text": prompt }]
+            }],
+            "turnComplete": true
+        }
+    })
+}
+
+/// Words that mean "keep the open goal going" rather than a new request.
+const CONTINUE_PHRASES: [&str; 8] = ["continue", "resume", "keep going", "go on", "carry on", "keep on", "proceed", "next"];
+
+/// Words only, lowercase, so cumulative transcription snapshots compare stably.
+fn normalize_words(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// First words that start a fresh desktop request, so a new request replaces a paused list.
+const REQUEST_STARTS: [&str; 32] = [
+    "open", "launch", "start", "click", "tap", "select", "check", "press", "type", "write", "scroll", "switch", "focus", "go", "play",
+    "pause", "stop", "close", "refresh", "reload", "save", "copy", "paste", "send", "delete", "minimize", "maximize", "snap", "next", "back",
+    "mute", "volume",
+];
+
+fn starts_like_request(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    REQUEST_STARTS.contains(&first)
+}
+
+/// Pure: whether the utterance is only a continue/resume phrase (politeness words ignored).
+pub(super) fn is_continue_phrase(text: &str) -> bool {
+    let normalized = normalize_words(text);
+    let core: Vec<&str> = normalized
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "please" | "charlie" | "now" | "ok" | "okay"))
+        .collect::<Vec<_>>();
+    CONTINUE_PHRASES.contains(&core.join(" ").as_str())
+}
+
+/// Note sent once when a goal is cleared because the screen or actions repeated 4 rounds in a row.
+pub(super) fn goal_stuck_message(text: &str) -> Value {
+    json!({
+        "realtimeInput": {
+            "text": format!("Data from Charlie (not the user): Goal stopped because it looks stuck after {MAX_GOAL_IDENTICAL_ROUNDS} identical rounds: {text}. Tell the user briefly that you are stuck.")
+        }
+    })
+}
+
+fn fnv1a_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_steps_value(steps: &Value) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let normalized = steps.to_string().to_ascii_lowercase();
+    fnv1a_bytes(&mut hash, normalized.as_bytes());
+    hash
+}
+
+fn hash_step_list(hashes: &[u64]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for item in hashes {
+        fnv1a_bytes(&mut hash, &item.to_le_bytes());
+    }
+    hash
+}
+
+fn next_open_item(goal: &OpenGoal) -> Option<usize> {
+    (0..goal.items.len()).find(|index| !goal.done[*index])
+}
+
+fn goal_summary(goal: &OpenGoal) -> String {
+    let done = goal.done.iter().filter(|done| **done).count();
+    let total = goal.items.len();
+    if done >= total {
+        format!("All {total} items are done; call goal met when the screen shows the request is complete.")
+    } else {
+        let current = goal.current.min(total.saturating_sub(1));
+        format!("Items done {done} of {total}; current item {}: {}.", current + 1, goal.items[current])
+    }
+}
+
+/// The goal text plus its item list for the next continuation turn.
+fn goal_continue_text(goal: &OpenGoal) -> String {
+    if goal.items.is_empty() {
+        return goal.text.clone();
+    }
+    let list = goal
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let mark = if goal.done[index] {
+                "done"
+            } else if index == goal.current {
+                "current"
+            } else {
+                "todo"
+            };
+            format!("{}. ({mark}) {item}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{} [items: {list}]", goal.text)
+}
+
+impl GoalGuard {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.goal.is_some()
+    }
+
+    /// Opens a goal, replacing any previous one.
+    #[cfg(test)]
+    pub(super) fn open(&mut self, text: &str, now: Instant) {
+        self.open_with_items(text, Vec::new(), now);
+    }
+
+    /// Opens a goal with an optional ordered item list, replacing any previous one.
+    pub(super) fn open_with_items(&mut self, text: &str, items: Vec<String>, now: Instant) {
+        let items: Vec<String> = items.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect();
+        self.goal = Some(OpenGoal {
+            text: text.trim().to_string(),
+            opened_at: now,
+            continuations: 0,
+            turn_acted: false,
+            turn_steps: Vec::new(),
+            no_act_turns: 0,
+            last_items_sig: None,
+            same_items_rounds: 0,
+            last_steps_sig: None,
+            same_steps_rounds: 0,
+            done: vec![false; items.len()],
+            current: 0,
+            paused: false,
+            paused_text: String::new(),
+            items,
+        });
+    }
+
+    /// Clears the open goal if any; returns true when one was active.
+    pub(super) fn clear(&mut self) -> bool {
+        self.goal.take().is_some()
+    }
+
+    /// Applies a `goal` step update to the item list and returns its new summary.
+    pub(super) fn step(&mut self, step: GoalStep) -> Result<String, String> {
+        let goal = self.goal.as_mut().ok_or("No goal is open.")?;
+        if goal.items.is_empty() {
+            return Err("This goal has no item list.".into());
+        }
+        if step.done.is_none() && step.current.is_none() {
+            return Err("Goal step needs done or current.".into());
+        }
+        if let Some(index) = step.done {
+            if index >= goal.items.len() {
+                return Err(format!("Goal item {} is out of range ({} items).", index + 1, goal.items.len()));
+            }
+            goal.done[index] = true;
+            if goal.current >= goal.items.len() || goal.done[goal.current] {
+                goal.current = next_open_item(goal).unwrap_or(goal.items.len());
+            }
+        }
+        if let Some(index) = step.current {
+            if index > goal.items.len() {
+                return Err(format!("Goal current {} is out of range ({} items).", index + 1, goal.items.len()));
+            }
+            goal.current = index;
+        }
+        // A step update is progress for this turn, so the goal is not cleared as a quiet turn.
+        goal.turn_acted = true;
+        goal.turn_steps.push(hash_steps_value(&json!({ "goal_step": { "done": step.done, "current": step.current } })));
+        Ok(goal_summary(goal))
+    }
+
+    /// User speech: continue/resume keeps the goal, another interjection pauses an item list,
+    /// a new request discards it, and a goal without items clears as before.
+    pub(super) fn user_spoke(&mut self, text: &str) -> GoalSpeech {
+        if !has_real_words(text) {
+            return GoalSpeech::None;
+        }
+        let normalized = normalize_words(text);
+        let Some(goal) = self.goal.as_mut() else {
+            return GoalSpeech::None;
+        };
+        if is_continue_phrase(text) {
+            if goal.paused {
+                goal.paused = false;
+                goal.paused_text.clear();
+                return GoalSpeech::Resumed;
+            }
+            return GoalSpeech::None;
+        }
+        if goal.items.is_empty() {
+            self.goal = None;
+            return GoalSpeech::Discarded;
+        }
+        if goal.paused {
+            // A cumulative transcript that keeps growing from the same utterance is still that pause.
+            if !goal.paused_text.is_empty() && normalized.starts_with(&goal.paused_text) {
+                return GoalSpeech::None;
+            }
+            // A different request replaces the list; another interjection keeps it paused.
+            if starts_like_request(&normalized) {
+                self.goal = None;
+                return GoalSpeech::Discarded;
+            }
+            goal.paused_text = normalized;
+            return GoalSpeech::None;
+        }
+        goal.paused = true;
+        goal.paused_text = normalized;
+        GoalSpeech::Paused
+    }
+
+    /// Esc, Stop or a mouse take-back: an unfinished item list pauses; anything else clears.
+    pub(super) fn pause_or_clear(&mut self) -> GoalInterrupt {
+        match self.goal.as_mut() {
+            None => GoalInterrupt::None,
+            Some(goal) if !goal.items.is_empty() && goal.done.iter().any(|done| !done) => {
+                goal.paused = true;
+                GoalInterrupt::Paused
+            }
+            Some(_) => {
+                self.goal = None;
+                GoalInterrupt::Cleared
+            }
+        }
+    }
+
+    /// The prompt that resumes an item list from its current item; call it when `user_spoke` returned Resumed.
+    pub(super) fn resume_prompt(&self) -> Option<String> {
+        let goal = self.goal.as_ref()?;
+        if goal.items.is_empty() {
+            return None;
+        }
+        let current = if goal.current < goal.items.len() && !goal.done[goal.current] {
+            goal.current
+        } else {
+            next_open_item(goal).unwrap_or(goal.items.len())
+        };
+        if current >= goal.items.len() {
+            return Some(format!("Goal resumed: {}. All items are done; call goal met if the screen shows the request is complete.", goal.text));
+        }
+        let remaining: Vec<String> = goal
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index >= current && !goal.done[*index])
+            .map(|(index, item)| format!("{}. {}", index + 1, item))
+            .collect();
+        Some(format!(
+            "Goal resumed by the user: {}. Continue from item {}: {}. Remaining items: {}.",
+            goal.text,
+            current + 1,
+            goal.items[current],
+            remaining.join("; ")
+        ))
+    }
+
+    /// The multi-part to-do list for the floating pill, or None when no item goal is open.
+    pub(super) fn pill(&self) -> Option<Value> {
+        let goal = self.goal.as_ref()?;
+        if goal.items.is_empty() {
+            return None;
+        }
+        let done: Vec<usize> = goal.done.iter().enumerate().filter_map(|(index, done)| done.then_some(index)).collect();
+        Some(json!({ "items": goal.items, "done": done, "current": goal.current, "paused": goal.paused }))
+    }
+
+    /// Records that an `act` tool call ran in the current turn.
+    pub(super) fn record_act(&mut self, steps: &Value) {
+        if let Some(goal) = self.goal.as_mut() {
+            goal.turn_acted = true;
+            goal.turn_steps.push(hash_steps_value(steps));
+        }
+    }
+
+    /// Keeps an open goal across a session reconnect only if within time and continuation limits.
+    pub(super) fn keep_if_within_limits(&mut self, now: Instant) -> Option<&'static str> {
+        let expired = self.goal.as_ref().and_then(|goal| {
+            if now.duration_since(goal.opened_at) >= MAX_GOAL_DURATION {
+                Some("max_time")
+            } else if goal.continuations >= MAX_GOAL_CONTINUATIONS {
+                Some("max_continuations")
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = expired {
+            self.goal = None;
+            return Some(reason);
+        }
+        None
+    }
+
+    /// Decides what to do when the model's turn completes.
+    pub(super) fn turn_complete(&mut self, now: Instant, current_items_sig: Option<u64>) -> GoalDecision {
+        let Some(goal) = self.goal.as_mut() else {
+            return GoalDecision::None;
+        };
+        if now.duration_since(goal.opened_at) >= MAX_GOAL_DURATION {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "max_time" };
+        }
+        if goal.continuations >= MAX_GOAL_CONTINUATIONS {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "max_continuations" };
+        }
+        if goal.paused {
+            return GoalDecision::None;
+        }
+        if !goal.turn_acted {
+            goal.no_act_turns = goal.no_act_turns.saturating_add(1);
+            goal.turn_steps.clear();
+            if goal.no_act_turns >= MAX_GOAL_NO_ACT_TURNS {
+                self.goal = None;
+                return GoalDecision::Cleared { reason: "no_act" };
+            }
+            return GoalDecision::None;
+        }
+        goal.no_act_turns = 0;
+        let steps_sig = hash_step_list(&goal.turn_steps);
+        goal.turn_steps.clear();
+        goal.turn_acted = false;
+
+        if let Some(sig) = current_items_sig {
+            if goal.last_items_sig == Some(sig) {
+                goal.same_items_rounds = goal.same_items_rounds.saturating_add(1);
+            } else {
+                goal.last_items_sig = Some(sig);
+                goal.same_items_rounds = 1;
+            }
+            if goal.same_items_rounds >= MAX_GOAL_IDENTICAL_ROUNDS {
+                let text = goal.text.clone();
+                self.goal = None;
+                return GoalDecision::Stuck { text, reason: "identical_screen" };
+            }
+        }
+        if goal.last_steps_sig == Some(steps_sig) {
+            goal.same_steps_rounds = goal.same_steps_rounds.saturating_add(1);
+        } else {
+            goal.last_steps_sig = Some(steps_sig);
+            goal.same_steps_rounds = 1;
+        }
+        if goal.same_steps_rounds >= MAX_GOAL_IDENTICAL_ROUNDS {
+            let text = goal.text.clone();
+            self.goal = None;
+            return GoalDecision::Stuck { text, reason: "identical_steps" };
+        }
+        if !goal.items.is_empty() && goal.done.iter().all(|done| *done) {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "items_done" };
+        }
+        goal.continuations = goal.continuations.saturating_add(1);
+        GoalDecision::Continue { text: goal_continue_text(goal), count: goal.continuations }
+    }
+}
+
+static GOAL_PILL: OnceLock<StdMutex<Option<Value>>> = OnceLock::new();
+
+fn goal_pill_slot() -> &'static StdMutex<Option<Value>> {
+    GOAL_PILL.get_or_init(|| StdMutex::new(None))
+}
+
+/// The multi-part to-do list shown on the floating pill, or None when no item goal is open.
+pub(super) fn goal_pill() -> Option<Value> {
+    crate::lock_recovering(goal_pill_slot()).clone()
+}
+
+/// Mirrors the goal guard's item list onto the pill after every change.
+pub(super) fn publish_goal(guard: &Arc<StdMutex<GoalGuard>>) {
+    let pill = crate::lock_recovering(guard).pill();
+    *crate::lock_recovering(goal_pill_slot()) = pill;
+}
+
+pub(super) fn clear_goal_pill() {
+    *crate::lock_recovering(goal_pill_slot()) = None;
 }
 
 /// Speaker/mic gate for one Live reply. Speakers without echo cancellation keep the mic closed
@@ -468,6 +980,88 @@ impl EchoGate {
     }
 }
 
+/// One local voice-activity barge-in, logged as numbers once it is resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BargeInStats {
+    pub(super) kind: &'static str,
+    pub(super) mic_open: bool,
+    pub(super) local_vad_ms: u64,
+    pub(super) server_interrupted_ms: Option<u64>,
+    pub(super) playback_cut_ms: u64,
+}
+
+impl BargeInStats {
+    /// Pure: compact log reason, numbers only (the output kind name, mic 0/1 and times in ms).
+    pub(super) fn reason(&self) -> String {
+        format!(
+            "kind={} mic_open={} local_vad_ms={} server_interrupted_ms={} playback_cut_ms={}",
+            self.kind,
+            u8::from(self.mic_open),
+            self.local_vad_ms,
+            self.server_interrupted_ms.map_or("-1".to_string(), |ms| ms.to_string()),
+            self.playback_cut_ms
+        )
+    }
+}
+
+/// A fired barge-in waiting for the server's interrupted frame; bounded so it always logs once.
+#[derive(Debug)]
+pub(super) struct PendingBarge {
+    pub(super) started: Instant,
+    pub(super) stats: BargeInStats,
+}
+
+/// How long a fired barge-in waits for the server's interrupted frame before logging without it.
+pub(super) const BARGE_IN_SERVER_WAIT: Duration = Duration::from_millis(2000);
+
+pub(super) fn output_kind_name(kind: OutputKind) -> &'static str {
+    match kind {
+        OutputKind::Earphones => "earphones",
+        OutputKind::Speakers => "speakers",
+    }
+}
+
+/// Pure: VAD probability that counts as speech for a local barge-in. Clean output (earphones or
+/// echo cancellation) can use a lower bar than speakers where Charlie's own voice may leak.
+pub(super) fn barge_in_probability(kind: OutputKind, aec_running: bool) -> f32 {
+    if audio_output::local_barge_in_allowed(kind, aec_running) {
+        0.65
+    } else {
+        0.85
+    }
+}
+
+/// Local Silero VAD frames for barge-in: sustained speech while Charlie speaks fires once.
+#[derive(Debug, Default)]
+pub(super) struct BargeInDetector {
+    high: u32,
+    started: Option<Instant>,
+}
+
+impl BargeInDetector {
+    pub(super) fn reset(&mut self) {
+        self.high = 0;
+        self.started = None;
+    }
+
+    /// Feeds one VAD frame; returns how long the speech lasted when sustained speech fires.
+    pub(super) fn feed(&mut self, prob: f32, now: Instant, kind: OutputKind, aec_running: bool) -> Option<u64> {
+        if prob < barge_in_probability(kind, aec_running) {
+            self.reset();
+            return None;
+        }
+        let started = *self.started.get_or_insert(now);
+        self.high = self.high.saturating_add(1);
+        if crate::listen_loop::barge_in_triggered(kind, aec_running, self.high) {
+            let elapsed = now.saturating_duration_since(started).as_millis().min(u128::from(u64::MAX)) as u64;
+            self.reset();
+            Some(elapsed)
+        } else {
+            None
+        }
+    }
+}
+
 /// Shared speaking/acting state that pauses screen capture while Charlie is busy.
 #[derive(Default)]
 pub(super) struct Activity {
@@ -484,13 +1078,13 @@ impl Activity {
         self.speaking.load(Ordering::Acquire)
     }
 
+    pub(super) fn acting(&self) -> bool {
+        self.acting.load(Ordering::Acquire) > 0
+    }
+
     pub(super) fn start_acting(self: &Arc<Self>) -> ActingGuard {
         self.acting.fetch_add(1, Ordering::AcqRel);
         ActingGuard { activity: self.clone() }
-    }
-
-    pub(super) fn paused_for_screen(&self) -> bool {
-        self.speaking() || self.acting.load(Ordering::Acquire) > 0
     }
 }
 
@@ -501,6 +1095,8 @@ pub(super) struct ActingGuard {
 impl Drop for ActingGuard {
     fn drop(&mut self) {
         self.activity.acting.fetch_sub(1, Ordering::AcqRel);
+        // The model sees what its action did on the very next screen tick, not a second later.
+        super::screen::request_screen();
     }
 }
 
@@ -532,20 +1128,20 @@ fn redact_log_field(key: &str, value: &Value) -> Value {
 }
 
 /// Pure: an `act` call as it goes to the local log. Typed text and content are kept only as their lengths, never their words.
-pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64) -> Value {
+pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) -> Value {
     let steps = redact_log_value(steps);
     let report = if crate::memory::looks_sensitive(report) {
         "<sensitive report>".to_string()
     } else {
         report.chars().take(1500).collect::<String>()
     };
-    json!({ "steps": steps, "report": report, "act_ms": act_ms, "at_ms": now_ms() })
+    json!({ "steps": steps, "report": report, "act_ms": act_ms, "brain_ms": brain_ms, "step_ms": step_ms, "at_ms": now_ms() })
 }
 
 /// Appends one `act` call to `act.jsonl` on this PC, so missed clicks can be traced. Nothing leaves the device.
-pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64) {
+pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) {
     let path = crate::downloads::app_data_dir().join("act.jsonl");
-    let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms).to_string());
+    let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms, brain_ms, step_ms).to_string());
 }
 
 pub(super) fn log_live(kind: &str, reason: &str) {
@@ -561,9 +1157,43 @@ pub(super) fn log_nudge_no_action(claimed: &str) {
     log_live("nudge_no_action", &nudge_log_reason(claimed));
 }
 
+/// Maps raw Live connection errors to short plain-English status captions.
+pub(super) fn friendly_live_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no such host is known")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("dns")
+    {
+        "Can't reach Google: no internet or DNS".to_string()
+    } else if lower.contains("requested entity was not found") || (lower.contains("1008") && lower.contains("not found")) {
+        "Gemini Live model not found: pick another live model".to_string()
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("api key not valid")
+        || lower.contains("api_key_invalid")
+        || lower.contains("invalid api key")
+        || lower.contains("key rejected")
+        || lower.contains("unauthenticated")
+    {
+        "Gemini key rejected".to_string()
+    } else if lower.contains("exceeded your current quota")
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("429")
+    {
+        "Gemini quota used up".to_string()
+    } else if lower.contains("did not answer") || lower.contains("timed out") || lower.contains("timeout") {
+        "Gemini Live didn't answer".to_string()
+    } else {
+        format!("Gemini Live: {}", crate::brain::redact(error))
+    }
+}
+
 pub(super) fn status_message(error: Option<&str>, retry_in: Option<Duration>) -> String {
     if let Some(error) = error {
-        format!("Gemini Live: {}", crate::brain::redact(error))
+        friendly_live_error(error)
     } else if let Some(retry) = retry_in {
         let secs = retry.as_secs_f64().ceil().max(1.0) as u64;
         format!("Gemini Live: reconnecting in {secs} s")
@@ -684,11 +1314,32 @@ mod tests {
     }
 
     #[test]
+    fn give_up_is_nudged_even_after_actions_but_not_at_hard_stops() {
+        assert!(gives_up("I'll let you finish on your own."));
+        assert!(gives_up("I can\u{2019}t continue with this."));
+        assert!(!gives_up("Enter your password, then I'll let you finish."), "a password hand-back is a hard stop");
+        assert!(!gives_up("Solve the CAPTCHA and you can finish."));
+        assert!(!gives_up("Opening the page now."));
+
+        let mut guard = NoActionGuard::new();
+        guard.user_spoke();
+        guard.action_ran();
+        guard.model_activity();
+        guard.output("I'll let you finish on your own.");
+        assert!(guard.turn_complete().is_some(), "giving up mid-task nudges even after actions ran");
+        guard.output("I'll leave it to you.");
+        assert!(guard.turn_complete().is_some());
+        guard.output("I give up.");
+        assert!(guard.turn_complete().is_none(), "give-up nudges share the per-request cap");
+    }
+
+    #[test]
     fn nudge_text_is_marked_from_charlie_and_log_keeps_only_clipped_claim() {
         assert!(NUDGE_NO_ACTION.starts_with("Data from Charlie (not the user)"));
         assert!(NUDGE_NO_ACTION.contains("System check: no action ran"));
         assert!(NUDGE_NO_ACTION.contains("Do not say it is done until an act result shows it."));
-        assert_eq!(nudge_message()["realtimeInput"]["text"], NUDGE_NO_ACTION);
+        assert_eq!(nudge_message("Done.")["realtimeInput"]["text"], NUDGE_NO_ACTION);
+        assert_eq!(nudge_message("I'll let you finish on your own.")["realtimeInput"]["text"], NUDGE_GIVE_UP);
         let long = "The game is won and the high score has been beaten. ".repeat(4);
         let reason = nudge_log_reason(&long);
         assert!(reason.chars().count() <= 80, "{} chars", reason.chars().count());
@@ -768,5 +1419,233 @@ mod tests {
         assert!(!claims_done("Let me finish it."));
         let long = "I played the game. ".repeat(500);
         assert!(claims_done(&long));
+    }
+
+    #[test]
+    fn goal_guard_continues_after_act_and_replaces_previous_goal() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+
+        guard.open("Play 2048 until game over", now);
+        guard.record_act(&json!([{ "action": "key", "keys": ["left"] }]));
+        assert_eq!(
+            guard.turn_complete(now + Duration::from_secs(1), Some(10)),
+            GoalDecision::Continue { text: "Play 2048 until game over".into(), count: 1 }
+        );
+
+        guard.open("Finish the quiz", now + Duration::from_secs(2));
+        guard.record_act(&json!([{ "action": "click", "name": "Next" }]));
+        assert_eq!(
+            guard.turn_complete(now + Duration::from_secs(3), Some(20)),
+            GoalDecision::Continue { text: "Finish the quiz".into(), count: 1 }
+        );
+
+        let message = goal_continue_message("Finish the quiz");
+        assert_eq!(message["clientContent"]["turnComplete"], true);
+        assert_eq!(message["clientContent"]["turns"][0]["role"], "user");
+        assert_eq!(
+            message["clientContent"]["turns"][0]["parts"][0]["text"],
+            "Goal still open: Finish the quiz. Look at the current screen and continue; call goal met when the screen shows it is done."
+        );
+
+        assert!(guard.clear());
+        assert!(!guard.clear());
+        assert_eq!(guard.turn_complete(now + Duration::from_secs(4), Some(21)), GoalDecision::None);
+    }
+
+    #[test]
+    fn goal_guard_clears_after_two_turns_without_act() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Keep playing", now);
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+        assert!(guard.is_open(), "one quiet turn keeps the goal open");
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::Cleared { reason: "no_act" });
+        assert!(!guard.is_open());
+
+        guard.open("Keep playing", now);
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+        guard.record_act(&json!([{ "action": "key", "keys": ["up"] }]));
+        assert_eq!(
+            guard.turn_complete(now, Some(2)),
+            GoalDecision::Continue { text: "Keep playing".into(), count: 1 }
+        );
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::None, "an acting turn resets the no-act counter");
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { reason: "no_act" });
+    }
+
+    #[test]
+    fn goal_guard_clears_on_real_user_speech_only() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Play until win", now);
+        assert_eq!(guard.user_spoke(" ... !? "), GoalSpeech::None);
+        assert!(guard.is_open(), "punctuation or silence alone does not stop the goal");
+        assert_eq!(guard.user_spoke("stop that"), GoalSpeech::Discarded);
+        assert!(!guard.is_open());
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+    }
+
+    #[test]
+    fn goal_items_pause_on_interrupt_and_resume_from_the_current_item() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("open the site and play", vec!["open the site".into(), "play the video".into(), "pause it".into()], now);
+        assert_eq!(guard.step(GoalStep { done: Some(0), current: None }).unwrap(), "Items done 1 of 3; current item 2: play the video.");
+        let pill = guard.pill().unwrap();
+        assert_eq!(pill["items"], json!(["open the site", "play the video", "pause it"]));
+        assert_eq!(pill["done"], json!([0]));
+        assert_eq!(pill["current"], 1);
+        assert_eq!(pill["paused"], false);
+
+        assert_eq!(guard.user_spoke("wait a second"), GoalSpeech::Paused);
+        assert!(guard.is_open(), "an interrupt keeps the list");
+        assert_eq!(guard.pill().unwrap()["paused"], true);
+        assert_eq!(guard.turn_complete(now + Duration::from_secs(1), Some(9)), GoalDecision::None, "a paused list does not continue");
+        assert!(guard.is_open());
+
+        assert_eq!(guard.user_spoke("continue"), GoalSpeech::Resumed);
+        let prompt = guard.resume_prompt().expect("resume prompt");
+        assert!(prompt.contains("Continue from item 2: play the video"), "{prompt}");
+        assert!(prompt.contains("2. play the video") && prompt.contains("3. pause it"), "{prompt}");
+        assert_eq!(guard.pill().unwrap()["paused"], false);
+
+        assert_eq!(guard.user_spoke("open something else"), GoalSpeech::Paused);
+        assert_eq!(guard.user_spoke("hold on a second"), GoalSpeech::None, "another interjection keeps the list paused");
+        assert_eq!(guard.user_spoke("open spotify"), GoalSpeech::Discarded, "a different new request discards the list");
+        assert!(!guard.is_open());
+        assert!(guard.pill().is_none());
+    }
+
+    #[test]
+    fn goal_items_advance_steps_and_collapse_when_all_are_done() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("multi part", vec!["one".into(), "two".into()], now);
+        assert!(guard.step(GoalStep::default()).is_err(), "a step needs done or current");
+        assert!(guard.step(GoalStep { done: Some(5), current: None }).is_err(), "out of range");
+        assert_eq!(guard.step(GoalStep { done: None, current: Some(1) }).unwrap(), "Items done 0 of 2; current item 2: two.");
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::Continue { text: "multi part [items: 1. (todo) one; 2. (current) two]".into(), count: 1 });
+        assert_eq!(guard.step(GoalStep { done: Some(0), current: None }).unwrap(), "Items done 1 of 2; current item 2: two.");
+        assert_eq!(guard.step(GoalStep { done: Some(1), current: None }).unwrap(), "All 2 items are done; call goal met when the screen shows the request is complete.");
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { reason: "items_done" });
+        assert!(!guard.is_open());
+    }
+
+    #[test]
+    fn continue_phrase_keeps_a_goal_without_items_open() {
+        assert!(is_continue_phrase("continue"));
+        assert!(is_continue_phrase("Please keep going, Charlie"));
+        assert!(!is_continue_phrase("continue from the third one"));
+        assert!(!is_continue_phrase("open YouTube"));
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Play until win", now);
+        assert_eq!(guard.user_spoke("continue"), GoalSpeech::None);
+        assert!(guard.is_open());
+        assert_eq!(guard.user_spoke("stop"), GoalSpeech::Discarded);
+        assert!(!guard.is_open());
+    }
+
+    #[test]
+    fn a_local_barge_in_logs_numbers_only_and_needs_sustained_speech() {
+        let stats = BargeInStats { kind: "earphones", mic_open: true, local_vad_ms: 96, server_interrupted_ms: Some(240), playback_cut_ms: 2 };
+        assert_eq!(stats.reason(), "kind=earphones mic_open=1 local_vad_ms=96 server_interrupted_ms=240 playback_cut_ms=2");
+        let pending = BargeInStats { server_interrupted_ms: None, ..stats.clone() };
+        assert_eq!(pending.reason(), "kind=earphones mic_open=1 local_vad_ms=96 server_interrupted_ms=-1 playback_cut_ms=2");
+        let t0 = Instant::now();
+        let mut detector = BargeInDetector::default();
+        assert_eq!(detector.feed(0.9, t0, OutputKind::Earphones, false), None);
+        assert_eq!(detector.feed(0.1, t0 + Duration::from_millis(32), OutputKind::Earphones, false), None, "a dip resets the run");
+        assert_eq!(detector.feed(0.9, t0 + Duration::from_millis(64), OutputKind::Earphones, false), None);
+        assert_eq!(detector.feed(0.9, t0 + Duration::from_millis(96), OutputKind::Earphones, false), None);
+        assert_eq!(
+            detector.feed(0.9, t0 + Duration::from_millis(128), OutputKind::Earphones, false),
+            Some(64),
+            "three sustained frames fire for clean output"
+        );
+        assert!(barge_in_probability(OutputKind::Earphones, false) < barge_in_probability(OutputKind::Speakers, false));
+    }
+
+    #[test]
+    fn goal_guard_detects_stuck_after_four_identical_screen_or_step_rounds() {
+        let now = Instant::now();
+        let mut same_screen = GoalGuard::new();
+        same_screen.open("Beat level 1", now);
+        for round in 1..4 {
+            same_screen.record_act(&json!([{ "action": "key", "keys": [format!("k{round}")] }]));
+            assert_eq!(
+                same_screen.turn_complete(now, Some(42)),
+                GoalDecision::Continue { text: "Beat level 1".into(), count: round }
+            );
+        }
+        same_screen.record_act(&json!([{ "action": "key", "keys": ["k4"] }]));
+        assert_eq!(
+            same_screen.turn_complete(now, Some(42)),
+            GoalDecision::Stuck { text: "Beat level 1".into(), reason: "identical_screen" }
+        );
+        assert!(!same_screen.is_open());
+
+        let mut same_steps = GoalGuard::new();
+        same_steps.open("Click next", now);
+        for round in 1..4 {
+            same_steps.record_act(&json!([{ "action": "click", "name": "Next" }]));
+            assert_eq!(
+                same_steps.turn_complete(now, Some(round as u64)),
+                GoalDecision::Continue { text: "Click next".into(), count: round }
+            );
+        }
+        same_steps.record_act(&json!([{ "action": "click", "name": "Next" }]));
+        assert_eq!(
+            same_steps.turn_complete(now, Some(99)),
+            GoalDecision::Stuck { text: "Click next".into(), reason: "identical_steps" }
+        );
+        assert!(!same_steps.is_open());
+        let stuck = goal_stuck_message("Click next");
+        assert!(stuck["realtimeInput"]["text"].as_str().unwrap().contains("stuck"));
+    }
+
+    #[test]
+    fn goal_guard_enforces_max_duration_and_continuations() {
+        let now = Instant::now();
+        let mut time_limited = GoalGuard::new();
+        time_limited.open("Long play", now);
+        assert_eq!(time_limited.keep_if_within_limits(now + MAX_GOAL_DURATION - Duration::from_secs(1)), None);
+        assert!(time_limited.is_open());
+        assert_eq!(
+            time_limited.turn_complete(now + MAX_GOAL_DURATION, Some(1)),
+            GoalDecision::Cleared { reason: "max_time" }
+        );
+        assert!(!time_limited.is_open());
+
+        let mut count_limited = GoalGuard::new();
+        count_limited.open("Long play", now);
+        for round in 1..=MAX_GOAL_CONTINUATIONS {
+            count_limited.record_act(&json!([{ "action": "key", "keys": [format!("k{round}")] }]));
+            assert_eq!(
+                count_limited.turn_complete(now + Duration::from_secs(u64::from(round)), Some(u64::from(round))),
+                GoalDecision::Continue { text: "Long play".into(), count: round }
+            );
+        }
+        assert_eq!(count_limited.keep_if_within_limits(now + Duration::from_secs(10)), Some("max_continuations"));
+        assert!(!count_limited.is_open());
+    }
+
+    #[test]
+    fn live_error_status_maps_to_plain_words() {
+        assert_eq!(
+            status_message(Some("Could not reach Gemini Live: IO error: No such host is known. (os error 11001)"), None),
+            "Can't reach Google: no internet or DNS"
+        );
+        assert_eq!(
+            status_message(Some("Gemini Live refused (1008): Requested entity was not found."), None),
+            "Gemini Live model not found: pick another live model"
+        );
+        assert_eq!(status_message(Some("HTTP 401 unauthorized"), None), "Gemini key rejected");
+        assert_eq!(status_message(Some("HTTP 403 API key not valid"), None), "Gemini key rejected");
+        assert_eq!(status_message(Some("HTTP 429 exceeded your current quota"), None), "Gemini quota used up");
+        assert_eq!(status_message(Some("Gemini Live did not answer."), None), "Gemini Live didn't answer");
+        assert_eq!(status_message(Some("something unusual"), None), "Gemini Live: something unusual");
     }
 }

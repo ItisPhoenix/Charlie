@@ -5,12 +5,7 @@ import { CharlieCursor, type ActorEvent } from "./actor";
 import { Comet } from "./comet";
 import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
-import { AnnotationPainter, scalePoint } from "../annotate/painter";
-import type { Scene3dPainter } from "../annotate/scene3d";
-import { shouldRenderScene3d } from "../annotate/motion";
-import { groupSteps, parseScript } from "../annotate/script";
-import type { Draw3dPayload, DrawOp, DrawPayload, Scene3d, UiPayload } from "../annotate/types";
-import { UiKit } from "../annotate/uiKit";
+import type { DrawPayload } from "../annotate/types";
 import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
 import { plainError } from "../ui/plainError";
@@ -21,10 +16,8 @@ import { acceptsSay, showsImmediately } from "./sayDispatch";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
-/** One sentence and its marks; `voiced` lines were already heard in Gemini Live's own voice. Live sends marks alone with an empty `say`. */
-type Say = { turn: number; say: string; draw: DrawPayload | null; scene?: Draw3dPayload[]; next?: string[]; voiced: boolean; hands_free?: boolean };
-type LessonMessage = { id: string; name: string; script: string; completedStep: number; log: string[] };
-type LessonStepResult = { ok: boolean; target: string };
+/** One sentence and its pointer marks; `voiced` lines were already heard in Gemini Live's own voice. */
+type Say = { turn: number; say: string; draw: DrawPayload | null; next?: string[]; voiced: boolean; hands_free?: boolean };
 
 const PERF_EVERY_MS = 10_000;
 const CAPTION_MS = 2600;
@@ -35,7 +28,7 @@ const ERROR_MS = 7000;
 const BLUR_GRACE_MS = 150;
 const DONE_MS = 900;
 
-const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
+const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"></stop><stop offset="1" stop-color="#a5f3d0"></stop></linearGradient></defs><path d="M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z" fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
 
 export const OVERLAY_STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
@@ -47,14 +40,14 @@ button:not(:disabled):active { transform: scale(.96); }
 .bubble { position: fixed; max-width: min(300px, calc(100vw - 16px)); box-sizing: border-box; padding: 9px 13px; border-radius: var(--ink-bubR); color: var(--ink-pFg); background: var(--ink-pBg); border: var(--ink-pBd); box-shadow: var(--ink-nSh); opacity: 0; transform: translateY(4px); transition: opacity .18s ease, transform .18s ease; pointer-events: none; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .bubble.show { opacity: 1; transform: none; }
 .bubble.heard { opacity: .72; font-style: italic; }
-.chat { position: fixed; width: min(${CHAT_WIDTH}px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: var(--ink-pBd); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
+.chat { position: fixed; width: min(${CHAT_WIDTH}px, calc(100vw - 24px)); box-sizing: border-box; padding: 12px; border-radius: var(--ink-chatR); color: var(--ink-pFg); background: var(--ink-chatBg); border: 1px solid var(--ink-hair); box-shadow: var(--ink-pSh); display: none; flex-direction: column; gap: 10px; animation: cpop .45s var(--ink-ease) both; }
 .chat.show { display: flex; }
 .chat .msgs { display: flex; flex-direction: column; gap: 10px; margin: 0; max-height: 260px; overflow-y: auto; padding: 0; scrollbar-width: thin; scrollbar-color: var(--ink-pLine) transparent; }
 .chat .msgs:empty { display: none; }
 .me, .them { font-size: 13.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.me { align-self: flex-end; max-width: 80%; padding: 8px 12px; border-radius: var(--ink-bubR); background: var(--ink-segBg); color: var(--ink-pFg); }
-.them { display: flex; gap: 8px; align-items: flex-start; color: var(--ink-pFg); }
-.them .mark { flex: 0 0 auto; margin-top: 1px; width: 18px; height: 18px; }
+.me { align-self: flex-end; max-width: 80%; padding: 9px 12px; border-radius: 16px 16px 4px 16px; background: var(--ink-meBg); color: var(--ink-meFg); font-weight: 500; }
+.them { align-self: flex-start; max-width: 88%; box-sizing: border-box; display: flex; gap: 7px; align-items: flex-start; padding: 9px 12px; border-radius: 16px 16px 16px 4px; border: 1px solid var(--ink-hair); background: var(--ink-islandBg); color: var(--ink-pFg); }
+.them .mark { flex: 0 0 auto; margin-top: 2px; width: 15px; height: 15px; }
 .them .text { flex: 1 1 auto; min-width: 0; }
 .them.wait .text { color: var(--ink-pFg2); animation: waitpulse 1.2s ease-in-out infinite; }
 @keyframes waitpulse { 50% { opacity: .55; } }
@@ -79,32 +72,17 @@ button:not(:disabled):active { transform: scale(.96); }
 }
 `;
 
-/** Coalesces input-activity and scroll triggers into follow refreshes; an idle overlay never invokes it. */
-export class FollowScheduler {
-  private running = false;
-  private rerun = false;
-  constructor(
-    private readonly refresh: () => Promise<void>,
-    private readonly hasMarks: () => boolean,
-  ) {}
-
-  notify(): void {
-    if (!this.hasMarks()) return;
-    if (this.running) {
-      this.rerun = true;
-      return;
-    }
-    this.running = true;
-    void this.refresh()
-      .catch(() => undefined)
-      .finally(() => {
-        this.running = false;
-        if (this.rerun) {
-          this.rerun = false;
-          this.notify();
-        }
-      });
-  }
+function scalePoint(
+  x: number,
+  y: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  viewWidth: number,
+  viewHeight: number,
+): { x: number; y: number } {
+  const sx = canvasWidth > 0 ? viewWidth / canvasWidth : 1;
+  const sy = canvasHeight > 0 ? viewHeight / canvasHeight : 1;
+  return { x: x * sx, y: y * sy };
 }
 
 export function startOverlay(): void {
@@ -126,13 +104,8 @@ export function startOverlay(): void {
 
   const comet = new Comet();
   const actor = new CharlieCursor();
-  const painter = new AnnotationPainter();
-  let scene3d: Scene3dPainter | null = null;
-  let scene3dLoad: Promise<Scene3dPainter | null> | null = null;
-  const pendingScenes: Draw3dPayload[] = [];
   let debugItems: DebugItem[] = [];
   let turn = 0;
-  let scriptRun = 0;
   let speaking: Promise<void>[] = [];
   let replyEnded: (() => void) | null = null;
   let lasso: Point[] = [];
@@ -140,9 +113,6 @@ export function startOverlay(): void {
   let talking = false;
   let handsFree = false;
   let inside = false;
-  let cursor: Point = { x: innerWidth / 2, y: innerHeight / 2 };
-  let explainedRect: { x: number; y: number; w: number; h: number } | null = null;
-  let lastHeard = "";
   let messageTimer = 0;
   let nextTimer = 0;
   let dirty = true;
@@ -158,89 +128,27 @@ export function startOverlay(): void {
   const self = getCurrentWebviewWindow();
 
   const motionQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-  let reducedMotion = motionQuery?.matches ?? false;
   const applyReducedMotion = (reduced: boolean): void => {
-    reducedMotion = reduced;
-    painter.setReducedMotion(reduced);
     comet.setReducedMotion(reduced);
-    scene3d?.setReducedMotion(reduced);
   };
-  applyReducedMotion(reducedMotion);
+  applyReducedMotion(motionQuery?.matches ?? false);
   motionQuery?.addEventListener("change", (event) => applyReducedMotion(event.matches));
 
-  const ensureScene3d = (): Promise<Scene3dPainter | null> => {
-    if (scene3d) return Promise.resolve(scene3d);
-    if (!scene3dLoad) {
-      scene3dLoad = import("../annotate/scene3d")
-        .then((module) => {
-          const loaded = new module.Scene3dPainter();
-          loaded.setReducedMotion(reducedMotion);
-          scene3d = loaded;
-          for (const payload of pendingScenes.splice(0)) loaded.enqueue(payload);
-          return loaded;
-        })
-        .catch(() => {
-          scene3dLoad = null;
-          return null;
-        });
-    }
-    return scene3dLoad;
-  };
-  const enqueueScene = (payload: Draw3dPayload): void => {
-    if (scene3d) scene3d.enqueue(payload);
-    else {
-      pendingScenes.push(payload);
-      void ensureScene3d();
-    }
-    dirty = true;
-  };
-  const clearScene3d = (): void => {
-    pendingScenes.length = 0;
-    scene3d?.clear();
-  };
-
-  const kit = new UiKit({
-    ensureScene3d,
-    getScene3d: () => scene3d,
-    removeScene3d: (groupId) => scene3d?.remove(groupId),
-    saveNote: (title, text) => invoke<string>("ui_note_save", { title, text }),
-    captureImage: (rect) => invoke<string>("ui_card_image", { x: rect.x, y: rect.y, w: rect.w, h: rect.h }),
-    realModelsEnabled: () => prefs.real3d,
-    onRegionsChanged: () => sendRegions(),
-    viewport: () => ({ width: innerWidth, height: innerHeight }),
-    cursor: () => cursor,
-  });
-
-  const followRefresh = new FollowScheduler(
-    () =>
-      invoke<{ updates: DrawPayload[]; removed: string[] }>("companion_follow_marks").then((result) => {
-        for (const payload of result.updates) painter.replaceGroup(payload);
-        for (const group of result.removed) painter.removeGroup(group);
-        if (result.updates.length > 0 || result.removed.length > 0) dirty = true;
-      }),
-    () => painter.activeCount() > 0,
-  );
-
   const showDraw = (payload: DrawPayload): void => {
-    painter.enqueue(payload);
     const width = payload.canvasWidth > 0 ? payload.canvasWidth : 1280;
     const height = payload.canvasHeight > 0 ? payload.canvasHeight : 720;
     const now = performance.now();
     for (const op of payload.ops) {
       if (op.kind === "frame" || op.kind === "target" || op.kind === "circle" || op.kind === "point") {
         const size = scalePoint(Math.max(12, op.w), Math.max(12, op.h), width, height, innerWidth, innerHeight);
+        const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
         if (op.kind === "frame") {
-          const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
-          explainedRect = { x: at.x, y: at.y, w: size.x, h: size.y };
           comet.flyTo(at.x + size.x / 2, at.y + size.y / 2, now);
         } else {
-          const at = scalePoint(op.x, op.y, width, height, innerWidth, innerHeight);
-          explainedRect = { x: at.x - size.x / 2, y: at.y - size.y / 2, w: size.x, h: size.y };
           comet.flyTo(at.x, at.y, now);
         }
       }
     }
-    followRefresh.notify();
     dirty = true;
   };
 
@@ -251,7 +159,6 @@ export function startOverlay(): void {
     applyTheme(next.theme);
     applyGlass(next.glassNotch);
     if (!debugBoxesEnabled(next)) debugItems = [];
-    kit.realModelsChanged();
     dirty = true;
   };
   void invoke<UiPrefs>("ui_prefs").then(applyPrefs);
@@ -264,13 +171,21 @@ export function startOverlay(): void {
     }
   }, () => undefined);
 
+  let dpiQuery: MediaQueryList | null = null;
+  const watchDpi = (): void => {
+    dpiQuery?.removeEventListener("change", resize);
+    if (typeof window.matchMedia !== "function") return;
+    dpiQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dpiQuery.addEventListener("change", resize);
+  };
   const resize = (): void => {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = innerWidth * dpr;
-    canvas.height = innerHeight * dpr;
+    canvas.width = Math.round(innerWidth * dpr);
+    canvas.height = Math.round(innerHeight * dpr);
     canvas.style.width = `${innerWidth}px`;
     canvas.style.height = `${innerHeight}px`;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    watchDpi();
     dirty = true;
   };
   resize();
@@ -285,18 +200,16 @@ export function startOverlay(): void {
     if (text && ms) messageTimer = window.setTimeout(() => say(""), ms);
   };
 
-  /** Overlay click-through stays one owner: only its own open chat card, pills and kit item rects take the pointer. */
-  const pointerRegions = (): { x: number; y: number; width: number; height: number }[] => [
-    ...(pointerHeld
+  /** Overlay click-through stays one owner: only its own open chat card and pills take the pointer. */
+  const pointerRegions = (): { x: number; y: number; width: number; height: number }[] =>
+    pointerHeld
       ? [card, nextBar].flatMap((element) => {
           if (!element.classList.contains("show")) return [];
           const rect = element.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) return [];
           return [{ x: rect.left - POINTER_PAD, y: rect.top - POINTER_PAD, width: rect.width + POINTER_PAD * 2, height: rect.height + POINTER_PAD * 2 }];
         })
-      : []),
-    ...kit.regions().map((rect) => ({ x: rect.x, y: rect.y, width: rect.w, height: rect.h })),
-  ];
+      : [];
   let sentRegions = "";
   const sendRegions = (): void => {
     const regions = pointerRegions();
@@ -305,9 +218,9 @@ export function startOverlay(): void {
     sentRegions = key;
     void invoke("overlay_pointer", { regions }).catch(() => undefined);
   };
-  // The card grows while a reply streams and moves when reopened, and kit items move/resize, so boxes are re-sent while held.
+  // The card grows while a reply streams and moves when reopened, so boxes are re-sent while held.
   window.setInterval(() => {
-    if (pointerHeld || kit.visibleCount() > 0) sendRegions();
+    if (pointerHeld) sendRegions();
   }, POINTER_EVERY_MS);
   const holdPointer = (wanted: boolean): void => {
     pointerHeld = wanted;
@@ -358,21 +271,14 @@ export function startOverlay(): void {
   };
 
   // A new turn or a cancel bumps `turn`, so lines still streaming for an older one are dropped.
-  const stopTurn = (keepMarks = false): void => {
+  const stopTurn = (): void => {
     turn += 1;
-    scriptRun += 1;
-    void invoke("companion_follow_clear");
     clearNext();
     // The superseded ask stops waiting for an end that will now never come.
     replyEnded?.();
     replyEnded = null;
     speaking = [];
     hush();
-    if (!keepMarks) {
-      painter.clear();
-      clearScene3d();
-      kit.refreshScenes();
-    }
   };
 
   const chatOpen = (): boolean => card.classList.contains("show");
@@ -456,97 +362,6 @@ export function startOverlay(): void {
     void invoke("companion_text_closed");
   };
 
-  /** Runs a saved interactive lesson: spoken beats, marks and 3D figures, waits for hover or click, and remembers finished steps. */
-  const runLesson = async (lesson: LessonMessage): Promise<void> => {
-    stopTurn();
-    const run = scriptRun;
-    let program: ReturnType<typeof parseScript>;
-    try {
-      program = parseScript(lesson.script);
-    } catch (error) {
-      const info = plainError(error, "Could not start the lesson. Try again.");
-      say(info.text, ERROR_MS, false, info.detail);
-      return;
-    }
-    const groups = groupSteps(program.events);
-    const skipThrough = lesson.completedStep >= program.maxStep ? 0 : lesson.completedStep;
-    let markIndex = 0;
-    const applyBeat = (ops: DrawOp[], scenes: Scene3d[]): void => {
-      markIndex += 1;
-      if (ops.length > 0) {
-        showDraw({ groupId: `lesson-${lesson.id}-${markIndex}`, canvasWidth: 1280, canvasHeight: 720, ops });
-      }
-      for (const scene of scenes) {
-        enqueueScene({ groupId: `lesson-${lesson.id}-${markIndex}-3d`, canvasWidth: 1280, canvasHeight: 720, scene });
-      }
-      dirty = true;
-    };
-    for (const group of groups) {
-      if (group.step <= skipThrough) continue;
-      let beat: { say: string; ops: DrawOp[]; scenes: Scene3d[] } = { say: "", ops: [], scenes: [] };
-      const flush = async (): Promise<void> => {
-        if (!beat.say && beat.ops.length === 0 && beat.scenes.length === 0) return;
-        const current = beat;
-        beat = { say: "", ops: [], scenes: [] };
-        if (!current.say) {
-          applyBeat(current.ops, current.scenes);
-          return;
-        }
-        if (run !== scriptRun) return;
-        notch({ kind: "speak", caption: current.say });
-        say(current.say);
-        await speak(current.say, () => {
-          if (run !== scriptRun) return;
-          applyBeat(current.ops, current.scenes);
-          dirty = true;
-        });
-      };
-      try {
-        for (const event of group.events) {
-          if (run !== scriptRun) return;
-          if (event.type === "say") {
-            await flush();
-            beat.say = event.text;
-          } else if (event.type === "draw") {
-            beat.ops.push(event.op);
-          } else if (event.type === "scene3d") {
-            beat.scenes.push(event.scene);
-          } else if (event.type === "waitFor") {
-            await flush();
-            if (run !== scriptRun) return;
-            notch({ kind: "act", caption: `Waiting for ${event.mode === "click" ? "a click on" : ""} ${event.target}`.trim() });
-            const result = await invoke<LessonStepResult>("lesson_wait", { target: event.target, mode: event.mode });
-            if (run !== scriptRun) return;
-            if (!result.ok) throw new Error(`Could not finish waiting for ${event.target}.`);
-            await new Promise<void>((resolve) => {
-              setTimeout(resolve, 300);
-            });
-            await invoke("lessons_progress", { id: lesson.id, completedStep: null, log: `${event.mode === "click" ? "Clicked" : "Hovered"} ${event.target}` }).catch(() => undefined);
-          } else if (event.type === "seen") {
-            await flush();
-            await invoke("lessons_progress", { id: lesson.id, completedStep: null, log: event.text }).catch(() => undefined);
-          } else if (event.type === "askNext") {
-            await flush();
-            showNext(event.options.map(([label]) => label));
-          }
-        }
-        await flush();
-        if (run !== scriptRun) return;
-        await invoke("lessons_progress", { id: lesson.id, completedStep: group.step, log: `Finished ${group.step}` }).catch(() => undefined);
-      } catch (error) {
-        if (run !== scriptRun) return;
-        await invoke("lessons_progress", { id: lesson.id, completedStep: null, log: String(error) }).catch(() => undefined);
-        const info = plainError(error, "Could not finish the lesson. Check what is on screen and try again.");
-        say(info.text, ERROR_MS, false, info.detail);
-        return;
-      }
-    }
-    if (run === scriptRun) {
-      await invoke("lessons_progress", { id: lesson.id, completedStep: program.maxStep, log: "Lesson complete" }).catch(() => undefined);
-      say("Lesson finished.", 3500);
-    }
-  };
-
   const publishHint = (text: string, draw: DrawPayload | null): void => {
     if (draw) showDraw(draw);
     say(text, 5000);
@@ -554,7 +369,6 @@ export function startOverlay(): void {
   };
 
   void self.listen<Cursor>("companion://cursor", ({ payload }) => {
-    if (payload.inside) cursor = { x: payload.x, y: payload.y };
     if (!payload.inside && !inside) return;
     inside = payload.inside;
     comet.follow(payload.x, payload.y, payload.inside);
@@ -569,32 +383,18 @@ export function startOverlay(): void {
 
   // The user's own words, live, on the monitor where the pointer is; Charlie's reply replaces them.
   void self.listen<string>("companion://heard", ({ payload }) => {
-    lastHeard = payload;
     if (inside && prefs.captions === "cursor" && !chatOpen()) {
       say(payload, CAPTION_MS, true);
       dirty = true;
     }
   });
 
-  void self.listen<UiPayload>("companion://ui", ({ payload }) => {
-    if (kit.applyOps(payload, cursor, explainedRect) > 0) dirty = true;
-  });
-  void self.listen<null>("companion://ui-escape", () => {
-    if (!chatOpen() && kit.closeTop()) dirty = true;
-  });
-
   void self.listen<Say>("companion://say", ({ payload }) => {
     if (!acceptsSay(payload, turn)) return;
-    if (payload.hands_free && payload.say && lastHeard) {
-      kit.newTopic(lastHeard);
-      lastHeard = "";
-    }
     const show = (): void => {
       if (!acceptsSay(payload, turn)) return;
       comet.setState(payload.hands_free ? "listen" : "idle", performance.now());
       if (payload.draw) showDraw(payload.draw);
-      if (payload.say) kit.saySpoken(payload.say);
-      for (const scene of payload.scene ?? []) enqueueScene(scene);
       if (payload.next && payload.next.length > 0) showNext(payload.next);
       dirty = true;
       if (!payload.say) return;
@@ -615,38 +415,21 @@ export function startOverlay(): void {
     if (!handsFree) notch({ kind: "idle" });
     dirty = true;
   });
-  void self.listen<null>("companion://clear", () => {
-    painter.clear();
-    clearScene3d();
-    kit.refreshScenes();
-    dirty = true;
-  });
-
-  void self.listen<LessonMessage>("companion://lesson", ({ payload }) => void runLesson(payload));
   void self.listen<{ text: string; draw: DrawPayload | null }>("companion://hint", ({ payload }) => publishHint(payload.text, payload.draw));
 
-  // Marks placed by Charlie itself, such as a frame around the field that stopped it.
+  // Pointer targets sent directly or placed by Charlie itself (such as a field that stopped it).
+  void self.listen<DrawPayload>("companion://draw", ({ payload }) => showDraw(payload));
   void self.listen<DrawPayload>("companion://point", ({ payload }) => showDraw(payload));
-  // Rewind's marks: an answer's marks redrawn where they were, or none to clear them.
-  void self.listen<DrawPayload[]>("companion://replay", ({ payload }) => {
-    painter.clear();
-    for (const draw of payload) showDraw(draw);
-    dirty = true;
-  });
   void self.listen<DebugItemsPayload>("companion://debug-items", ({ payload }) => {
     if (!debugBoxesEnabled(prefs)) return;
     debugItems = payload.items;
     dirty = true;
   });
-  // Input activity and wheel scrolling ask for one mark-follow refresh; there is no idle polling.
   void listen<null>("companion://input-activity", () => {
-    followRefresh.notify();
     dirty = true;
   });
-  addEventListener("wheel", () => followRefresh.notify(), { passive: true });
-  addEventListener("scroll", () => followRefresh.notify(), { passive: true });
   void self.listen<Exchange>("companion://reopen", ({ payload }) => {
-    stopTurn(true);
+    stopTurn();
     say("");
     comet.setState("idle", performance.now());
     openChat([payload]);
@@ -655,6 +438,13 @@ export function startOverlay(): void {
 
   void self.listen<number>("companion://say-end", ({ payload }) => {
     if (payload === turn) replyEnded?.();
+  });
+
+  void self.listen("companion://ui-escape", () => {
+    stopTurn();
+    say("");
+    comet.setState(handsFree ? "listen" : "idle", performance.now());
+    dirty = true;
   });
 
   void self.listen<Gesture>("companion://gesture", ({ payload }) => {
@@ -669,9 +459,6 @@ export function startOverlay(): void {
       talking = false;
       drawingLasso = false;
       say("");
-      const heard = lastHeard;
-      lastHeard = "";
-      if (heard) kit.newTopic(heard);
       if (handsFree) {
         const region = lassoRegion(lasso);
         if (region) void invoke("live_circle", { region });
@@ -700,7 +487,6 @@ export function startOverlay(): void {
 
   addEventListener("pointerdown", (e) => {
     const target = e.target as HTMLElement | null;
-    if (target && typeof target.closest === "function" && target.closest(".ui-kit-item")) return;
     // While the overlay holds pointer events for its card or pills, a click outside closes them and returns click-through.
     if (card.classList.contains("show") || nextBar.classList.contains("show")) {
       if (target && typeof target.nodeType === "number" && (card.contains(target) || nextBar.contains(target))) return;
@@ -724,7 +510,6 @@ export function startOverlay(): void {
   const submit = (): void => {
     const text = input.value.trim();
     if (!text) return;
-    kit.newTopic(text);
     // The card stays open: each answer lands in it and the next question follows on with the chat so far.
     const history = chatHistory(chat);
     input.value = "";
@@ -755,17 +540,13 @@ export function startOverlay(): void {
   let raf = 0;
   const frame = (now: number): void => {
     raf = requestAnimationFrame(frame);
-    if (kit.visibleCount() > 0) kit.render(now);
-    const sceneActive = shouldRenderScene3d(scene3d?.activeCount() ?? 0, false);
-    if (sceneActive) scene3d?.render(now, innerWidth, innerHeight);
-    if (!dirty && !comet.animating(now) && !actor.animating(now) && painter.activeCount() === 0 && !sceneActive && !kit.animating(now)) return;
+    if (!dirty && !comet.animating(now) && !actor.animating(now)) return;
     const start = performance.now();
     dirty = false;
     comet.update(now);
     actor.update(now);
     placeNext();
     g.clearRect(0, 0, innerWidth, innerHeight);
-    painter.render(g, innerWidth, innerHeight, now);
     if (debugBoxesEnabled(prefs) && debugItems.length > 0) drawDebugBoxes(g, debugItems, innerWidth, innerHeight);
     drawLasso(g, lasso);
     comet.draw(g, now);
@@ -786,7 +567,6 @@ export function startOverlay(): void {
     "pagehide",
     () => {
       cancelAnimationFrame(raf);
-      scene3d?.dispose();
     },
     { once: true },
   );
@@ -802,7 +582,7 @@ function drawLasso(g: CanvasRenderingContext2D, points: readonly Point[]): void 
   g.strokeStyle = "#1a1a1a";
   g.lineWidth = 5;
   g.stroke();
-  g.strokeStyle = "#ffd84d";
+  g.strokeStyle = "#c4b5fd";
   g.lineWidth = 3.2;
   g.stroke();
 }

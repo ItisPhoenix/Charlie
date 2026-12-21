@@ -2,7 +2,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .notch[hidden] { display: none; }
 .notch {
   --sh: 20px;
-  --notch-fill: var(--ink-pBg);
+  --notch-fill: var(--ink-islandBg);
   position: absolute;
   top: 0;
   left: 50%;
@@ -24,29 +24,29 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   content: "";
   position: absolute;
   top: 0;
-  width: var(--sh);
-  height: var(--sh);
+  width: calc(var(--sh) * var(--ink-shW));
+  height: calc(var(--sh) * var(--ink-shH));
   pointer-events: none;
   z-index: 1;
   background: var(--notch-fill);
 }
 .notch::before {
-  left: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 0 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  left: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shL);
+  mask: var(--ink-shL);
 }
 .notch::after {
-  right: calc(-1 * var(--sh));
-  -webkit-mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
-  mask: radial-gradient(circle at 100% 100%, transparent calc(var(--sh) - .5px), #000 var(--sh));
+  right: calc(-1 * var(--sh) * var(--ink-shW));
+  -webkit-mask: var(--ink-shR);
+  mask: var(--ink-shR);
 }
 .notch[hidden]::before,
 .notch[hidden]::after { display: none; }
-.notch[data-surface="glass"] { --notch-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 17px), var(--ink-glassBg); }
+.notch[data-surface="glass"] { --notch-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 28px), var(--ink-glassBg); }
 .notch[data-surface="glass"]::before,
 .notch[data-surface="glass"]::after {
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 
 .notch-surface {
@@ -61,32 +61,19 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   overflow: hidden;
 }
 .notch[data-surface="glass"] .notch-surface {
-  /* The glass fill comes from --notch-fill on .notch, so the shoulders inherit the same sheen and base. */
-  border: 1px solid var(--ink-glassBorder);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 .notch[data-kind="rewind"] .notch-surface,
 .notch[data-kind="settings"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
-/* Settings keeps its own shadow room in its window (SETTINGS_SHADOW_PAD). */
-.notch[data-kind="settings"] .notch-surface { box-shadow: var(--ink-pSh); }
-.notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: var(--ink-glassSh); }
+/* Settings window bounds equal the visible card, so no shadow extends outside it. */
+.notch[data-kind="settings"] .notch-surface { box-shadow: none; }
+.notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: none; }
 .notch[data-kind="rewind"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
-.notch[data-kind="hand"] .notch-surface {
-  border-radius: 0 0 var(--ink-pR) var(--ink-pR);
-  filter: drop-shadow(0 0 24px rgba(245, 165, 36, .35));
-}
-/* The amber frame starts below the shoulders so the body edge stays flush with the shoulder fill. */
-.notch[data-kind="hand"] .notch-surface::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border: 2px solid #f5a524;
-  border-top: 0;
-  border-radius: inherit;
-  clip-path: inset(var(--sh) 0 0 0);
-  pointer-events: none;
-}
+/* Your turn: the notch itself turns amber, like the board's pill. */
+.notch[data-kind="hand"] { --notch-fill: var(--ink-turnBg); }
+.notch[data-kind="hand"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
 .notch.open[data-kind="settings"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
 
 .notch-pill { position: absolute; inset: 0; z-index: 1; }
@@ -147,10 +134,10 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .pill-live { padding: 0 6px 0 8px; }
 .pill-live.is-paused .cb { opacity: .45; }
 .pill-live.is-paused .cb i { animation: none; transform: scaleY(.35); }
-/* The pointer mark beside the live word; it rests when paused. */
-.pill-orb { width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
-.pill-orb svg { display: block; width: 16px; height: 16px; }
-.pill-live.is-paused .pill-orb { opacity: .5; }
+/* The live dot beside the live word; it rests when paused. */
+.pill-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ink-pFg); }
+.pill-live.is-paused .pill-dot { opacity: .5; }
+.pill-sep { flex: none; width: 1px; height: 18px; background: var(--ink-pLine); }
 .notch[data-float="true"] { top: 10px; }
 .notch[data-float="true"]::before, .notch[data-float="true"]::after { display: none; }
 .notch[data-float="true"] .notch-surface { border-top: var(--ink-pBd); border-radius: 999px; }
@@ -189,10 +176,10 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   height: 26px;
   padding: 0 10px;
   flex: none;
-  border: 0;
+  border: 1px solid var(--ink-hair);
   border-radius: 999px;
-  background: var(--brand-pencil);
-  color: var(--brand-pencilInk);
+  background: transparent;
+  color: var(--brand-pencil);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -201,51 +188,49 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 /* Quiet Pause/Resume beside the real Stop. */
 .pill-quiet {
   height: 26px;
-  padding: 0 9px;
+  padding: 0 7px;
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   border: 0;
   border-radius: 999px;
-  background: var(--ink-pillBtn);
+  background: transparent;
   color: var(--ink-pFg);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }
 .pill-quiet svg { width: 12px; height: 12px; flex: none; }
 .pill-kill {
-  width: 26px;
   height: 26px;
   flex: none;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
   border: 0;
-  border-radius: 50%;
-  background: var(--brand-pencil);
-  color: var(--brand-pencilInk);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-pFg);
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
 }
 .pill-kill svg { width: 12px; height: 12px; }
+/* Stop: the red square crossed by a red-pencil slash. */
+.stop-mark { position: relative; display: inline-flex; flex: none; color: var(--brand-pencil); }
+.stop-mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 15px; height: 1.6px; border-radius: 2px; background: var(--brand-pencil); transform: translate(-50%, -50%) rotate(-42deg); }
 .pill-card:focus-visible, .pill-card button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 
-.pill-hand { gap: 12px; padding: 0 16px; cursor: pointer; }
-.hand-badge {
-  width: 36px;
-  height: 36px;
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: rgba(245, 165, 36, .18);
-  color: var(--ink-amberFg);
-}
-.hand-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.hand-copy b { font-size: 14px; font-weight: 700; color: var(--ink-amberFg); white-space: nowrap; }
-.hand-copy span { font-size: 13px; font-weight: 400; color: var(--ink-pFg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Your turn: the board's amber pill, hand mark then the words; the hint follows on the same line. */
+.pill-hand { gap: 8px; padding: 0 17px; cursor: pointer; color: var(--ink-turnFg); }
+.pill-hand > svg { flex: none; }
+.hand-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.hand-copy b { font-size: 13px; font-weight: 600; color: var(--ink-turnFg); white-space: nowrap; }
+.hand-copy span { font-size: 12.5px; font-weight: 400; color: var(--ink-turnFg); opacity: .78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .cspin { animation: cspin 1s linear infinite; }
 
@@ -300,6 +285,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .panel { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; }
 .panel-shell { height: 100%; display: flex; flex-direction: column; color: var(--ink-pFg); }
 .notch[data-surface="glass"] .panel-shell .settings { background: transparent; }
+.notch[data-ambient="on"] .panel-shell .settings { background: transparent; }
 .settings-host { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 
 @media (prefers-reduced-motion: reduce) {

@@ -26,11 +26,11 @@ describe("livepill view", () => {
     expect(html).toContain('data-action="job-cancel"');
     expect(html).toContain('data-job-id="j1"');
     expect(html).toContain('data-tauri-drag-region="deep"');
-    expect(html).toContain("pill-orb");
+    expect(html).toContain("pill-dot");
     const noJob = livePillHtml(listen, null, 66_000);
     expect(noJob).not.toContain("pill-job");
     expect(noJob).not.toContain("Summarize the open tabs");
-    expect(noJob).toContain("pill-orb");
+    expect(noJob).toContain("pill-dot");
   });
 
   it("shows only the job row when Live controls are off", () => {
@@ -40,7 +40,7 @@ describe("livepill view", () => {
     expect(html).toContain("Run the report");
     expect(html).toContain("hermes");
     expect(html).toContain("0:05");
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     expect(livePillHtml(null, null, 5_000)).toBe("");
   });
 
@@ -53,7 +53,8 @@ describe("livepill view", () => {
     expect(active).toContain("M7 5h3v14H7zM14 5h3v14h-3z");
     expect(active).toContain('data-action="listening-stop"');
     expect(active).toContain('aria-label="Stop listening"');
-    expect(active).toContain("M6 6l12 12M18 6L6 18");
+    expect(active).toContain("stop-mark");
+    expect(active).toContain(">Stop<");
     const paused = livePillHtml({ ...listen, paused: true }, null, 0);
     expect(paused).toContain(">Paused<");
     expect(paused).toContain('aria-label="Resume listening"');
@@ -119,7 +120,7 @@ describe("livepill view", () => {
     const job: Job = { id: "j", task: "Work", status: "running", created_at: 0 };
     const html = livePillHtml(null, job, 1_000);
     expect(html).toContain('aria-label="Running task Work, brain, 0:01"');
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     const idle = { kind: "idle" } as unknown as LiveListenState;
     const controls = livePillHtml(idle, null, 0);
     expect(controls).toBe("");
@@ -136,7 +137,7 @@ describe("livepill view", () => {
     expect(html).toContain('data-action="live-pause"');
     expect(html).toContain('data-action="live-quiet-toggle"');
     expect(html).toContain('data-action="listening-stop"');
-    expect(html).not.toContain("pill-orb");
+    expect(html).not.toContain("pill-dot");
     const expanded = livePillHtml(listen, null, 0, reconnecting, true);
     expect(expanded).toContain("livepill-status-detail");
     expect(expanded).toContain("Gemini Live: reconnecting in 2 s");
@@ -196,5 +197,34 @@ describe("livepill view", () => {
     const failed = livePillHtml(null, { ...finished, status: "failed", output: "network down" }, 6_000);
     expect(failed).toContain("is-failed");
     expect(failed).toContain("network down");
+  });
+
+  it("renders the multi-part goal list with done, current, waiting and paused states", () => {
+    const goal = { items: ["open YouTube", "play the launch video", "pause it"], done: [0], current: 1, paused: false };
+    const html = livePillHtml({ ...listen, goal }, null, 0);
+    expect(html).toContain("livepill-goal");
+    expect(html).toContain("pill-goal");
+    expect(html).toContain("is-done");
+    expect(html).toContain("is-current");
+    expect(html).toContain("is-todo");
+    expect(html).toContain("open YouTube");
+    expect(html).toContain("play the launch video");
+    expect(html).toContain('aria-label="Goal 1 of 3 done"');
+    const paused = livePillHtml({ ...listen, goal: { ...goal, paused: true } }, null, 0);
+    expect(paused).toContain("is-paused");
+    expect(paused).toContain('aria-label="Goal paused, 1 of 3 done"');
+    expect(paused).not.toContain("is-current");
+    expect(livePillHtml(listen, null, 0)).not.toContain("pill-goal");
+    const escaped = livePillHtml({ ...listen, goal: { ...goal, items: ["<b>click</b>"] } }, null, 0);
+    expect(escaped).not.toContain("<b>click</b>");
+    expect(escaped).toContain("&lt;b&gt;click&lt;/b&gt;");
+  });
+
+  it("keeps the goal list below the controls and above the job row", () => {
+    const goal = { items: ["one", "two"], done: [], current: 0 };
+    const job: Job = { id: "j1", task: "Work", status: "running", created_at: 0, runner: "brain" };
+    const html = livePillHtml({ ...listen, goal }, job, 1_000);
+    expect(html.indexOf("livepill-controls")).toBeLessThan(html.indexOf("livepill-goal"));
+    expect(html.indexOf("livepill-goal")).toBeLessThan(html.indexOf("livepill-job"));
   });
 });

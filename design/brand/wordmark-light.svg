@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 124" width="340" height="124" role="img" aria-label="Charlie wordmark for light backgrounds">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 124" width="340" height="124" role="img" aria-label="Charlie wordmark for light backgrounds"><defs><linearGradient id="aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"/><stop offset="1" stop-color="#a5f3d0"/></linearGradient></defs>
   <text x="14" y="92" font-family="Geist, Segoe UI, sans-serif" font-weight="600" font-size="92" letter-spacing="-4.6" fill="#1a1a1a">Charlie</text>
-  <path transform="translate(8 100) scale(0.942857 0.409091)" fill="#ffd84d" d="M4 12 C18 5 34 10 52 6 C72 2 92 10 111 6 C124 3 134 6 137 9 C140 16 138 25 134 31 C124 39 106 33 86 38 C64 43 42 35 24 39 C13 41 5 35 3 28 C1 22 2 16 4 12 Z"/>
+  <path transform="translate(8 100) scale(0.942857 0.409091)" fill="url(#aurora)" d="M4 12 C18 5 34 10 52 6 C72 2 92 10 111 6 C124 3 134 6 137 9 C140 16 138 25 134 31 C124 39 106 33 86 38 C64 43 42 35 24 39 C13 41 5 35 3 28 C1 22 2 16 4 12 Z"/>
 </svg>

@@ -3,9 +3,11 @@
 mod playback;
 mod continuous;
 mod early;
+mod early_lane;
 mod guards;
 mod screen;
 mod setup;
+mod speech;
 mod tools;
 #[cfg(test)]
 use setup::setup;
@@ -27,8 +29,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValu
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::brain::{Line, TurnInput};
-use crate::draw::draw_ops::RawDrawOp;
-use guards::{delegate_result, log_nudge_no_action, nudge_message, NoActionGuard, DELEGATE_UNAVAILABLE};
+use guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, GoalDecision, GoalGuard, GoalInterrupt, NoActionGuard, DELEGATE_UNAVAILABLE};
 
 static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -182,17 +183,6 @@ fn take_sentences(text: &mut String) -> Vec<String> {
     out
 }
 
-/// The draw tool's marks; a malformed mark is dropped without losing the rest.
-fn marks(args: &Value) -> Vec<RawDrawOp> {
-    args["marks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|mark| serde_json::from_value(mark.clone()).ok())
-        .filter(crate::draw::draw_ops::raw_mark_is_plausible)
-        .collect()
-}
-
 /// PCM samples and rate from the 44-byte WAV the mic produces.
 fn pcm(wav: &[u8]) -> Option<(&[u8], u32)> {
     (wav.len() >= 44 && &wav[0..4] == b"RIFF").then(|| (&wav[44..], u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]])))
@@ -260,9 +250,8 @@ fn stop_speaking(queue: &StdMutex<playback::Queue>, held: &mut Held) {
     held.clear();
 }
 
-/// Clears marks/scenes and remembered item-anchored groups on every overlay after an interruption or session end.
+/// Clears the pointer's marks on every overlay after an interruption or session end.
 pub(crate) fn clear_graphics(app: Option<&AppHandle>) {
-    crate::draw::follow::clear();
     if let Some(app) = app {
         use tauri::Emitter;
         let _ = app.emit("companion://clear", ());
@@ -346,8 +335,16 @@ pub(crate) fn non_blocking_rejected(error: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Pure: whether a setup failure names the proactivity field or proactiveAudio option.
+pub(crate) fn proactivity_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["proactiv", "proactiveaudio", "proactive_audio"].iter().any(|needle| lower.contains(needle))
+}
+
 static NON_BLOCKING_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+static PROACTIVITY_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 static REJECTED_MODELS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
+static REJECTED_PROACTIVITY_MODELS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
 
 fn rejected_model(model: &str) -> bool {
     crate::lock_recovering(REJECTED_MODELS.get_or_init(|| StdMutex::new(Vec::new()))).iter().any(|item| item == model)
@@ -363,10 +360,31 @@ fn remember_rejected(model: &str) {
     }
 }
 
+fn rejected_proactivity(model: &str) -> bool {
+    crate::lock_recovering(REJECTED_PROACTIVITY_MODELS.get_or_init(|| StdMutex::new(Vec::new()))).iter().any(|item| item == model)
+}
+
+fn remember_rejected_proactivity(model: &str) {
+    let mut models = crate::lock_recovering(REJECTED_PROACTIVITY_MODELS.get_or_init(|| StdMutex::new(Vec::new())));
+    if !models.iter().any(|item| item == model) {
+        if models.len() >= 64 {
+            models.remove(0);
+        }
+        models.push(model.to_string());
+    }
+}
+
 fn log_non_blocking_fallback(error: &str) {
     if !NON_BLOCKING_FALLBACK_LOGGED.swap(true, Ordering::AcqRel) {
         eprintln!("charlie live: NON_BLOCKING tools rejected; using blocking tools");
         guards::log_live("non_blocking_fallback", &crate::brain::redact(error).chars().take(200).collect::<String>());
+    }
+}
+
+fn log_proactivity_fallback(error: &str) {
+    if !PROACTIVITY_FALLBACK_LOGGED.swap(true, Ordering::AcqRel) {
+        eprintln!("charlie live: proactivity rejected; continuing without proactiveAudio");
+        guards::log_live("proactivity_fallback", &crate::brain::redact(error).chars().take(200).collect::<String>());
     }
 }
 
@@ -439,7 +457,7 @@ async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &
     send_json(&mut warm.ws, value).await
 }
 
-async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool) -> Result<(Ws, String), String> {
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool, proactive: bool) -> Result<(Ws, String), String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
@@ -449,7 +467,14 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     let status_block = setup::status_block();
     let mut setup_options = SetupOptions::from_live(options);
     setup_options.non_blocking = non_blocking;
+    setup_options.proactive = proactive;
     setup_options.status_block = Some(status_block.clone());
+    // Barge-in needs a quick start of speech where the mic can hear the user over Charlie.
+    setup_options.start_sensitivity = crate::platform::audio_output::start_speech_sensitivity(
+        continuous::current_output().0,
+        crate::echo::echo_cancellation_running(),
+        &options.sensitivity,
+    );
     send_json(&mut ws, setup_with(model, resumption, continuous, &setup_options)).await?;
     let deadline = Instant::now() + CONNECT_LIMIT;
     loop {
@@ -474,21 +499,25 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     }
 }
 
-/// Opens with NON_BLOCKING async tool declarations, automatically falling back to blocking declarations once when rejected.
+/// Opens with NON_BLOCKING async tool declarations and native-audio proactivity, falling back cleanly when rejected.
 async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<(Ws, bool, String), String> {
-    if rejected_model(model) {
-        let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
-        return Ok((ws, false, status_block));
-    }
-    match open_socket(key, model, resumption, continuous, options, true).await {
-        Ok((ws, status_block)) => Ok((ws, true, status_block)),
-        Err(error) if non_blocking_rejected(&error) => {
-            remember_rejected(model);
-            log_non_blocking_fallback(&error);
-            let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
-            Ok((ws, false, status_block))
+    let mut non_blocking = !rejected_model(model);
+    let mut proactive = options.proactive && setup::supports_proactivity(model) && !rejected_proactivity(model);
+    loop {
+        match open_socket(key, model, resumption, continuous, options, non_blocking, proactive).await {
+            Ok((ws, status_block)) => return Ok((ws, non_blocking, status_block)),
+            Err(error) if proactive && proactivity_rejected(&error) => {
+                remember_rejected_proactivity(model);
+                log_proactivity_fallback(&error);
+                proactive = false;
+            }
+            Err(error) if non_blocking && non_blocking_rejected(&error) => {
+                remember_rejected(model);
+                log_non_blocking_fallback(&error);
+                non_blocking = false;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -770,16 +799,14 @@ where
         let mut heard_audio = false;
         let mut first_logged = false;
         let mut no_action = NoActionGuard::new();
+        let mut goal_guard = GoalGuard::new();
         no_action.user_spoke();
         loop {
             if !live() {
                 stop_speaking(&queue, &mut held);
                 return Ok(());
             }
-            let (pushed, played) = {
-                let q = crate::lock_recovering(&queue);
-                (q.pushed, q.played)
-            };
+            let played = crate::lock_recovering(&queue).played;
             release(&mut held, played, &mut |line| {
                 emitted += 1;
                 on_line(line);
@@ -830,46 +857,27 @@ where
                         continue;
                     }
                     let result = match (call["name"].as_str(), &hands) {
-                        (Some("draw"), _) => {
-                            let valid = marks(&call["args"]);
-                            if valid.is_empty() {
-                                "That draw call had no valid marks.".to_string()
-                            } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: valid, act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
-                                "shown".to_string()
-                            }
-                        }
-                        (Some("draw3d"), _) => {
-                            let recipe = call["args"].get("scene").cloned().unwrap_or_else(|| call["args"].clone());
-                            match serde_json::from_value::<crate::draw::draw_ops::RawScene3d>(recipe).ok().and_then(|raw| crate::draw::draw_ops::validate_scene_3d(raw).ok()) {
-                                Some(scene) => {
-                                    hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: vec![scene], ui: Vec::new(), next: Vec::new(), task: None });
-                                    "shown".to_string()
-                                }
-                                None => "That 3D figure recipe was not valid.".to_string(),
-                            }
-                        }
-                        (Some("ui"), _) => {
-                            let ops: Vec<crate::draw::ui_kit::ValidatedUiOp> = call["args"]["ops"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|value| serde_json::from_value::<crate::draw::ui_kit::RawUiOp>(value.clone()).ok())
-                                .filter_map(|raw| crate::draw::ui_kit::validate_ui_op(raw).ok())
-                                .take(crate::draw::ui_kit::MAX_UI_OPS)
-                                .collect();
-                            if ops.is_empty() {
-                                "That UI kit call had no valid ops.".to_string()
-                            } else {
-                                hold(&mut held, pushed, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: ops, next: Vec::new(), task: None });
-                                "shown".to_string()
-                            }
-                        }
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
                             let crate::act::ActResult { report: act_report, photo, first_action_at, .. } = crate::act::call_with_goal(&steps, &goal, live.clone(), hands).await;
-                            if first_action_at.is_some() && live() {
-                                no_action.action_ran();
+                            if !live() {
+                                match goal_guard.pause_or_clear() {
+                                    GoalInterrupt::Paused => log_live("goal_pause", "interrupted"),
+                                    GoalInterrupt::Cleared => log_live("goal_stop", "interrupted"),
+                                    GoalInterrupt::None => {}
+                                }
+                            } else {
+                                if first_action_at.is_some() {
+                                    no_action.action_ran();
+                                    goal_guard.record_act(&steps);
+                                }
+                                if tools::report_stopped_goal(&act_report) {
+                                    match goal_guard.pause_or_clear() {
+                                        GoalInterrupt::Paused => log_live("goal_pause", "act_stopped"),
+                                        GoalInterrupt::Cleared => log_live("goal_stop", "act_stopped"),
+                                        GoalInterrupt::None => {}
+                                    }
+                                }
                             }
                             if let Some(jpeg) = photo {
                                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -881,12 +889,6 @@ where
                                 act_report
                             }
                         }
-                        (Some("check"), _) => {
-                            let args = call["args"].clone();
-                            tauri::async_runtime::spawn_blocking(move || tools::check_tool_result(&args))
-                                .await
-                                .unwrap_or_else(|error| format!("Check failed: {error}"))
-                        }
                         (Some("assist"), _) => crate::assist::run(&call["args"]).await,
                         (Some("system"), _) => {
                             let args = call["args"].clone();
@@ -895,6 +897,33 @@ where
                                 .unwrap_or_else(|error| format!("System failed: {error}"))
                         }
                         (Some("delegate"), _) if !options.delegate => DELEGATE_UNAVAILABLE.to_string(),
+                        (Some("goal"), _) => match tools::goal_args(&call["args"]) {
+                            Err(error) => error,
+                            Ok(tools::GoalCommand::Open { text, items }) => {
+                                goal_guard.open_with_items(&text, items, Instant::now());
+                                log_live("goal_open", "open");
+                                "Goal open.".to_string()
+                            }
+                            Ok(tools::GoalCommand::Step(step)) => match goal_guard.step(step) {
+                                Ok(summary) => {
+                                    log_live("goal_step", &summary);
+                                    summary
+                                }
+                                Err(error) => error,
+                            },
+                            Ok(tools::GoalCommand::Met) => {
+                                if goal_guard.clear() {
+                                    log_live("goal_met", "met");
+                                }
+                                "Goal met.".to_string()
+                            }
+                            Ok(tools::GoalCommand::Stop) => {
+                                if goal_guard.clear() {
+                                    log_live("goal_stop", "stop");
+                                }
+                                "Goal stopped.".to_string()
+                            }
+                        },
                         (Some("task"), _) => match crate::executor::TaskSpec::parse(&call["args"]) {
                             Err(error) => error,
                             Ok(spec) => match app {
@@ -955,7 +984,7 @@ where
                     let mut response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
                     if non_blocking {
                         match call["name"].as_str() {
-                            Some("draw" | "draw3d" | "task") => response["scheduling"] = json!("SILENT"),
+                            Some("task" | "goal") => response["scheduling"] = json!("SILENT"),
                             Some("delegate") => response["scheduling"] = json!("WHEN_IDLE"),
                             _ => {}
                         }
@@ -997,7 +1026,7 @@ where
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {
                     let mark = sentence_at;
-                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                    hold(&mut held, mark, Line { say, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
                     sentence_at = crate::lock_recovering(&queue).pushed;
                 }
             }
@@ -1017,9 +1046,9 @@ where
                         let rest = transcript.trim().to_string();
                         transcript.clear();
                         if !rest.is_empty() {
-                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+                            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
                         }
-                        send_json(&mut warm.ws, nudge_message()).await?;
+                        send_json(&mut warm.ws, nudge_message(&claim)).await?;
                         log_nudge_no_action(&claim);
                         after_tool = false;
                         ending = None;
@@ -1029,14 +1058,39 @@ where
                 if after_tool {
                     after_tool = false;
                     ending = Some(Instant::now() + AFTER_TOOL_WAIT);
+                } else if live() {
+                    match goal_guard.turn_complete(Instant::now(), None) {
+                        GoalDecision::None => break,
+                        GoalDecision::Continue { text, count } => {
+                            send_json(&mut warm.ws, goal_continue_message(&text)).await?;
+                            log_live("goal_continue", &format!("round={count}"));
+                            after_tool = false;
+                            ending = None;
+                            continue;
+                        }
+                        GoalDecision::Cleared { reason } => {
+                            log_live("goal_stop", reason);
+                            break;
+                        }
+                        GoalDecision::Stuck { text, reason } => {
+                            send_json(&mut warm.ws, goal_stuck_message(&text)).await?;
+                            log_live("goal_stuck", reason);
+                            break;
+                        }
+                    }
                 } else {
+                    match goal_guard.pause_or_clear() {
+                        GoalInterrupt::Paused => log_live("goal_pause", "interrupted"),
+                        GoalInterrupt::Cleared => log_live("goal_stop", "interrupted"),
+                        GoalInterrupt::None => {}
+                    }
                     break;
                 }
             }
         }
         let rest = transcript.trim().to_string();
         if !rest.is_empty() {
-            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+            hold(&mut held, sentence_at, Line { say: rest, draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
         }
         let left = crate::lock_recovering(&queue).len();
         let deadline = Instant::now() + Duration::from_secs_f64(left as f64 / f64::from(playback::RATE)) + Duration::from_secs(1);
@@ -1173,7 +1227,7 @@ mod tests {
 
     #[test]
     fn held_lines_wait_for_their_point_in_the_voice() {
-        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None };
+        let line = |say: &str| Line { say: say.into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None };
         let mut held: Held = [(0, line("a")), (100, line("b"))].into();
         let mut out = Vec::new();
         release(&mut held, 50, &mut |line| out.push(line.say));
@@ -1186,7 +1240,7 @@ mod tests {
     fn barge_in_drops_queued_voice_and_held_lines_at_once() {
         let queue = StdMutex::new(playback::Queue::default());
         crate::lock_recovering(&queue).push_pcm(&[0x00, 0x40].repeat(1024));
-        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None })].into();
+        let mut held: Held = [(100, Line { say: "later".into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None })].into();
         stop_speaking(&queue, &mut held);
         let q = crate::lock_recovering(&queue);
         assert_eq!(q.len(), 0);
@@ -1201,12 +1255,6 @@ mod tests {
         assert_eq!(text, "It");
         let mut version = "Version 2.5 works".to_string();
         assert!(take_sentences(&mut version).is_empty());
-    }
-
-    #[test]
-    fn a_bad_mark_never_costs_the_others() {
-        let args = json!({ "marks": [{ "kind": "circle", "x": 10, "y": 20, "w": 30, "h": 30 }, { "kind": "sparkle" }, { "kind": "label" }, { "kind": "connect", "to_id": 2 }] });
-        assert_eq!(marks(&args).len(), 2);
     }
 
     #[test]
@@ -1272,10 +1320,17 @@ mod tests {
     fn non_blocking_setup_declares_behavior_and_fallback_omits_it() {
         let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
         let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate", "task"] {
+        for name in ["delegate", "task", "goal"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
         }
+        let goal = tools.iter().find(|tool| tool["name"] == "goal").unwrap();
+        assert_eq!(goal["parameters"]["required"], json!(["state"]));
+        assert_eq!(goal["parameters"]["properties"]["state"]["enum"], json!(["open", "step", "met", "stop"]));
+        assert_eq!(goal["parameters"]["properties"]["text"]["type"], "STRING");
+        assert_eq!(goal["parameters"]["properties"]["items"]["items"]["type"], "STRING");
+        assert_eq!(goal["parameters"]["properties"]["done"]["type"], "INTEGER");
+        assert_eq!(goal["parameters"]["properties"]["current"]["type"], "INTEGER");
         let task = tools.iter().find(|tool| tool["name"] == "task").unwrap();
         assert_eq!(task["parameters"]["required"], json!(["goal"]));
         assert_eq!(task["parameters"]["properties"]["checklist"]["items"]["type"], "STRING");
@@ -1285,10 +1340,10 @@ mod tests {
         assert_eq!(delegate["parameters"]["properties"]["needs_screen"]["type"], "BOOLEAN");
         let reply = tools.iter().find(|tool| tool["name"] == "delegate_reply").expect("delegate_reply declared");
         assert_eq!(reply["parameters"]["required"], json!(["job_id", "answer"]));
-        assert!(reply.get("behavior").is_none(), "only delegate, draw, draw3d and task are async");
+        assert!(reply.get("behavior").is_none(), "only delegate, task and goal are async");
         let fallback = setup_with("gemini-4-live", None, true, &SetupOptions { non_blocking: false, ..SetupOptions::default() });
         let tools = fallback["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["draw", "draw3d", "delegate", "task"] {
+        for name in ["delegate", "task", "goal"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert!(tool.get("behavior").is_none(), "fallback {name} uses blocking declarations");
         }
@@ -1309,7 +1364,8 @@ mod tests {
         assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"assist") && names.contains(&"draw") && names.contains(&"draw3d") && names.contains(&"act") && names.contains(&"task") && names.contains(&"delegate"), "{names:?}");
+        assert!(names.contains(&"assist") && names.contains(&"act") && names.contains(&"task") && names.contains(&"goal") && names.contains(&"delegate"), "{names:?}");
+        assert!(["draw", "draw3d", "ui"].iter().all(|removed| !names.contains(removed)), "{names:?}");
         let blocks = body["tools"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "no Google Search grounding: it has its own quota and breaks connects without it");
         let assist = tools.iter().find(|tool| tool["name"] == "assist").unwrap();
@@ -1333,22 +1389,14 @@ mod tests {
         }
         assert_eq!(params["properties"]["seconds"]["type"], "NUMBER");
         assert_eq!(params["properties"]["at"]["type"], "STRING");
-        let draw = tools.iter().find(|tool| tool["name"] == "draw").unwrap();
-        let kinds = draw["parameters"]["properties"]["marks"]["items"]["properties"]["kind"]["enum"].as_array().unwrap();
-        for kind in ["circle", "frame", "path", "connect", "write", "clear"] {
-            assert!(kinds.iter().any(|value| value == kind), "draw schema missing {kind}");
-        }
-        let three = tools.iter().find(|tool| tool["name"] == "draw3d").unwrap();
-        let scene_props = &three["parameters"]["properties"]["scene"]["properties"];
-        assert!(scene_props["ttl_ms"].is_object() && scene_props["spin_y"].is_object() && scene_props["clear"].is_object());
         assert!(setup("m", None, false)["setup"]["sessionResumption"].as_object().is_some_and(|map| map.is_empty()));
     }
 
     #[test]
     fn held_lines_keep_playback_order_when_a_tool_graphic_precedes_the_first_sentence() {
         let mut held = Held::new();
-        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
-        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+        hold(&mut held, 500, Line { say: String::new(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
+        hold(&mut held, 100, Line { say: "hi".into(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
         let mut said = Vec::new();
         release(&mut held, 499, &mut |line| said.push(line.say));
         assert!(said.is_empty(), "the sentence must not jump ahead of the already queued graphic");
@@ -1382,10 +1430,20 @@ mod tests {
     }
 
     #[test]
-    fn live_prompt_says_canvas() {
-        assert!(PROMPT.contains("1280x720 canvas over the screenshot"));
+    fn live_prompt_uses_exact_points_without_draw_instructions() {
+        assert!(!PROMPT.contains("1280x720 canvas over the screenshot"));
+        assert!(!PROMPT.contains("draw3d"));
+        assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
+        assert!(PROMPT.contains("then answer that same question from the new screen"), "an act toward a question ends in the answer");
+        assert!(PROMPT.contains("innermost thing the user is looking at"), "close it means the picture or dialog, not the window");
+        assert!(PROMPT.contains("pick one and give the visible reason"), "an either-or question gets a pick, not a dodge");
+        assert!(PROMPT.contains("means really show it: open it with act"), "show me acts instead of claiming it did");
+        assert!(PROMPT.contains("unless an act result shows it"), "no claimed actions without an act");
         assert!(!PROMPT.contains("0..1000 across the desktop"));
+        assert!(PROMPT.contains("Long, slow, many-screen jobs"));
+        assert!(PROMPT.contains("call `goal` open first"));
+        assert!(!PROMPT.contains("for games keep playing round after round"));
     }
 
     #[test]
@@ -1401,9 +1459,26 @@ mod tests {
         let language_only = setup_with("gemini-4-live", None, true, &SetupOptions { language: "fr-FR", ..SetupOptions::default() });
         let speech = &language_only["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["languageCode"], "fr-FR");
-        assert!(speech.get("voiceConfig").is_none(), "empty voice stays Gemini's default");
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], setup::DEFAULT_LIVE_VOICE, "empty voice pins the default voice");
         let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", ..SetupOptions::default() });
-        assert!(empty["setup"]["generationConfig"].get("speechConfig").is_none());
+        let speech = &empty["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], setup::DEFAULT_LIVE_VOICE, "always send an explicit voice across reconnects");
+        assert!(speech.get("languageCode").is_none());
+    }
+
+    #[test]
+    fn setup_enables_proactivity_on_native_audio_models_with_fallback() {
+        let native = setup_with("gemini-2.5-flash-native-audio-latest", None, true, &SetupOptions::default());
+        assert_eq!(native["setup"]["proactivity"]["proactiveAudio"], true);
+        let non_native = setup_with("gemini-4-live", None, true, &SetupOptions::default());
+        assert!(non_native["setup"].get("proactivity").is_none());
+        let hold = setup_with("gemini-2.5-flash-native-audio-latest", None, false, &SetupOptions::default());
+        assert!(hold["setup"].get("proactivity").is_none(), "proactivity only runs in continuous hands-free mode");
+        let disabled = setup_with("gemini-2.5-flash-native-audio-latest", None, true, &SetupOptions { proactive: false, ..SetupOptions::default() });
+        assert!(disabled["setup"].get("proactivity").is_none());
+        assert!(proactivity_rejected("Gemini Live setup error: Unknown name \"proactivity\""));
+        assert!(proactivity_rejected("proactiveAudio is not supported"));
+        assert!(!proactivity_rejected("API key not valid"));
     }
 
     #[test]
@@ -1465,7 +1540,7 @@ mod tests {
     fn delegate_hidden_unless_advanced_on() {
         let hidden = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: false, ..SetupOptions::default() });
         let names: Vec<_> = hidden["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"act") && names.contains(&"draw") && names.contains(&"draw3d"), "{names:?}");
+        assert!(names.contains(&"act"), "{names:?}");
         assert!(!names.contains(&"delegate"), "delegate must stay hidden unless advanced delegation is on");
         let shown = setup_with("gemini-4-live", None, true, &SetupOptions { delegate: true, ..SetupOptions::default() });
         let names: Vec<_> = shown["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
@@ -1530,7 +1605,7 @@ mod tests {
         let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            let async_tool = matches!(name, "draw" | "draw3d" | "delegate" | "task");
+            let async_tool = matches!(name, "delegate" | "task" | "goal");
             assert_eq!(tool.get("behavior").is_some(), async_tool, "{name}");
             if async_tool {
                 assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");

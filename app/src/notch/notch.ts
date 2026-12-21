@@ -1,17 +1,17 @@
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Settings } from "../settings/Settings";
 import { Island, type IslandInput } from "../island/island";
 import { islandBridge, type MediaWidgetState, type SystemChange } from "../island/bridge";
 import { MediaFeed } from "../island/media";
 import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
-import { applyGlass, applyTheme } from "../ui/themeMode";
+import { applyAmbient, applyGlass, applyTheme, ambientTintHtml } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, afterHandTimeout, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
 import { createLiveControls } from "./liveControls";
 import "./notch.css";
@@ -27,12 +27,15 @@ export function startNotch(): void {
   const self = getCurrentWebviewWindow();
   const shape = Object.assign(document.createElement("div"), { className: "notch" });
   const surface = Object.assign(document.createElement("div"), { className: "notch-surface" });
+  const ambientLayer = document.createElement("div");
+  ambientLayer.innerHTML = ambientTintHtml(false);
+  const ambientTint = ambientLayer.firstElementChild as HTMLElement;
   const content = Object.assign(document.createElement("div"), { className: "notch-pill" });
   const panel = Object.assign(document.createElement("div"), { className: "panel" });
   panel.innerHTML = `<div class="panel-shell"><div class="settings-host"></div></div>`;
   const settingsHost = panel.querySelector<HTMLElement>(".settings-host");
   if (!settingsHost) return;
-  surface.append(content, panel);
+  surface.append(ambientTint, content, panel);
   shape.append(surface);
   document.body.append(shape);
 
@@ -62,7 +65,22 @@ export function startNotch(): void {
   let listeningPillVisible = false;
   let audioOutput: string | undefined;
   let shownKey = "";
+  let ambientCover: string | null = null;
+  let lastAmbientBroadcast = "";
   let tickTimer = 0;
+
+  const syncAmbient = (): void => {
+    const playing = Boolean(media.available && media.title && media.playing);
+    const active = prefs.ambientArt !== false && playing && Boolean(ambientCover);
+    shape.dataset.ambient = active ? "on" : "off";
+    ambientTint.classList.toggle("on", active);
+    applyAmbient(active, ambientCover);
+    const key = `${playing ? "1" : "0"}\u0000${ambientCover?.length ?? 0}`;
+    if (key !== lastAmbientBroadcast) {
+      lastAmbientBroadcast = key;
+      void emit("ui://ambient", { playing, cover: ambientCover }).catch(() => undefined);
+    }
+  };
   /** A verified step with no question gets a quiet non-speech tick and a short visual pulse. */
   const pulseTick = (): void => {
     shape.classList.remove("tick");
@@ -126,6 +144,7 @@ export function startNotch(): void {
     scene: null,
     idle: normalizeClosedStyle(prefs.closedStyle),
     expandPlayer: prefs.expandPlayer,
+    ambientArt: prefs.ambientArt,
     tabs: enabledTabs(OPTIONAL_TABS),
     surface: prefs.glassNotch ? "glass" : "solid",
     hideInFullscreen: false,
@@ -163,12 +182,17 @@ export function startNotch(): void {
     } finally {
       mediaBusy = false;
     }
+    syncAmbient();
     schedule();
   };
 
   const island = new Island(document.body, {
     bridge: islandBridge,
     onChange: schedule,
+    onCoverChange: (cover) => {
+      ambientCover = cover;
+      syncAmbient();
+    },
     onAction: (action) => {
       if (action === "settings") {
         island.close();
@@ -309,6 +333,7 @@ export function startNotch(): void {
       if (entry) void invoke("rewind_reopen", { atMs: entry.at_ms });
       return;
     }
+    island.close();
     settings = createRoot(settingsHost);
     settings.render(createElement(Settings, { onClose: () => closeSettings(true) }));
     renderPill();
@@ -350,6 +375,7 @@ export function startNotch(): void {
     shape.dataset.surface = next.glassNotch ? "glass" : "solid";
     applyGlass(next.glassNotch);
     applyTheme(next.theme);
+    syncAmbient();
     renderPill();
   };
   const refreshConfiguredListen = (): void => {
@@ -409,15 +435,16 @@ export function startNotch(): void {
       const output = rest.output ?? rest.audio_output;
       if (output) audioOutput = output;
     }
-    if (rest.kind === "hand") {
+    if (rest.kind === "hand" || rest.kind === "paused") {
       const lifetime = handLifetime(rest);
-      handUntil = lifetime === null ? Number.POSITIVE_INFINITY : Date.now() + lifetime;
+      handUntil = lifetime === null ? 0 : Date.now() + lifetime;
       clearTimeout(handTimer);
       if (lifetime !== null) {
         handTimer = window.setTimeout(() => {
           handUntil = 0;
-          if (state.kind === "hand") {
-            state = { kind: "idle" };
+          const timedOut = afterHandTimeout(state);
+          if (timedOut) {
+            state = timedOut;
             renderPill();
           }
         }, lifetime);

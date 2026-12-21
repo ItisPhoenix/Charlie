@@ -16,6 +16,16 @@ const TURN_POLL: Duration = Duration::from_millis(100);
 const FRAME_MS: u32 = 32;
 const MIN_WAKE_SAMPLES: usize = 1_600;
 const RETRY_EVERY: Duration = Duration::from_secs(30);
+/// After "Hey Charlie" fires, keep listening directly with VAD for this long after each turn ends.
+pub(crate) const FOLLOW_UP_WINDOW: Duration = Duration::from_secs(15);
+/// Pre-roll kept before VAD SpeechStart so the opening consonant is not clipped (~320 ms at 16 kHz).
+const PRE_ROLL_SAMPLES: usize = 5_120;
+/// Maximum duration of the Settings "Test wake word" capture.
+const WAKE_TEST_MAX: Duration = Duration::from_secs(5);
+const BARGE_IN_PROB_CLEAN: f32 = 0.65;
+const BARGE_IN_FRAMES_CLEAN: u32 = 3;
+const BARGE_IN_PROB_SPEAKERS: f32 = 0.85;
+const BARGE_IN_FRAMES_SPEAKERS: u32 = 6;
 
 static HOLD: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -75,7 +85,9 @@ fn pause_flag() -> Arc<AtomicBool> {
 
 fn refresh_pause() {
     let flag = MIC_PAUSED.get_or_init(|| Arc::new(AtomicBool::new(false)));
-    flag.store(HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0, Ordering::Release);
+    // Keep the mic open while Charlie is speaking locally so VAD barge-in can interrupt TTS.
+    let busy_muted = BUSY.load(Ordering::Acquire) > 0 && !crate::companion::is_speaking_local();
+    flag.store(HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || busy_muted, Ordering::Release);
 }
 
 /// Push-to-talk or another foreground gesture owns the microphone while held.
@@ -146,11 +158,31 @@ pub(crate) fn busy() -> Busy {
     Busy
 }
 
-/// Keeps background listening in step with the brain and listening style settings.
+/// Keeps background listening in step with the brain and listening style settings,
+/// and periodically unloads idle ONNX models after 10 minutes unused.
 pub(crate) fn start(app: AppHandle) {
-    let _ = std::thread::Builder::new().name("charlie-listen-sync".into()).spawn(move || loop {
-        sync(&app);
-        std::thread::sleep(SYNC_EVERY);
+    let _ = std::thread::Builder::new().name("charlie-listen-sync".into()).spawn(move || {
+        let mut last_reap = Instant::now();
+        loop {
+            sync(&app);
+            if last_reap.elapsed() >= Duration::from_secs(30) {
+                last_reap = Instant::now();
+                let idle = crate::voice::MODEL_IDLE_TIMEOUT;
+                if crate::voice::unload_idle_stt(idle) {
+                    eprintln!("charlie models: unloaded idle STT session");
+                }
+                if crate::tts::unload_idle_tts(idle) {
+                    eprintln!("charlie models: unloaded idle TTS session");
+                }
+                if crate::icon_detect::unload_idle(idle) {
+                    eprintln!("charlie models: unloaded idle icon detector session");
+                }
+                if crate::laya::unload_idle(idle) {
+                    eprintln!("charlie models: unloaded idle Laya session");
+                }
+            }
+            std::thread::sleep(SYNC_EVERY);
+        }
     });
 }
 
@@ -305,6 +337,141 @@ async fn run_turn(app: &AppHandle, capture: Capture) -> bool {
     }
 }
 
+/// Pure: whether direct VAD speech (no wake word required) may start a Classic turn right now.
+pub(crate) fn direct_vad_allowed(style: ListenStyle, now: Instant, follow_up_until: Option<Instant>) -> bool {
+    match style {
+        ListenStyle::Always => true,
+        ListenStyle::Wake => follow_up_until.is_some_and(|until| now < until),
+        ListenStyle::Hold => false,
+    }
+}
+
+/// Pure: whether sustained VAD speech while Charlie speaks locally counts as barge-in.
+pub(crate) fn barge_in_triggered(kind: crate::platform::audio_output::OutputKind, aec_running: bool, consecutive_high: u32) -> bool {
+    if crate::platform::audio_output::voice_barge_in_allowed(kind, aec_running) || aec_running {
+        consecutive_high >= BARGE_IN_FRAMES_CLEAN
+    } else {
+        consecutive_high >= BARGE_IN_FRAMES_SPEAKERS
+    }
+}
+
+fn barge_in_prob_threshold(kind: crate::platform::audio_output::OutputKind, aec_running: bool) -> f32 {
+    if crate::platform::audio_output::voice_barge_in_allowed(kind, aec_running) || aec_running {
+        BARGE_IN_PROB_CLEAN
+    } else {
+        BARGE_IN_PROB_SPEAKERS
+    }
+}
+
+/// Pure: recognizes common spoken wake-word variants for the Settings wake-word test.
+pub(crate) fn matches_wake_phrase(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>();
+    let phrase = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "hey charlie",
+        "hi charlie",
+        "ok charlie",
+        "okay charlie",
+        "charlie",
+        "hey charly",
+        "hey charley",
+        "hey charli",
+        "hey clicky",
+        "hi clicky",
+        "clicky",
+    ]
+    .iter()
+    .any(|variant| phrase == *variant || phrase.starts_with(&format!("{variant} ")) || phrase.ends_with(&format!(" {variant}")))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WakeTestResult {
+    pub heard: String,
+    pub matched: bool,
+    pub score: f32,
+}
+
+/// Listens up to 5 s, checks the wake detector and local STT, and reports what was heard and whether it matched.
+#[tauri::command]
+pub async fn wake_word_test(window: tauri::WebviewWindow, app: AppHandle) -> Result<WakeTestResult, String> {
+    crate::require_window(&window, &["island"])?;
+    set_hold(true);
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let mut detector = WakeDetector::load().ok();
+        let mut vad = Vad::load().ok();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(crate::companion::mic::MAX_PENDING_CHUNKS);
+        let pause = Arc::new(AtomicBool::new(false));
+        let mic = crate::companion::mic::start_continuous(tx, pause)?;
+        let started = Instant::now();
+        let mut samples: Vec<f32> = Vec::new();
+        let mut frame: Vec<f32> = Vec::new();
+        let mut gate = VadGate::new(DEFAULT_VAD_SILENCE_MS);
+        let mut peak_score = 0.0f32;
+        let mut rx = rx;
+        while started.elapsed() < WAKE_TEST_MAX {
+            match rx.try_recv() {
+                Ok(chunk) => {
+                    for s in chunk {
+                        let v = f32::from(s) / 32768.0;
+                        samples.push(v);
+                        if let Some(vad) = vad.as_mut() {
+                            frame.push(v);
+                            if frame.len() == VAD_FRAME_SAMPLES {
+                                let taken = std::mem::take(&mut frame);
+                                if let Ok(prob) = vad.probability(&taken) {
+                                    if gate.feed(prob, FRAME_MS) == VadEvent::SpeechEnd && samples.len() >= 8_000 {
+                                        mic.stop();
+                                        let score = detector.as_mut().and_then(|d| d.score(&samples).ok()).unwrap_or(0.0);
+                                        peak_score = peak_score.max(score);
+                                        let heard = if crate::voice::stt_installed() {
+                                            crate::voice::transcribe_samples(&samples).unwrap_or_default()
+                                        } else {
+                                            String::new()
+                                        };
+                                        let matched = peak_score >= crate::voice::wake::WAKE_THRESHOLD || matches_wake_phrase(&heard);
+                                        return Ok(WakeTestResult { heard: heard.trim().to_string(), matched, score: peak_score });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if samples.len() >= MIN_WAKE_SAMPLES {
+                        if let Some(d) = detector.as_mut() {
+                            let tail_start = samples.len().saturating_sub(WAKE_RING_SAMPLES);
+                            if let Ok(score) = d.score(&samples[tail_start..]) {
+                                if score > peak_score {
+                                    peak_score = score;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        mic.stop();
+        let heard = if !samples.is_empty() && crate::voice::stt_installed() {
+            crate::voice::transcribe_samples(&samples).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let matched = peak_score >= crate::voice::wake::WAKE_THRESHOLD || matches_wake_phrase(&heard);
+        let _ = app;
+        Ok(WakeTestResult { heard: heard.trim().to_string(), matched, score: peak_score })
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    set_hold(false);
+    outcome
+}
+
 async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDetector, mut vad: Vad, stop: Arc<AtomicBool>) {
     if stop.load(Ordering::Acquire) {
         return;
@@ -328,6 +495,10 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
     let mut ring: Vec<f32> = Vec::with_capacity(WAKE_RING_SAMPLES);
     let mut last_check = Instant::now().checked_sub(Duration::from_millis(WAKE_CHECK_INTERVAL_MS)).unwrap_or_else(Instant::now);
     let mut capture: Option<Capture> = None;
+    let mut idle_frame: Vec<f32> = Vec::new();
+    let mut idle_gate = VadGate::new(DEFAULT_VAD_SILENCE_MS);
+    let mut follow_up_until: Option<Instant> = None;
+    let mut barge_frames: u32 = 0;
     let mut wake_error_logged = false;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -338,14 +509,65 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
             Ok(None) => break,
             Err(_) => None,
         };
-        if HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || BUSY.load(Ordering::Acquire) > 0 {
+        let speaking_local = crate::companion::is_speaking_local();
+        let busy_now = BUSY.load(Ordering::Acquire) > 0;
+        if HOLD.load(Ordering::Acquire) || PAUSED.load(Ordering::Acquire) || (busy_now && !speaking_local) {
             if capture.take().is_some() {
                 crate::companion::clear_pending_snapshot();
             }
             ring.clear();
+            idle_frame.clear();
+            barge_frames = 0;
             continue;
         }
+        // Barge-in: while Charlie speaks locally, sustained VAD speech (gated by echo policy) stops TTS and opens capture.
+        if speaking_local {
+            if let Some(chunk) = chunk.as_ref() {
+                let settings = crate::brain::load_settings(&app);
+                let detected_kind = crate::platform::audio_output::current_state().kind;
+                let kind = match settings.audio_output.trim().to_ascii_lowercase().as_str() {
+                    "earphones" => crate::platform::audio_output::OutputKind::Earphones,
+                    "speakers" => crate::platform::audio_output::OutputKind::Speakers,
+                    _ => detected_kind,
+                };
+                let aec = crate::echo::echo_cancellation_running();
+                let threshold = barge_in_prob_threshold(kind, aec);
+                let mut interrupt = false;
+                for sample in chunk {
+                    idle_frame.push(f32::from(*sample) / 32768.0);
+                    if idle_frame.len() == VAD_FRAME_SAMPLES {
+                        let frame = std::mem::take(&mut idle_frame);
+                        if let Ok(prob) = vad.probability(&frame) {
+                            if prob >= threshold {
+                                barge_frames = barge_frames.saturating_add(1);
+                                if barge_in_triggered(kind, aec, barge_frames) {
+                                    interrupt = true;
+                                    break;
+                                }
+                            } else {
+                                barge_frames = 0;
+                            }
+                        }
+                    }
+                }
+                if interrupt {
+                    barge_frames = 0;
+                    crate::companion::stop_active_tts();
+                    let _ = crate::companion::cancel_generation();
+                    crate::companion::begin_pending_snapshot();
+                    let mut next_capture = Capture::new();
+                    next_capture.samples.extend(chunk.iter().map(|s| f32::from(*s) / 32768.0));
+                    capture = Some(next_capture);
+                    ring.clear();
+                    idle_frame.clear();
+                    vad.reset();
+                }
+            }
+            continue;
+        }
+        barge_frames = 0;
         let mut ended = false;
+        let now = Instant::now();
         if let Some(chunk) = chunk {
             if let Some(active) = capture.as_mut() {
                 match active.push(&chunk, &mut vad) {
@@ -358,11 +580,39 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
                         continue;
                     }
                 }
+            } else if direct_vad_allowed(style, now, follow_up_until) {
+                ring.extend(chunk.iter().map(|sample| f32::from(*sample) / 32768.0));
+                if ring.len() > PRE_ROLL_SAMPLES {
+                    let excess = ring.len() - PRE_ROLL_SAMPLES;
+                    ring.drain(..excess);
+                }
+                let mut started_speech = false;
+                for sample in &chunk {
+                    idle_frame.push(f32::from(*sample) / 32768.0);
+                    if idle_frame.len() == VAD_FRAME_SAMPLES {
+                        let frame = std::mem::take(&mut idle_frame);
+                        if let Ok(prob) = vad.probability(&frame) {
+                            if idle_gate.feed(prob, FRAME_MS) == VadEvent::SpeechStart {
+                                started_speech = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if started_speech {
+                    crate::companion::begin_pending_snapshot();
+                    let mut next_capture = Capture::new();
+                    next_capture.samples = std::mem::take(&mut ring);
+                    capture = Some(next_capture);
+                    idle_frame.clear();
+                }
             } else {
-                match wake_check(&mut detector, &mut ring, &chunk, &mut last_check, Instant::now()) {
+                match wake_check(&mut detector, &mut ring, &chunk, &mut last_check, now) {
                     Ok(true) if crate::listen::text_turn_allowed(style, true, false) => {
                         crate::companion::begin_pending_snapshot();
                         ring.clear();
+                        idle_frame.clear();
+                        vad.reset();
                         capture = Some(Capture::new());
                     }
                     Ok(_) => {}
@@ -381,6 +631,11 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
         if ended {
             if let Some(done) = capture.take() {
                 let keep_listening = run_turn(&app, done).await;
+                if style == ListenStyle::Wake {
+                    follow_up_until = Some(Instant::now() + FOLLOW_UP_WINDOW);
+                }
+                idle_frame.clear();
+                vad.reset();
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -441,5 +696,33 @@ mod tests {
         assert!(!has_worker());
         assert_eq!(CURRENT_ID.load(Ordering::Acquire), 0);
         assert!(!stop_worker(), "a stopped loop emits idle only once");
+    }
+
+    #[test]
+    fn always_listening_and_wake_follow_up_allow_direct_vad() {
+        let now = Instant::now();
+        assert!(direct_vad_allowed(ListenStyle::Always, now, None));
+        assert!(!direct_vad_allowed(ListenStyle::Wake, now, None));
+        assert!(direct_vad_allowed(ListenStyle::Wake, now, Some(now + FOLLOW_UP_WINDOW)));
+        assert!(!direct_vad_allowed(ListenStyle::Wake, now + FOLLOW_UP_WINDOW, Some(now + FOLLOW_UP_WINDOW)));
+        assert!(!direct_vad_allowed(ListenStyle::Hold, now, Some(now + FOLLOW_UP_WINDOW)));
+    }
+
+    #[test]
+    fn barge_in_respects_echo_policy() {
+        use crate::platform::audio_output::OutputKind;
+        assert!(!barge_in_triggered(OutputKind::Earphones, false, 2));
+        assert!(barge_in_triggered(OutputKind::Earphones, false, 3));
+        assert!(barge_in_triggered(OutputKind::Speakers, true, 3));
+        assert!(!barge_in_triggered(OutputKind::Speakers, false, 3));
+        assert!(barge_in_triggered(OutputKind::Speakers, false, 6));
+    }
+
+    #[test]
+    fn wake_phrase_variants_match_cleanly() {
+        assert!(matches_wake_phrase("Hey Charlie!"));
+        assert!(matches_wake_phrase("hey clicky what is this"));
+        assert!(matches_wake_phrase("ok charlie open notepad"));
+        assert!(!matches_wake_phrase("open notepad please"));
     }
 }

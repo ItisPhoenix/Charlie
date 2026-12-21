@@ -151,11 +151,9 @@
 .ink-select-trigger:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
 .ink-select-trigger:disabled { opacity: .45; cursor: default; }
 .ink-select-menu {
-  position: absolute;
-  z-index: 90;
-  top: calc(100% + 4px);
-  right: 0;
-  min-width: 100%;
+  position: fixed;
+  z-index: 900;
+  min-width: 120px;
   width: max-content;
   max-width: min(400px, 70vw);
   max-height: 240px;
@@ -168,7 +166,15 @@
   box-shadow: var(--ink-nSh);
   scrollbar-width: thin;
 }
-.ink-select-menu.up { top: auto; bottom: calc(100% + 4px); }
+.ink-select-menu.up { top: auto; }
+.ink-select-group {
+  padding: 6px 8px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-pFg2);
+  user-select: none;
+}
+.ink-select-item + .ink-select-item .ink-select-group { margin-top: 4px; border-top: 1px solid var(--ink-pLine); padding-top: 7px; }
 .ink-select-option {
   width: 100%;
   min-height: 30px;
@@ -516,3 +522,55 @@
   cursor: pointer;
 }
 .ink-voice-chip[aria-checked="true"] { background: var(--ink-bBg); color: var(--ink-bFg); font-weight: 600; }
+
+.ink-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  padding: 6px 14px 10px;
+  border-top: 0 !important;
+}
+.ink-status-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 24px;
+  flex: 1 1 auto;
+}
+.ink-status-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+.ink-status-chip.ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+}
+.ink-status-chip.err {
+  background: rgba(229, 72, 77, 0.16);
+  color: var(--brand-pencil);
+}
+.ink-status-chip.muted {
+  background: var(--ink-segBg);
+  color: var(--ink-pFg2);
+}
+html[data-theme="light"] .ink-status-chip.ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+html[data-theme="light"] .ink-status-chip.err {
+  background: rgba(229, 72, 77, 0.12);
+  color: #b91c1c;
+}

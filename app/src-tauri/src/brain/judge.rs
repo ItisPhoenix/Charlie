@@ -242,31 +242,11 @@ fn heuristics_done(_goal: &str, _step: &str, before: &str, after: &str, evidence
     }
 }
 
-fn heuristics_stale(plan: &str, items: &[Candidate]) -> bool {
-    let plan = plan.trim();
-    if plan.is_empty() {
-        return false;
-    }
-    if items.is_empty() {
-        return true;
-    }
-    let lower = plan.to_ascii_lowercase();
-    let found = items.iter().any(|item| {
-        let name = item.name.trim().to_ascii_lowercase();
-        let id_marked = item.id > 0 && (lower.contains(&format!("#{}", item.id)) || lower.contains(&format!("[{}]", item.id)));
-        id_marked || (!name.is_empty() && (lower.contains(&name) || heuristic_score(plan, item) >= 0.5))
-    });
-    !found
-}
-
 pub(crate) trait Judge: Send + Sync {
     fn name(&self) -> &str;
     fn pick(&self, goal: &str, candidates: &[Candidate]) -> Result<PickResult, String>;
     fn done(&self, _goal: &str, _step: &str, _before: &str, _after: &str, _evidence: &str) -> Result<DoneResult, String> {
         Err("this judge does not answer done".into())
-    }
-    fn stale(&self, _plan: &str, _items: &[Candidate]) -> Result<bool, String> {
-        Err("this judge does not answer stale".into())
     }
 }
 
@@ -283,10 +263,6 @@ impl Judge for HeuristicsJudge {
 
     fn done(&self, goal: &str, step: &str, before: &str, after: &str, evidence: &str) -> Result<DoneResult, String> {
         Ok(heuristics_done(goal, step, before, after, evidence))
-    }
-
-    fn stale(&self, plan: &str, items: &[Candidate]) -> Result<bool, String> {
-        Ok(heuristics_stale(plan, items))
     }
 }
 
@@ -463,12 +439,6 @@ impl Judge for StructuredJudge {
         parse_done_result(&value)
     }
 
-    fn stale(&self, plan: &str, items: &[Candidate]) -> Result<bool, String> {
-        let lines = item_lines(&top_candidates(plan, items, MAX_JUDGE_CANDIDATES));
-        let prompt = format!("Plan: {}\nCurrent items:\n{}\nIs the plan stale because its target is no longer listed?", clip_prompt(plan), lines);
-        let value = self.ask_text_question(&prompt, stale_schema(), "charlie_stale")?;
-        parse_stale_result(&value)
-    }
 }
 
 fn clip_prompt(text: &str) -> String {
@@ -516,15 +486,6 @@ fn done_schema() -> Value {
             "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
         },
         "required": ["done", "confidence"],
-        "additionalProperties": false
-    })
-}
-
-fn stale_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": { "stale": { "type": "boolean" } },
-        "required": ["stale"],
         "additionalProperties": false
     })
 }
@@ -620,10 +581,6 @@ fn parse_done_result(value: &Value) -> Result<DoneResult, String> {
     Ok(DoneResult { done, confidence: number01(value.get("confidence")) })
 }
 
-fn parse_stale_result(value: &Value) -> Result<bool, String> {
-    value.get("stale").and_then(Value::as_bool).ok_or_else(|| "judge reply missing stale".to_string())
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BackendSpec {
     Heuristics,
@@ -636,6 +593,8 @@ fn provider_name(provider: Provider) -> String {
         Provider::Compatible => "compatible",
         Provider::Codex => "codex",
         Provider::Claude => "claude",
+        Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
     }
     .into()
 }
@@ -815,20 +774,6 @@ impl Judges {
         }
         best.unwrap_or(DoneResult { done: false, confidence: 0.0 })
     }
-
-    pub(crate) fn stale(&self, plan: &str, items: &[Candidate]) -> bool {
-        for backend in &self.backends {
-            let started = Instant::now();
-            match backend.stale(plan, items) {
-                Ok(stale) => {
-                    self.log("stale", backend.name(), Vec::new(), 0.0, true, elapsed_ms(started));
-                    return stale;
-                }
-                Err(_) => self.log_error("stale", backend.name(), started),
-            }
-        }
-        false
-    }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -920,12 +865,6 @@ pub(crate) fn done(goal: &str, step: &str, before: &str, after: &str, evidence: 
     let behavior = crate::behavior::load();
     let settings = current_settings();
     configured_judges(&settings, &behavior, saved_key()).done(goal, step, before, after, evidence)
-}
-
-pub(crate) fn stale(plan: &str, items: &[Candidate]) -> bool {
-    let behavior = crate::behavior::load();
-    let settings = current_settings();
-    configured_judges(&settings, &behavior, saved_key()).stale(plan, items)
 }
 
 #[cfg(test)]

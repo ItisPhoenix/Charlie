@@ -11,6 +11,7 @@ pub(crate) mod hindsight;
 
 pub(crate) use hindsight::{hindsight_bank, recall_context, recall_tool, remember_chat, start_background_flush};
 
+#[cfg_attr(test, allow(dead_code))]
 const DB_FILE: &str = "memory.db";
 const EMBED_DIM: usize = 64;
 const KEYWORD_WEIGHT: f32 = 1.2;
@@ -249,6 +250,7 @@ impl Store {
         Ok(Self { conn })
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     fn open() -> Result<Self, String> {
         let dir = app_data();
         std::fs::create_dir_all(&dir).map_err(|error| format!("Memory folder could not be created: {error}"))?;
@@ -414,6 +416,7 @@ impl Store {
     }
 
     fn add_chat(&self, ask: &str, reply: &str) -> Result<i64, String> {
+        let reply = &crate::tts_text::strip_code(reply);
         let now = now_ms();
         self.conn
             .execute("INSERT INTO chats (ask, reply, at_ms) VALUES (?1, ?2, ?3)", params![ask, reply, now as i64])
@@ -650,7 +653,12 @@ static SHARED: SharedStore = SharedStore::new();
 
 /// One SQLite connection and one schema check per process; every recall, remember and command reuses it.
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    SHARED.with(Store::open, f)
+    // Tests run against a private in-memory store, never the user's memory.db.
+    #[cfg(not(test))]
+    let open = Store::open;
+    #[cfg(test)]
+    let open = Store::in_memory;
+    SHARED.with(open, f)
 }
 
 /// Local context for prompts, ranked by query when one is given.

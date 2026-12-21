@@ -1,12 +1,13 @@
 import { Blend, POINTER_OUTLINE, STATE_COLORS, type CometState } from "./palette";
 
-/** Rest offset from the system cursor, in CSS pixels, so the comet rides beside it. */
 const TRAIL_MS = 380;
 const REST_ANGLE = -0.75;
 const FLIGHT_LIFT = 0.2;
 const FLIGHT_GROW = 0.22;
-const FLIGHT_MIN_MS = 420;
-const FLIGHT_MAX_MS = 1200;
+const FLIGHT_MIN_MS = 50;
+const FLIGHT_MAX_MS = 90;
+/** Base scale for the symmetric pointer silhouette (~1.5x the previous 1.4 scale). */
+export const COMET_BASE_SCALE = 2.1;
 
 type TrailPoint = { x: number; y: number; t: number };
 type FlightPoint = { x: number; y: number };
@@ -24,7 +25,7 @@ export function flightControl(from: FlightPoint, to: FlightPoint): FlightPoint {
 }
 
 export function flightDuration(distance: number): number {
-  return Math.max(FLIGHT_MIN_MS, Math.min(FLIGHT_MAX_MS, 320 + distance * 0.9));
+  return Math.max(FLIGHT_MIN_MS, Math.min(FLIGHT_MAX_MS, FLIGHT_MIN_MS + Math.max(0, distance) * 0.04));
 }
 
 /** Point along the quadratic Bezier flight at eased progress `t`. */
@@ -68,16 +69,22 @@ export class Comet {
     }
   }
 
-  /** The comet sits on the Windows pointer, tip on tip and pointing the same way, so the two read as one cursor. */
+  /** Snaps the comet tip directly onto the Windows pointer with no easing. */
   follow(x: number, y: number, inside: boolean): void {
+    const wasVisible = this.visible;
+    const prevX = this.x;
+    const prevY = this.y;
     this.target = { x, y };
-    if (inside && !this.visible) {
-      this.x = this.target.x;
-      this.y = this.target.y;
+    this.x = x;
+    this.y = y;
+    this.angle = REST_ANGLE;
+    this.flight = null;
+    if (inside && !wasVisible) {
       this.trail = [];
+    } else if (inside && this.showTrail && Math.hypot(x - prevX, y - prevY) > 1) {
+      this.trail.push({ x, y, t: performance.now() });
     }
     this.visible = inside;
-    this.flight = null;
   }
 
   /** Flies the comet along a lifted quadratic Bezier to a pointed spot, then holds there until the cursor moves. */
@@ -146,12 +153,11 @@ export class Comet {
     this.drawTrail(g, now, c1, c2);
     g.save();
     g.translate(this.x, this.y);
-    g.rotate(this.angle + 0.75);
-    g.rotate(-0.12);
+    g.rotate(this.angle - REST_ANGLE);
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
-    const size = 1.4 * grow;
+    const size = COMET_BASE_SCALE * grow;
     g.scale(size, size);
-    g.fillStyle = c1;
+    g.fillStyle = cursorFill(g, c1, c2);
     roundedCursor(g);
     g.fill();
     g.strokeStyle = POINTER_OUTLINE;
@@ -171,9 +177,9 @@ export class Comet {
       g.strokeStyle = POINTER_OUTLINE;
       g.lineWidth = 1.4 / size;
       g.beginPath();
-      g.moveTo(2, 8);
-      g.lineTo(4, 10.2);
-      g.lineTo(7.5, 6.2);
+      g.moveTo(2.4, 8.2);
+      g.lineTo(4.2, 10.2);
+      g.lineTo(7.4, 6.4);
       g.stroke();
     }
     g.restore();
@@ -197,20 +203,34 @@ export class Comet {
   }
 }
 
-/** Arrow-cursor silhouette with rounded corners, tip at the origin. */
+/** The pointer's two-colour fill, running from its tip to its tail. */
+export function cursorFill(g: CanvasRenderingContext2D, from: string, to: string): CanvasGradient | string {
+  const fill = g.createLinearGradient?.(0, 0, 13.3, 16);
+  if (!fill) return from;
+  fill.addColorStop(0, from);
+  fill.addColorStop(1, to);
+  return fill;
+}
+
+/** Symmetric arrow-cursor vertices with the tip at the origin and equal wings (±28° around the inner notch). */
+export const CURSOR_VERTICES: readonly [number, number][] = [
+  [0, 0],
+  [0, 16],
+  [4.8, 9.0],
+  [13.3, 8.95],
+];
+
+/** Symmetric arrow-cursor silhouette with a crisp tip at the origin and softly rounded wings. */
 export function roundedCursor(g: CanvasRenderingContext2D): void {
-  const p = [
-    [0, 0],
-    [0, 15.5],
-    [4.3, 11.6],
-    [11.2, 11],
-  ];
+  const p = CURSOR_VERTICES;
+  const radii = [0.7, 1.6, 1.1, 1.6];
   g.beginPath();
   g.moveTo((p[0][0] + p[1][0]) / 2, (p[0][1] + p[1][1]) / 2);
   for (let i = 1; i <= p.length; i++) {
-    const a = p[i % p.length];
-    const b = p[(i + 1) % p.length];
-    g.arcTo(a[0], a[1], b[0], b[1], 2.2);
+    const idx = i % p.length;
+    const a = p[idx];
+    const b = p[(idx + 1) % p.length];
+    g.arcTo(a[0], a[1], b[0], b[1], radii[idx]);
   }
   g.closePath();
 }

@@ -316,7 +316,18 @@ impl TextToSpeech for LoadedVoice {
     }
 }
 
-static ENGINE: std::sync::Mutex<Option<(String, LoadedVoice)>> = std::sync::Mutex::new(None);
+static ENGINE: std::sync::Mutex<Option<(String, Instant, LoadedVoice)>> = std::sync::Mutex::new(None);
+
+/// Drops the cached TTS session if it has not been used for at least `max_idle`.
+pub(crate) fn unload_idle_tts(max_idle: std::time::Duration) -> bool {
+    let Ok(mut guard) = ENGINE.try_lock() else { return false };
+    let expired = guard.as_ref().is_some_and(|(_, last_used, _)| last_used.elapsed() >= max_idle);
+    if expired {
+        *guard = None;
+        return true;
+    }
+    false
+}
 
 /// Loads the chosen verified engine once per process and synthesizes one reply's units.
 pub(crate) fn synthesize_units(text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
@@ -338,7 +349,7 @@ pub(crate) fn synthesize_preview_for(model_id: &str, voice: Option<&str>, text: 
 fn synthesize_with(spec: crate::voice_models::ActiveModelSpec, voice: &str, text: &str, lang: &str) -> Result<SynthesizedSpeech, String> {
     let key = format!("{}|{:?}|{}|{}", spec.id, spec.source, voice, spec.root.display());
     let mut guard = crate::lock_recovering(&ENGINE);
-    let reload = guard.as_ref().is_none_or(|(current, _)| current != &key);
+    let reload = guard.as_ref().is_none_or(|(current, _, _)| current != &key);
     if reload {
         if spec.source == ModelSource::User {
             speech_model::validate_user_model("tts", &spec.root, &spec.hashes)?;
@@ -372,9 +383,10 @@ fn synthesize_with(spec: crate::voice_models::ActiveModelSpec, voice: &str, text
         if loaded.model_id() != spec.id.as_str() || loaded.source() != spec.source {
             return Err("Voice engine does not match the chosen model.".into());
         }
-        *guard = Some((key, loaded));
+        *guard = Some((key, Instant::now(), loaded));
     }
-    let (_, loaded) = guard.as_mut().ok_or("The voice engine could not be loaded.")?;
+    let (_, last_used, loaded) = guard.as_mut().ok_or("The voice engine could not be loaded.")?;
+    *last_used = Instant::now();
     let rate = loaded.sample_rate();
     let units = loaded.synthesize_units(text, lang)?;
     Ok(SynthesizedSpeech { rate, units })

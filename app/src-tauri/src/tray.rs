@@ -25,6 +25,11 @@ pub(crate) fn close_action(label: &str) -> CloseAction {
     }
 }
 
+/// Pure: minimizing Settings folds it back into the notch instead of minimizing to the taskbar.
+pub(crate) fn should_fold_on_minimize(label: &str, minimized: bool) -> bool {
+    label == "island" && minimized
+}
+
 pub(crate) fn listen_label(stopped: bool) -> &'static str {
     if stopped { "Start listening" } else { "Stop listening" }
 }
@@ -119,18 +124,31 @@ fn quit(app: &AppHandle) {
 }
 
 /// Prevents any window close from exiting Charlie; Settings folds back into the notch and onboarding hides.
+/// Overlay DPI changes flag the input loop to re-sync overlay positions and sizes.
 pub(crate) fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
-    api.prevent_close();
-    match close_action(window.label()) {
-        CloseAction::HideSettings => {
+    match event {
+        tauri::WindowEvent::ScaleFactorChanged { .. } if window.label().starts_with("overlay-") => {
+            crate::companion::mark_layout_dirty();
+        }
+        tauri::WindowEvent::Resized(_) if should_fold_on_minimize(window.label(), window.is_minimized().unwrap_or(false)) => {
+            let _ = window.unminimize();
             let _ = window.set_skip_taskbar(true);
             let _ = window.app_handle().emit_to(window.label(), "notch://settings-closed", ());
         }
-        CloseAction::HideWindow => {
-            let _ = window.hide();
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            match close_action(window.label()) {
+                CloseAction::HideSettings => {
+                    let _ = window.set_skip_taskbar(true);
+                    let _ = window.app_handle().emit_to(window.label(), "notch://settings-closed", ());
+                }
+                CloseAction::HideWindow => {
+                    let _ = window.hide();
+                }
+                CloseAction::KeepOpen => {}
+            }
         }
-        CloseAction::KeepOpen => {}
+        _ => {}
     }
 }
 
@@ -144,6 +162,14 @@ mod tests {
         assert_eq!(close_action("onboarding"), CloseAction::HideWindow);
         assert_eq!(close_action("livepill"), CloseAction::KeepOpen);
         assert_eq!(close_action("overlay-0"), CloseAction::KeepOpen);
+    }
+
+    #[test]
+    fn minimizing_settings_folds_to_the_notch() {
+        assert!(should_fold_on_minimize("island", true));
+        assert!(!should_fold_on_minimize("island", false));
+        assert!(!should_fold_on_minimize("onboarding", true));
+        assert!(!should_fold_on_minimize("livepill", true));
     }
 
     #[test]

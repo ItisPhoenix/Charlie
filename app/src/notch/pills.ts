@@ -35,12 +35,13 @@ const micPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="non
 const screenIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM10 9v4M14 9v4"></path></svg>`;
 const screenPausedIcon = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v12H3zM4 4l16 16"></path></svg>`;
 const MARK_PATH = "M6.2 3.6c0-.9 1-1.4 1.7-.8l11 9.4c.7.6.3 1.7-.6 1.8l-4.6.4c-.4 0-.7.2-.9.5l-2.6 3.9c-.5.8-1.7.4-1.8-.5z";
-const pointerIcon = `<svg class="pointer-mark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="${MARK_PATH}" fill="var(--brand-highlight)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
+const pointerIcon = `<svg class="pointer-mark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><defs><linearGradient id="charlie-aurora" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4b5fd"></stop><stop offset="1" stop-color="#a5f3d0"></stop></linearGradient></defs><path d="${MARK_PATH}" fill="url(#charlie-aurora)" stroke="var(--brand-highlightInk)" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"></path></svg>`;
 const pauseIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"></path></svg>`;
 const quietPauseIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"></path></svg>`;
 const quietPlayIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>`;
-const killIcon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>`;
-const lockIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 11V8a6 6 0 0 1 12 0v3M5 11h14v10H5z"></path></svg>`;
+/** Stop: the red square crossed by a red-pencil slash. */
+const killIcon = `<span class="stop-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="1.2" fill="currentColor"></rect></svg></span>`;
+const handIcon = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v5"></path><path d="M14 10V4a2 2 0 0 0-4 0v6"></path><path d="M10 10.5V6a2 2 0 0 0-4 0v8"></path><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path></svg>`;
 
 /** Whether an output label names earphones or speakers. */
 export function outputKind(output?: string): "earphones" | "speakers" {
@@ -113,7 +114,7 @@ export function liveButtonsHtml(state: Extract<NotchState, { kind: "listen" }>, 
     screenBtn +
     // Quiet Pause toggles to Resume without ending always listening; the x button is the real Stop.
     `<button type="button" class="pill-quiet cbtn" data-action="live-quiet-toggle" aria-label="${paused ? "Resume listening" : "Pause listening"}" title="${paused ? "Resume listening" : "Pause listening"}">${paused ? quietPlayIcon : quietPauseIcon}<span>${paused ? "Resume" : "Pause"}</span></button>` +
-    `<button type="button" class="pill-kill cbtn" data-action="listening-stop" aria-label="Stop listening" title="Stop listening">${killIcon}</button>`
+    `<button type="button" class="pill-kill cbtn" data-action="listening-stop" aria-label="Stop listening" title="Stop listening">${killIcon}<span>Stop</span></button>`
   );
 }
 
@@ -127,7 +128,7 @@ function listenHtml(state: Extract<NotchState, { kind: "listen" }>, opts: PillOp
     const aria = `${label}${toGemini}${screenPaused ? " · Screen paused" : ""}${output ? ` · Output: ${output}` : ""}`;
     return (
       `<div class="pill-card pill-live${paused ? " is-paused" : ""}${screenPaused ? " is-screen-paused" : ""}" role="status" aria-label="${attr(aria)}">` +
-      `<div class="pill-row"><span class="pill-orb" aria-hidden="true">${pointerIcon}</span><span class="pill-label">${paused ? esc(label) : `<span class="hl">${esc(label)}</span>`}</span>` +
+      `<div class="pill-row"><span class="pill-dot" aria-hidden="true"></span><span class="pill-label">${paused ? esc(label) : `<span class="hl">${esc(label)}</span>`}</span><span class="pill-sep" aria-hidden="true"></span>` +
       liveButtonsHtml(state, opts) +
       `</div></div>`
     );
@@ -173,7 +174,7 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
   if (state.kind === "idle") return null;
   const captions = opts.captions ?? "notch";
   const width = pillWidth(state, captions);
-  const height = state.kind === "hand" ? HAND_SIZE.height : PILL_HEIGHT;
+  const height = state.kind === "hand" && !state.collapsed ? HAND_SIZE.height : PILL_HEIGHT;
 
   if (state.kind === "listen") return { width, height, html: listenHtml(state, { ...opts, captions }) };
   if (state.kind === "speak") return { width, height, html: speakingHtml(state, { ...opts, captions }) };
@@ -198,13 +199,21 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
   }
   if (state.kind === "hand") {
     const title = state.resume ? "Paused" : "Your turn";
+    if (state.collapsed) {
+      return {
+        width,
+        height,
+        html:
+          `<button type="button" class="pill-card pill-hand pill-hand-collapsed" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}" title="${attr(state.caption)}">` +
+          `${handIcon}<span class="hand-copy"><b>${title}</b></span></button>`,
+      };
+    }
     return {
       width,
       height,
       html:
         `<button type="button" class="pill-card pill-hand" data-action="hand" aria-label="${attr(`${title}: ${state.caption}`)}" title="${attr(state.caption)}">` +
-        `<span class="hand-badge" aria-hidden="true">${lockIcon}</span>` +
-        `<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></button>`,
+        `${handIcon}<span class="hand-copy"><b>${title}</b><span>${esc(state.caption)}</span></span></button>`,
     };
   }
   if (state.kind === "paused") {

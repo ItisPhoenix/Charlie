@@ -6,9 +6,8 @@ import { describe, expect, it } from "vitest";
 import { endpointUrlVisible } from "../src/settings/brainUrl";
 import { AudioOutputControl } from "../src/settings/AudioOutputControl";
 import {
+  withCurrent,
   AUDIO_OUTPUT_OPTIONS,
-  BRAIN_HINTS,
-  BRAIN_OPTIONS,
   CLI_APP_OPTIONS,
   CLOSED_STYLE_OPTIONS,
   CONTROL_MODE_OPTIONS,
@@ -25,15 +24,14 @@ import {
   audioOutputSetting,
   brainEndpointKind,
   brainProvider,
-  clickCheckNote,
   controlModeNote,
   formatLatency,
   HINDSIGHT_BUDGET_OPTIONS,
   HINDSIGHT_MEMORY_MODE_OPTIONS,
-  hindsightStatusLine,
+  isCliProviderId,
   joinTags,
   listenLineFor,
-  localAppHint,
+  savedKeyPlaceholder,
   splitTags,
   tryCopy,
   voiceSourceHint,
@@ -80,12 +78,18 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain('aria-label="Mode"');
     expect(brainForm).not.toContain("setMode(");
     expect(brainForm).not.toContain("brainKind: BrainKind");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("On this PC");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("Online");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("Gemini Live");
-    expect(brainForm).toContain("Coding apps as the brain");
+    expect(brainForm).toContain("On this PC");
+    expect(brainForm).toContain("Online");
+    expect(brainForm).toContain("Sign-in apps");
+    expect(brainForm).toContain('title="Classic"');
+    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('cli_models');
+    expect(settingsShell).toContain('charlie.settings.page');
+    expect(islandPage).toContain('label="Ambient mode"');
+    expect(brainForm).toContain('label="Source"');
+    expect(brainForm).not.toContain("Coding apps as the brain");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
-    expect(brainForm).toMatch(/brainKind:\s*next\.kind/);
+    expect(brainForm).toMatch(/brainKind:\s*nextKind/);
     expect(brainForm).toMatch(/invoke\("brain_save"/);
     expect(brainForm).toContain("brain_kind");
     expect(brainForm).not.toMatch(/invoke\("brain_save",\s*\{[^}]*\bmode\b/);
@@ -100,21 +104,23 @@ describe("brain kind settings", () => {
   });
 
   it("brain_choice_sets_brain_kind", () => {
-    expect(BRAIN_OPTIONS.map((option) => option.label)).toEqual(["On this PC", "Online", "Gemini Live"]);
-    expect(BRAIN_OPTIONS.map((option) => option.value)).toEqual(["local", "cloud", "gemini_live"]);
-    expect(BRAIN_HINTS.local).toBe("Private and free. Uses an app like LM Studio or Ollama.");
-    expect(BRAIN_HINTS.cloud).toBe("Pick from 26 services. You need a key from that service.");
-    expect(BRAIN_HINTS.gemini_live).toBe("Talks back fast and sees your screen. Needs a Gemini key.");
     expect(LOCAL_APPS.map((option) => option.label)).toEqual(["LM Studio", "Ollama", "Other"]);
-    expect(brainForm).toMatch(/Segmented label="Brain"[^>]*value=\{displayKind\}[^>]*options=\{BRAIN_OPTIONS\}/);
-    expect(brainForm).toMatch(/setKind\(next\)/);
+    expect(brainForm).not.toContain("BRAIN_OPTIONS");
+    expect(brainForm).toContain("sourceOptions");
+    expect(brainForm).toContain("savedKeyPlaceholder");
+    expect(brainForm).not.toContain("3f9a");
+    expect(brainForm).not.toContain("a71c");
+    expect(savedKeyPlaceholder("xyz")).toBe("•••xyz");
+    expect(withCurrent([{ value: "a", label: "a" }], "old").map((option) => option.value)).toEqual(["old", "a"]);
+    expect(withCurrent([{ value: "a", label: "a" }], "a")).toHaveLength(1);
+    expect(savedKeyPlaceholder(null)).toBe("•••");
+    expect(savedKeyPlaceholder(undefined)).toBe("•••");
     expect(brainApi).toMatch(/brainKind:\s*view\.brain_kind/);
-    expect(localAppHint("lmstudio")).toBe("Models loaded in LM Studio");
   });
 
   it("live model picker is fetched and can be refreshed", () => {
     expect(brainForm).toContain("const fetchLiveModels");
-    expect(brainForm).toMatch(/invoke<string\[\]>\("live_models", \{ baseUrl: GEMINI_OPENAI_URL, key: key \|\| null \}\)/);
+    expect(brainForm).toMatch(/invoke<string\[\]>\("live_models", \{ baseUrl: GEMINI_OPENAI_URL, key: cleanKey \|\| null \}\)/);
     expect(brainForm).toContain("setLiveModels(list)");
     expect(brainForm).toMatch(/<Row label="Model">[\s\S]*?<Select bare label="Model" value=\{liveModel\} options=\{liveOptions\}/);
     expect(brainForm).toContain('aria-label="Refresh the model list"');
@@ -131,29 +137,39 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain("liveLanguage");
     expect(brainForm).not.toContain('label="Language"');
     expect(brainApi).not.toContain("liveLanguage");
-    expect(brainForm).toContain('title="Gemini Live only"');
+    expect(brainForm).toContain('title="Classic"');
+    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('cli_models');
+    expect(settingsShell).toContain('charlie.settings.page');
+    expect(islandPage).toContain('label="Ambient mode"');
+    expect(brainForm).toContain("LIVE_PROVIDERS");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
-    expect(brainForm).toContain("Coding apps as the brain");
+    expect(brainForm).not.toContain("Coding apps as the brain");
   });
 
   it("gemini_live_backup_reuses_classic_fields_and_cli_provider", () => {
     expect(brainProvider("gemini_live", "cli", "claude")).toBe("claude");
     expect(brainProvider("gemini_live", "cli", "codex")).toBe("codex");
+    expect(brainProvider("gemini_live", "cli", "antigravity")).toBe("antigravity");
     expect(brainProvider("gemini_live", "cloud", "claude")).toBe("compatible");
     expect(brainProvider("gemini_live", "local", "claude")).toBe("compatible");
     expect(brainProvider("gemini_live", null, "claude")).toBe("compatible");
     expect(brainProvider("cli", null, "claude")).toBe("claude");
-    expect(brainForm).toMatch(/provider:\s*brainProvider\(kind, backupBrain, cliProvider\)/);
-    expect(brainForm).toMatch(/provider:\s*brainProvider\(view\.brain_kind, loadedBackupBrain, loadedCli\)/);
-    expect(brainForm).toMatch(/const localFields = \(/);
-    expect(brainForm).toMatch(/const cloudFields = \(/);
-    expect(brainForm).toMatch(/\{displayKind === "local" && localFields\}/);
-    expect(brainForm).toMatch(/\{displayKind === "cloud" && cloudFields\}/);
-    expect(brainForm).toMatch(/label="Long tasks and backup"[\s\S]*\{backupBrain === "local" && localFields\}[\s\S]*\{backupBrain === "cloud" && cloudFields\}[\s\S]*\{backupBrain === "cli" &&/);
-    expect(brainForm).toMatch(/<Field label="Model" hint=\{`\$\{appName\} · empty uses the app's default`\} value=\{cliModel\} onChange=\{setCliModel\}/);
-    expect(CLI_APP_OPTIONS.map((option) => option.value)).toEqual(["codex", "claude"]);
-    expect(brainForm).toMatch(/<Segmented label="App"[^>]*options=\{CLI_APP_OPTIONS\}/);
-    expect(brainForm).toContain('hint="Also picks the app for a Gemini Live backup"');
+    expect(brainForm).toMatch(/provider:\s*brainProvider\(effectiveKind, effectiveBackup, cliProvider\)/);
+    expect(brainForm).toMatch(/textKind === "local"/);
+    expect(brainForm).toMatch(/textKind === "cloud"/);
+    expect(brainForm).toMatch(/textKind === "cli"/);
+    expect(CLI_APP_OPTIONS.map((option) => [option.value, option.label])).toEqual([
+      ["codex", "ChatGPT (Codex)"],
+      ["claude", "Claude Code"],
+      ["antigravity", "Antigravity"],
+      ["grok", "Grok"],
+      ["copilot", "GitHub Copilot"],
+    ]);
+    expect(isCliProviderId("copilot")).toBe(true);
+    expect(isCliProviderId("unknown")).toBe(false);
+    expect(brainForm).toContain("installedClis");
+    expect(brainForm).not.toContain("not installed");
   });
 
   it("gemini_live_backup_saves_endpoint_fields_without_touching_live", () => {
@@ -162,11 +178,23 @@ describe("brain kind settings", () => {
     expect(brainEndpointKind("gemini_live", "cli")).toBe("gemini_live");
     expect(brainEndpointKind("gemini_live", null)).toBe("gemini_live");
     expect(brainEndpointKind("cloud", "local")).toBe("cloud");
-    expect(brainForm).toContain("brainEndpointKind(next.kind, next.backupBrain)");
+    expect(brainForm).toContain("brainEndpointKind(nextKind, nextBackup)");
     expect(brainForm).toMatch(/key: typedKey \|\| null/);
     expect(brainForm).toMatch(/liveKey: typedLive \|\| null/);
     expect(brainForm).toMatch(/providerId: next\.providerId/);
-    expect(brainForm).toMatch(/displayKind === "gemini_live"[\s\S]*live_models[\s\S]*liveKey\.trim/);
+    expect(brainForm).toMatch(/live_models/);
+    expect(brainForm).toMatch(/liveKey/);
+  });
+
+  it("pointer_model_group_saves_and_tests_keylessly", () => {
+    expect(brainForm).not.toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('placeholder="http://127.0.0.1:1234/v1"');
+    expect(advancedPage).toContain('placeholder="google/gemma-4-e2b"');
+    expect(advancedPage).toContain('invoke<Ping>("pointer_model_test"');
+    expect(advancedPage).toContain("pointerUrl, pointerModel");
+    expect(brainApi).toContain('pointerUrl: view.pointer_url ?? ""');
+    expect(brainApi).toContain('pointerModel: view.pointer_model ?? ""');
   });
 });
 
@@ -224,7 +252,7 @@ describe("listening style settings", () => {
   });
 
   it("listening_controls_use_plain_language", () => {
-    const listenBlock = JSON.stringify({ LISTEN_OPTIONS, LIVE_SILENCE_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SCREEN_OPTIONS, hints: Object.values(BRAIN_HINTS) });
+    const listenBlock = JSON.stringify({ LISTEN_OPTIONS, LIVE_SILENCE_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SCREEN_OPTIONS });
     expect(listenBlock).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
     expect(voicePage + brainForm).not.toMatch(/label="[^"]*\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
   });
@@ -288,21 +316,23 @@ describe("Ink settings pages", () => {
     for (const command of ['"tinyfish_save"', '"tinyfish_test"', '"tinyfish_status"', '"tinyfish_disconnect"', '"hermes_save"', '"hermes_test"', '"hermes_disconnect"', '"hindsight_connect"', '"hindsight_test"', '"hindsight_disconnect"', '"hindsight_status"']) {
       expect(connectionsPage).toContain(command);
     }
-    expect(connectionsPage).toContain("formatLatency");
     expect(connectionsPage).toContain('label="TinyFish key"');
     expect(connectionsPage).toContain('label="Hand long tasks to Hermes"');
+    expect(connectionsPage).toContain("savedKeyPlaceholder");
+    expect(connectionsPage).toContain("StatusChip");
     expect(connectionsPage).toMatch(/hindsight_connect", \{ endpoint: hindsightEndpoint, bank: hindsightBank, key: hindsightKey \}/);
     expect(brainForm).toContain('invoke<Ping>("brain_ping"');
     expect(brainForm).toContain('invoke<Ping>("cli_ping"');
-    expect(brainForm).toContain("Works · ${formatLatency(testMs)}");
-    expect(connectionsPage).toContain("Works · ${formatLatency(saved.ms ?? 0)}");
+    expect(brainForm).toContain("StatusChip");
+    expect(connectionsPage).toContain("ms: saved.ms");
+    expect(connectionsPage).toContain("ms: saved.ms");
+    expect(connectionsPage).toContain("ms: result.ms");
   });
 
   it("hindsight_connections_ui_has_shared_bank_choices_and_advanced", () => {
     for (const command of ['"hindsight_upload"', '"hindsight_remove_key"', '"hindsight_save_settings"']) {
       expect(connectionsPage).toContain(command);
     }
-    expect(connectionsPage).toContain('hindsightStatusLine(hindsight?.connected, hindsight?.bank, hindsight?.pending)');
     expect(connectionsPage).toContain("Facts ${counts.facts}");
     expect(connectionsPage).toContain("Upload all");
     expect(connectionsPage).toContain("Facts + prefs only");
@@ -322,16 +352,14 @@ describe("Ink settings pages", () => {
     ]);
     expect(splitTags(" charlie, , team ")).toEqual(["charlie", "team"]);
     expect(joinTags(["charlie", "team"])).toBe("charlie, team");
-    expect(hindsightStatusLine(true, "my-bank", 2)).toBe("Connected · my-bank · 2 pending");
-    expect(hindsightStatusLine(true, "my-bank", 0)).toBe("Connected · my-bank · 0 pending");
-    expect(hindsightStatusLine(false, null, 0)).toBe("Not connected");
   });
 
   it("settings_has_ten_pages_in_order", () => {
     expect(PAGES.map((page) => page.id)).toEqual(["brain", "voice", "control", "island", "downloads", "shortcuts", "connections", "advanced", "diagnostics", "about"]);
     expect(PAGES.map((page) => page.name)).toEqual(["Brain", "Voice", "Control", "Island", "Downloads", "Shortcuts", "Connections", "Advanced", "Diagnostics", "About"]);
     expect(PAGES.find((page) => page.id === "connections")?.line).toBe("Web search, Hermes and Hindsight memory.");
-    expect(PAGES.find((page) => page.id === "advanced")?.line).toBe("Click check and routines.");
+    expect(PAGES.find((page) => page.id === "advanced")?.line).toBe("");
+    expect(PAGES.find((page) => page.id === "shortcuts")?.line).toBe("");
     expect(settingsShell).toContain("PAGES.map");
     for (const page of ["BrainPage", "VoicePage", "ControlPage", "IslandPage", "DownloadsPage", "ShortcutsPage", "ConnectionsPage", "AdvancedPage", "DiagnosticsPage", "AboutPage"]) {
       expect(settingsShell).toContain(page);
@@ -351,9 +379,7 @@ describe("Ink settings pages", () => {
       "How Charlie uses your mouse and keyboard.",
       "The notch, the island and where text shows.",
       "Other models Charlie runs on this PC.",
-      "Keys that work anywhere.",
       "Web search, Hermes and Hindsight memory.",
-      "Click check and routines.",
       "Help when something is not working.",
       "Version, updates and the welcome tour.",
       "Holding Ctrl+Alt talks in all three.",
@@ -363,20 +389,12 @@ describe("Ink settings pages", () => {
       "Added by you, not checked by Charlie.",
       "Notch, island, Settings and cursor chat",
       "Closed style",
-      "Clock or a thin line while closed",
+      "Ambient mode",
       "Bigger player when music plays",
-      "Wider island and bigger artwork while music plays",
       "The soft tail behind Charlie's cursor",
       "The last 50, on this PC",
       "Search installed apps",
       "Speech and voice models are in Voice. Charlie is MIT, and each model keeps its own licence.",
-      "Works in every listening style",
-      "The last 50 answers",
-      "Stops speaking and acting",
-      "Off by default. Without it, Charlie stops after a few steps and tells you what is left.",
-      "Runs your saved routines while you work",
-      "Check before every click",
-      "A small model on this PC makes sure Charlie clicks the right thing",
       "Only counts are saved, never pictures of your screen.",
       "Copy them into a bug report",
       "Draws a box around every item Charlie can click",
@@ -416,7 +434,6 @@ describe("Ink settings pages", () => {
     ];
     for (const copy of expected) expect(settingsCopy, copy).toContain(copy);
     expect(tryCopy("wake").line).toBe('Say: "Hey Charlie, what is on my screen?"');
-    expect(clickCheckNote(true, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Nothing leaves your PC.");
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
   });
 
@@ -430,12 +447,14 @@ describe("Ink settings pages", () => {
     expect(controlPage).toContain('invoke<BehaviorView>("behavior_save"');
     expect(islandPage).toContain('invoke("ui_prefs_save"');
     expect(connectionsPage).toContain("saveDelegate");
-    expect(advancedPage).toContain("saveJudge");
+    expect(advancedPage).not.toContain("saveJudge");
     expect(advancedPage).not.toContain("saveDelegate");
     expect(advancedPage).not.toContain("Hand long tasks to Hermes");
     expect(advancedPage).not.toContain("Coding apps as the brain");
-    expect(advancedPage).toContain('title="Click check"');
-    expect(advancedPage).toContain('title="Routines"');
+    expect(advancedPage).not.toContain('title="Click check"');
+    expect(advancedPage).not.toContain('title="Routines"');
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Startup"');
     expect(diagnosticsPage).toContain('invoke("ui_prefs_save"');
     expect(settingsShell).toContain("markSaved");
     expect(settingsShell).toMatch(/1500/);
@@ -445,7 +464,7 @@ describe("Ink settings pages", () => {
       expect(source).not.toMatch(/>\s*Save\s*</);
       expect(source).not.toMatch(/label="Save"/);
     }
-    expect(brainForm).toContain("Test");
+    expect(advancedPage).toContain("Test");
   });
 
   it("read_only_rows_are_sentences", () => {
@@ -466,8 +485,9 @@ describe("Ink settings pages", () => {
       .split("\n")
       .filter((line) => !/^[a-z0-9_-]+$/.test(line.trim()))
       .join("\n")
-      .replaceAll("Silero VAD", "");
-    expect(copy).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
+      .replaceAll("Silero VAD", "")
+      .replaceAll('"Classic"', "");
+    expect(copy).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Realtime|judge|ONNX)\b/i);
     const downloadsRust = readFileSync(path.join(appRoot, "src-tauri", "src", "downloads.rs"), "utf8");
     const catalog = downloadsRust.slice(downloadsRust.indexOf("const CATALOG"), downloadsRust.indexOf("pub(crate) fn catalog"));
     const displayFields = catalog
@@ -496,7 +516,7 @@ describe("Ink settings pages", () => {
     expect(contrast("#8a877f", "#18181a")).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#8a877f", "#202023")).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#67635b", "#f6f3ec")).toBeGreaterThanOrEqual(4.5);
-    expect(contrast("#1a1a1a", "#ffd84d")).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#1a1a1a", "#c4b5fd")).toBeGreaterThanOrEqual(4.5);
     expect(onboardingCss + settingsCss).toContain("var(--ink-pFg2)");
   });
 
@@ -528,25 +548,24 @@ describe("island and advanced settings", () => {
     const notch = read("src/notch/notch.ts");
     expect(notch).toContain('shape.dataset.surface = next.glassNotch ? "glass" : "solid"');
     expect(notch).toContain('surface: prefs.glassNotch ? "glass" : "solid"');
-    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(inkTokens).toContain("--ink-glassBg: rgba(24,24,26,.72);");
-    expect(inkTokens).toContain("--ink-glassBorder: rgba(244,241,234,.24);");
-    expect(inkTokens).toContain("--ink-glassHi: rgba(255,255,255,.10);");
-    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
-    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(255,255,255,\.80\);/);
-    expect(themeCss).toContain("backdrop-filter: blur(22px) saturate(140%);");
-    expect(themeCss).toContain("html[data-glass=\"true\"] .ui-kit-item:not(.ui-kit-object3d)");
-    expect(themeCss).not.toContain("saturate(160%)");
+    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(inkTokens).toContain("--ink-glassBg: rgba(22,22,28,.70);");
+    expect(inkTokens).toContain("--ink-glassBorder: rgba(244,241,234,.22);");
+    expect(inkTokens).toContain("--ink-glassHi: rgba(255,255,255,.16);");
+    expect(inkTokens).toContain("--ink-glassBlur: blur(28px) saturate(160%);");
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.72\);/);
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(26,26,26,\.14\);/);
+    expect(themeCss).toContain("backdrop-filter: var(--ink-glassBlur);");
   });
 
   it("glass_light_keeps_body_and_muted_text_readable", () => {
-    const paperGlass = composite([246, 243, 236], 0.86, "#14161f");
+    const paperGlass = composite([246, 243, 236], 0.72, "#14161f");
     expect(contrast("#1a1a1a", paperGlass)).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#33302b", paperGlass)).toBeGreaterThanOrEqual(4.5);
-    const graphiteGlass = composite([24, 24, 26], 0.72, "#ffffff");
+    const graphiteGlass = composite([22, 22, 28], 0.70, "#ffffff");
     expect(contrast("#f4f1ea", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#dedad0", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
   });
@@ -558,10 +577,11 @@ describe("island and advanced settings", () => {
     ]);
     const look = /<Group title="Look">([\s\S]*?)<\/Group>/.exec(islandPage)?.[1] ?? "";
     expect(look).not.toBe("");
-    expect((look.match(/<(Segmented|Toggle)\b/g) ?? []).length).toBe(3);
+    expect((look.match(/<(Segmented|Toggle)\b/g) ?? []).length).toBe(4);
     expect(look).toContain('label="Closed style"');
     expect(look).toContain("CLOSED_STYLE_OPTIONS");
     expect(look).toContain('label="Glass"');
+    expect(look).toContain('label="Ambient mode"');
     expect(look).toContain('label="Bigger player when music plays"');
     expect(look).not.toContain("Minimized");
     expect(look).not.toContain("Expanded media player");
@@ -588,22 +608,15 @@ describe("island and advanced settings", () => {
     expect(themeCss + inkTokens).toBeTruthy();
   });
 
-  it("click_check_maps_judge_enabled", () => {
-    expect(advancedPage).toMatch(/label="Check before every click"/);
-    expect(advancedPage).toMatch(/judgeEnabled:\s*next/);
-    expect(advancedPage).toContain('invoke<BehaviorView>("behavior_save"');
-    expect(advancedPage).toContain("judge_enabled");
-    expect(advancedPage).toContain("Click check");
-  });
-
-  it("privacy_note_only_for_local_brain", () => {
-    expect(clickCheckNote(true, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Nothing leaves your PC.");
-    expect(clickCheckNote(false, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Laya runs on this PC.");
-    expect(clickCheckNote(false, true)).not.toContain("Nothing leaves your PC.");
-    expect(clickCheckNote(true, false)).toBe("Charlie clicks without a second check. It may click the wrong thing more often.");
-    expect(advancedPage).toContain("clickCheckNote(localBrain, judge)");
-    expect(advancedPage).toContain('brain?.brain_kind === "local"');
-    expect(advancedPage).toMatch(/tone=\{judge \? "info" : "warn"\}/);
+  it("advanced_page_has_pointer_model_and_startup_only", () => {
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Startup"');
+    expect(advancedPage).not.toContain('title="Click check"');
+    expect(advancedPage).not.toContain('title="Routines"');
+    expect(advancedPage).not.toContain("judge_enabled");
+    expect(shortcutsPage).not.toContain("hint=");
+    expect(shortcutsPage).not.toContain("Keys that work anywhere.");
+    expect(shortcutsPage).toContain('extra="drag"');
   });
 
   it("diagnostics_logs_are_wired", () => {
@@ -629,8 +642,6 @@ function visibleStrings(source: string): string {
 
 function collectHints(): string[] {
   const hints: string[] = [
-    ...Object.values(BRAIN_HINTS),
-    localAppHint("lmstudio"),
     "Kept on this PC",
     "26 to choose from",
     "Shown in your app",
@@ -671,6 +682,37 @@ function collectHints(): string[] {
   hints.push(...hintAttrs, "Hears \"Hey Charlie\" on this PC.");
   return hints;
 }
+
+describe("owner regression fixes", () => {
+  it("voice_page_refreshes_brain_kind_live_when_changed", () => {
+    expect(voicePage).toContain("BRAIN_CHANGED_EVENT");
+    expect(voicePage).toContain('listenEvent<unknown>("capabilities://changed"');
+    expect(brainForm).toContain("notifyBrainChanged(");
+    expect(voicePage).toContain('const live = brain?.brain_kind === "gemini_live";');
+  });
+
+  it("settings_render_from_cache_without_auto_testing_connections_on_open", () => {
+    expect(settingsShell).toContain("readCachedUiPrefs");
+    expect(islandPage).toContain("readCachedUiPrefs");
+    expect(voicePage).toContain("readCachedVoiceModels");
+    expect(voicePage).toContain("readCachedBrainSettings");
+    expect(brainForm).toContain("readCachedConnection");
+    expect(connectionsPage).toContain("readCachedConnection");
+    // Connections page never invokes tests inside its initial mount effect.
+    const mountBlock = connectionsPage.slice(connectionsPage.indexOf("useEffect(() => {"), connectionsPage.indexOf("const saveDelegate"));
+    expect(mountBlock).not.toContain('"tinyfish_test"');
+    expect(mountBlock).not.toContain('"hermes_test"');
+    expect(mountBlock).not.toContain('"hindsight_test"');
+  });
+
+  it("opening_settings_closes_the_island_and_hiding_clears_hover", () => {
+    const notch = read("src/notch/notch.ts");
+    const openFn = notch.slice(notch.indexOf("const openSettings = ()"), notch.indexOf("const closeSettings = ()"));
+    expect(openFn).toContain("island.close();");
+    const islandSrc = read("src/island/island.ts");
+    expect(islandSrc).toMatch(/if \(mode === "hidden"\)\s*\{[^}]*this\.hover = false;/);
+  });
+});
 
 function channel(value: number): number {
   const normalized = value / 255;

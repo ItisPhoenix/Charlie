@@ -23,6 +23,23 @@ const GEOMETRY_REFRESH: Duration = Duration::from_secs(2);
 static TEXT_OPEN: AtomicBool = AtomicBool::new(false);
 /// The generation of the question that has acted on the PC (0: none); Esc stops it until that question ends.
 static ACTING: AtomicU64 = AtomicU64::new(0);
+/// Active Classic local TTS player, so Esc and voice barge-in silence it immediately.
+static ACTIVE_TTS: Mutex<Option<(u64, Arc<crate::speech::SpeechPlayer>)>> = Mutex::new(None);
+static ACTIVE_TTS_PLAYING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_speaking_local() -> bool {
+    ACTIVE_TTS_PLAYING.load(Ordering::Acquire)
+}
+
+/// Immediately silences any active Classic local TTS playback and returns true if something was stopped.
+pub(crate) fn stop_active_tts() -> bool {
+    ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+    if let Some((_, player)) = crate::lock_recovering(&ACTIVE_TTS).take() {
+        player.stop();
+        return true;
+    }
+    false
+}
 
 pub(crate) fn acting(generation: u64) {
     ACTING.store(generation, Ordering::Release);
@@ -78,6 +95,14 @@ static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 /// Per overlay, the CSS-pixel boxes of its open chat card and next-step pills; the input loop takes the pointer only while the cursor is over one.
 static POINTER_CAPTURE: Mutex<Vec<(String, Vec<Region>)>> = Mutex::new(Vec::new());
 static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
+type MonitorLayoutEntry = (i32, i32, u32, u32, u64);
+static LAST_LAYOUT: Mutex<Vec<MonitorLayoutEntry>> = Mutex::new(Vec::new());
+static LAYOUT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Flags overlay geometry for immediate re-sync on the input loop (used by ScaleFactorChanged).
+pub(crate) fn mark_layout_dirty() {
+    LAYOUT_DIRTY.store(true, Ordering::Release);
+}
 static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
 /// Once per Gemini Live disconnect period, the backup notice is spoken.
 static BACKUP_NOTICE: Mutex<crate::brain::adapter::DisconnectNotice> = Mutex::new(crate::brain::adapter::DisconnectNotice::new());
@@ -179,27 +204,82 @@ pub struct Region {
     pub height: f64,
 }
 
+fn build_overlay_window(app: &AppHandle, label: &str, monitor: &tauri::Monitor) -> tauri::Result<bool> {
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .title("Charlie")
+        .transparent(true)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()?;
+    window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
+    window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
+    use crate::platform::traits::{backend, OverlayExclude};
+    Ok(OverlayExclude::exclude_window(backend(), &window))
+}
+
+fn monitor_layout(monitors: &[tauri::Monitor]) -> Vec<MonitorLayoutEntry> {
+    monitors
+        .iter()
+        .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height, m.scale_factor().to_bits()))
+        .collect()
+}
+
+/// Resizes existing overlays and adds/removes windows when monitors or DPI change.
+fn sync_overlays(app: &AppHandle, force: bool) {
+    let Ok(monitors) = app.available_monitors() else { return };
+    let layout = monitor_layout(&monitors);
+    {
+        let mut last = crate::lock_recovering(&LAST_LAYOUT);
+        if !force && *last == layout {
+            return;
+        }
+        *last = layout;
+    }
+    let mut topology_changed = false;
+    let mut built_excluded = true;
+    let mut built_any = false;
+    for (index, monitor) in monitors.iter().enumerate() {
+        let label = format!("overlay-{index}");
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y));
+            let _ = window.set_size(overlay_size(monitor.size().width, monitor.size().height));
+        } else if let Ok(excluded) = build_overlay_window(app, &label, monitor) {
+            built_excluded &= excluded;
+            built_any = true;
+            topology_changed = true;
+        }
+    }
+    for (label, window) in app.webview_windows() {
+        let Some(index) = label.strip_prefix("overlay-").and_then(|s| s.parse::<usize>().ok()) else { continue };
+        if index >= monitors.len() {
+            let _ = window.destroy();
+            topology_changed = true;
+        }
+    }
+    if built_any {
+        let current = crate::platform::screen_capture::overlay_capture_excluded();
+        crate::platform::screen_capture::set_overlay_capture_state(true, current && built_excluded);
+    }
+    if topology_changed {
+        #[cfg(windows)]
+        keep_on_top(app);
+    }
+}
+
 /// Creates one overlay per monitor and starts the input thread.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    let monitors = app.available_monitors()?;
     let mut all_excluded = true;
-    for (index, monitor) in app.available_monitors()?.iter().enumerate() {
+    for (index, monitor) in monitors.iter().enumerate() {
         let label = format!("overlay-{index}");
-        let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .title("Charlie")
-            .transparent(true)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(false)
-            .focused(false)
-            .visible(false)
-            .build()?;
-        window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
-        window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
-        use crate::platform::traits::{backend, OverlayExclude};
-        all_excluded &= OverlayExclude::exclude_window(backend(), &window);
+        all_excluded &= build_overlay_window(app, &label, monitor)?;
     }
+    *crate::lock_recovering(&LAST_LAYOUT) = monitor_layout(&monitors);
     crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
     refresh_overlays(app);
     let input_app = app.clone();
@@ -340,13 +420,16 @@ fn input_loop(app: AppHandle) {
     let mut gesture = Gesture::Idle;
     let mut captured: HashMap<String, bool> = HashMap::new();
     let mut owner: Option<String> = None;
-    let mut last_cursor = None;
+    let mut last_cursor: Option<(i32, i32)> = None;
     let mut last_refresh = Instant::now();
     let mut last_debug = Instant::now();
     let mut last_debug_gen: Option<u64> = None;
     let mut esc_was = false;
     loop {
-        if last_refresh.elapsed() >= GEOMETRY_REFRESH {
+        let tick = Instant::now();
+        let dirty = LAYOUT_DIRTY.swap(false, Ordering::AcqRel);
+        if dirty || last_refresh.elapsed() >= GEOMETRY_REFRESH {
+            sync_overlays(&app, dirty);
             refresh_overlays(&app);
             last_refresh = Instant::now();
         }
@@ -359,10 +442,17 @@ fn input_loop(app: AppHandle) {
         }
         let cursor = cursor_position();
         if let Some((x, y)) = cursor.filter(|_| cursor != last_cursor) {
+            let previous = last_cursor;
             last_cursor = cursor;
             for overlay in &overlays {
+                let inside = overlay.contains(x, y);
+                let was_inside = previous.is_some_and(|(px, py)| overlay.contains(px, py));
+                // Skip IPC for monitors the cursor was already outside.
+                if !inside && !was_inside {
+                    continue;
+                }
                 let (lx, ly) = overlay.to_local(x, y);
-                let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": overlay.contains(x, y) }));
+                let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": inside }));
             }
         }
         if last_debug.elapsed() >= Duration::from_millis(250) {
@@ -378,19 +468,24 @@ fn input_loop(app: AppHandle) {
         }
 
         let keys = keys::read(TEXT_OPEN.load(Ordering::Acquire));
-        // Esc stops Charlie's hands at once; the key still reaches the app, as every key does.
+        // Esc stops Charlie's hands and speech at once; the key still reaches the app, as every key does.
         let acting = ACTING.load(Ordering::Acquire);
-        if keys.esc && !esc_was && acting != 0 && acting == GENERATION.load(Ordering::Acquire) && !crate::act::sent_keys_lately() {
+        let esc_pressed = keys.esc && !esc_was && !crate::act::sent_keys_lately();
+        if esc_pressed && stop_active_tts() {
             crate::turns::note_stop_requested();
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
-        if keys.esc && !esc_was && !crate::act::sent_keys_lately() && crate::jobs::cancel_local_tasks() {
+        if esc_pressed && acting != 0 && acting == GENERATION.load(Ordering::Acquire) {
+            crate::turns::note_stop_requested();
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        if esc_pressed && crate::jobs::cancel_local_tasks() {
             crate::turns::note_stop_requested();
         }
-        if keys.esc && !esc_was && crate::live::continuous_active() && !crate::act::sent_keys_lately() {
+        if esc_pressed && crate::live::continuous_active() {
             crate::live::interrupt_continuous();
         }
-        if keys.esc && !esc_was && !crate::act::sent_keys_lately() {
+        if esc_pressed {
             for overlay in &overlays {
                 let _ = app.emit_to(&overlay.label, "companion://ui-escape", ());
             }
@@ -441,7 +536,7 @@ fn input_loop(app: AppHandle) {
             captured.insert(overlay.label.clone(), capture);
         }
         captured.retain(|label, _| overlays.iter().any(|overlay| overlay.label == *label));
-        std::thread::sleep(POLL);
+        std::thread::sleep(POLL.saturating_sub(tick.elapsed()));
     }
 }
 
@@ -576,7 +671,6 @@ struct Say {
     turn: u32,
     say: String,
     draw: Option<serde_json::Value>,
-    scene: Vec<serde_json::Value>,
     next: Vec<String>,
     /// Already heard in Gemini Live's own voice, so the overlay shows it without speaking it again.
     voiced: bool,
@@ -619,8 +713,9 @@ pub(crate) fn emit_tick(app: &AppHandle, label: &str) {
 }
 
 /// Presents one local fast-lane report: silent tick on verified success unless the user asked a question,
-/// otherwise the short spoken/caption report (unverified clicks keep "nothing changed").
-pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report: &str, asked_question: bool) {
+/// otherwise the short caption/report. When Gemini Live owns the voice (`voiced = true`), the overlay shows
+/// the caption without invoking local Windows TTS.
+pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report: &str, asked_question: bool, voiced: bool) {
     let verified = fast_lane_verified_changed(report);
     match step_feedback(verified, asked_question, report) {
         StepFeedback::Tick => emit_tick(app, label),
@@ -633,7 +728,7 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
             let _ = app.emit_to(
                 label,
                 "companion://say",
-                Say { turn, say: spoken, draw: None, scene: Vec::new(), next: Vec::new(), voiced: false, hands_free: false },
+                Say { turn, say: spoken, draw: None, next: Vec::new(), voiced, hands_free: voiced },
             );
         }
     }
@@ -642,7 +737,6 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
 struct LocalLine {
     caption: Option<String>,
     draw: Option<serde_json::Value>,
-    scene: Vec<serde_json::Value>,
     next: Vec<String>,
 }
 
@@ -666,6 +760,7 @@ impl LocalVoice {
         let (tx, rx) = std::sync::mpsc::channel();
         let player = crate::speech::SpeechPlayer::open(tx).ok()?;
         let generation = player.begin_stream();
+        *crate::lock_recovering(&ACTIVE_TTS) = Some((generation, player.clone()));
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let thread_queue = queue.clone();
@@ -676,10 +771,11 @@ impl LocalVoice {
             while let Ok(event) = rx.recv() {
                 match event {
                     crate::speech::SpeechEvent::CaptionStarted { generation: event_generation, .. } if event_generation == generation => {
+                        ACTIVE_TTS_PLAYING.store(true, Ordering::Release);
                         let line = crate::lock_recovering(&thread_queue).pop_front();
-                        if let Some(LocalLine { caption: Some(caption), draw, scene, next }) = line {
-                            if !caption.is_empty() || draw.is_some() || !scene.is_empty() {
-                                let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: caption, draw, scene, next, voiced: true, hands_free });
+                        if let Some(LocalLine { caption: Some(caption), draw, next }) = line {
+                            if !caption.is_empty() || draw.is_some() {
+                                let _ = thread_app.emit_to(&thread_label, "companion://say", Say { turn, say: caption, draw, next, voiced: true, hands_free });
                             }
                         }
                     }
@@ -689,6 +785,11 @@ impl LocalVoice {
                     _ => {}
                 }
             }
+            ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+            let mut active = crate::lock_recovering(&ACTIVE_TTS);
+            if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == generation) {
+                active.take();
+            }
             let (lock, ready) = &*thread_done;
             *crate::lock_recovering(lock) = true;
             ready.notify_all();
@@ -696,12 +797,12 @@ impl LocalVoice {
         Some(Self { player, generation, turn, app, label, queue, done, lang: "en".into(), failed: false, started: false, hands_free })
     }
 
-    fn speak_line(&mut self, caption: &str, spoken: &str, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>) -> bool {
+    fn speak_line(&mut self, caption: &str, spoken: &str, draw: Option<serde_json::Value>, next: Vec<String>) -> bool {
         if self.failed {
             return false;
         }
         if spoken.trim().is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: caption.to_string(), draw, scene, next, voiced: true, hands_free: self.hands_free });
+            let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say: caption.to_string(), draw, next, voiced: true, hands_free: self.hands_free });
             return true;
         }
         let speech = match crate::tts::synthesize_units(spoken, &self.lang) {
@@ -718,7 +819,6 @@ impl LocalVoice {
             crate::lock_recovering(&self.queue).push_back(LocalLine {
                 caption: first.then(|| caption.to_string()),
                 draw: if first { draw.clone() } else { None },
-                scene: if first { scene.clone() } else { Vec::new() },
                 next: if first { next.clone() } else { Vec::new() },
             });
             if let Err(error) = self.player.submit_exact(speech.rate, vec![(unit.pcm, unit.caption)], self.generation) {
@@ -733,6 +833,11 @@ impl LocalVoice {
 
     fn finish(&mut self) {
         if !self.started {
+            ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+            let mut active = crate::lock_recovering(&ACTIVE_TTS);
+            if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+                active.take();
+            }
             return;
         }
         let _ = self.player.finish_stream(self.generation);
@@ -740,9 +845,19 @@ impl LocalVoice {
         let guard = crate::lock_recovering(lock);
         let _ = ready.wait_timeout_while(guard, std::time::Duration::from_secs(120), |done| !*done);
         self.player.stop();
+        ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+        let mut active = crate::lock_recovering(&ACTIVE_TTS);
+        if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+            active.take();
+        }
     }
 
     fn cancel(&self) {
+        ACTIVE_TTS_PLAYING.store(false, Ordering::Release);
+        let mut active = crate::lock_recovering(&ACTIVE_TTS);
+        if active.as_ref().is_some_and(|(active_gen, _)| *active_gen == self.generation) {
+            active.take();
+        }
         self.player.stop();
     }
 }
@@ -818,8 +933,8 @@ impl TurnSink {
         });
     }
 
-    fn emit_caption(&self, say: String, draw: Option<serde_json::Value>, scene: Vec<serde_json::Value>, next: Vec<String>, voiced: bool) {
-        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say, draw, scene, next, voiced, hands_free: self.hands_free });
+    fn emit_caption(&self, say: String, draw: Option<serde_json::Value>, next: Vec<String>, voiced: bool) {
+        let _ = self.app.emit_to(&self.label, "companion://say", Say { turn: self.turn, say, draw, next, voiced, hands_free: self.hands_free });
     }
 
     fn handle(&mut self, mut line: crate::brain::Line) {
@@ -835,19 +950,11 @@ impl TurnSink {
             emit_tick(&self.app, &self.label);
         }
         self.index += 1;
-        let raw_draw = line.draw.clone();
         crate::act::place_highlight_ops(&mut line.draw, self.monitor);
         let group = format!("turn-{}-{}", self.turn, self.index);
         let draw = crate::brain::draw_payload(line.draw.clone(), &group);
-        if let Some(payload) = &draw {
-            crate::draw::follow::remember(&group, &raw_draw, self.monitor, payload);
-        }
-        let scene: Vec<serde_json::Value> = line.scene.iter().enumerate().map(|(i, item)| crate::draw::draw_ops::build_draw3d_payload(item, &format!("{group}-3d-{i}"))).collect();
-        if !line.ui.is_empty() {
-            let _ = self.app.emit_to(&self.label, "companion://ui", crate::draw::ui_kit::build_ui_payload(&line.ui));
-        }
         let next = line.next.clone();
-        let full_say = line.say.clone();
+        let full_say = crate::brain::sanitize_say_text(&line.say);
         self.said.push(crate::rewind::Said { say: full_say.clone(), draw: line.draw.clone() });
         let spoken_limit = crate::tts_text::spoken_step_result(&full_say);
         let audio_allowed = !self.voiced && !tick_only && !full_say.trim().is_empty() && self.answers.allow();
@@ -855,20 +962,23 @@ impl TurnSink {
             let spoken = repeated_filtered(&spoken_limit, std::time::Instant::now());
             if !spoken.is_empty() {
                 if let Some(voice) = self.local_voice.as_mut() {
-                    if voice.speak_line(&full_say, &spoken, draw.clone(), scene.clone(), next.clone()) {
+                    if voice.speak_line(&full_say, &spoken, draw.clone(), next.clone()) {
                         return;
                     }
+                    // Never fall back to Windows speechSynthesis when a local voice is active: show the caption silently instead of switching voices mid-answer.
+                    self.emit_caption(full_say.clone(), draw, next, true);
+                    return;
                 }
                 let fits_full = spoken == full_say.trim();
-                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, scene, next, !fits_full);
+                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, next, !fits_full);
                 return;
             }
         }
-        self.emit_caption(full_say, draw, scene, next, self.voiced || !audio_allowed);
+        self.emit_caption(full_say, draw, next, self.voiced || !audio_allowed);
     }
 
     fn announce(&mut self, say: &str) {
-        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), scene: Vec::new(), ui: Vec::new(), next: Vec::new(), task: None });
+        self.handle(crate::brain::Line { say: say.to_string(), draw: Vec::new(), act: Vec::new(), next: Vec::new(), task: None });
     }
 
     fn spoke(&self) -> bool {
@@ -917,7 +1027,7 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
         crate::act::Status::Doing(what) => {
             crate::notch::emit_state(app, serde_json::json!({ "kind": "act", "caption": what, "from": sink.from }));
         }
-        crate::act::Status::Pointer(hint) => emit_actor(app, hint),
+        crate::act::Status::Pointer(hint) => emit_actor(app, sink, hint),
         crate::act::Status::HandBack(hand) => {
             crate::notch::emit_state(app, serde_json::json!({ "kind": "hand", "caption": hand.why, "resume": hand.resume, "from": sink.from }));
             if let Some(at) = hand.at {
@@ -927,8 +1037,8 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
     }
 }
 
-/// Draws Charlie's own cursor on the overlay under a Background-mode target; the user's mouse is never moved.
-fn emit_actor(app: &AppHandle, hint: crate::act::PointerHint) {
+/// Draws Charlie's own cursor on the overlay under a Background-mode target or flies the comet to a Drive-mode pattern target.
+fn emit_actor(app: &AppHandle, sink: &StatusSink, hint: crate::act::PointerHint) {
     match hint {
         crate::act::PointerHint::Clear => {
             for overlay in overlays() {
@@ -937,6 +1047,9 @@ fn emit_actor(app: &AppHandle, hint: crate::act::PointerHint) {
         }
         crate::act::PointerHint::Move { at, action } => emit_actor_at(app, at, &action, "move"),
         crate::act::PointerHint::Click { at, action } => emit_actor_at(app, at, &action, "click"),
+        crate::act::PointerHint::FlyTo { at } => {
+            emit_point_op(app, sink, at, crate::draw::draw_ops::DrawOpKind::Target, "amber", 2.0, 600, "act-target");
+        }
     }
 }
 
@@ -962,6 +1075,20 @@ fn emit_actor_at(app: &AppHandle, at: (i32, i32, i32, i32), action: &str, kind: 
 
 /// Sends an amber frame around the field that stopped Charlie to the overlay on that monitor.
 fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
+    emit_point_op(app, sink, at, crate::draw::draw_ops::DrawOpKind::Frame, "amber", 4.0, 30_000, "hand-back");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_point_op(
+    app: &AppHandle,
+    sink: &StatusSink,
+    at: (i32, i32, i32, i32),
+    kind: crate::draw::draw_ops::DrawOpKind,
+    color: &str,
+    line_width: f64,
+    ttl_ms: u32,
+    source: &str,
+) {
     let (label, monitor) = match (&sink.overlay, sink.monitor) {
         (Some(label), Some(monitor)) => (label.clone(), monitor),
         _ => {
@@ -972,12 +1099,16 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
     };
     let Some((left, top, width, height)) = crate::draw::draw_ops::physical_rect_to_canvas(at, monitor) else { return };
     use crate::draw::draw_ops::{build_draw_payload, validate_draw_ops, DrawOpKind, RawDrawOp};
+    let (x, y, w, h) = match kind {
+        DrawOpKind::Frame => (left, top, width, height),
+        _ => (left + width / 2.0, top + height / 2.0, 0.0, 0.0),
+    };
     let raw = vec![RawDrawOp {
-        kind: DrawOpKind::Frame,
-        x: Some(left),
-        y: Some(top),
-        w: Some(width),
-        h: Some(height),
+        kind,
+        x: Some(x),
+        y: Some(y),
+        w: (w > 0.0).then_some(w),
+        h: (h > 0.0).then_some(h),
         to_x: None,
         to_y: None,
         text: None,
@@ -985,16 +1116,16 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
         to_element: None,
         id: None,
         to_id: None,
-        color: Some("amber".into()),
+        color: Some(color.into()),
         fill: None,
         closed: None,
         points: None,
-        line_width: Some(4.0),
+        line_width: Some(line_width),
         delay_ms: Some(0),
-        ttl_ms: Some(30_000),
+        ttl_ms: Some(ttl_ms),
     }];
     let Ok(ops) = validate_draw_ops(raw) else { return };
-    let payload = build_draw_payload(&ops, "hand-back");
+    let payload = build_draw_payload(&ops, source);
     let _ = app.emit_to(&label, "companion://point", payload);
 }
 
@@ -1206,6 +1337,10 @@ pub(crate) async fn ask_inner(
     let mut using_live = selected.live_path();
     if using_live {
         if let Some(choice) = &live_down {
+            if !adapter::backup_request_allowed(settings.listen, &source, hands_free) {
+                let _ = app.emit_to(&label, "companion://say-end", turn);
+                return Ok(());
+            }
             adapter = adapter::for_kind(choice.kind);
             using_live = false;
         }
@@ -1223,7 +1358,7 @@ pub(crate) async fn ask_inner(
                 let local = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&typed)).await.ok().flatten();
                 match local {
                     Some(report) => {
-                        present_fast_lane(&app, &label, turn, &report, false);
+                        present_fast_lane(&app, &label, turn, &report, false, true);
                         crate::live::note_continuous(&format!("The user typed: {text}. Charlie already did it: {report} Do not do it again."));
                     }
                     None => crate::live::note_continuous(&format!("The user asks: {text}")),
@@ -1304,7 +1439,7 @@ pub(crate) async fn ask_inner(
         if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
             let elapsed = crate::turns::elapsed_ms(started);
             let action_ms = crate::turns::elapsed_ms(request_started);
-            present_fast_lane(&app, &label, turn, &local, question_asked);
+            present_fast_lane(&app, &label, turn, &local, question_asked, using_live);
             log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
             let _ = app.emit_to(&label, "companion://say-end", turn);
             return Ok(());
@@ -1413,7 +1548,7 @@ pub(crate) async fn ask_inner(
                     if let Some(local) = local {
                         let elapsed = crate::turns::elapsed_ms(fallback_started);
                         let action_ms = crate::turns::elapsed_ms(request_started);
-                        present_fast_lane(&app, &label, turn, &local, fallback_question);
+                        present_fast_lane(&app, &label, turn, &local, fallback_question, false);
                         log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
                         fast_lane_logged = true;
                         Ok(())

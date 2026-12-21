@@ -14,19 +14,24 @@ import { useSaved } from "../ink/saved";
 import { Segmented } from "../ink/Segmented";
 import { Toggle } from "../ink/Toggle";
 import { CLOSED_STYLE_OPTIONS, PLACE_OPTIONS, THEME_OPTIONS } from "../settingsModel";
+import { readCachedUiPrefs, writeCachedUiPrefs } from "../settingsCache";
 
 const DOCK_MAX = 8;
 const DOCK_RESULTS = 8;
 
 export function IslandPage() {
   const markSaved = useSaved();
-  const [prefs, setPrefs] = useState<UiPrefs>(DEFAULT_PREFS);
-  const current = useRef<UiPrefs>(DEFAULT_PREFS);
+  const initialPrefs = (): UiPrefs => {
+    const cached = readCachedUiPrefs();
+    return cached ? { ...DEFAULT_PREFS, ...cached } : DEFAULT_PREFS;
+  };
+  const [prefs, setPrefs] = useState<UiPrefs>(initialPrefs);
+  const current = useRef<UiPrefs>(prefs);
   const [pinned, setPinned] = useState<string[]>([]);
   const [installed, setInstalled] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
-  const loaded = useRef(false);
+  const loaded = useRef(readCachedUiPrefs() !== null);
 
   useEffect(() => {
     let alive = true;
@@ -36,6 +41,7 @@ export function IslandPage() {
         const next = { ...DEFAULT_PREFS, ...saved };
         current.current = next;
         setPrefs(next);
+        writeCachedUiPrefs(next);
         applyTheme(next.theme);
         applyGlass(next.glassNotch);
         loaded.current = true;
@@ -66,6 +72,7 @@ export function IslandPage() {
     const next = { ...current.current, ...patch };
     current.current = next;
     setPrefs(next);
+    writeCachedUiPrefs(next);
     applyTheme(next.theme);
     applyGlass(next.glassNotch);
     setError("");
@@ -100,12 +107,12 @@ export function IslandPage() {
     <>
       <div className="ink-page-head">
         <h2>Island</h2>
-        <p>The notch, the island and where text shows.</p>
       </div>
       <Group title="Look">
-        <Segmented label="Closed style" hint="Clock or a thin line while closed" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
-        <Toggle label="Glass" hint="See-through glass for the notch, island, floating pill, chat and on-screen cards" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
-        <Toggle label="Bigger player when music plays" hint="Wider island and bigger artwork while music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
+        <Segmented label="Closed style" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
+        <Toggle label="Glass" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
+        <Toggle label="Ambient mode" checked={prefs.ambientArt} onChange={(ambientArt) => changePrefs({ ambientArt })} />
+        <Toggle label="Bigger player when music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
       </Group>
       <Group title="Theme">
         <Segmented label="Theme" hint="Notch, island, Settings and cursor chat" value={prefs.theme} options={THEME_OPTIONS} onChange={(next) => changePrefs({ theme: next as UiPrefs["theme"] })} />
@@ -117,7 +124,6 @@ export function IslandPage() {
       <Group title="Extras">
         <Toggle label="Comet trail" hint="The soft tail behind Charlie's cursor" checked={prefs.trail} onChange={(trail) => changePrefs({ trail })} />
         <Toggle label="Keep answers for Rewind" hint="The last 50, on this PC" checked={prefs.rewind} onChange={(rewind) => changePrefs({ rewind })} />
-        <Toggle label="Real 3D models" hint="Download real models for 3D figures when online" checked={prefs.real3d} onChange={(real3d) => changePrefs({ real3d })} />
       </Group>
       <Group title="Dock">
         <Row label="In the dock" hint={`${pinned.length} of ${DOCK_MAX}`} wide start className="ink-dock-row">

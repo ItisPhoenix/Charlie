@@ -31,17 +31,6 @@ fn chord_is(chords: &[Vec<String>], want: &[&str]) -> bool {
     chords.iter().any(|chord| *chord == want)
 }
 
-/// Pure: model-issued reload or close-tab of a document that recently received input is refused to protect unsaved work.
-pub(crate) fn work_preservation(action: &str, keys: &[String], recent_document_activity: bool) -> Option<&'static str> {
-    if !recent_document_activity || !matches!(action, "key" | "press" | "hotkey") {
-        return None;
-    }
-    let chords = key_chords(keys);
-    let reload = chord_is(&chords, &["ctrl", "r"]) || chord_is(&chords, &["ctrl", "shift", "r"]) || chord_is(&chords, &["f5"]);
-    let close_tab = chord_is(&chords, &["ctrl", "w"]);
-    (reload || close_tab).then_some("reloading would lose the user's work - undo or try another way")
-}
-
 /// Pure: actions Charlie never takes, whatever it is asked: closing or quitting by keyboard, locking or signing out
 /// of Windows, shutting down, and destructive shell commands. Returns why, for the report the model reads.
 pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, keys: &[String], window_title: &str, process: &str) -> Option<&'static str> {
@@ -94,19 +83,6 @@ mod tests {
         assert!(block("type", None, Some("logoff"), &[], "Command Prompt", "cmd.exe").is_some());
         assert!(block("type", None, Some("The shutdown went fine."), &[], "notes.txt - Notepad", "notepad.exe").is_none());
         assert!(block("type", None, Some("git status"), &[], "Windows PowerShell", "powershell.exe").is_none());
-    }
-
-    #[test]
-    fn reload_and_close_tab_are_refused_when_the_document_recently_received_input() {
-        let keys = |list: &[&str]| list.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
-        let check = |action: &str, list: &[&str], recent: bool| super::work_preservation(action, &keys(list), recent);
-        assert_eq!(check("key", &["ctrl", "r"], true), Some("reloading would lose the user's work - undo or try another way"));
-        assert_eq!(check("key", &["F5"], true), Some("reloading would lose the user's work - undo or try another way"));
-        assert_eq!(check("key", &["control", "shift", "r"], true), Some("reloading would lose the user's work - undo or try another way"));
-        assert_eq!(check("press", &["ctrl", "w"], true), Some("reloading would lose the user's work - undo or try another way"));
-        assert_eq!(check("key", &["ctrl", "r"], false), None);
-        assert_eq!(check("key", &["ctrl", "s"], true), None);
-        assert_eq!(check("click", &["ctrl", "r"], true), None);
     }
 
 }
