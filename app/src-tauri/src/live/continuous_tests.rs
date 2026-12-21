@@ -1,6 +1,7 @@
 //! Tests for the hands-free Realtime session.
 
 use super::*;
+use crate::live::early_lane::{fast_spoken_steps, fast_spoken_steps_for};
 use crate::live::guards::delegate_result;
 use crate::tts_text::SpeechGuard;
 
@@ -27,6 +28,7 @@ fn hands_free_setup_enables_server_voice_detection() {
     let live = setup("gemini-4-live", None, true);
     let input = &live["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
     assert_eq!(input["disabled"], false);
+    assert_eq!(input["startOfSpeechSensitivity"], "START_SENSITIVITY_HIGH", "barge-in needs a quick start of speech");
     assert_eq!(input["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW");
     assert_eq!(input["silenceDurationMs"], 700);
     assert_eq!(live["setup"]["realtimeInputConfig"]["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
@@ -526,11 +528,11 @@ fn spoken_steps_run_clear_commands_quickly() {
     assert!(is_browser_process("brave.exe"));
     assert!(is_browser_process("msedge.exe"));
     assert!(!is_browser_process("Code.exe"));
-    assert!(fast_spoken_steps_for("reload this page", true, false).is_empty(), "ctrl+r must not fire outside a browser");
-    assert_eq!(fast_spoken_steps_for("reload this page", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
-    assert_eq!(fast_spoken_steps_for("next tab", true, true), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
-    assert_eq!(fast_spoken_steps_for("snap left", true, false), vec![json!({ "action": "snap", "state": "left" })]);
-    assert_eq!(fast_spoken_steps_for("maximize", true, false), vec![json!({ "action": "snap", "state": "maximize" })]);
+    assert!(fast_spoken_steps_for("reload this page", true, false, &[]).is_empty(), "ctrl+r must not fire outside a browser");
+    assert_eq!(fast_spoken_steps_for("reload this page", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
+    assert_eq!(fast_spoken_steps_for("next tab", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
+    assert_eq!(fast_spoken_steps_for("snap left", true, false, &[]), vec![json!({ "action": "snap", "state": "left" })]);
+    assert_eq!(fast_spoken_steps_for("maximize", true, false, &[]), vec![json!({ "action": "snap", "state": "maximize" })]);
     let mut cache = BrowserFrontCache::default();
     let mut lookups = 0;
     assert!(cached_browser_front(&mut cache, 42, || {
@@ -574,6 +576,10 @@ fn live_tools_report_failed_and_same_step_match_correctly() {
         &json!({ "action": "click", "name": "Save" }),
         &json!({ "action": "click", "name": "Cancel" })
     ));
+    assert!(
+        tools::same_step(&json!({ "action": "click", "id": 3, "name": "Save" }), &json!({ "action": "click", "name": "Save" })),
+        "a name-only repeat of the early lane's id+name click is the same step"
+    );
     assert!(should_suppress_post_tool(
         &[json!({ "name": "act", "args": { "steps": [{ "action": "snap", "window": "Brave", "state": "right" }] } })],
         "snap brave to the right",

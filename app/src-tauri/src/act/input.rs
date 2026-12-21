@@ -345,7 +345,7 @@ pub(crate) fn send_mouse_native_windows(
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OWN_INPUT_MARK,
             },
         },
     };
@@ -432,6 +432,138 @@ fn mouse_gap_ms(index: usize, hover: bool) -> u64 {
 
 pub(crate) fn mouse_fraction_valid(fx: f64, fy: f64) -> bool {
     fx.is_finite() && fy.is_finite() && (0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)
+}
+
+/// `dwExtraInfo` marker on the mouse input Charlie injects, so any hook can tell its own moves from the user's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const OWN_INPUT_MARK: usize = 0x4348_4152;
+
+/// Shortest comet flight, matching the overlay's flightDuration.
+pub(crate) const TRAVEL_MIN_MS: u64 = 50;
+/// Longest comet flight: Charlie's own cursor travel never outlasts it.
+pub(crate) const TRAVEL_MAX_MS: u64 = 90;
+/// Moves per travel: enough to follow the curve, few enough to stay inside the flight.
+pub(crate) const TRAVEL_POINTS: usize = 6;
+
+/// Pure: flight duration for a travel distance in pixels, matching the overlay comet's 50-90 ms.
+pub(crate) fn travel_ms(distance: f64) -> u64 {
+    (TRAVEL_MIN_MS as f64 + distance.max(0.0) * 0.04).clamp(TRAVEL_MIN_MS as f64, TRAVEL_MAX_MS as f64).round() as u64
+}
+
+/// The real cursor's ride with the comet: the points it passes and the whole flight time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Travel {
+    pub points: Vec<(i32, i32)>,
+    pub total_ms: u64,
+}
+
+impl Travel {
+    /// When point `index` is due, in ms from the start: the comet spends its time evenly along the eased path.
+    pub(crate) fn due_ms(&self, index: usize) -> u64 {
+        if self.points.len() <= 1 {
+            return 0;
+        }
+        (u128::from(self.total_ms) * index as u128 / (self.points.len() - 1) as u128) as u64
+    }
+}
+
+/// Pure: the comet's lifted quadratic Bezier from `from` to `to` (midpoint lifted 20% of the distance,
+/// eased in and out, exactly as the overlay flies it) sampled as real cursor moves inside the flight.
+pub(crate) fn travel_plan(from: (i32, i32), to: (i32, i32)) -> Travel {
+    let distance = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
+    let control = (
+        (f64::from(from.0) + f64::from(to.0)) / 2.0,
+        (f64::from(from.1) + f64::from(to.1)) / 2.0 - distance * 0.2,
+    );
+    let steps = TRAVEL_POINTS - 1;
+    let mut points = Vec::with_capacity(TRAVEL_POINTS);
+    for index in 0..=steps {
+        let eased = ease_in_out(index as f64 / steps as f64);
+        let rest = 1.0 - eased;
+        let x = rest * rest * f64::from(from.0) + 2.0 * rest * eased * control.0 + eased * eased * f64::from(to.0);
+        let y = rest * rest * f64::from(from.1) + 2.0 * rest * eased * control.1 + eased * eased * f64::from(to.1);
+        points.push((x.round() as i32, y.round() as i32));
+    }
+    Travel { points, total_ms: travel_ms(distance) }
+}
+
+/// Pure: smoothstep ease in and out, the overlay comet's flight easing.
+fn ease_in_out(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn cursor_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        windows_cursor_position()
+    }
+    #[cfg(not(windows))]
+    {
+        use crate::platform::traits::{backend, Clicking};
+        Clicking::cursor_position(backend())
+    }
+}
+
+/// One marked move of Charlie's own cursor travel.
+#[cfg(windows)]
+fn send_travel_move(nx: u32, ny: u32) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    let event = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx as i32,
+                dy: ny as i32,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: OWN_INPUT_MARK,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(1, &event, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 1 { Ok(()) } else { Err("mouse move was not sent".to_string()) }
+}
+
+#[cfg(not(windows))]
+fn send_travel_move(nx: u32, ny: u32) -> Result<(), String> {
+    use crate::platform::traits::{backend, Clicking};
+    Clicking::send_mouse(backend(), nx, ny, None, false)
+}
+
+/// In Hands on mode, rides the real cursor along the comet's flight to a target pixel before the
+/// press. Every move is Charlie's own input: marked in `dwExtraInfo` and recorded as placed, so the
+/// mouse take-back ignores it and still stops on the user's own movement.
+pub(crate) fn travel_cursor_to(px: i32, py: i32, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    let Some(from) = cursor_position() else { return Ok(()) };
+    if !super::take_back::moved(from, (px, py)) {
+        return Ok(());
+    }
+    let Some(vs) = virtual_screen() else { return Ok(()) };
+    let travel = travel_plan(from, (px, py));
+    let started = std::time::Instant::now();
+    // The first point is where the cursor already is; only the rest are real moves.
+    for (index, point) in travel.points.iter().enumerate().skip(1) {
+        if stop() {
+            return Err("stopped".into());
+        }
+        // The user may have taken the pointer since Charlie's last move.
+        super::take_back::check()?;
+        let due = std::time::Duration::from_millis(travel.due_ms(index));
+        let elapsed = started.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
+        let (nx, ny) = normalized_absolute(point.0, point.1, vs);
+        super::take_back::landing(point.0, point.1);
+        send_travel_move(nx, ny)?;
+        super::take_back::placed(point.0, point.1);
+        crate::fast_lane::note_programmatic_pointer(point.0, point.1);
+    }
+    Ok(())
 }
 
 fn pointer_button(button: MouseButton) -> crate::platform::traits::PointerButton {
@@ -738,7 +870,7 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: OWN_INPUT_MARK,
             },
         },
     };
@@ -899,6 +1031,29 @@ mod tests {
         assert_eq!(super::mouse_gap_ms(1, false), 0);
         assert_eq!(super::mouse_gap_ms(1, true), 20);
         assert_eq!(super::mouse_gap_ms(2, false), 45, "the press is still held before release");
+    }
+
+    #[test]
+    fn travel_rides_the_comet_curve_within_the_flight_budget() {
+        let travel = super::travel_plan((0, 100), (400, 100));
+        assert_eq!(travel.points.len(), super::TRAVEL_POINTS, "a few moves, not a hundred");
+        assert_eq!(travel.points.first(), Some(&(0, 100)), "starts where the cursor is");
+        assert_eq!(travel.points.last(), Some(&(400, 100)), "ends exactly on the target");
+        assert_eq!(travel.total_ms, super::travel_ms(400.0));
+        assert_eq!(travel.due_ms(0), 0);
+        assert_eq!(travel.due_ms(travel.points.len() - 1), travel.total_ms, "the last point lands on the flight time");
+        assert!((1..travel.points.len()).all(|index| travel.due_ms(index - 1) <= travel.due_ms(index)), "time only moves forward");
+        // Points ride the lifted Bezier: above the straight line, inside the 20% lift envelope.
+        assert!(travel.points[2].1 < 100, "lifted above the line: {:?}", travel.points[2]);
+        assert!(travel.points.iter().all(|point| (0..=400).contains(&point.0) && (20..=100).contains(&point.1)), "{:?}", travel.points);
+        // Duration matches the overlay comet: 50 ms floor, 0.04 ms per px, 90 ms cap.
+        assert_eq!(super::travel_ms(0.0), super::TRAVEL_MIN_MS);
+        assert_eq!(super::travel_ms(1.0), super::TRAVEL_MIN_MS);
+        assert_eq!(super::travel_ms(400.0), 66);
+        assert_eq!(super::travel_ms(10_000.0), super::TRAVEL_MAX_MS);
+        // A target under the cursor plans a still flight on one spot.
+        let still = super::travel_plan((7, 9), (7, 9));
+        assert!(still.points.iter().all(|point| *point == (7, 9)), "{still:?}");
     }
 
     #[test]

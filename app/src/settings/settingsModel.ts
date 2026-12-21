@@ -24,18 +24,6 @@ export const PAGES: readonly PageDef[] = [
   { id: "about", name: "About", line: "Version, updates and the welcome tour.", icon: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01" },
 ];
 
-export const BRAIN_OPTIONS = [
-  { value: "local", label: "On this PC" },
-  { value: "cloud", label: "Online" },
-  { value: "gemini_live", label: "Gemini Live" },
-] as const;
-
-export const BRAIN_HINTS: Record<string, string> = {
-  local: "Private and free. Uses an app like LM Studio or Ollama.",
-  cloud: "Pick from 26 services. You need a key from that service.",
-  gemini_live: "Talks back fast and sees your screen. Needs a Gemini key.",
-};
-
 /** Placeholder shown for saved API keys, revealing only the real tail returned by the backend. */
 export function savedKeyPlaceholder(tail?: string | null): string {
   const suffix = (tail ?? "").trim();
@@ -76,10 +64,6 @@ export function localAppFrom(providerId: string, baseUrl: string): "lmstudio" | 
   return "other";
 }
 
-export function localAppHint(app: string): string {
-  return `Models loaded in ${app === "other" ? "your app" : app === "ollama" ? "Ollama" : "LM Studio"}`;
-}
-
 export const LIVE_SILENCE_OPTIONS = [
   { value: "350", label: "Short" },
   { value: "700", label: "Normal" },
@@ -95,13 +79,6 @@ export const LIVE_SCREEN_OPTIONS = [
   { value: "frames", label: "When it changes" },
   { value: "on_ask", label: "Only when I ask" },
   { value: "off", label: "Never" },
-] as const;
-
-export const BACKUP_BRAIN_OPTIONS = [
-  { value: "none", label: "None" },
-  { value: "local", label: "On this PC" },
-  { value: "cloud", label: "Online" },
-  { value: "cli", label: "Coding app" },
 ] as const;
 
 export const LISTEN_OPTIONS: ReadonlyArray<{ value: ListenStyle; label: string }> = [
@@ -236,15 +213,6 @@ export function joinTags(tags: readonly string[] | undefined): string {
   return (tags ?? []).join(", ");
 }
 
-/** Status line for the Hindsight connection row: connected state, bank and pending queue count. */
-export function hindsightStatusLine(connected: boolean | undefined, bank: string | null | undefined, pending: number | undefined): string {
-  if (!connected) return "Not connected";
-  const parts = ["Connected"];
-  if (bank) parts.push(bank);
-  if (pending !== undefined) parts.push(`${pending} pending`);
-  return parts.join(" · ");
-}
-
 export const CLI_APP_OPTIONS: ReadonlyArray<{ value: CliProviderId; label: string }> = [
   { value: "codex", label: "ChatGPT (Codex)" },
   { value: "claude", label: "Claude Code" },
@@ -266,6 +234,11 @@ export function originOf(url: string): string {
   }
 }
 
+/** Keeps a saved value selectable even when a fresh list no longer offers it. */
+export function withCurrent<T extends { value: string; label: string }>(options: T[], current: string): Array<T | { value: string; label: string }> {
+  return !current || options.some((option) => option.value === current) ? options : [{ value: current, label: current }, ...options];
+}
+
 /** Formats a Test round trip: milliseconds under a second, one-decimal seconds at 1000 ms and above. */
 export function formatLatency(ms: number): string {
   const value = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
@@ -274,17 +247,6 @@ export function formatLatency(ms: number): string {
 
 export function cliAppName(provider: string): string {
   return CLI_APP_OPTIONS.find((option) => option.value === provider)?.label ?? "ChatGPT (Codex)";
-}
-
-const CLICK_CHECK_NOTE = "Uses Laya first. If Laya is not sure, your brain makes the call.";
-const CLICK_CHECK_LOCAL_END = "Nothing leaves your PC.";
-const CLICK_CHECK_REMOTE_END = "Laya runs on this PC.";
-const CLICK_CHECK_OFF = "Charlie clicks without a second check. It may click the wrong thing more often.";
-
-/** Click check note: the privacy sentence only appears when the brain runs on this PC. */
-export function clickCheckNote(localBrain: boolean, enabled: boolean): string {
-  if (!enabled) return CLICK_CHECK_OFF;
-  return `${CLICK_CHECK_NOTE} ${localBrain ? CLICK_CHECK_LOCAL_END : CLICK_CHECK_REMOTE_END}`;
 }
 
 export const WELCOME_STEPS = [

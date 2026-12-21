@@ -454,7 +454,6 @@ struct OpenGoal {
     text: String,
     opened_at: Instant,
     continuations: u32,
-    user_spoke: bool,
     turn_acted: bool,
     turn_steps: Vec<u64>,
     no_act_turns: u32,
@@ -462,6 +461,38 @@ struct OpenGoal {
     same_items_rounds: u32,
     last_steps_sig: Option<u64>,
     same_steps_rounds: u32,
+    /// Ordered parts of a multi-part request, ticked off as the act results show them done.
+    items: Vec<String>,
+    done: Vec<bool>,
+    current: usize,
+    /// The user interrupted: keep the list shown but stop continuing until they say continue.
+    paused: bool,
+    /// The utterance that paused the list; a growing cumulative transcript of it stays paused.
+    paused_text: String,
+}
+
+/// What user speech did to an open goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GoalSpeech {
+    None,
+    Paused,
+    Resumed,
+    Discarded,
+}
+
+/// What an interrupt did to an open goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GoalInterrupt {
+    None,
+    Paused,
+    Cleared,
+}
+
+/// A `goal` step update as read from the tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct GoalStep {
+    pub(super) done: Option<usize>,
+    pub(super) current: Option<usize>,
 }
 
 /// Pure state machine for one open-ended Gemini Live goal.
@@ -488,6 +519,55 @@ pub(super) fn goal_continue_message(text: &str) -> Value {
             "turnComplete": true
         }
     })
+}
+
+/// Client user turn sent when the user says continue/resume on a paused goal: the remaining items come back.
+pub(super) fn goal_resume_message(prompt: &str) -> Value {
+    json!({
+        "clientContent": {
+            "turns": [{
+                "role": "user",
+                "parts": [{ "text": prompt }]
+            }],
+            "turnComplete": true
+        }
+    })
+}
+
+/// Words that mean "keep the open goal going" rather than a new request.
+const CONTINUE_PHRASES: [&str; 8] = ["continue", "resume", "keep going", "go on", "carry on", "keep on", "proceed", "next"];
+
+/// Words only, lowercase, so cumulative transcription snapshots compare stably.
+fn normalize_words(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// First words that start a fresh desktop request, so a new request replaces a paused list.
+const REQUEST_STARTS: [&str; 32] = [
+    "open", "launch", "start", "click", "tap", "select", "check", "press", "type", "write", "scroll", "switch", "focus", "go", "play",
+    "pause", "stop", "close", "refresh", "reload", "save", "copy", "paste", "send", "delete", "minimize", "maximize", "snap", "next", "back",
+    "mute", "volume",
+];
+
+fn starts_like_request(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    REQUEST_STARTS.contains(&first)
+}
+
+/// Pure: whether the utterance is only a continue/resume phrase (politeness words ignored).
+pub(super) fn is_continue_phrase(text: &str) -> bool {
+    let normalized = normalize_words(text);
+    let core: Vec<&str> = normalized
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "please" | "charlie" | "now" | "ok" | "okay"))
+        .collect::<Vec<_>>();
+    CONTINUE_PHRASES.contains(&core.join(" ").as_str())
 }
 
 /// Note sent once when a goal is cleared because the screen or actions repeated 4 rounds in a row.
@@ -521,6 +601,45 @@ fn hash_step_list(hashes: &[u64]) -> u64 {
     hash
 }
 
+fn next_open_item(goal: &OpenGoal) -> Option<usize> {
+    (0..goal.items.len()).find(|index| !goal.done[*index])
+}
+
+fn goal_summary(goal: &OpenGoal) -> String {
+    let done = goal.done.iter().filter(|done| **done).count();
+    let total = goal.items.len();
+    if done >= total {
+        format!("All {total} items are done; call goal met when the screen shows the request is complete.")
+    } else {
+        let current = goal.current.min(total.saturating_sub(1));
+        format!("Items done {done} of {total}; current item {}: {}.", current + 1, goal.items[current])
+    }
+}
+
+/// The goal text plus its item list for the next continuation turn.
+fn goal_continue_text(goal: &OpenGoal) -> String {
+    if goal.items.is_empty() {
+        return goal.text.clone();
+    }
+    let list = goal
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let mark = if goal.done[index] {
+                "done"
+            } else if index == goal.current {
+                "current"
+            } else {
+                "todo"
+            };
+            format!("{}. ({mark}) {item}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{} [items: {list}]", goal.text)
+}
+
 impl GoalGuard {
     pub(super) fn new() -> Self {
         Self::default()
@@ -532,12 +651,18 @@ impl GoalGuard {
     }
 
     /// Opens a goal, replacing any previous one.
+    #[cfg(test)]
     pub(super) fn open(&mut self, text: &str, now: Instant) {
+        self.open_with_items(text, Vec::new(), now);
+    }
+
+    /// Opens a goal with an optional ordered item list, replacing any previous one.
+    pub(super) fn open_with_items(&mut self, text: &str, items: Vec<String>, now: Instant) {
+        let items: Vec<String> = items.into_iter().map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect();
         self.goal = Some(OpenGoal {
             text: text.trim().to_string(),
             opened_at: now,
             continuations: 0,
-            user_spoke: false,
             turn_acted: false,
             turn_steps: Vec::new(),
             no_act_turns: 0,
@@ -545,6 +670,11 @@ impl GoalGuard {
             same_items_rounds: 0,
             last_steps_sig: None,
             same_steps_rounds: 0,
+            done: vec![false; items.len()],
+            current: 0,
+            paused: false,
+            paused_text: String::new(),
+            items,
         });
     }
 
@@ -553,15 +683,129 @@ impl GoalGuard {
         self.goal.take().is_some()
     }
 
-    /// User speech with real words stops continuation and clears the goal.
-    pub(super) fn user_spoke(&mut self, text: &str) -> bool {
-        if has_real_words(text) {
-            if let Some(goal) = self.goal.as_mut() {
-                goal.user_spoke = true;
-            }
-            return self.clear();
+    /// Applies a `goal` step update to the item list and returns its new summary.
+    pub(super) fn step(&mut self, step: GoalStep) -> Result<String, String> {
+        let goal = self.goal.as_mut().ok_or("No goal is open.")?;
+        if goal.items.is_empty() {
+            return Err("This goal has no item list.".into());
         }
-        false
+        if step.done.is_none() && step.current.is_none() {
+            return Err("Goal step needs done or current.".into());
+        }
+        if let Some(index) = step.done {
+            if index >= goal.items.len() {
+                return Err(format!("Goal item {} is out of range ({} items).", index + 1, goal.items.len()));
+            }
+            goal.done[index] = true;
+            if goal.current >= goal.items.len() || goal.done[goal.current] {
+                goal.current = next_open_item(goal).unwrap_or(goal.items.len());
+            }
+        }
+        if let Some(index) = step.current {
+            if index > goal.items.len() {
+                return Err(format!("Goal current {} is out of range ({} items).", index + 1, goal.items.len()));
+            }
+            goal.current = index;
+        }
+        // A step update is progress for this turn, so the goal is not cleared as a quiet turn.
+        goal.turn_acted = true;
+        goal.turn_steps.push(hash_steps_value(&json!({ "goal_step": { "done": step.done, "current": step.current } })));
+        Ok(goal_summary(goal))
+    }
+
+    /// User speech: continue/resume keeps the goal, another interjection pauses an item list,
+    /// a new request discards it, and a goal without items clears as before.
+    pub(super) fn user_spoke(&mut self, text: &str) -> GoalSpeech {
+        if !has_real_words(text) {
+            return GoalSpeech::None;
+        }
+        let normalized = normalize_words(text);
+        let Some(goal) = self.goal.as_mut() else {
+            return GoalSpeech::None;
+        };
+        if is_continue_phrase(text) {
+            if goal.paused {
+                goal.paused = false;
+                goal.paused_text.clear();
+                return GoalSpeech::Resumed;
+            }
+            return GoalSpeech::None;
+        }
+        if goal.items.is_empty() {
+            self.goal = None;
+            return GoalSpeech::Discarded;
+        }
+        if goal.paused {
+            // A cumulative transcript that keeps growing from the same utterance is still that pause.
+            if !goal.paused_text.is_empty() && normalized.starts_with(&goal.paused_text) {
+                return GoalSpeech::None;
+            }
+            // A different request replaces the list; another interjection keeps it paused.
+            if starts_like_request(&normalized) {
+                self.goal = None;
+                return GoalSpeech::Discarded;
+            }
+            goal.paused_text = normalized;
+            return GoalSpeech::None;
+        }
+        goal.paused = true;
+        goal.paused_text = normalized;
+        GoalSpeech::Paused
+    }
+
+    /// Esc, Stop or a mouse take-back: an unfinished item list pauses; anything else clears.
+    pub(super) fn pause_or_clear(&mut self) -> GoalInterrupt {
+        match self.goal.as_mut() {
+            None => GoalInterrupt::None,
+            Some(goal) if !goal.items.is_empty() && goal.done.iter().any(|done| !done) => {
+                goal.paused = true;
+                GoalInterrupt::Paused
+            }
+            Some(_) => {
+                self.goal = None;
+                GoalInterrupt::Cleared
+            }
+        }
+    }
+
+    /// The prompt that resumes an item list from its current item; call it when `user_spoke` returned Resumed.
+    pub(super) fn resume_prompt(&self) -> Option<String> {
+        let goal = self.goal.as_ref()?;
+        if goal.items.is_empty() {
+            return None;
+        }
+        let current = if goal.current < goal.items.len() && !goal.done[goal.current] {
+            goal.current
+        } else {
+            next_open_item(goal).unwrap_or(goal.items.len())
+        };
+        if current >= goal.items.len() {
+            return Some(format!("Goal resumed: {}. All items are done; call goal met if the screen shows the request is complete.", goal.text));
+        }
+        let remaining: Vec<String> = goal
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index >= current && !goal.done[*index])
+            .map(|(index, item)| format!("{}. {}", index + 1, item))
+            .collect();
+        Some(format!(
+            "Goal resumed by the user: {}. Continue from item {}: {}. Remaining items: {}.",
+            goal.text,
+            current + 1,
+            goal.items[current],
+            remaining.join("; ")
+        ))
+    }
+
+    /// The multi-part to-do list for the floating pill, or None when no item goal is open.
+    pub(super) fn pill(&self) -> Option<Value> {
+        let goal = self.goal.as_ref()?;
+        if goal.items.is_empty() {
+            return None;
+        }
+        let done: Vec<usize> = goal.done.iter().enumerate().filter_map(|(index, done)| done.then_some(index)).collect();
+        Some(json!({ "items": goal.items, "done": done, "current": goal.current, "paused": goal.paused }))
     }
 
     /// Records that an `act` tool call ran in the current turn.
@@ -603,9 +847,8 @@ impl GoalGuard {
             self.goal = None;
             return GoalDecision::Cleared { reason: "max_continuations" };
         }
-        if goal.user_spoke {
-            self.goal = None;
-            return GoalDecision::Cleared { reason: "user_speech" };
+        if goal.paused {
+            return GoalDecision::None;
         }
         if !goal.turn_acted {
             goal.no_act_turns = goal.no_act_turns.saturating_add(1);
@@ -645,9 +888,34 @@ impl GoalGuard {
             self.goal = None;
             return GoalDecision::Stuck { text, reason: "identical_steps" };
         }
+        if !goal.items.is_empty() && goal.done.iter().all(|done| *done) {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "items_done" };
+        }
         goal.continuations = goal.continuations.saturating_add(1);
-        GoalDecision::Continue { text: goal.text.clone(), count: goal.continuations }
+        GoalDecision::Continue { text: goal_continue_text(goal), count: goal.continuations }
     }
+}
+
+static GOAL_PILL: OnceLock<StdMutex<Option<Value>>> = OnceLock::new();
+
+fn goal_pill_slot() -> &'static StdMutex<Option<Value>> {
+    GOAL_PILL.get_or_init(|| StdMutex::new(None))
+}
+
+/// The multi-part to-do list shown on the floating pill, or None when no item goal is open.
+pub(super) fn goal_pill() -> Option<Value> {
+    crate::lock_recovering(goal_pill_slot()).clone()
+}
+
+/// Mirrors the goal guard's item list onto the pill after every change.
+pub(super) fn publish_goal(guard: &Arc<StdMutex<GoalGuard>>) {
+    let pill = crate::lock_recovering(guard).pill();
+    *crate::lock_recovering(goal_pill_slot()) = pill;
+}
+
+pub(super) fn clear_goal_pill() {
+    *crate::lock_recovering(goal_pill_slot()) = None;
 }
 
 /// Speaker/mic gate for one Live reply. Speakers without echo cancellation keep the mic closed
@@ -709,6 +977,88 @@ impl EchoGate {
             return true;
         }
         barge_in
+    }
+}
+
+/// One local voice-activity barge-in, logged as numbers once it is resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BargeInStats {
+    pub(super) kind: &'static str,
+    pub(super) mic_open: bool,
+    pub(super) local_vad_ms: u64,
+    pub(super) server_interrupted_ms: Option<u64>,
+    pub(super) playback_cut_ms: u64,
+}
+
+impl BargeInStats {
+    /// Pure: compact log reason, numbers only (the output kind name, mic 0/1 and times in ms).
+    pub(super) fn reason(&self) -> String {
+        format!(
+            "kind={} mic_open={} local_vad_ms={} server_interrupted_ms={} playback_cut_ms={}",
+            self.kind,
+            u8::from(self.mic_open),
+            self.local_vad_ms,
+            self.server_interrupted_ms.map_or("-1".to_string(), |ms| ms.to_string()),
+            self.playback_cut_ms
+        )
+    }
+}
+
+/// A fired barge-in waiting for the server's interrupted frame; bounded so it always logs once.
+#[derive(Debug)]
+pub(super) struct PendingBarge {
+    pub(super) started: Instant,
+    pub(super) stats: BargeInStats,
+}
+
+/// How long a fired barge-in waits for the server's interrupted frame before logging without it.
+pub(super) const BARGE_IN_SERVER_WAIT: Duration = Duration::from_millis(2000);
+
+pub(super) fn output_kind_name(kind: OutputKind) -> &'static str {
+    match kind {
+        OutputKind::Earphones => "earphones",
+        OutputKind::Speakers => "speakers",
+    }
+}
+
+/// Pure: VAD probability that counts as speech for a local barge-in. Clean output (earphones or
+/// echo cancellation) can use a lower bar than speakers where Charlie's own voice may leak.
+pub(super) fn barge_in_probability(kind: OutputKind, aec_running: bool) -> f32 {
+    if audio_output::local_barge_in_allowed(kind, aec_running) {
+        0.65
+    } else {
+        0.85
+    }
+}
+
+/// Local Silero VAD frames for barge-in: sustained speech while Charlie speaks fires once.
+#[derive(Debug, Default)]
+pub(super) struct BargeInDetector {
+    high: u32,
+    started: Option<Instant>,
+}
+
+impl BargeInDetector {
+    pub(super) fn reset(&mut self) {
+        self.high = 0;
+        self.started = None;
+    }
+
+    /// Feeds one VAD frame; returns how long the speech lasted when sustained speech fires.
+    pub(super) fn feed(&mut self, prob: f32, now: Instant, kind: OutputKind, aec_running: bool) -> Option<u64> {
+        if prob < barge_in_probability(kind, aec_running) {
+            self.reset();
+            return None;
+        }
+        let started = *self.started.get_or_insert(now);
+        self.high = self.high.saturating_add(1);
+        if crate::listen_loop::barge_in_triggered(kind, aec_running, self.high) {
+            let elapsed = now.saturating_duration_since(started).as_millis().min(u128::from(u64::MAX)) as u64;
+            self.reset();
+            Some(elapsed)
+        } else {
+            None
+        }
     }
 }
 
@@ -1130,11 +1480,92 @@ mod tests {
         let now = Instant::now();
         let mut guard = GoalGuard::new();
         guard.open("Play until win", now);
-        assert!(!guard.user_spoke(" ... !? "));
+        assert_eq!(guard.user_spoke(" ... !? "), GoalSpeech::None);
         assert!(guard.is_open(), "punctuation or silence alone does not stop the goal");
-        assert!(guard.user_spoke("stop that"));
+        assert_eq!(guard.user_spoke("stop that"), GoalSpeech::Discarded);
         assert!(!guard.is_open());
         assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+    }
+
+    #[test]
+    fn goal_items_pause_on_interrupt_and_resume_from_the_current_item() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("open the site and play", vec!["open the site".into(), "play the video".into(), "pause it".into()], now);
+        assert_eq!(guard.step(GoalStep { done: Some(0), current: None }).unwrap(), "Items done 1 of 3; current item 2: play the video.");
+        let pill = guard.pill().unwrap();
+        assert_eq!(pill["items"], json!(["open the site", "play the video", "pause it"]));
+        assert_eq!(pill["done"], json!([0]));
+        assert_eq!(pill["current"], 1);
+        assert_eq!(pill["paused"], false);
+
+        assert_eq!(guard.user_spoke("wait a second"), GoalSpeech::Paused);
+        assert!(guard.is_open(), "an interrupt keeps the list");
+        assert_eq!(guard.pill().unwrap()["paused"], true);
+        assert_eq!(guard.turn_complete(now + Duration::from_secs(1), Some(9)), GoalDecision::None, "a paused list does not continue");
+        assert!(guard.is_open());
+
+        assert_eq!(guard.user_spoke("continue"), GoalSpeech::Resumed);
+        let prompt = guard.resume_prompt().expect("resume prompt");
+        assert!(prompt.contains("Continue from item 2: play the video"), "{prompt}");
+        assert!(prompt.contains("2. play the video") && prompt.contains("3. pause it"), "{prompt}");
+        assert_eq!(guard.pill().unwrap()["paused"], false);
+
+        assert_eq!(guard.user_spoke("open something else"), GoalSpeech::Paused);
+        assert_eq!(guard.user_spoke("hold on a second"), GoalSpeech::None, "another interjection keeps the list paused");
+        assert_eq!(guard.user_spoke("open spotify"), GoalSpeech::Discarded, "a different new request discards the list");
+        assert!(!guard.is_open());
+        assert!(guard.pill().is_none());
+    }
+
+    #[test]
+    fn goal_items_advance_steps_and_collapse_when_all_are_done() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("multi part", vec!["one".into(), "two".into()], now);
+        assert!(guard.step(GoalStep::default()).is_err(), "a step needs done or current");
+        assert!(guard.step(GoalStep { done: Some(5), current: None }).is_err(), "out of range");
+        assert_eq!(guard.step(GoalStep { done: None, current: Some(1) }).unwrap(), "Items done 0 of 2; current item 2: two.");
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::Continue { text: "multi part [items: 1. (todo) one; 2. (current) two]".into(), count: 1 });
+        assert_eq!(guard.step(GoalStep { done: Some(0), current: None }).unwrap(), "Items done 1 of 2; current item 2: two.");
+        assert_eq!(guard.step(GoalStep { done: Some(1), current: None }).unwrap(), "All 2 items are done; call goal met when the screen shows the request is complete.");
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { reason: "items_done" });
+        assert!(!guard.is_open());
+    }
+
+    #[test]
+    fn continue_phrase_keeps_a_goal_without_items_open() {
+        assert!(is_continue_phrase("continue"));
+        assert!(is_continue_phrase("Please keep going, Charlie"));
+        assert!(!is_continue_phrase("continue from the third one"));
+        assert!(!is_continue_phrase("open YouTube"));
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Play until win", now);
+        assert_eq!(guard.user_spoke("continue"), GoalSpeech::None);
+        assert!(guard.is_open());
+        assert_eq!(guard.user_spoke("stop"), GoalSpeech::Discarded);
+        assert!(!guard.is_open());
+    }
+
+    #[test]
+    fn a_local_barge_in_logs_numbers_only_and_needs_sustained_speech() {
+        let stats = BargeInStats { kind: "earphones", mic_open: true, local_vad_ms: 96, server_interrupted_ms: Some(240), playback_cut_ms: 2 };
+        assert_eq!(stats.reason(), "kind=earphones mic_open=1 local_vad_ms=96 server_interrupted_ms=240 playback_cut_ms=2");
+        let pending = BargeInStats { server_interrupted_ms: None, ..stats.clone() };
+        assert_eq!(pending.reason(), "kind=earphones mic_open=1 local_vad_ms=96 server_interrupted_ms=-1 playback_cut_ms=2");
+        let t0 = Instant::now();
+        let mut detector = BargeInDetector::default();
+        assert_eq!(detector.feed(0.9, t0, OutputKind::Earphones, false), None);
+        assert_eq!(detector.feed(0.1, t0 + Duration::from_millis(32), OutputKind::Earphones, false), None, "a dip resets the run");
+        assert_eq!(detector.feed(0.9, t0 + Duration::from_millis(64), OutputKind::Earphones, false), None);
+        assert_eq!(detector.feed(0.9, t0 + Duration::from_millis(96), OutputKind::Earphones, false), None);
+        assert_eq!(
+            detector.feed(0.9, t0 + Duration::from_millis(128), OutputKind::Earphones, false),
+            Some(64),
+            "three sustained frames fire for clean output"
+        );
+        assert!(barge_in_probability(OutputKind::Earphones, false) < barge_in_probability(OutputKind::Speakers, false));
     }
 
     #[test]

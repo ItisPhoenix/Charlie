@@ -1,9 +1,12 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{connecting_status, failure_status, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, GoalDecision, GoalGuard, LiveKeyCache, NoActionGuard, ScreenShare};
+use super::guards::{connecting_status, failure_status, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, BargeInDetector, BargeInStats, EchoGate, GoalDecision, GoalGuard, GoalInterrupt, GoalSpeech, LiveKeyCache, NoActionGuard, PendingBarge, ScreenShare, BARGE_IN_SERVER_WAIT};
+use super::early_lane::{fast_spoken_clauses, stream_dispatch_reason, strip_filler, StreamDispatch};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
+use super::speech;
 use crate::brain::{BrainSettings, Line};
+use crate::draw::draw_ops::RawDrawOp;
 use crate::listen::{ListenStyle, VoiceCommand, WakeGate};
 use crate::platform::audio_output::{self, OutputKind, OutputTracker};
 use crate::voice::wake::{WakeDetector, WAKE_CHECK_INTERVAL_MS, WAKE_RING_SAMPLES};
@@ -167,7 +170,7 @@ fn refresh_output(settings: &BrainSettings) -> Option<OutputKind> {
     ((out.kind, out.echo_tail_ms) != previous).then_some(out.kind)
 }
 
-fn current_output() -> (OutputKind, u32) {
+pub(super) fn current_output() -> (OutputKind, u32) {
     let out = crate::lock_recovering(output_slot());
     (out.kind, out.echo_tail_ms)
 }
@@ -371,7 +374,7 @@ fn clear_live_out(session: u64) {
 
 /// The island pill for the always-listening Realtime session, with its pause state and effective output.
 pub(super) fn listen_state() -> Value {
-    json!({
+    let mut state = json!({
         "kind": "listen",
         "continuous": true,
         "paused": USER_PAUSED.load(Ordering::Acquire),
@@ -380,7 +383,12 @@ pub(super) fn listen_state() -> Value {
         "cloud_audio": true,
         "output": output_label(),
         "from": OWNER,
-    })
+    });
+    // The multi-part to-do list rides the same listening state to the floating pill.
+    if let Some(goal) = super::guards::goal_pill() {
+        state["goal"] = goal;
+    }
+    state
 }
 
 pub(crate) fn live_set_paused(app: &AppHandle, paused: bool) -> bool {
@@ -610,6 +618,7 @@ fn clear_session(session: u64, ready: &AtomicBool, app: Option<&AppHandle>) {
     if current.is_some() && current != Some(session) {
         return;
     }
+    super::guards::clear_goal_pill();
     let Some(app) = app else { return };
     clear_graphics(Some(app));
     for (label, _) in crate::companion::overlay_rects() {
@@ -821,216 +830,6 @@ impl BrowserFrontCache {
     }
 }
 
-/// Splits a spoken request into clear local commands for immediate execution while the user is still talking.
-#[cfg(test)]
-fn fast_spoken_steps(text: &str, settled: bool) -> Vec<Value> {
-    fast_spoken_steps_for(text, settled, false)
-}
-
-fn fast_spoken_steps_for(text: &str, settled: bool, is_browser: bool) -> Vec<Value> {
-    let mut steps = Vec::new();
-    for (raw, complete) in split_clauses(text, settled) {
-        if !complete {
-            continue;
-        }
-        let clause = strip_filler(raw.trim());
-        if clause.is_empty() {
-            continue;
-        }
-        let lower = clause.to_ascii_lowercase();
-        let step = if let Some(rest) = verb_rest(clause, &lower, "open").or_else(|| verb_rest(clause, &lower, "launch")).or_else(|| verb_rest(clause, &lower, "start")) {
-            let app = clean_label(rest);
-            if app.is_empty() || app.chars().count() > 60 {
-                None
-            } else {
-                Some(json!({ "action": "open", "app": app }))
-            }
-        } else if let Some(rest) = verb_rest(clause, &lower, "type") {
-            if !settled {
-                continue;
-            }
-            let value = rest.trim().trim_end_matches(['.', '!', '?']).trim();
-            // "type it" or "type the answer" points back at the conversation: only Gemini knows what to type.
-            (!value.is_empty() && !refers_back(value)).then(|| json!({ "action": "type", "text": value }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "double click") {
-            let name = clean_label(rest);
-            (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "double_click", "name": name }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "right click") {
-            let name = clean_label(rest);
-            (!name.is_empty() && name.chars().count() <= 100).then(|| json!({ "action": "right_click", "name": name }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "click").or_else(|| verb_rest(clause, &lower, "tap")) {
-            let name = clean_label(rest);
-            let generic = matches!(name.to_ascii_lowercase().as_str(), "it" | "that" | "this" | "button" | "link" | "tab" | "field" | "icon" | "item" | "option" | "there" | "here");
-            (!name.is_empty() && name.chars().count() <= 100 && !generic).then(|| json!({ "action": "click", "name": name }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "focus").or_else(|| verb_rest(clause, &lower, "switch to")) {
-            let window = clean_label(rest);
-            (!window.is_empty() && window.chars().count() <= 100).then(|| json!({ "action": "focus", "window": window }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "scroll") {
-            let direction = match rest.split_whitespace().next().unwrap_or("down").to_ascii_lowercase().as_str() {
-                "up" => "up",
-                "down" => "down",
-                "left" => "left",
-                "right" => "right",
-                _ => continue,
-            };
-            Some(json!({ "action": "scroll", "direction": direction, "amount": 5 }))
-        } else if let Some(rest) = verb_rest(clause, &lower, "press") {
-            let mut keys = Vec::new();
-            let mut valid = true;
-            for token in rest.split(|c: char| c.is_whitespace() || c == '+' || c == ',') {
-                let lower = token.to_ascii_lowercase();
-                let key = match lower.as_str() {
-                    "" => continue,
-                    "control" | "ctrl" => "ctrl",
-                    "shift" => "shift",
-                    "alt" | "option" => "alt",
-                    "win" | "windows" | "super" => "win",
-                    "enter" | "return" => "enter",
-                    "tab" => "tab",
-                    "escape" | "esc" => "escape",
-                    "backspace" => "backspace",
-                    "delete" | "del" => "delete",
-                    "space" => "space",
-                    "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => token,
-                    "volumeup" => "volumeup",
-                    "volumedown" => "volumedown",
-                    "volumemute" => "volumemute",
-                    other if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => other,
-                    other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) && other.len() <= 3 => other,
-                    _ => {
-                        valid = false;
-                        break;
-                    }
-                };
-                keys.push(key.to_string());
-            }
-            (valid && !keys.is_empty()).then(|| json!({ "action": "key", "keys": keys }))
-        } else {
-            if !settled {
-                continue;
-            }
-            let shortcut = match lower.as_str() {
-                "save" | "save it" => Some(vec!["ctrl", "s"]),
-                "copy" | "copy that" => Some(vec!["ctrl", "c"]),
-                "paste" | "paste it" => Some(vec!["ctrl", "v"]),
-                "cut" | "cut that" => Some(vec!["ctrl", "x"]),
-                "undo" | "undo that" => Some(vec!["ctrl", "z"]),
-                "redo" => Some(vec!["ctrl", "y"]),
-                "select all" | "select everything" => Some(vec!["ctrl", "a"]),
-                "volume up" | "turn it up" | "louder" => Some(vec!["volumeup"]),
-                "volume down" | "turn it down" | "quieter" => Some(vec!["volumedown"]),
-                "mute" | "unmute" => Some(vec!["volumemute"]),
-                "next tab" => is_browser.then_some(vec!["ctrl", "tab"]),
-                "previous tab" | "prev tab" => is_browser.then_some(vec!["ctrl", "shift", "tab"]),
-                "new tab" | "open a new tab" => is_browser.then_some(vec!["ctrl", "t"]),
-                "close tab" | "close this tab" => is_browser.then_some(vec!["ctrl", "w"]),
-                "reload" | "refresh" | "reload page" | "reload this page" | "reload the page" | "refresh page" | "refresh this page" | "refresh the page" => {
-                    is_browser.then_some(vec!["ctrl", "r"])
-                }
-                "go back" | "back" => is_browser.then_some(vec!["alt", "left"]),
-                "go forward" => is_browser.then_some(vec!["alt", "right"]),
-                "find" | "find on page" | "find on this page" => is_browser.then_some(vec!["ctrl", "f"]),
-                "zoom in" => is_browser.then_some(vec!["ctrl", "="]),
-                "zoom out" => is_browser.then_some(vec!["ctrl", "-"]),
-                _ => None,
-            };
-            if let Some(keys) = shortcut {
-                Some(json!({ "action": "key", "keys": keys }))
-            } else {
-                match lower.as_str() {
-                    "snap left" | "snap to the left" | "snap to left" => Some(json!({ "action": "snap", "state": "left" })),
-                    "snap right" | "snap to the right" | "snap to right" => Some(json!({ "action": "snap", "state": "right" })),
-                    "maximize" | "maximize window" | "maximize this window" => Some(json!({ "action": "snap", "state": "maximize" })),
-                    "minimize" | "minimize window" | "minimize this window" => Some(json!({ "action": "snap", "state": "minimize" })),
-                    "restore" | "restore window" => Some(json!({ "action": "snap", "state": "restore" })),
-                    _ => None,
-                }
-            }
-        };
-        if let Some(value) = step {
-            if serde_json::from_value::<crate::act::Step>(value.clone()).is_ok() && !steps.contains(&value) {
-                steps.push(value);
-            }
-        }
-    }
-    steps
-}
-
-fn split_clauses(text: &str, settled: bool) -> Vec<(&str, bool)> {
-    let mut clauses = Vec::new();
-    let mut rest = text;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let sep = [" then ", " and then ", " and ", ", then ", ";"]
-            .iter()
-            .filter_map(|needle| lower.find(needle).map(|at| (at, needle.len())))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, len)) = sep else {
-            clauses.push((rest, settled));
-            break;
-        };
-        clauses.push((&rest[..at], true));
-        rest = &rest[at + len..];
-    }
-    clauses
-}
-
-fn verb_rest<'a>(clause: &'a str, lower: &str, verb: &str) -> Option<&'a str> {
-    if !lower.starts_with(verb) {
-        return None;
-    }
-    let after = clause.get(verb.len()..)?;
-    after.chars().next().is_some_and(char::is_whitespace).then(|| after.trim())
-}
-
-fn strip_filler(mut text: &str) -> &str {
-    loop {
-        let lower = text.to_ascii_lowercase();
-        let before = text;
-        for prefix in ["hey charlie", "hi charlie", "charlie", "please", "can you", "could you", "would you", "will you", "go ahead and", "now"] {
-            if lower.starts_with(prefix) {
-                let rest = &text[prefix.len()..];
-                if rest.chars().next().is_some_and(|c| c.is_whitespace() || matches!(c, ',' | ';')) {
-                    text = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
-                    break;
-                }
-            }
-        }
-        if text == before {
-            return text;
-        }
-    }
-}
-
-fn clean_label(raw: &str) -> String {
-    let mut text = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim_end_matches(['.', '!', '?', ',']).trim().to_string();
-    loop {
-        let before = text.clone();
-        let lower = text.to_ascii_lowercase();
-        for suffix in [" for me", " please", " now"] {
-            if lower.ends_with(suffix) && text.len() > suffix.len() {
-                text = text[..text.len() - suffix.len()].trim().to_string();
-                break;
-            }
-        }
-        for prefix in ["on the ", "at the ", "to the ", "in the ", "inside the ", "inside ", "on ", "at ", "to ", "in ", "the ", "a ", "an "] {
-            if text.to_ascii_lowercase().starts_with(prefix) && text.len() > prefix.len() {
-                text = text[prefix.len()..].trim().to_string();
-                break;
-            }
-        }
-        for suffix in [" button", " link", " tab", " field", " app", " application", " window"] {
-            if text.to_ascii_lowercase().ends_with(suffix) && text.len() > suffix.len() {
-                text = text[..text.len() - suffix.len()].trim().to_string();
-                break;
-            }
-        }
-        if text == before {
-            return text;
-        }
-    }
-}
-
 /// True when the spoken request asks Charlie to do something on the PC; commands stay silent unless the user asked a question.
 fn is_command_like(text: &str) -> bool {
     let stripped = strip_filler(text.trim());
@@ -1182,6 +981,7 @@ async fn run_session(
         }
         if let Some(reason) = crate::lock_recovering(&goal_guard).keep_if_within_limits(Instant::now()) {
             log_live("goal_stop", reason);
+            super::guards::publish_goal(&goal_guard);
         }
         let (status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let status_listener = Unlisten {
@@ -1290,18 +1090,28 @@ async fn run_session(
         let tool_epoch = Arc::new(AtomicU64::new(0));
         let tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(StdMutex::new(Vec::new()));
         let turn_active = Arc::new(AtomicBool::new(false));
+        // A local VAD barge-in stops Charlie's voice at once; the receive loop clears the rest of the turn.
+        let local_barge = Arc::new(AtomicBool::new(false));
+        let barge_stats: Arc<StdMutex<Option<PendingBarge>>> = Arc::new(StdMutex::new(None));
 
         let audio_sink = sink.clone();
         let audio_stop = stop.clone();
         let audio_queue = queue.clone();
         let audio_gate = output_gate.clone();
         let audio_wake_gate = wake_gate.clone();
+        let audio_activity = activity.clone();
+        let audio_local_barge = local_barge.clone();
+        let audio_barge_stats = barge_stats.clone();
         let audio = tokio::spawn(async move {
             let mut wake_detector = wake_detector;
             let mut wake_ring: Vec<f32> = Vec::new();
             let mut last_wake_check = Instant::now().checked_sub(Duration::from_millis(WAKE_CHECK_INTERVAL_MS)).unwrap_or_else(Instant::now);
             let mut wake_error_logged = false;
             let mut keepalive = crate::companion::mic::SparseKeepalive::new(Instant::now());
+            // Barge-in runs on the raw microphone, before the echo gate decides what may be uploaded.
+            let mut vad = crate::voice::vad::Vad::load().ok();
+            let mut vad_frame: Vec<f32> = Vec::new();
+            let mut barge = BargeInDetector::default();
             // Speakers leak Charlie's voice back into the microphone. The gate keeps uploads closed from the first
             // model audio until turnComplete, a drained queue and the echo tail; earphones may stay open for barge-in.
             while let Some(chunk) = mic_rx.recv().await {
@@ -1339,12 +1149,48 @@ async fn run_session(
                 };
                 let now = Instant::now();
                 let (kind, tail) = current_output();
+                let aec = crate::echo::echo_cancellation_running();
                 let queue_len = crate::lock_recovering(&audio_queue).len();
                 let open = {
                     let mut gate = crate::lock_recovering(&audio_gate);
-                    gate.set_output(kind, tail, crate::echo::echo_cancellation_running());
+                    gate.set_output(kind, tail, aec);
                     gate.check(now, queue_len)
                 };
+                // Sustained speech while Charlie speaks stops local playback at once, without a server round trip.
+                if let Some(vad) = vad.as_mut() {
+                    let speaking = (audio_activity.speaking() || queue_len > 0) && !audio_local_barge.load(Ordering::Acquire);
+                    if speaking && crate::platform::audio_output::local_barge_in_allowed(kind, aec) {
+                        for sample in &chunk {
+                            vad_frame.push(f32::from(*sample) / 32768.0);
+                            if vad_frame.len() < crate::voice::vad::VAD_FRAME_SAMPLES {
+                                continue;
+                            }
+                            let frame = std::mem::take(&mut vad_frame);
+                            let Ok(probability) = vad.probability(&frame) else { continue };
+                            if let Some(local_vad_ms) = barge.feed(probability, now, kind, aec) {
+                                let cut = Instant::now();
+                                crate::lock_recovering(&audio_queue).clear();
+                                crate::lock_recovering(&audio_gate).interrupt();
+                                audio_local_barge.store(true, Ordering::Release);
+                                let stats = BargeInStats {
+                                    kind: super::guards::output_kind_name(kind),
+                                    mic_open: open,
+                                    local_vad_ms,
+                                    server_interrupted_ms: None,
+                                    playback_cut_ms: cut.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                                };
+                                let old = crate::lock_recovering(&audio_barge_stats).replace(PendingBarge { started: cut, stats });
+                                if let Some(old) = old {
+                                    log_live("barge_in", &old.stats.reason());
+                                }
+                            }
+                        }
+                    } else {
+                        vad_frame.clear();
+                        barge.reset();
+                        vad.reset();
+                    }
+                }
                 // Gated/paused audio is not sent at 25 Hz: a sparse 100 ms zero keepalive keeps Gemini from closing an inactive session.
                 if allowed && open {
                     let bytes: Vec<u8> = chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect();
@@ -1407,6 +1253,8 @@ async fn run_session(
             output_gate.clone(),
             wake_gate.clone(),
             goal_guard.clone(),
+            local_barge.clone(),
+            barge_stats.clone(),
         )
         .await;
 
@@ -1485,6 +1333,8 @@ async fn receive_loop(
     output_gate: Arc<StdMutex<EchoGate>>,
     wake_gate: Arc<StdMutex<WakeGate>>,
     goal_guard: Arc<StdMutex<GoalGuard>>,
+    local_barge: Arc<AtomicBool>,
+    barge_stats: Arc<StdMutex<Option<PendingBarge>>>,
 ) -> Result<ConnectionEnd, String> {
     let mut held: Held = Held::new();
     let mut transcript = String::new();
@@ -1498,7 +1348,9 @@ async fn receive_loop(
     let mut index = 0u32;
     let mut resumption: Option<String> = None;
     let mut handled_command: Option<VoiceCommand> = None;
-    let mut stream_dispatched: Vec<Value> = Vec::new();
+    let mut stream_dispatch = StreamDispatch::default();
+    let mut stream_started_at: Option<Instant> = None;
+    let mut local_barged = false;
     let stream_done: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
     let force_speech = Arc::new(AtomicBool::new(false));
     let mut allow_speech = true;
@@ -1520,9 +1372,12 @@ async fn receive_loop(
         }
         if interrupt.swap(false, Ordering::AcqRel) {
             crate::lock_recovering(&no_action).interrupt();
-            if crate::lock_recovering(&goal_guard).clear() {
-                log_live("goal_stop", "interrupt");
+            match crate::lock_recovering(&goal_guard).pause_or_clear() {
+                GoalInterrupt::Paused => log_live("goal_pause", "interrupt"),
+                GoalInterrupt::Cleared => log_live("goal_stop", "interrupt"),
+                GoalInterrupt::None => {}
             }
+            super::guards::publish_goal(&goal_guard);
             crate::turns::note_stop_requested();
             reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
             handled_command = None;
@@ -1533,8 +1388,33 @@ async fn receive_loop(
             suppress_post_tool_speech = false;
             force_speech.store(false, Ordering::Release);
             stream_changed_at = None;
-            stream_dispatched.clear();
+            stream_dispatch = StreamDispatch::default();
+            stream_started_at = None;
             crate::lock_recovering(&stream_done).clear();
+        }
+        // The local VAD already heard sustained speech over Charlie: cut the voice and captions now,
+        // keeping the user's words and any dispatched steps; the server's interrupted frame may follow.
+        if local_barge.swap(false, Ordering::AcqRel) {
+            local_barged = true;
+            stop_speaking(queue, &mut held);
+            clear_graphics(Some(app));
+            crate::lock_recovering(&output_gate).interrupt();
+            activity.set_speaking(false);
+            speaking = false;
+            response_open = false;
+            transcript.clear();
+        }
+        // A fired barge-in always logs once, even when the server never sends its interrupted frame.
+        let expired = {
+            let mut slot = crate::lock_recovering(&barge_stats);
+            if slot.as_ref().is_some_and(|pending| pending.started.elapsed() >= BARGE_IN_SERVER_WAIT) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = expired {
+            log_live("barge_in", &pending.stats.reason());
         }
         // Run clear spoken steps instantly while the user keeps talking: no network round trip.
         if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
@@ -1551,19 +1431,17 @@ async fn receive_loop(
                 }
             }
             let undo_phrase = matches!(user_text.trim().to_ascii_lowercase().trim_end_matches(['.', '!', '?']), "undo that" | "undo it" | "undo");
-            let steps = if undo_phrase && crate::memory::agent::has_recent_undo() {
+            let clauses = if undo_phrase && crate::memory::agent::has_recent_undo() {
                 Vec::new()
             } else {
-                fast_spoken_steps_for(&user_text, settled, browser_front.current())
+                let items_text = crate::lock_recovering(&view).items.clone().unwrap_or_default();
+                let items = speech::parse_items_note(&items_text);
+                fast_spoken_clauses(&user_text, settled, browser_front.current(), &items)
             };
-            let new_steps = if steps.len() > stream_dispatched.len() && steps[..stream_dispatched.len()] == stream_dispatched[..] {
-                let fresh: Vec<Value> = steps[stream_dispatched.len()..].to_vec();
-                stream_dispatched.extend(fresh.iter().cloned());
-                Some(fresh)
-            } else {
-                None
-            };
-            if let Some(new_steps) = new_steps {
+            let new_steps = stream_dispatch.fresh(&clauses);
+            if !new_steps.is_empty() {
+                let from_speech_ms = stream_started_at.map_or(0, |at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                log_live("stream_dispatch", &stream_dispatch_reason(from_speech_ms, new_steps.len()));
                 let (overlay, monitor) = crate::lock_recovering(&owner).target_for_tool(false);
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay), Some(monitor));
                 let generation = crate::companion::current_generation();
@@ -1650,7 +1528,8 @@ async fn receive_loop(
             allow_speech = true;
             force_speech.store(false, Ordering::Release);
             stream_changed_at = None;
-            stream_dispatched.clear();
+            stream_dispatch = StreamDispatch::default();
+            stream_started_at = None;
             crate::lock_recovering(&stream_done).clear();
             crate::lock_recovering(&owner).release();
             turn_active.store(false, Ordering::Release);
@@ -1692,10 +1571,35 @@ async fn receive_loop(
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             if !text.trim().is_empty() {
                 crate::lock_recovering(&no_action).user_spoke();
-                if crate::lock_recovering(&goal_guard).user_spoke(text) {
-                    log_live("goal_stop", "user_speech");
-                }
                 append_partial(&mut partial, text);
+                if stream_started_at.is_none() {
+                    stream_started_at = Some(Instant::now());
+                    // Pre-warm the item read on the first words, so a name resolves as soon as its clause completes.
+                    request_screen();
+                }
+                let speech = crate::lock_recovering(&goal_guard).user_spoke(&partial);
+                match speech {
+                    GoalSpeech::Paused => {
+                        log_live("goal_pause", "user_speech");
+                        super::guards::publish_goal(&goal_guard);
+                        crate::notch::emit_state(app, listen_state());
+                    }
+                    GoalSpeech::Resumed => {
+                        let prompt = crate::lock_recovering(&goal_guard).resume_prompt();
+                        super::guards::publish_goal(&goal_guard);
+                        crate::notch::emit_state(app, listen_state());
+                        if let Some(prompt) = prompt {
+                            send_out(sink, super::guards::goal_resume_message(&prompt)).await?;
+                            log_live("goal_resume", "user_continue");
+                        }
+                    }
+                    GoalSpeech::Discarded => {
+                        log_live("goal_stop", "user_speech");
+                        super::guards::publish_goal(&goal_guard);
+                        crate::notch::emit_state(app, listen_state());
+                    }
+                    GoalSpeech::None => {}
+                }
                 early::append_chunk(&mut user_text, text);
                 match (response_open, turn.as_mut()) {
                     (true, Some(current)) => append_ask_chunk(&mut current.ask, text),
@@ -1714,6 +1618,7 @@ async fn receive_loop(
                         if crate::lock_recovering(&goal_guard).clear() {
                             log_live("goal_stop", "voice_stop");
                         }
+                        super::guards::publish_goal(&goal_guard);
                         crate::turns::note_stop_requested();
                         crate::jobs::cancel_local_tasks();
                         reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
@@ -1725,7 +1630,8 @@ async fn receive_loop(
                         suppress_post_tool_speech = false;
                         force_speech.store(false, Ordering::Release);
                         stream_changed_at = None;
-                        stream_dispatched.clear();
+                        stream_dispatch = StreamDispatch::default();
+                        stream_started_at = None;
                         crate::lock_recovering(&stream_done).clear();
                     }
                     VoiceCommand::GoOn if handled_command != Some(VoiceCommand::GoOn) => {
@@ -1770,7 +1676,10 @@ async fn receive_loop(
                         let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default();
                         if !bytes.is_empty() {
                             crate::lock_recovering(&output_gate).model_audio(Instant::now());
-                            crate::lock_recovering(queue).push_pcm(&bytes);
+                            // After a local barge-in, audio of the interrupted reply still in flight is dropped.
+                            if !local_barged {
+                                crate::lock_recovering(queue).push_pcm(&bytes);
+                            }
                         }
                     }
                 }
@@ -1797,20 +1706,33 @@ async fn receive_loop(
             }
         }
         if content["interrupted"] == true {
+            let pending = crate::lock_recovering(&barge_stats).take();
+            let local = local_barged || pending.is_some();
+            local_barged = false;
+            if let Some(mut pending) = pending {
+                pending.stats.server_interrupted_ms =
+                    Some(pending.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                log_live("barge_in", &pending.stats.reason());
+            }
             crate::lock_recovering(&no_action).server_interrupted();
-            reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, false);
-            handled_command = None;
-            user_text.clear();
-            pending_ask.clear();
-            partial.clear();
-            allow_speech = true;
-            suppress_post_tool_speech = false;
-            force_speech.store(false, Ordering::Release);
-            stream_changed_at = None;
-            stream_dispatched.clear();
-            crate::lock_recovering(&stream_done).clear();
+            // A local barge-in already cut the voice: keep the user's words and dispatched steps.
+            if !local {
+                reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, false);
+                handled_command = None;
+                user_text.clear();
+                pending_ask.clear();
+                partial.clear();
+                allow_speech = true;
+                suppress_post_tool_speech = false;
+                force_speech.store(false, Ordering::Release);
+                stream_changed_at = None;
+                stream_dispatch = StreamDispatch::default();
+                stream_started_at = None;
+                crate::lock_recovering(&stream_done).clear();
+            }
         }
         if content["turnComplete"] == true {
+            local_barged = false;
             crate::lock_recovering(&output_gate).turn_complete();
             crate::lock_recovering(&wake_gate).end_turn();
             handled_command = None;
@@ -1821,7 +1743,8 @@ async fn receive_loop(
             allow_speech = true;
             force_speech.store(false, Ordering::Release);
             stream_changed_at = None;
-            stream_dispatched.clear();
+            stream_dispatch = StreamDispatch::default();
+            stream_started_at = None;
             crate::lock_recovering(&stream_done).clear();
             let rest = transcript.trim().to_string();
             transcript.clear();
@@ -1856,6 +1779,8 @@ async fn receive_loop(
                         log_live("goal_stuck", reason);
                     }
                 }
+                super::guards::publish_goal(&goal_guard);
+                crate::notch::emit_state(app, listen_state());
             }
         }
     }

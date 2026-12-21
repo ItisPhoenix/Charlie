@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
-use super::guards::{delegate_result, log_live, steps_request_screen, Activity, GoalGuard, NoActionGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, log_live, steps_request_screen, Activity, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{LiveOptions, ToolLedger};
@@ -52,7 +52,7 @@ pub(super) fn same_step(a: &Value, b: &Value) -> bool {
         && field(a, "state") == field(b, "state")
         && field(a, "direction") == field(b, "direction")
         && keys(a) == keys(b)
-        && num(a, "id") == num(b, "id")
+        && (num(a, "id") == num(b, "id") || field(a, "name").is_some())
         && num(a, "amount") == num(b, "amount")
         && num(a, "x") == num(b, "x")
         && num(a, "y") == num(b, "y")
@@ -88,12 +88,17 @@ pub(super) fn report_stopped_goal(report: &str) -> bool {
 /// Parsed command for the Live `goal` tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GoalCommand {
-    Open(String),
+    Open { text: String, items: Vec<String> },
+    Step(GoalStep),
     Met,
     Stop,
 }
 
-/// Pure: validates the `goal` tool arguments (`state` in open/met/stop, non-empty `text` when opening).
+/// Most ordered parts one goal may carry; the pill lists them compactly.
+pub(super) const MAX_GOAL_ITEMS: usize = 20;
+
+/// Pure: validates the `goal` tool arguments (`state` in open/step/met/stop, non-empty `text` when
+/// opening, item numbers 1-based when stepping).
 pub(super) fn goal_args(args: &Value) -> Result<GoalCommand, String> {
     let state = args.get("state").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
     let text = args.get("text").and_then(Value::as_str).unwrap_or_default().trim();
@@ -102,11 +107,37 @@ pub(super) fn goal_args(args: &Value) -> Result<GoalCommand, String> {
             if text.is_empty() || text.chars().count() > 500 {
                 return Err("Goal open needs text of 1 to 500 characters.".into());
             }
-            Ok(GoalCommand::Open(text.to_string()))
+            let items: Vec<String> = args
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|array| array.iter().filter_map(Value::as_str).map(str::trim).filter(|item| !item.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default();
+            if items.len() > MAX_GOAL_ITEMS {
+                return Err(format!("Goal open takes at most {MAX_GOAL_ITEMS} items."));
+            }
+            if items.iter().any(|item| item.chars().count() > 200) {
+                return Err("Each goal item is at most 200 characters.".into());
+            }
+            Ok(GoalCommand::Open { text: text.to_string(), items })
+        }
+        "step" => {
+            let index = |field: &str| -> Result<Option<usize>, String> {
+                match args.get(field).and_then(Value::as_u64) {
+                    None => Ok(None),
+                    Some(0) => Err(format!("Goal {field} item numbers start at 1.")),
+                    Some(number) => Ok(Some(number as usize - 1)),
+                }
+            };
+            let done = index("done")?;
+            let current = index("current")?;
+            if done.is_none() && current.is_none() {
+                return Err("Goal step needs done or current.".into());
+            }
+            Ok(GoalCommand::Step(GoalStep { done, current }))
         }
         "met" => Ok(GoalCommand::Met),
         "stop" => Ok(GoalCommand::Stop),
-        _ => Err("Goal state must be open, met or stop.".into()),
+        _ => Err("Goal state must be open, step, met or stop.".into()),
     }
 }
 
@@ -242,8 +273,13 @@ pub(super) async fn handle_tool_calls(
                         crate::lock_recovering(&task_goal_guard).record_act(&steps);
                     }
                     let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, step_ms, .. } = result;
-                    if report_stopped_goal(&report) && crate::lock_recovering(&task_goal_guard).clear() {
-                        log_live("goal_stop", "act_stopped");
+                    if report_stopped_goal(&report) {
+                        match crate::lock_recovering(&task_goal_guard).pause_or_clear() {
+                            GoalInterrupt::Paused => log_live("goal_pause", "act_stopped"),
+                            GoalInterrupt::Cleared => log_live("goal_stop", "act_stopped"),
+                            GoalInterrupt::None => {}
+                        }
+                        super::guards::publish_goal(&task_goal_guard);
                     }
                     super::guards::log_act(&steps, &report, act_ms, brain_ms, &step_ms);
                     let report = format!("{report}\n{}", crate::act::desktop_map());
@@ -334,11 +370,25 @@ pub(super) async fn handle_tool_calls(
                         json!({ "id": id, "name": name, "response": { "result": error } }),
                         non_blocking.then_some("WHEN_IDLE"),
                     ),
-                    Ok(GoalCommand::Open(text)) => {
-                        crate::lock_recovering(goal_guard).open(&text, std::time::Instant::now());
-                        log_live("goal_open", "open");
+                    Ok(GoalCommand::Open { text, items }) => {
+                        let count = items.len();
+                        crate::lock_recovering(goal_guard).open_with_items(&text, items, std::time::Instant::now());
+                        super::guards::publish_goal(goal_guard);
+                        log_live("goal_open", &format!("items={count}"));
                         with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": "Goal open." } }),
+                            json!({ "id": id, "name": name, "response": { "result": if count == 0 { "Goal open.".to_string() } else { format!("Goal open with {count} items.") } } }),
+                            non_blocking.then_some("SILENT"),
+                        )
+                    }
+                    Ok(GoalCommand::Step(step)) => {
+                        let result = crate::lock_recovering(goal_guard).step(step);
+                        super::guards::publish_goal(goal_guard);
+                        match &result {
+                            Ok(summary) => log_live("goal_step", summary),
+                            Err(error) => log_live("goal_step", error),
+                        }
+                        with_scheduling(
+                            json!({ "id": id, "name": name, "response": { "result": result.unwrap_or_else(|error| error) } }),
                             non_blocking.then_some("SILENT"),
                         )
                     }
@@ -346,6 +396,7 @@ pub(super) async fn handle_tool_calls(
                         if crate::lock_recovering(goal_guard).clear() {
                             log_live("goal_met", "met");
                         }
+                        super::guards::publish_goal(goal_guard);
                         with_scheduling(
                             json!({ "id": id, "name": name, "response": { "result": "Goal met." } }),
                             non_blocking.then_some("SILENT"),
@@ -355,6 +406,7 @@ pub(super) async fn handle_tool_calls(
                         if crate::lock_recovering(goal_guard).clear() {
                             log_live("goal_stop", "stop");
                         }
+                        super::guards::publish_goal(goal_guard);
                         with_scheduling(
                             json!({ "id": id, "name": name, "response": { "result": "Goal stopped." } }),
                             non_blocking.then_some("SILENT"),
@@ -363,6 +415,7 @@ pub(super) async fn handle_tool_calls(
                 };
                 crate::lock_recovering(ledger).remember(&id, response.clone());
                 responses.push(response);
+                crate::notch::emit_state(app, listen_state());
             }
             "task" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
@@ -559,11 +612,23 @@ mod tests {
 
     #[test]
     fn goal_args_and_stopped_detection_validate_inputs() {
-        assert_eq!(goal_args(&json!({ "state": "open", "text": "Play 2048" })).unwrap(), GoalCommand::Open("Play 2048".into()));
-        assert_eq!(goal_args(&json!({ "state": "met", "text": "Play 2048" })).unwrap(), GoalCommand::Met);
+        assert_eq!(goal_args(&json!({ "state": "open", "text": "Play 2048" })).unwrap(), GoalCommand::Open { text: "Play 2048".into(), items: Vec::new() });
+        assert_eq!(
+            goal_args(&json!({ "state": "open", "text": "Mix", "items": ["open YouTube", " play the video ", ""] })).unwrap(),
+            GoalCommand::Open { text: "Mix".into(), items: vec!["open YouTube".into(), "play the video".into()] }
+        );
+        assert_eq!(goal_args(&json!({ "state": "step", "done": 1 })).unwrap(), GoalCommand::Step(GoalStep { done: Some(0), current: None }));
+        assert_eq!(goal_args(&json!({ "state": "step", "current": 2 })).unwrap(), GoalCommand::Step(GoalStep { done: None, current: Some(1) }));
+        assert!(goal_args(&json!({ "state": "step" })).is_err(), "a step needs done or current");
+        assert!(goal_args(&json!({ "state": "step", "done": 0 })).is_err(), "item numbers are 1-based");
+        assert_eq!(goal_args(&json!({ "state": "met" })).unwrap(), GoalCommand::Met);
         assert_eq!(goal_args(&json!({ "state": "stop", "text": "" })).unwrap(), GoalCommand::Stop);
         assert!(goal_args(&json!({ "state": "open", "text": "  " })).is_err());
         assert!(goal_args(&json!({ "state": "pause", "text": "Play" })).is_err());
+        let many: Vec<String> = (0..MAX_GOAL_ITEMS + 1).map(|i| format!("item {i}")).collect();
+        assert!(goal_args(&json!({ "state": "open", "text": "Too many", "items": many })).is_err());
+        let long = "x".repeat(201);
+        assert!(goal_args(&json!({ "state": "open", "text": "Long", "items": [long] })).is_err());
 
         assert!(report_stopped_goal("Stopped before step 2: your turn."));
         assert!(report_stopped_goal("Hard stop — password field."));
@@ -609,7 +674,7 @@ fn act_directive(failed: bool) -> &'static str {
     if failed {
         "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
     } else {
-        "Plan finished. Do not call act again for this request unless the user set a goal that needs more rounds (win, finish, complete); then send the next plan without waiting for them to say continue. Stay silent unless the user asked a question."
+        "Plan finished. If it was a step toward what the user asked (a question to answer from the new screen, or more parts of the request), carry on now: answer them, or send the next plan, without waiting for them to ask again. A goal the user set (win, finish, complete) keeps going the same way, without waiting for them to say continue. Once the request is fully done, do not call act again and stay silent unless there is an answer to give."
     }
 }
 
@@ -618,7 +683,8 @@ mod act_directive_tests {
     #[test]
     fn a_finished_plan_ends_the_request_unless_the_user_set_a_goal() {
         let done = super::act_directive(false);
-        assert!(done.starts_with("Plan finished. Do not call act again for this request"), "a plain command ends after one plan");
+        assert!(done.contains("Once the request is fully done, do not call act again"), "a plain command ends after one plan");
+        assert!(done.contains("a question to answer from the new screen"), "an act that was a step toward a question goes on to answer it");
         assert!(done.contains("without waiting for them to say continue"), "a goal the user set keeps going");
         assert!(super::act_directive(true).contains("failure"));
     }

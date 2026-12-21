@@ -197,6 +197,17 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_queue_silences_the_sample_already_in_flight() {
+        let mut queue = Queue::default();
+        queue.push_pcm(&[0x00, 0x40].repeat(REFILL));
+        assert_eq!(queue.next(RATE), 0.5, "a refilled queue starts speaking");
+        assert_eq!(queue.next(RATE), 0.5);
+        queue.clear();
+        assert_eq!(queue.next(RATE), 0.0, "the sample in flight is dropped with the queue, not played again");
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
     fn a_dry_queue_waits_for_more_before_speaking_again() {
         let mut queue = Queue::default();
         queue.push_pcm(&[0x00, 0x40]);

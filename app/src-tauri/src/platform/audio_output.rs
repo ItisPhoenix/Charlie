@@ -83,10 +83,15 @@ pub(crate) fn form_factor_kind(form_factor: i32) -> OutputKind {
 
 /// Pure mapping from the default endpoint's form factor, bus enumerator and friendly name.
 /// Form factor and bus come first; the friendly name is consulted only when those are
-/// inconclusive, using generic headphone/headset/earbud words. Unknown endpoints stay on
-/// Speakers, the safe choice for echo handling.
+/// inconclusive, using generic headphone/headset/earbud words. A Bluetooth endpoint whose name
+/// says headphones/earbuds is treated as earphones even when Windows reports a speaker form
+/// factor, because Bluetooth headsets commonly expose the A2DP sink as "Speakers". Unknown
+/// endpoints stay on Speakers, the safe choice for echo handling.
 pub(crate) fn output_kind(form_factor: i32, enumerator: &str, friendly_name: &str) -> OutputKind {
     if is_bluetooth_hands_free(enumerator) {
+        return OutputKind::Earphones;
+    }
+    if is_bluetooth_bus(enumerator) && name_suggests_headphones(friendly_name) {
         return OutputKind::Earphones;
     }
     match form_factor {
@@ -126,6 +131,24 @@ pub(crate) fn echo_tail_ms(kind: OutputKind, configured_ms: u32) -> u32 {
 /// Speakers keep the microphone closed while Charlie is speaking, so a live model never hears itself and loops.
 pub(crate) fn voice_barge_in_allowed(kind: OutputKind, _aec_running: bool) -> bool {
     matches!(kind, OutputKind::Earphones)
+}
+
+/// Pure: start-of-speech VAD sensitivity. Barge-in needs a quick start where the microphone stays
+/// open while Charlie speaks (earphones, or speakers with echo cancellation); elsewhere the
+/// configured sensitivity is kept for the end of speech and the start follows the same setting.
+pub(crate) fn start_speech_sensitivity(kind: OutputKind, aec_running: bool, configured: &str) -> &'static str {
+    if voice_barge_in_allowed(kind, aec_running) || aec_running || configured.trim().eq_ignore_ascii_case("high") {
+        "START_SENSITIVITY_HIGH"
+    } else {
+        "START_SENSITIVITY_LOW"
+    }
+}
+
+/// Pure: whether local voice-activity barge-in may stop Charlie's own playback. Earphones never
+/// echo Charlie back; with echo cancellation speakers are safe too. Plain speakers stay server-only,
+/// because a local detector would hear Charlie's own voice.
+pub(crate) fn local_barge_in_allowed(kind: OutputKind, aec_running: bool) -> bool {
+    matches!(kind, OutputKind::Earphones) || aec_running
 }
 
 /// Tracks the default output; returns the new device when the default id or kind changed.
@@ -407,6 +430,9 @@ mod tests {
         assert_eq!(output_kind(3, "BTHENUM", "Wireless Headphones"), OutputKind::Earphones);
         assert_eq!(output_kind(0, "BTHENUM", "Wireless Earbuds"), OutputKind::Earphones);
         assert_eq!(output_kind(0, "BTHENUM", "My Buds"), OutputKind::Earphones);
+        // A Bluetooth headset often reports a speaker form factor for its A2DP sink; its name still says earphones.
+        assert_eq!(output_kind(1, "BTHENUM", "Wireless Earbuds"), OutputKind::Earphones);
+        assert_eq!(output_kind(1, "BTHENUM", "Bluetooth Speaker"), OutputKind::Speakers, "a speaker stays a speaker");
         // Bluetooth hands-free profile is always a headset, even with an odd form factor.
         assert_eq!(output_kind(0, "BTHHFENUM", "Hands-Free AG Audio"), OutputKind::Earphones);
         assert_eq!(output_kind(1, "BTHHFENUM", "Headset"), OutputKind::Earphones);
@@ -533,5 +559,24 @@ mod tests {
     fn speakers_never_barge_in_by_voice() {
         assert!(!voice_barge_in_allowed(OutputKind::Speakers, false));
         assert!(!voice_barge_in_allowed(OutputKind::Speakers, true), "speakers stay closed even with echo cancellation so Live cannot hear itself");
+    }
+
+    #[test]
+    fn start_of_speech_is_quick_for_barge_in_outputs() {
+        // Earphones: the mic stays open, so a quick start lets the user talk over Charlie.
+        assert_eq!(start_speech_sensitivity(OutputKind::Earphones, false, "low"), "START_SENSITIVITY_HIGH");
+        // Speakers with echo cancellation can also hear the user while Charlie speaks.
+        assert_eq!(start_speech_sensitivity(OutputKind::Speakers, true, "low"), "START_SENSITIVITY_HIGH");
+        // Plain speakers keep the user's setting; the mic is closed during playback anyway.
+        assert_eq!(start_speech_sensitivity(OutputKind::Speakers, false, "low"), "START_SENSITIVITY_LOW");
+        assert_eq!(start_speech_sensitivity(OutputKind::Speakers, false, "high"), "START_SENSITIVITY_HIGH");
+        assert_eq!(start_speech_sensitivity(OutputKind::Speakers, false, ""), "START_SENSITIVITY_LOW");
+    }
+
+    #[test]
+    fn local_barge_in_follows_what_the_microphone_can_hear_cleanly() {
+        assert!(local_barge_in_allowed(OutputKind::Earphones, false), "earphones never echo Charlie back");
+        assert!(local_barge_in_allowed(OutputKind::Speakers, true), "echo cancellation makes speakers safe");
+        assert!(!local_barge_in_allowed(OutputKind::Speakers, false), "a local detector on plain speakers would hear Charlie");
     }
 }

@@ -10,25 +10,11 @@ import {
 import { plainError } from "../../ui/plainError";
 import type { BrainSettingsView } from "../brainApi";
 import { endpointUrlToSave, normalizedEndpointUrl, type BrainKind, type CliProviderId } from "../brainUrl";
-import {
-  CLI_APP_OPTIONS,
-  LIVE_PROVIDERS,
-  LIVE_SCREEN_OPTIONS,
-  LIVE_SENSITIVITY_OPTIONS,
-  LIVE_SILENCE_OPTIONS,
-  LOCAL_APP_URLS,
-  brainEndpointKind,
-  brainProvider,
-  cliAppName,
-  isCliProviderId,
-  localAppFrom,
-  originOf,
-  savedKeyPlaceholder,
-} from "../settingsModel";
+import { CLI_APP_OPTIONS, LIVE_PROVIDERS, LIVE_SCREEN_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SILENCE_OPTIONS, LOCAL_APP_URLS, brainEndpointKind, brainProvider, cliAppName, isCliProviderId, localAppFrom, originOf, savedKeyPlaceholder, withCurrent, LOCAL_APPS } from "../settingsModel";
 import { Button } from "./Buttons";
 import { Field } from "./Field";
 import { Group } from "./Group";
-import { REFRESH_ICON } from "./icons";
+import { PLAY_ICON, REFRESH_ICON } from "./icons";
 import { Note } from "./Note";
 import { Row } from "./Row";
 import { useSaved } from "./saved";
@@ -207,7 +193,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   });
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
-  const [busy, setBusy] = useState<"models" | "live" | "cliModels" | null>(null);
+  const [busy, setBusy] = useState<"models" | "live" | "cliModels" | "voice" | null>(null);
   const [error, setError] = useState("");
   const loaded = useRef(false);
   const savedSnapshot = useRef("");
@@ -255,6 +241,19 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       const result: ConnectionState = { kind: "error", message: errorMessage(error_, "Couldn't reach Gemini Live.") };
       setLiveStatus(result);
       writeCachedConnection(liveConfigKey(currentModel, hasSavedKey || Boolean(cleanKey)), result);
+    }
+  }, []);
+
+  // The Live model list is metadata, not a connection test: fetch it when the menu opens, once per Settings session.
+  const liveListLoaded = useRef(false);
+  const loadLiveModels = useCallback(async (typedKey: string, hasSavedKey: boolean): Promise<void> => {
+    if (liveListLoaded.current || (!typedKey.trim() && !hasSavedKey)) return;
+    liveListLoaded.current = true;
+    try {
+      const list = await invoke<string[]>("live_models", { baseUrl: GEMINI_OPENAI_URL, key: typedKey.trim() || null });
+      if (list.length) setLiveModels(list);
+    } catch {
+      liveListLoaded.current = false;
     }
   }, []);
 
@@ -601,20 +600,13 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   );
 
   const cloudProviders = providers.filter((provider) => provider.group === "cloud");
-  const modelOptions = models.includes(model) || !model
-    ? models.map((item) => ({ value: item, label: item }))
-    : [{ value: model, label: model }, ...models.map((item) => ({ value: item, label: item }))];
-  const liveOptions = liveModels.includes(liveModel) || !liveModel
-    ? liveModels.map((item) => ({ value: item, label: item }))
-    : [{ value: liveModel, label: liveModel }, ...liveModels.map((item) => ({ value: item, label: item }))];
-  const cliOptions = cliModelOptions.some((option) => option.value === cliModel) || !cliModel
-    ? cliModelOptions
-    : [{ value: cliModel, label: cliModel }, ...cliModelOptions];
+  const asOptions = (ids: string[]) => ids.map((id) => ({ value: id, label: id }));
+  const modelOptions = withCurrent(asOptions(models), model);
+  const liveOptions = withCurrent(asOptions(liveModels), liveModel);
+  const cliOptions = withCurrent(cliModelOptions, cliModel);
 
   const sourceOptions = [
-    { value: "local:lmstudio", label: "LM Studio", group: "On this PC" },
-    { value: "local:ollama", label: "Ollama", group: "On this PC" },
-    { value: "local:other", label: "Other", group: "On this PC" },
+    ...LOCAL_APPS.map((localApp) => ({ value: `local:${localApp.value}`, label: localApp.label, group: "On this PC" })),
     ...cloudProviders.map((provider) => ({ value: `cloud:${provider.id}`, label: provider.name, group: "Online" })),
     { value: `cloud:${CUSTOM_PROVIDER}`, label: "Custom", group: "Online" },
     ...installedClis.map((id) => ({ value: `cli:${id}`, label: cliAppName(id), group: "Sign-in apps" })),
@@ -703,6 +695,18 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     setError("");
     try {
       await checkLive(liveKey, hasLiveKey, liveModel);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const playLiveVoice = async (): Promise<void> => {
+    setBusy("voice");
+    setError("");
+    try {
+      await invoke("live_voice_preview", { voice: liveVoice, key: liveKey.trim() || null });
+    } catch (error_) {
+      setError(errorMessage(error_, "Couldn't play the Gemini voice."));
     } finally {
       setBusy(null);
     }
@@ -831,7 +835,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
                 placeholder={hasLiveKey ? savedKeyPlaceholder(liveKeyTail) : ""}
               />
               <Row label="Model">
-                <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} width={214} placeholder="Pick a live model" />
+                <Select bare label="Model" value={liveModel} options={liveOptions} onChange={setLiveModel} onOpen={() => void loadLiveModels(liveKey, hasLiveKey)} width={214} placeholder="Pick a live model" />
                 <button type="button" className={`ink-icon-btn${busy === "live" ? " busy" : ""}`} aria-label="Refresh the model list" onClick={() => void fetchLiveModels()} disabled={busy !== null}>
                   {REFRESH_ICON}
                 </button>
@@ -841,12 +845,19 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
                   <Segmented label="Wait before answering" value={String(liveSilenceMs)} options={LIVE_SILENCE_OPTIONS} onChange={(next) => setLiveSilenceMs(Number(next))} />
                   <Segmented label="Hearing" value={liveSensitivity} options={LIVE_SENSITIVITY_OPTIONS} onChange={setLiveSensitivity} />
                   <Segmented label="Share my screen" value={liveScreen} options={LIVE_SCREEN_OPTIONS} onChange={setLiveScreen} wide />
-                  <Select
-                    label="Voice"
-                    value={liveVoice}
-                    options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
-                    onChange={setLiveVoice}
-                  />
+                  <Row label="Voice">
+                    <Select
+                      bare
+                      label="Voice"
+                      value={liveVoice}
+                      options={[{ value: "", label: "Gemini default" }, ...LIVE_VOICES.map((voice) => ({ value: voice, label: voice }))]}
+                      onChange={setLiveVoice}
+                      width={214}
+                    />
+                    <button type="button" className={`ink-icon-btn${busy === "voice" ? " busy" : ""}`} aria-label="Play a sample of this voice" onClick={() => void playLiveVoice()} disabled={busy !== null || (!liveKey.trim() && !hasLiveKey)}>
+                      {PLAY_ICON}
+                    </button>
+                  </Row>
                 </>
               )}
             </>

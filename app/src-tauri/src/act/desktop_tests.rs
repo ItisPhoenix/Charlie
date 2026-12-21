@@ -809,10 +809,10 @@ fn stale_id_no_match_is_target_lost() {
     let mut stale = element("button", "Save", "", (10, 10, 110, 50));
     stale.runtime_id = Some("7,1".into());
     let snapshot = snapshot_of(vec![stale]);
-    let mut other = element("button", "Save", "", (10, 10, 110, 50));
-    other.runtime_id = Some("7,9".into());
-    let error = ground_element_with(&snapshot, 1, true, |_| Ok(vec![other])).unwrap_err();
-    assert!(error.contains("target_lost") && error.contains("look again"), "{error}");
+    let mut moved = element("button", "Save", "", (400, 300, 520, 360));
+    moved.runtime_id = Some("7,9".into());
+    let error = ground_element_with(&snapshot, 1, true, |_| Ok(vec![moved])).unwrap_err();
+    assert!(error.contains("target_lost") && error.contains("look again"), "a new id somewhere else is not the target: {error}");
 
     let mut stale = element("button", "Save", "", (0, 0, 100, 100));
     stale.runtime_id = None;
@@ -831,6 +831,19 @@ fn stale_id_no_match_is_target_lost() {
     overlapping.runtime_id = None;
     let matched = rematch_element(&old, &[overlapping]).expect("same role+name with IoU >= 0.5");
     assert_eq!(matched.rect, (0, 0, 80, 100));
+}
+
+#[test]
+fn a_rebuilt_web_control_with_a_new_runtime_id_is_found_by_role_name_and_place() {
+    let mut old = element("button", " Generate Admit Card", "", (0, 0, 100, 40));
+    old.runtime_id = Some("42.1".into());
+    let mut rebuilt = element("button", " Generate Admit Card", "", (0, 0, 100, 40));
+    rebuilt.runtime_id = Some("42.9".into());
+    let matched = rematch_element(&old, &[rebuilt]).expect("a re-rendered control is still the target");
+    assert_eq!(matched.runtime_id.as_deref(), Some("42.9"));
+    let mut elsewhere = element("button", "Cancel", "", (0, 0, 100, 40));
+    elsewhere.runtime_id = Some("42.9".into());
+    assert!(rematch_element(&old, &[elsewhere]).is_none(), "a different control in the same place is not the target");
 }
 
 #[test]
@@ -2000,10 +2013,6 @@ fn bench_run_chunk(
                 if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
                     return Err(format!("{} was not done: {reason}.", crate::act::describe(step)));
                 }
-                if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
-                    return Err(format!("{} was not done: {reason}.", crate::act::describe(step)));
-                }
-                crate::awareness::note_charlie_input();
                 cache_resolved_target(target);
             }
             Ok(())

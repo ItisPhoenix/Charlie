@@ -104,14 +104,3 @@ export function notifyBrainChanged(brainKind: string): void {
     window.dispatchEvent(new CustomEvent(BRAIN_CHANGED_EVENT, { detail: { brainKind } }));
   }
 }
-
-export function resetSettingsCacheForTests(): void {
-  memory.clear();
-  try {
-    for (const key of Object.keys(window.localStorage)) {
-      if (key.startsWith(PREFIX)) window.localStorage.removeItem(key);
-    }
-  } catch {
-    // Ignore storage errors in restricted environments.
-  }
-}

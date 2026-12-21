@@ -6,9 +6,8 @@ import { describe, expect, it } from "vitest";
 import { endpointUrlVisible } from "../src/settings/brainUrl";
 import { AudioOutputControl } from "../src/settings/AudioOutputControl";
 import {
+  withCurrent,
   AUDIO_OUTPUT_OPTIONS,
-  BRAIN_HINTS,
-  BRAIN_OPTIONS,
   CLI_APP_OPTIONS,
   CLOSED_STYLE_OPTIONS,
   CONTROL_MODE_OPTIONS,
@@ -25,16 +24,13 @@ import {
   audioOutputSetting,
   brainEndpointKind,
   brainProvider,
-  clickCheckNote,
   controlModeNote,
   formatLatency,
   HINDSIGHT_BUDGET_OPTIONS,
   HINDSIGHT_MEMORY_MODE_OPTIONS,
-  hindsightStatusLine,
   isCliProviderId,
   joinTags,
   listenLineFor,
-  localAppHint,
   savedKeyPlaceholder,
   splitTags,
   tryCopy,
@@ -108,22 +104,18 @@ describe("brain kind settings", () => {
   });
 
   it("brain_choice_sets_brain_kind", () => {
-    expect(BRAIN_OPTIONS.map((option) => option.label)).toEqual(["On this PC", "Online", "Gemini Live"]);
-    expect(BRAIN_OPTIONS.map((option) => option.value)).toEqual(["local", "cloud", "gemini_live"]);
-    expect(BRAIN_HINTS.local).toBe("Private and free. Uses an app like LM Studio or Ollama.");
-    expect(BRAIN_HINTS.cloud).toBe("Pick from 26 services. You need a key from that service.");
-    expect(BRAIN_HINTS.gemini_live).toBe("Talks back fast and sees your screen. Needs a Gemini key.");
     expect(LOCAL_APPS.map((option) => option.label)).toEqual(["LM Studio", "Ollama", "Other"]);
-    expect(brainForm).not.toContain("options={BRAIN_OPTIONS}");
+    expect(brainForm).not.toContain("BRAIN_OPTIONS");
     expect(brainForm).toContain("sourceOptions");
     expect(brainForm).toContain("savedKeyPlaceholder");
     expect(brainForm).not.toContain("3f9a");
     expect(brainForm).not.toContain("a71c");
     expect(savedKeyPlaceholder("xyz")).toBe("•••xyz");
+    expect(withCurrent([{ value: "a", label: "a" }], "old").map((option) => option.value)).toEqual(["old", "a"]);
+    expect(withCurrent([{ value: "a", label: "a" }], "a")).toHaveLength(1);
     expect(savedKeyPlaceholder(null)).toBe("•••");
     expect(savedKeyPlaceholder(undefined)).toBe("•••");
     expect(brainApi).toMatch(/brainKind:\s*view\.brain_kind/);
-    expect(localAppHint("lmstudio")).toBe("Models loaded in LM Studio");
   });
 
   it("live model picker is fetched and can be refreshed", () => {
@@ -260,7 +252,7 @@ describe("listening style settings", () => {
   });
 
   it("listening_controls_use_plain_language", () => {
-    const listenBlock = JSON.stringify({ LISTEN_OPTIONS, LIVE_SILENCE_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SCREEN_OPTIONS, hints: Object.values(BRAIN_HINTS) });
+    const listenBlock = JSON.stringify({ LISTEN_OPTIONS, LIVE_SILENCE_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SCREEN_OPTIONS });
     expect(listenBlock).not.toMatch(/\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
     expect(voicePage + brainForm).not.toMatch(/label="[^"]*\b(STT|TTS|VAD|endpoint|inference|Classic|Realtime|judge|ONNX)\b/i);
   });
@@ -360,9 +352,6 @@ describe("Ink settings pages", () => {
     ]);
     expect(splitTags(" charlie, , team ")).toEqual(["charlie", "team"]);
     expect(joinTags(["charlie", "team"])).toBe("charlie, team");
-    expect(hindsightStatusLine(true, "my-bank", 2)).toBe("Connected · my-bank · 2 pending");
-    expect(hindsightStatusLine(true, "my-bank", 0)).toBe("Connected · my-bank · 0 pending");
-    expect(hindsightStatusLine(false, null, 0)).toBe("Not connected");
   });
 
   it("settings_has_ten_pages_in_order", () => {
@@ -445,7 +434,6 @@ describe("Ink settings pages", () => {
     ];
     for (const copy of expected) expect(settingsCopy, copy).toContain(copy);
     expect(tryCopy("wake").line).toBe('Say: "Hey Charlie, what is on my screen?"');
-    expect(clickCheckNote(true, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Nothing leaves your PC.");
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
   });
 
@@ -631,13 +619,6 @@ describe("island and advanced settings", () => {
     expect(shortcutsPage).toContain('extra="drag"');
   });
 
-  it("privacy_note_only_for_local_brain", () => {
-    expect(clickCheckNote(true, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Nothing leaves your PC.");
-    expect(clickCheckNote(false, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Laya runs on this PC.");
-    expect(clickCheckNote(false, true)).not.toContain("Nothing leaves your PC.");
-    expect(clickCheckNote(true, false)).toBe("Charlie clicks without a second check. It may click the wrong thing more often.");
-  });
-
   it("diagnostics_logs_are_wired", () => {
     expect(diagnosticsPage).toContain("frames_stats");
     expect(diagnosticsPage).toContain("diagnostics_copy_logs");
@@ -661,8 +642,6 @@ function visibleStrings(source: string): string {
 
 function collectHints(): string[] {
   const hints: string[] = [
-    ...Object.values(BRAIN_HINTS),
-    localAppHint("lmstudio"),
     "Kept on this PC",
     "26 to choose from",
     "Shown in your app",

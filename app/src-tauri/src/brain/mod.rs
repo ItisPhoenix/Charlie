@@ -874,6 +874,11 @@ pub(crate) async fn get_json(url: &str, (name, value): (&str, String)) -> Result
     checked(sent).await?.json().await.map_err(|e| e.to_string())
 }
 
+pub(crate) async fn post_json(url: &str, (name, value): (&str, String), body: &Value) -> Result<Value, String> {
+    let sent = http().post(url).header(name, value.trim()).json(body).send().await.map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    checked(sent).await?.json().await.map_err(|e| e.to_string())
+}
+
 /// Parses `brain.key` plaintext as either a per-origin JSON map or a legacy single key string.
 pub(crate) fn parse_key_store(raw: &str, legacy_origin: Option<&str>) -> std::collections::BTreeMap<String, String> {
     let trimmed = raw.trim();
@@ -938,7 +943,9 @@ fn save(app: &AppHandle, settings: &BrainSettings, key: Option<&str>) -> Result<
     // Store keys keyed by origin so switching providers never deletes another provider's key
     // while still ensuring a key is only ever sent to the host it was saved for.
     if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
-        if let Some(orig) = origin(&settings.base_url) {
+        // A key with no parseable address would be dropped silently and look saved; refuse instead.
+        let orig = origin(&settings.base_url).ok_or("Set a valid address before saving a key.")?;
+        {
             let mut store = load_key_store(app);
             store.insert(orig, key.to_string());
             let encoded = serde_json::to_vec(&store).map_err(|e| e.to_string())?;

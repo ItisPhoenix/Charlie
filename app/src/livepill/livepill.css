@@ -19,6 +19,7 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 }
 
 .livepill-controls,
+.livepill-goal,
 .livepill-job,
 .livepill-status-detail {
   position: relative;
@@ -31,6 +32,11 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   overflow: hidden;
 }
 .livepill-controls { height: 36px; }
+.livepill-goal {
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: 14px;
+}
 .livepill-job { height: 30px; }
 .livepill-status-detail {
   box-sizing: border-box;
@@ -48,6 +54,7 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 }
 
 .livepill[data-surface="glass"] .livepill-controls,
+.livepill[data-surface="glass"] .livepill-goal,
 .livepill[data-surface="glass"] .livepill-job,
 .livepill[data-surface="glass"] .livepill-status-detail {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
@@ -58,6 +65,7 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 }
 
 .livepill-controls > :not(.amb-tint),
+.livepill-goal > :not(.amb-tint),
 .livepill-job > :not(.amb-tint),
 .livepill-status-detail > :not(.amb-tint) {
   position: relative;
@@ -155,6 +163,45 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 .pill-job-cancel svg { width: 12px; height: 12px; }
 .pill-job-cancel:focus-visible,
 .livepill button:focus-visible { outline: 2px solid var(--ink-focus); outline-offset: 2px; }
+
+.pill-goal {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pill-goal-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+}
+.pill-goal-mark {
+  flex: none;
+  width: 11px;
+  color: var(--ink-pFg2);
+  font-size: 11px;
+  text-align: center;
+}
+.pill-goal-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill-goal-item.is-done { color: var(--ink-pFg2); }
+.pill-goal-item.is-done .pill-goal-text { text-decoration: line-through; }
+.pill-goal-item.is-done .pill-goal-mark { color: var(--brand-highlightInk, var(--ink-pFg)); }
+.pill-goal-item.is-current { color: var(--ink-pFg); font-weight: 600; }
+.pill-goal-item.is-current .pill-goal-mark { color: var(--brand-highlightInk, var(--ink-pFg)); }
+.pill-goal-item.is-todo { color: var(--ink-pFg2); opacity: 0.72; }
+.pill-goal.is-paused .pill-goal-item.is-todo,
+.pill-goal.is-paused .pill-goal-item.is-current { opacity: 0.55; }
+.pill-goal.is-paused { border-left: 2px solid var(--ink-amberFg); padding-left: 6px; }
 
 @media (prefers-reduced-motion: reduce) {
   .pill-job-spin, .pill-dot, .pill-spinner { animation: none !important; }

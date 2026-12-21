@@ -198,4 +198,33 @@ describe("livepill view", () => {
     expect(failed).toContain("is-failed");
     expect(failed).toContain("network down");
   });
+
+  it("renders the multi-part goal list with done, current, waiting and paused states", () => {
+    const goal = { items: ["open YouTube", "play the launch video", "pause it"], done: [0], current: 1, paused: false };
+    const html = livePillHtml({ ...listen, goal }, null, 0);
+    expect(html).toContain("livepill-goal");
+    expect(html).toContain("pill-goal");
+    expect(html).toContain("is-done");
+    expect(html).toContain("is-current");
+    expect(html).toContain("is-todo");
+    expect(html).toContain("open YouTube");
+    expect(html).toContain("play the launch video");
+    expect(html).toContain('aria-label="Goal 1 of 3 done"');
+    const paused = livePillHtml({ ...listen, goal: { ...goal, paused: true } }, null, 0);
+    expect(paused).toContain("is-paused");
+    expect(paused).toContain('aria-label="Goal paused, 1 of 3 done"');
+    expect(paused).not.toContain("is-current");
+    expect(livePillHtml(listen, null, 0)).not.toContain("pill-goal");
+    const escaped = livePillHtml({ ...listen, goal: { ...goal, items: ["<b>click</b>"] } }, null, 0);
+    expect(escaped).not.toContain("<b>click</b>");
+    expect(escaped).toContain("&lt;b&gt;click&lt;/b&gt;");
+  });
+
+  it("keeps the goal list below the controls and above the job row", () => {
+    const goal = { items: ["one", "two"], done: [], current: 0 };
+    const job: Job = { id: "j1", task: "Work", status: "running", created_at: 0, runner: "brain" };
+    const html = livePillHtml({ ...listen, goal }, job, 1_000);
+    expect(html.indexOf("livepill-controls")).toBeLessThan(html.indexOf("livepill-goal"));
+    expect(html.indexOf("livepill-goal")).toBeLessThan(html.indexOf("livepill-job"));
+  });
 });

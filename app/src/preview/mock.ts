@@ -320,6 +320,7 @@ export function installMock(params: URLSearchParams): void {
           return models;
         },
         voice_preview: () => null,
+        live_voice_preview: () => null,
         audio_output_state: () => ({ kind: "earphones", name: "Headphones (Bluetooth)", bluetooth: true }),
         models_choose_file: () => null,
         models_add_user: () => models[0] ?? null,
@@ -418,10 +419,6 @@ export function installMock(params: URLSearchParams): void {
           mockHindsight = { ...mockHindsight, upload_prompt: false, settings: { ...settings, upload_on_connect: input.choice } };
           return mockHindsight;
         },
-        routines_list: () => [],
-        routines_add: () => [],
-        routines_toggle: () => [],
-        routines_remove: () => [],
         jobs_list: () => [],
         jobs_cancel: () => [],
         live_pill_state: () => ({ visible: false, state: null }),

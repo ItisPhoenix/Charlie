@@ -83,7 +83,15 @@ pub(crate) mod take_back {
 
     /// Movement smaller than this is a hand resting on the mouse, not taking it back.
     const SLACK: i32 = 4;
-    static PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+    /// Where Charlie's pointer is: the last spot it placed, and where its own move in flight will land.
+    #[derive(Clone, Copy)]
+    struct Position {
+        placed: Option<(i32, i32)>,
+        pending: Option<(i32, i32)>,
+    }
+
+    static POSITION: Mutex<Position> = Mutex::new(Position { placed: None, pending: None });
     static STOPPED: AtomicBool = AtomicBool::new(false);
 
     /// Pure: whether the pointer has left where Charlie put it.
@@ -91,18 +99,35 @@ pub(crate) mod take_back {
         (placed.0 - now.0).abs() > SLACK || (placed.1 - now.1).abs() > SLACK
     }
 
+    /// Pure: whether `now` is somewhere Charlie did not put the pointer. A move in flight is Charlie's
+    /// too, so its own travel never reads as the user taking back.
+    pub(super) fn taken(placed: Option<(i32, i32)>, pending: Option<(i32, i32)>, now: (i32, i32)) -> bool {
+        match placed {
+            Some(placed) => moved(placed, now) && pending.is_none_or(|pending| moved(pending, now)),
+            None => false,
+        }
+    }
+
     pub(crate) fn start() {
         STOPPED.store(false, Ordering::Release);
-        *crate::lock_recovering(&PLACED) = cursor();
+        let at = cursor();
+        *crate::lock_recovering(&POSITION) = Position { placed: at, pending: None };
     }
 
     pub(crate) fn placed(x: i32, y: i32) {
-        *crate::lock_recovering(&PLACED) = Some((x, y));
+        *crate::lock_recovering(&POSITION) = Position { placed: Some((x, y)), pending: None };
+    }
+
+    /// Records where Charlie's own move will land, before it is sent: a check while it is in flight
+    /// accepts either end.
+    pub(crate) fn landing(x: i32, y: i32) {
+        crate::lock_recovering(&POSITION).pending = Some((x, y));
     }
 
     pub(crate) fn check() -> Result<(), String> {
-        match (*crate::lock_recovering(&PLACED), cursor()) {
-            (Some(placed), Some(now)) if moved(placed, now) => {
+        let position = *crate::lock_recovering(&POSITION);
+        match cursor() {
+            Some(now) if taken(position.placed, position.pending, now) => {
                 STOPPED.store(true, Ordering::Release);
                 Err("you moved the mouse, so Charlie stopped".into())
             }
@@ -923,10 +948,6 @@ fn background_gate(
     match crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
         Some(reason) => Err(format!("{} was not done: {reason}.", describe(step))),
         None => {
-            if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
-                return Err(format!("{} was not done: {reason}.", describe(step)));
-            }
-            crate::awareness::note_charlie_input();
             Ok(())
         }
     }
@@ -1334,10 +1355,6 @@ fn run_with_behavior(
             if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
                 return Err(format!("{} was not done: {reason}.", describe(step)));
             }
-            if let Some(reason) = crate::confirm::work_preservation(&step.action, &step.keys, crate::awareness::recent_document_activity()) {
-                return Err(format!("{} was not done: {reason}.", describe(step)));
-            }
-            crate::awareness::note_charlie_input();
             desktop::cache_resolved_target(target);
         }
         status(Status::Doing(describe(step)));
@@ -1350,7 +1367,13 @@ fn run_with_behavior(
             slot.borrow_mut().take();
         }
     };
-    let on_point = |rect: Rect| status(Status::Pointer(PointerHint::FlyTo { at: rect }));
+    // Where the comet flies in Hands on, the real cursor rides along: the same lifted Bezier at the
+    // same 50-90 ms, so a pattern press lands with the pointer already on the target.
+    let on_point = |rect: Rect| {
+        status(Status::Pointer(PointerHint::FlyTo { at: rect }));
+        let centre = (((rect.0 as i64 + rect.2 as i64) / 2) as i32, ((rect.1 as i64 + rect.3 as i64) / 2) as i32);
+        let _ = input::travel_cursor_to(centre.0, centre.1, &|| stop());
+    };
     let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &on_point, &mut emit_step);
     if handed_back.is_none() && take_back::stopped() {
         let index = attempted.unwrap_or(0);
@@ -1510,6 +1533,18 @@ mod tests {
     fn the_mouse_is_taken_back_only_by_real_movement() {
         assert!(!take_back::moved((100, 100), (103, 98)));
         assert!(take_back::moved((100, 100), (130, 100)));
+    }
+
+    #[test]
+    fn charlie_own_moves_never_read_as_take_back() {
+        assert!(!take_back::taken(Some((100, 100)), None, (103, 98)), "a resting hand is not a take-back");
+        // A move in flight may be seen at either end.
+        assert!(!take_back::taken(Some((100, 100)), Some((300, 160)), (100, 100)));
+        assert!(!take_back::taken(Some((100, 100)), Some((300, 160)), (300, 160)));
+        // Landed: the new spot is Charlie's.
+        assert!(!take_back::taken(Some((300, 160)), None, (300, 160)));
+        assert!(take_back::taken(Some((300, 160)), None, (160, 120)), "real user movement still takes the mouse back");
+        assert!(!take_back::taken(None, None, (500, 500)), "nothing placed yet is never a take-back");
     }
 
     #[test]

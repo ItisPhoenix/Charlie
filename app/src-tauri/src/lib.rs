@@ -104,7 +104,6 @@ pub fn run() {
             companion::keep_on_top(app.handle());
             system::system_watch::spawn_watch(app.handle().clone());
             system::clipboard_history::spawn_watch();
-            jobs::start_routines(app.handle().clone());
             memory::start_background_flush();
             assist::start(app.handle().clone());
             live::start_live_supervisor(app.handle().clone());
@@ -164,10 +163,6 @@ pub fn run() {
             jobs::jobs_start,
             jobs::jobs_cancel,
             jobs::jobs_clear,
-            jobs::routines_list,
-            jobs::routines_add,
-            jobs::routines_toggle,
-            jobs::routines_remove,
             diagnostics::diagnostics_copy_logs,
             diagnostics::diagnostics_open_folder,
             updater::update_get,
@@ -216,6 +211,7 @@ pub fn run() {
             voice_models::models_choose_file,
             voice_models::voice_groups,
             voice_preview::voice_preview,
+            voice_preview::live_voice_preview,
             notch::ui_prefs,
             notch::ui_prefs_save,
             system::media_thumbnail,

@@ -1293,6 +1293,9 @@ fn perform_verified(
             return Err("stopped".into());
         }
         on_point(bg.rect);
+        if halted(stop) {
+            return Err("stopped".into());
+        }
         let pattern_result = verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace);
         if halted(stop) {
             return Err("stopped".into());
@@ -1402,6 +1405,9 @@ fn perform_verified(
                         return Err("stopped".into());
                     }
                     on_point(bg.rect);
+                    if halted(stop) {
+                        return Err("stopped".into());
+                    }
                     let (retry_line, retry_outcome) =
                         verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace)?;
                     if halted(stop) {
@@ -1464,6 +1470,9 @@ fn perform_verified(
                 return Err("stopped".into());
             }
             on_point(bg.rect);
+            if halted(stop) {
+                return Err("stopped".into());
+            }
             let (retry_line, retry_outcome) =
                 verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace)?;
             if halted(stop) {
@@ -1821,6 +1830,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             } else {
                 super::input::MouseButton::Left
             };
+            super::input::travel_cursor_to(px, py, stop)?;
             super::input::mouse_click_pixels_button(px, py, button, step.action == "double_click")?;
             if coordinate {
                 sync_snapshot_to_foreground(before, root);
@@ -1859,6 +1869,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                 let coordinate_click = step.id.is_none() && step.name.is_none();
                 let before = foreground();
                 let root = if coordinate_click { root_window_at_point(px, py) } else { None };
+                super::input::travel_cursor_to(px, py, stop)?;
                 super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
                 if coordinate_click {
                     sync_snapshot_to_foreground(before, root);
@@ -3070,11 +3081,15 @@ fn rect_iou(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> f64 {
 /// Re-match a stale listed element against a fresh read: runtime id when present, otherwise same role+name with IoU >= 0.5.
 fn rematch_element(stale: &Element, fresh: &[Element]) -> Option<Element> {
     if let Some(runtime_id) = stale.runtime_id.as_deref().filter(|id| !id.trim().is_empty()) {
-        return fresh
+        let by_id = fresh
             .iter()
             .filter(|element| element.runtime_id.as_deref() == Some(runtime_id))
             .max_by(|a, b| rect_iou(a.rect, stale.rect).total_cmp(&rect_iou(b.rect, stale.rect)))
             .cloned();
+        // Web pages rebuild controls with new runtime ids on re-render; fall back to role, name and place.
+        if by_id.is_some() {
+            return by_id;
+        }
     }
     let exact = fresh
         .iter()

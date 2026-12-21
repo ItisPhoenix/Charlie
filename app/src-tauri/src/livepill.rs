@@ -346,9 +346,9 @@ pub fn live_pill_state(window: tauri::WebviewWindow, app: AppHandle) -> Result<V
     Ok(json!({ "visible": shown, "listen": state, "status": status }))
 }
 
-/// Pure: a measured pill size the window may take.
+/// Pure: a measured pill size the window may take (a full 20-item goal list still fits).
 pub(crate) fn valid_fit(width: f64, height: f64) -> bool {
-    (1.0..=600.0).contains(&width) && (1.0..=200.0).contains(&height)
+    (1.0..=600.0).contains(&width) && (1.0..=420.0).contains(&height)
 }
 
 /// The page reports its pill's exact size; the window takes it so clicks around the pill reach the app below.
@@ -389,8 +389,10 @@ mod tests {
     #[test]
     fn a_measured_pill_size_is_bounded() {
         assert!(valid_fit(212.0, 36.0));
+        assert!(valid_fit(300.0, 360.0), "a long goal list still fits");
         assert!(!valid_fit(0.0, 36.0));
         assert!(!valid_fit(2000.0, 36.0));
+        assert!(!valid_fit(300.0, 500.0));
         assert!(!valid_fit(f64::NAN, 36.0));
     }
 

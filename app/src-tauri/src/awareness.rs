@@ -15,7 +15,6 @@ const MAX_PROCESS_CHARS: usize = 32;
 const MAX_MONITOR_CHARS: usize = 24;
 const SURVEY_INTERVAL_MS: u64 = 2_000;
 const POLL_MS: u64 = 500;
-pub(crate) const WORK_ACTIVITY_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowInfo {
@@ -206,8 +205,6 @@ struct Survey {
 }
 
 static SURVEY: Mutex<Option<Survey>> = Mutex::new(None);
-static ACTIVITY: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-static LAST_INPUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn survey_for(hwnd: isize, now: u64, force: bool) -> (Vec<String>, Option<String>) {
     let mut guard = crate::lock_recovering(&SURVEY);
@@ -222,38 +219,6 @@ fn survey_for(hwnd: isize, now: u64, force: bool) -> (Vec<String>, Option<String
     let (tabs, address) = focused_survey(hwnd);
     *guard = Some(Survey { hwnd, at_ms: now, tabs: tabs.clone(), address: address.clone() });
     (tabs, address)
-}
-
-fn record_activity(key: &str, now: u64) {
-    if key.is_empty() {
-        return;
-    }
-    let mut guard = crate::lock_recovering(&ACTIVITY);
-    guard.get_or_insert_with(HashMap::new).insert(key.to_string(), now);
-}
-
-fn current_document_key() -> Option<String> {
-    crate::lock_recovering(&STATE).as_ref().and_then(Surroundings::focused_document_key)
-}
-
-/// Pure: whether a timestamp falls within the last `window_ms` up to `now`.
-pub(crate) fn recently_active(stamp: Option<u64>, now: u64, window_ms: u64) -> bool {
-    stamp.is_some_and(|stamp| stamp <= now && now.saturating_sub(stamp) <= window_ms)
-}
-
-/// True when the focused document received Charlie's or the user's input in the last 10 minutes.
-pub(crate) fn recent_document_activity() -> bool {
-    let Some(key) = current_document_key() else { return false };
-    let now = now_ms();
-    let stamp = crate::lock_recovering(&ACTIVITY).as_ref().and_then(|map| map.get(&key).copied());
-    recently_active(stamp, now, WORK_ACTIVITY_WINDOW_MS)
-}
-
-/// Marks that Charlie sent input to the focused document now.
-pub(crate) fn note_charlie_input() {
-    if let Some(key) = current_document_key() {
-        record_activity(&key, now_ms());
-    }
 }
 
 /// Pure: whether a focused window may enter the local timeline (private modes and password fields never do).
@@ -302,20 +267,6 @@ fn refresh(app: Option<&tauri::AppHandle>, now: u64) {
         maybe_record_timeline(previous.as_ref(), &next, now);
         if let Some(app) = app {
             crate::capabilities::changed(app);
-        }
-    }
-    track_user_input(now);
-}
-
-fn track_user_input(now: u64) {
-    if !crate::platform::input_watch::available() {
-        return;
-    }
-    let generation = crate::platform::input_watch::activity_generation();
-    let previous = LAST_INPUT_GENERATION.swap(generation, std::sync::atomic::Ordering::AcqRel);
-    if generation != previous {
-        if let Some(key) = current_document_key() {
-            record_activity(&key, now);
         }
     }
 }
@@ -413,11 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_activity_window_is_ten_minutes_and_private_or_password_windows_are_skipped() {
-        assert!(recently_active(Some(1000), 1000 + WORK_ACTIVITY_WINDOW_MS, WORK_ACTIVITY_WINDOW_MS));
-        assert!(!recently_active(Some(1000), 1001 + WORK_ACTIVITY_WINDOW_MS, WORK_ACTIVITY_WINDOW_MS));
-        assert!(!recently_active(Some(2000), 1000, WORK_ACTIVITY_WINDOW_MS));
-        assert!(!recently_active(None, 1000, WORK_ACTIVITY_WINDOW_MS));
+    fn private_or_password_windows_are_skipped() {
         assert!(timeline_eligible("Notes - Editor", "Editor", false));
         assert!(!timeline_eligible("InPrivate Browsing", "Chrome_WidgetWin_1", false));
         assert!(!timeline_eligible("Notes", "Editor", true));

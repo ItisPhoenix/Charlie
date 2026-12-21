@@ -66,6 +66,8 @@ pub(super) struct SetupOptions<'a> {
     pub(super) control_mode: ControlMode,
     pub(super) silence_ms: u32,
     pub(super) sensitivity: &'a str,
+    /// Start-of-speech VAD sensitivity; barge-in-capable output keeps it HIGH so the user can talk over Charlie.
+    pub(super) start_sensitivity: &'a str,
     /// Declare the async tools NON_BLOCKING; setup retries without it for servers/models that reject it.
     pub(super) non_blocking: bool,
     /// Request proactive audio on native-audio models; setup retries without it if rejected.
@@ -83,6 +85,7 @@ impl Default for SetupOptions<'_> {
             control_mode: ControlMode::default(),
             silence_ms: DEFAULT_LIVE_SILENCE_MS,
             sensitivity: DEFAULT_LIVE_SENSITIVITY,
+            start_sensitivity: "START_SENSITIVITY_HIGH",
             non_blocking: true,
             proactive: true,
             status_block: None,
@@ -99,6 +102,7 @@ impl<'a> SetupOptions<'a> {
             control_mode: options.control_mode,
             silence_ms: options.silence_ms,
             sensitivity: &options.sensitivity,
+            start_sensitivity: "START_SENSITIVITY_HIGH",
             non_blocking: true,
             proactive: options.proactive,
             status_block: None,
@@ -203,7 +207,12 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     let activity = if continuous {
         let sensitivity = if options.sensitivity == "high" { "END_SENSITIVITY_HIGH" } else { "END_SENSITIVITY_LOW" };
         json!({
-            "automaticActivityDetection": { "disabled": false, "endOfSpeechSensitivity": sensitivity, "silenceDurationMs": options.silence_ms },
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": options.start_sensitivity,
+                "endOfSpeechSensitivity": sensitivity,
+                "silenceDurationMs": options.silence_ms
+            },
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
         })
     } else {
@@ -230,14 +239,17 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }),
         json!({
             "name": "goal",
-            "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal, met or stop clears it. Quick 1-4 action requests need no goal.",
+            "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal (optional ordered items for a multi-part request), step ticks an item done or moves the current one, met or stop clears it. Quick 1-4 action requests need no goal.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "state": { "type": "STRING", "enum": ["open", "met", "stop"] },
+                    "state": { "type": "STRING", "enum": ["open", "step", "met", "stop"] },
                     "text": { "type": "STRING", "description": "The open-ended goal to keep going on, or a short label when closing it." },
+                    "items": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "For open: the request's parts in order, at most 20." },
+                    "done": { "type": "INTEGER", "description": "For step: 1-based item number that is now done." },
+                    "current": { "type": "INTEGER", "description": "For step: 1-based item number to work on now." },
                 },
-                "required": ["state", "text"],
+                "required": ["state"],
             },
         }),
         json!({

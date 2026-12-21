@@ -130,13 +130,6 @@ fn clip_item_name(name: &str, max_chars: usize) -> String {
     single_line.trim().chars().take(max_chars).collect()
 }
 
-fn is_interactive_role(role: &str) -> bool {
-    matches!(
-        role,
-        "button" | "checkbox" | "combobox" | "edit" | "link" | "listitem" | "menuitem" | "radio" | "slider" | "tab" | "treeitem" | "item" | "splitbutton" | "icon"
-    )
-}
-
 fn rect_center(rect: (i32, i32, i32, i32)) -> (i32, i32) {
     (rect.0 + (rect.2 - rect.0) / 2, rect.1 + (rect.3 - rect.1) / 2)
 }
@@ -153,7 +146,7 @@ fn region_distance(region: (i32, i32, i32, i32), (x, y): (i32, i32)) -> f64 {
 
 fn live_item_score(item: &crate::act::ItemSnapshot, focused_name: &str, focused_center: Option<(i32, i32)>, focus: &crate::act::Focus) -> i32 {
     let mut score = 0;
-    if is_interactive_role(item.role) {
+    if super::speech::is_interactive_role(item.role) {
         score += 30;
     }
     if !item.name.trim().is_empty() {

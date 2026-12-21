@@ -1,3 +1,5 @@
+import { formatLatency } from "../settingsModel";
+
 export type ConnectionState =
   | { kind: "not_set" }
   | { kind: "checking" }
@@ -9,10 +11,7 @@ export function StatusChip({ state }: { state: ConnectionState }) {
   if (state.kind === "connected") {
     const parts = ["Connected"];
     if (state.label) parts.push(state.label);
-    if (state.ms !== undefined && Number.isFinite(state.ms)) {
-      const value = Math.max(0, Math.round(state.ms));
-      parts.push(value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value} ms`);
-    }
+    if (state.ms !== undefined) parts.push(formatLatency(state.ms));
     const text = parts.join(" · ");
     return (
       <span className="ink-status-chip ok" role="status" title={text}>

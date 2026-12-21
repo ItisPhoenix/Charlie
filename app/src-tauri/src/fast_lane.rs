@@ -954,7 +954,6 @@ pub(crate) fn execute_checked<F: FnOnce(&str) -> bool>(route: &str, query: &str,
         decision.confidence,
         result.scorer,
     )?;
-    crate::awareness::note_charlie_input();
     Ok(clicked)
 }
 
@@ -971,7 +970,6 @@ pub(crate) fn execute_at(center: (i32, i32), label: &str) -> Result<FastLaneResu
     begin_drive()?;
     let _guard = DriveGuard;
     let result = drive_click(center, &before, Some(label.to_string()), 1.0, "exact");
-    crate::awareness::note_charlie_input();
     result
 }
 

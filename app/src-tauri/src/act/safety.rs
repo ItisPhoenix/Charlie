@@ -56,7 +56,7 @@ pub(crate) fn unasked_discard(keys: &[String], goal: &str) -> bool {
         return false;
     }
     let goal = goal.to_ascii_lowercase();
-    !["reload", "refresh", "restart", "close", "start over", "start again"].iter().any(|word| goal.contains(word))
+    !["reload", "refresh", "restart", "close", "start over", "start again", "remove", "get rid", "shut"].iter().any(|word| goal.contains(word))
 }
 
 #[cfg(test)]
@@ -97,6 +97,8 @@ mod tests {
         assert!(unasked_discard(&keys(&["f5"]), ""));
         assert!(!unasked_discard(&keys(&["ctrl", "r"]), "reload the page"));
         assert!(!unasked_discard(&keys(&["ctrl", "w"]), "close this tab"));
+        assert!(!unasked_discard(&keys(&["ctrl", "w"]), "remove the duplicate tabs"), "asking to remove tabs is asking to close them");
+        assert!(!unasked_discard(&keys(&["ctrl", "w"]), "get rid of these tabs"));
         assert!(!unasked_discard(&keys(&["ctrl", "z"]), "play the next round"));
         assert!(!unasked_discard(&keys(&["r"]), "type r"));
     }

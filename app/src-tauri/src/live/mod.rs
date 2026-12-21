@@ -3,9 +3,11 @@
 mod playback;
 mod continuous;
 mod early;
+mod early_lane;
 mod guards;
 mod screen;
 mod setup;
+mod speech;
 mod tools;
 #[cfg(test)]
 use setup::setup;
@@ -27,8 +29,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValu
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::brain::{Line, TurnInput};
-use crate::draw::draw_ops::RawDrawOp;
-use guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, GoalDecision, GoalGuard, NoActionGuard, DELEGATE_UNAVAILABLE};
+use guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, GoalDecision, GoalGuard, GoalInterrupt, NoActionGuard, DELEGATE_UNAVAILABLE};
 
 static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -468,6 +469,12 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     setup_options.non_blocking = non_blocking;
     setup_options.proactive = proactive;
     setup_options.status_block = Some(status_block.clone());
+    // Barge-in needs a quick start of speech where the mic can hear the user over Charlie.
+    setup_options.start_sensitivity = crate::platform::audio_output::start_speech_sensitivity(
+        continuous::current_output().0,
+        crate::echo::echo_cancellation_running(),
+        &options.sensitivity,
+    );
     send_json(&mut ws, setup_with(model, resumption, continuous, &setup_options)).await?;
     let deadline = Instant::now() + CONNECT_LIMIT;
     loop {
@@ -854,16 +861,22 @@ where
                             let steps = call["args"]["steps"].clone();
                             let crate::act::ActResult { report: act_report, photo, first_action_at, .. } = crate::act::call_with_goal(&steps, &goal, live.clone(), hands).await;
                             if !live() {
-                                if goal_guard.clear() {
-                                    log_live("goal_stop", "interrupted");
+                                match goal_guard.pause_or_clear() {
+                                    GoalInterrupt::Paused => log_live("goal_pause", "interrupted"),
+                                    GoalInterrupt::Cleared => log_live("goal_stop", "interrupted"),
+                                    GoalInterrupt::None => {}
                                 }
                             } else {
                                 if first_action_at.is_some() {
                                     no_action.action_ran();
                                     goal_guard.record_act(&steps);
                                 }
-                                if tools::report_stopped_goal(&act_report) && goal_guard.clear() {
-                                    log_live("goal_stop", "act_stopped");
+                                if tools::report_stopped_goal(&act_report) {
+                                    match goal_guard.pause_or_clear() {
+                                        GoalInterrupt::Paused => log_live("goal_pause", "act_stopped"),
+                                        GoalInterrupt::Cleared => log_live("goal_stop", "act_stopped"),
+                                        GoalInterrupt::None => {}
+                                    }
                                 }
                             }
                             if let Some(jpeg) = photo {
@@ -886,11 +899,18 @@ where
                         (Some("delegate"), _) if !options.delegate => DELEGATE_UNAVAILABLE.to_string(),
                         (Some("goal"), _) => match tools::goal_args(&call["args"]) {
                             Err(error) => error,
-                            Ok(tools::GoalCommand::Open(text)) => {
-                                goal_guard.open(&text, Instant::now());
+                            Ok(tools::GoalCommand::Open { text, items }) => {
+                                goal_guard.open_with_items(&text, items, Instant::now());
                                 log_live("goal_open", "open");
                                 "Goal open.".to_string()
                             }
+                            Ok(tools::GoalCommand::Step(step)) => match goal_guard.step(step) {
+                                Ok(summary) => {
+                                    log_live("goal_step", &summary);
+                                    summary
+                                }
+                                Err(error) => error,
+                            },
                             Ok(tools::GoalCommand::Met) => {
                                 if goal_guard.clear() {
                                     log_live("goal_met", "met");
@@ -1059,8 +1079,10 @@ where
                         }
                     }
                 } else {
-                    if goal_guard.clear() {
-                        log_live("goal_stop", "interrupted");
+                    match goal_guard.pause_or_clear() {
+                        GoalInterrupt::Paused => log_live("goal_pause", "interrupted"),
+                        GoalInterrupt::Cleared => log_live("goal_stop", "interrupted"),
+                        GoalInterrupt::None => {}
                     }
                     break;
                 }
@@ -1303,9 +1325,12 @@ mod tests {
             assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
         }
         let goal = tools.iter().find(|tool| tool["name"] == "goal").unwrap();
-        assert_eq!(goal["parameters"]["required"], json!(["state", "text"]));
-        assert_eq!(goal["parameters"]["properties"]["state"]["enum"], json!(["open", "met", "stop"]));
+        assert_eq!(goal["parameters"]["required"], json!(["state"]));
+        assert_eq!(goal["parameters"]["properties"]["state"]["enum"], json!(["open", "step", "met", "stop"]));
         assert_eq!(goal["parameters"]["properties"]["text"]["type"], "STRING");
+        assert_eq!(goal["parameters"]["properties"]["items"]["items"]["type"], "STRING");
+        assert_eq!(goal["parameters"]["properties"]["done"]["type"], "INTEGER");
+        assert_eq!(goal["parameters"]["properties"]["current"]["type"], "INTEGER");
         let task = tools.iter().find(|tool| tool["name"] == "task").unwrap();
         assert_eq!(task["parameters"]["required"], json!(["goal"]));
         assert_eq!(task["parameters"]["properties"]["checklist"]["items"]["type"], "STRING");
@@ -1410,6 +1435,11 @@ mod tests {
         assert!(!PROMPT.contains("draw3d"));
         assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
+        assert!(PROMPT.contains("then answer that same question from the new screen"), "an act toward a question ends in the answer");
+        assert!(PROMPT.contains("innermost thing the user is looking at"), "close it means the picture or dialog, not the window");
+        assert!(PROMPT.contains("pick one and give the visible reason"), "an either-or question gets a pick, not a dodge");
+        assert!(PROMPT.contains("means really show it: open it with act"), "show me acts instead of claiming it did");
+        assert!(PROMPT.contains("unless an act result shows it"), "no claimed actions without an act");
         assert!(!PROMPT.contains("0..1000 across the desktop"));
         assert!(PROMPT.contains("Long, slow, many-screen jobs"));
         assert!(PROMPT.contains("call `goal` open first"));

@@ -21,6 +21,8 @@ interface InkSelectProps {
   disabled?: boolean;
   /** Draw only the field, for rows that also carry a separate refresh button. */
   bare?: boolean;
+  /** Called as the menu opens, e.g. to fetch a fresh option list. */
+  onOpen?: () => void;
 }
 
 interface MenuPosition {
@@ -33,7 +35,7 @@ interface MenuPosition {
 }
 
 /** Ink select: rounded field with a portaled floating listbox so menus never shift layout or block outside clicks. */
-export function Select({ label, hint, value, options, onChange, placeholder = "Choose one", width = 260, ariaLabel, disabled = false, bare = false }: InkSelectProps) {
+export function Select({ label, hint, value, options, onChange, placeholder = "Choose one", width = 260, ariaLabel, disabled = false, bare = false, onOpen }: InkSelectProps) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<MenuPosition | null>(null);
   const [active, setActive] = useState(0);
@@ -93,6 +95,7 @@ export function Select({ label, hint, value, options, onChange, placeholder = "C
 
   const openMenu = (): void => {
     if (disabled) return;
+    onOpen?.();
     setActive(Math.max(0, options.findIndex((option) => option.value === value)));
     setMenuPos(measureMenu());
     setOpen(true);
