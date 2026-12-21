@@ -738,6 +738,7 @@ pub(crate) fn run_reporting_traced(
     steps: &[Step],
     stop: &dyn Fn() -> bool,
     before: &mut dyn FnMut(&Step, bool) -> Result<(), String>,
+    on_point: &dyn Fn((i32, i32, i32, i32)),
     on_step: &mut dyn FnMut(&str),
 ) -> (Result<String, String>, RunTrace) {
     let steps = &with_reaction(steps);
@@ -863,7 +864,7 @@ pub(crate) fn run_reporting_traced(
                 armed = Some((index + 1, before(next, false)));
             }
         }
-        let outcome = perform_verified(step, stop, &watch, &mut trace);
+        let outcome = perform_verified(step, stop, &watch, on_point, &mut trace);
         if reacts_to_watch(step) {
             watched = Some(Instant::now());
         }
@@ -1006,12 +1007,19 @@ fn auto_undo_changed_elsewhere(step: &Step, outcome: VerifyOutcome) -> &'static 
     }
 }
 
-fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch, trace: &mut RunTrace) -> Result<String, String> {
-    if !verifiable_action(step) {
-        if matches!(step.action.as_str(), "open" | "focus" | "assist" | "system" | "track") {
-            note_first_action(trace);
-        }
-        return super::stages::timed(super::stages::Stage::Act, || perform(step, stop));
+fn halted(stop: &dyn Fn() -> bool) -> bool {
+    stop() || super::take_back::check().is_err()
+}
+
+fn perform_real_verified(
+    step: &Step,
+    cached: Option<&ResolvedTarget>,
+    stop: &dyn Fn() -> bool,
+    watch: &UiaEventWatch,
+    trace: &mut RunTrace,
+) -> Result<(String, VerifyOutcome, String, Option<ResolvedTarget>, &'static str), String> {
+    if let Some(target) = cached {
+        cache_resolved_target(Some(target.clone()));
     }
     watch.clear();
     let before = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, false));
@@ -1028,18 +1036,14 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
         return Err("stopped".into());
     }
     let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, true));
-    let target = before.target_name.as_deref().or(after.target_name.as_deref());
+    let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
-    let frame_after = if uia_verified(step, &before, &after, target, event_name.as_deref()) { None } else { capture_frame_probe() };
+    let frame_after = if uia_verified(step, &before, &after, target_name, event_name.as_deref()) { None } else { capture_frame_probe() };
     if stop() {
         return Err("stopped".into());
     }
     let outcome = verify_performed_step(step, &before, &mut after, frame_before.as_ref(), frame_after.as_ref(), watch, trace);
     let undo_note = if outcome == VerifyOutcome::ChangedElsewhere { auto_undo_changed_elsewhere(step, outcome) } else { "" };
-    let listed_role = listed_target_for(step).map(|item| item.role);
-    if verification_passed(step, outcome, listed_role) {
-        return Ok(format!("{line}{undo_note}"));
-    }
     let label = before
         .target_name
         .clone()
@@ -1047,63 +1051,128 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
         .or_else(|| step.name.clone())
         .or_else(|| step.id.map(|id| format!("#{id}")))
         .unwrap_or_else(|| step_label(step));
-    let named = step
-        .name
-        .clone()
-        .or_else(|| listed_target_for(step).map(|item| item.name).filter(|name| !name.trim().is_empty()));
-    let ground_target = before.target_ground || after.target_ground || step_targets_ground(step);
-    let uia_supported = !ground_target && named.as_deref().is_some_and(uia_invoke_supported);
+    Ok((line, outcome, label, cached.cloned(), undo_note))
+}
+
+fn perform_verified(
+    step: &Step,
+    stop: &dyn Fn() -> bool,
+    watch: &UiaEventWatch,
+    on_point: &dyn Fn((i32, i32, i32, i32)),
+    trace: &mut RunTrace,
+) -> Result<String, String> {
+    if !verifiable_action(step) {
+        if matches!(step.action.as_str(), "open" | "focus" | "assist" | "system" | "track") {
+            note_first_action(trace);
+        }
+        return super::stages::timed(super::stages::Stage::Act, || perform(step, stop));
+    }
+    let cached = take_cached_target();
+    let bg_target = cached.as_ref().and_then(|target| target.uia.as_ref());
+    let uia = background_uia();
+    if let Some(bg) = bg_target.filter(|bg| super::background::drive_click_eligible(step, bg, uia)) {
+        if halted(stop) {
+            return Err("stopped".into());
+        }
+        on_point(bg.rect);
+        let pattern_result = verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace);
+        if halted(stop) {
+            return Err("stopped".into());
+        }
+        let label = if bg.name.trim().is_empty() { step_label(step) } else { bg.name.clone() };
+        let pattern_outcome = match pattern_result {
+            Ok((line, outcome)) if outcome.is_changed() => return Ok(line),
+            Ok((_, outcome)) => outcome,
+            Err(error) if error == "stopped" => return Err(error),
+            Err(_) => VerifyOutcome::NoChange,
+        };
+        let decision = super::failure_policy(
+            crate::behavior::ControlMode::Drive,
+            &step.action,
+            &label,
+            pattern_outcome,
+            1,
+            true,
+            true,
+        );
+        match decision {
+            super::StepDecision::Continue => return Ok(format!("click \"{}\".", label)),
+            super::StepDecision::RetryViaRealInput => {
+                if halted(stop) {
+                    return Err("stopped".into());
+                }
+                let (retry_line, retry_outcome, _, _, retry_undo) = perform_real_verified(step, cached.as_ref(), stop, watch, trace)?;
+                let listed_role = listed_target_for(step).map(|item| item.role);
+                if verification_passed(step, retry_outcome, listed_role) {
+                    return Ok(format!("{retry_line}{retry_undo}"));
+                }
+                return match super::failure_policy(
+                    crate::behavior::ControlMode::Drive,
+                    &step.action,
+                    &label,
+                    retry_outcome,
+                    2,
+                    true,
+                    true,
+                ) {
+                    super::StepDecision::ReportTargetLost { message } => {
+                        reread_after_loss();
+                        Err(format!("{message}{retry_undo}"))
+                    }
+                    super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{retry_undo}")),
+                    super::StepDecision::Continue => Ok(format!("{retry_line}{retry_undo}")),
+                    _ => Err(format!(
+                        "{} \"{label}\" did not work after two tries; stopping to ask.{retry_undo}",
+                        step.action.replace('_', " ")
+                    )),
+                };
+            }
+            super::StepDecision::AskHandsOn { prompt } | super::StepDecision::StopAndAsk { prompt } => {
+                return Err(prompt);
+            }
+            super::StepDecision::ReportTargetLost { message } => {
+                reread_after_loss();
+                return Err(message);
+            }
+            super::StepDecision::RetryViaPattern => {
+                return Err(format!("{} \"{label}\" failed; stopping to ask.", step.action.replace('_', " ")));
+            }
+        }
+    }
+    let (line, outcome, label, _, undo_note) = perform_real_verified(step, cached.as_ref(), stop, watch, trace)?;
+    let listed_role = listed_target_for(step).map(|item| item.role);
+    if verification_passed(step, outcome, listed_role) {
+        return Ok(format!("{line}{undo_note}"));
+    }
+    let retry_bg = bg_target.filter(|bg| super::background::drive_click_eligible(step, bg, uia));
     let decision = super::failure_policy(
         crate::behavior::ControlMode::Drive,
         &step.action,
         &label,
         outcome,
         1,
-        uia_supported,
+        false,
+        retry_bg.is_some(),
     );
     match decision {
         super::StepDecision::Continue => Ok(format!("{line}{undo_note}")),
-        super::StepDecision::RetryViaUiaInvoke => {
-            let Some(named) = named else {
+        super::StepDecision::RetryViaPattern => {
+            let Some(bg) = retry_bg else {
                 return Err(format!(
                     "{} \"{label}\" was not verified ({}); stopping to ask.{undo_note}",
                     step.action.replace('_', " "),
                     describe_verify_outcome(outcome)
                 ));
             };
-            watch.clear();
-            let retry_before = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, false));
-            let retry_frame_before = capture_frame_probe();
-            watch.clear();
-            let retry_line = super::stages::timed(super::stages::Stage::Act, || uia_invoke(&named))?;
-            if stop() {
+            if halted(stop) {
                 return Err("stopped".into());
             }
-            let _ = super::stages::timed(super::stages::Stage::Settle, || watch.wait(Duration::from_millis(40)));
-            if stop() {
+            on_point(bg.rect);
+            let (retry_line, retry_outcome) =
+                verify_background_action(step, Some(bg), || super::background::invoke_target(bg, uia), trace)?;
+            if halted(stop) {
                 return Err("stopped".into());
             }
-            let mut retry_after = super::stages::timed(super::stages::Stage::Check, || observe_signals(step, true));
-            let retry_target = retry_before.target_name.as_deref().or(retry_after.target_name.as_deref());
-            let retry_event = watch.last_name();
-            let retry_frame_after = if uia_verified(step, &retry_before, &retry_after, retry_target, retry_event.as_deref()) { None } else { capture_frame_probe() };
-            if stop() {
-                return Err("stopped".into());
-            }
-            let retry_outcome = verify_performed_step(
-                step,
-                &retry_before,
-                &mut retry_after,
-                retry_frame_before.as_ref(),
-                retry_frame_after.as_ref(),
-                watch,
-                trace,
-            );
-            let retry_undo = if retry_outcome == VerifyOutcome::ChangedElsewhere && undo_note.is_empty() {
-                auto_undo_changed_elsewhere(step, retry_outcome)
-            } else {
-                ""
-            };
             if retry_outcome.is_changed() {
                 return Ok(format!("{retry_line}{undo_note}"));
             }
@@ -1113,23 +1182,28 @@ fn perform_verified(step: &Step, stop: &dyn Fn() -> bool, watch: &UiaEventWatch,
                 &label,
                 retry_outcome,
                 2,
-                false,
+                true,
+                true,
             ) {
                 super::StepDecision::ReportTargetLost { message } => {
                     reread_after_loss();
-                    Err(format!("{message}{undo_note}{retry_undo}"))
+                    Err(format!("{message}{undo_note}"))
                 }
-                super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{undo_note}{retry_undo}")),
-                super::StepDecision::Continue => Ok(format!("{retry_line}{undo_note}{retry_undo}")),
-                super::StepDecision::RetryViaUiaInvoke | super::StepDecision::AskHandsOn { .. } => Err(format!(
-                    "{} \"{label}\" did not work after two tries; stopping to ask.{undo_note}{retry_undo}",
+                super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{undo_note}")),
+                super::StepDecision::Continue => Ok(format!("{retry_line}{undo_note}")),
+                _ => Err(format!(
+                    "{} \"{label}\" did not work after two tries; stopping to ask.{undo_note}",
                     step.action.replace('_', " ")
                 )),
             }
         }
-        super::StepDecision::AskHandsOn { prompt } | super::StepDecision::StopAndAsk { prompt } => {
-            Err(format!("{prompt}{undo_note}"))
-        }
+        super::StepDecision::AskHandsOn { prompt }
+        | super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{undo_note}")),
+        super::StepDecision::RetryViaRealInput => Err(format!(
+            "{} \"{label}\" was not verified ({}); stopping to ask.{undo_note}",
+            step.action.replace('_', " "),
+            describe_verify_outcome(outcome)
+        )),
         super::StepDecision::ReportTargetLost { message } => {
             reread_after_loss();
             Err(format!("{message}{undo_note}"))
@@ -1275,6 +1349,27 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             let text = step.text.as_deref().unwrap_or_default();
             let target = take_cached_target().map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?;
             if let Some(target) = target {
+                if let Some(bg) = target.uia.as_ref().filter(|bg| is_text_field_role(&bg.role)) {
+                    if halted(stop) {
+                        return Err("stopped".into());
+                    }
+                    let uia = background_uia();
+                    match super::background::drive_type_value(step, bg, uia) {
+                        super::background::DriveTypeOutcome::Filled(line) => {
+                            if halted(stop) {
+                                return Err("stopped".into());
+                            }
+                            if step.id.is_some() {
+                                sync_after_item_action();
+                            }
+                            return Ok(line);
+                        }
+                        super::background::DriveTypeOutcome::Stop { stop, .. } => {
+                            return Err(super::stops::refusal(stop));
+                        }
+                        super::background::DriveTypeOutcome::FallbackToKeyboard { .. } => {}
+                    }
+                }
                 let focus_before = focused_descriptor();
                 let (px, py) = target.point;
                 let coordinate_click = step.id.is_none() && step.name.is_none();
@@ -1440,14 +1535,33 @@ pub(crate) struct ResolvedTarget {
     pub(crate) role: String,
     pub(crate) name: String,
     pub(crate) point: (i32, i32),
+    pub(crate) uia: Option<super::background::ResolvedTarget>,
 }
 
 impl ResolvedTarget {
     fn from_element(element: &Element) -> Self {
+        let uia = if element.source == ItemSource::Uia {
+            let root = root_of(element.window);
+            element
+                .runtime_id
+                .as_deref()
+                .filter(|id| root != 0 && !id.trim().is_empty())
+                .map(|runtime_id| super::background::ResolvedTarget {
+                    root,
+                    runtime_id: runtime_id.to_string(),
+                    role: element.role.to_string(),
+                    name: element.name.clone(),
+                    rect: element.rect,
+                    password: element.password,
+                })
+        } else {
+            None
+        };
         Self {
             role: element.role.to_string(),
             name: element.name.clone(),
             point: aim_point(element.role, element.rect),
+            uia,
         }
     }
 
@@ -2188,6 +2302,7 @@ fn ground_named_canvas(snapshot: &Snapshot, name: &str) -> Option<Element> {
 }
 
 /// Whether a step targets a picture-grounded snapshot item by id or visible label.
+#[cfg(test)]
 pub(crate) fn step_targets_ground(step: &Step) -> bool {
     let last = crate::lock_recovering(&LAST);
     let Some(snapshot) = last.as_ref() else { return false };
@@ -2678,6 +2793,7 @@ pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, Stri
             role: "point".to_string(),
             name: hit.unwrap_or_default(),
             point,
+            uia: None,
         }));
     }
     Ok(None)
@@ -4154,7 +4270,38 @@ impl super::background::Uia for SystemBackgroundUia {
         {
             use windows::Win32::UI::Accessibility::*;
             let Ok(element) = find_runtime_element(root, runtime_id) else { return false };
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok() }
+            unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok()
+                    || element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok()
+                    || element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok()
+                    || element
+                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                        .ok()
+                        .and_then(|pattern| pattern.CurrentExpandCollapseState().ok())
+                        == Some(ExpandCollapseState_Collapsed)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, runtime_id);
+            false
+        }
+    }
+
+    fn value_writable(&self, root: isize, runtime_id: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Accessibility::*;
+            let Ok(element) = find_runtime_element(root, runtime_id) else { return false };
+            unsafe {
+                if element.CurrentIsPassword().ok().is_some_and(|flag| flag.as_bool()) {
+                    return false;
+                }
+                let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
+                    return false;
+                };
+                !pattern.CurrentIsReadOnly().ok().is_some_and(|flag| flag.as_bool())
+            }
         }
         #[cfg(not(windows))]
         {
@@ -4395,65 +4542,6 @@ fn uia_element(wanted: &str) -> Result<windows::Win32::UI::Accessibility::IUIAut
         }
         Ok(element)
     }
-}
-
-/// Background mode: whether the named control exposes the UIA Invoke pattern (used before a Drive retry).
-#[cfg(windows)]
-pub(crate) fn uia_invoke_supported(name: &str) -> bool {
-    use windows::Win32::UI::Accessibility::*;
-    let Ok(element) = uia_element(name.trim()) else { return false };
-    unsafe {
-        element
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            .is_ok()
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn uia_invoke_supported(_name: &str) -> bool {
-    false
-}
-
-/// Background mode: activates a control through its UI Automation Invoke pattern without touching the mouse or keyboard.
-#[cfg(windows)]
-pub(crate) fn uia_invoke(name: &str) -> Result<String, String> {
-    use windows::Win32::UI::Accessibility::*;
-    let wanted = name.trim();
-    if wanted.is_empty() {
-        return Err("Background mode needs a button name.".into());
-    }
-    let element = uia_element(wanted)?;
-    unsafe {
-        if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            pattern.Invoke().map_err(|error| format!("The control refused the background action: {error}"))?;
-            return Ok(format!("Activated {wanted}."));
-        }
-        if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
-            pattern.Select().map_err(|error| format!("The control refused the background selection: {error}"))?;
-            return Ok(format!("Selected {wanted}."));
-        }
-        if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
-            pattern.Toggle().map_err(|error| format!("The control refused the background toggle: {error}"))?;
-            return Ok(format!("Toggled {wanted}."));
-        }
-        if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
-            if pattern.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed) {
-                pattern.Expand().map_err(|error| format!("The control refused to open in the background: {error}"))?;
-                return Ok(format!("Opened {wanted}."));
-            }
-        }
-        if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
-            if let Ok(()) = pattern.DoDefaultAction() {
-                return Ok(format!("Activated {wanted}."));
-            }
-        }
-        Err(format!("\"{wanted}\" cannot be activated in the background; switch to Hands on."))
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn uia_invoke(_name: &str) -> Result<String, String> {
-    Err("Background mode is available on Windows only.".into())
 }
 
 fn format_runtime_id(parts: &[i32]) -> Option<String> {

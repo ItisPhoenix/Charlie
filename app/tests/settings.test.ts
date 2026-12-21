@@ -168,6 +168,17 @@ describe("brain kind settings", () => {
     expect(brainForm).toMatch(/providerId: next\.providerId/);
     expect(brainForm).toMatch(/displayKind === "gemini_live"[\s\S]*live_models[\s\S]*liveKey\.trim/);
   });
+
+  it("pointer_model_group_saves_and_tests_keylessly", () => {
+    expect(brainForm).toContain('title="Pointer model"');
+    expect(brainForm).toContain('placeholder="http://127.0.0.1:1234/v1"');
+    expect(brainForm).toContain('placeholder="google/gemma-4-e2b"');
+    expect(brainForm).toContain('invoke<string>("pointer_model_test"');
+    expect(brainForm).toContain("pointerUrl: next.pointerUrl");
+    expect(brainForm).toContain("pointerModel: next.pointerModel");
+    expect(brainApi).toContain('pointerUrl: view.pointer_url ?? ""');
+    expect(brainApi).toContain('pointerModel: view.pointer_model ?? ""');
+  });
 });
 
 describe("control settings", () => {

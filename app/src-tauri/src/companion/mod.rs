@@ -906,7 +906,7 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
         crate::act::Status::Doing(what) => {
             crate::notch::emit_state(app, serde_json::json!({ "kind": "act", "caption": what, "from": sink.from }));
         }
-        crate::act::Status::Pointer(hint) => emit_actor(app, hint),
+        crate::act::Status::Pointer(hint) => emit_actor(app, sink, hint),
         crate::act::Status::HandBack(hand) => {
             crate::notch::emit_state(app, serde_json::json!({ "kind": "hand", "caption": hand.why, "resume": hand.resume, "from": sink.from }));
             if let Some(at) = hand.at {
@@ -916,8 +916,8 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
     }
 }
 
-/// Draws Charlie's own cursor on the overlay under a Background-mode target; the user's mouse is never moved.
-fn emit_actor(app: &AppHandle, hint: crate::act::PointerHint) {
+/// Draws Charlie's own cursor on the overlay under a Background-mode target or flies the comet to a Drive-mode pattern target.
+fn emit_actor(app: &AppHandle, sink: &StatusSink, hint: crate::act::PointerHint) {
     match hint {
         crate::act::PointerHint::Clear => {
             for overlay in overlays() {
@@ -926,6 +926,9 @@ fn emit_actor(app: &AppHandle, hint: crate::act::PointerHint) {
         }
         crate::act::PointerHint::Move { at, action } => emit_actor_at(app, at, &action, "move"),
         crate::act::PointerHint::Click { at, action } => emit_actor_at(app, at, &action, "click"),
+        crate::act::PointerHint::FlyTo { at } => {
+            emit_point_op(app, sink, at, crate::draw::draw_ops::DrawOpKind::Target, "amber", 2.0, 600, "act-target");
+        }
     }
 }
 
@@ -951,6 +954,20 @@ fn emit_actor_at(app: &AppHandle, at: (i32, i32, i32, i32), action: &str, kind: 
 
 /// Sends an amber frame around the field that stopped Charlie to the overlay on that monitor.
 fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
+    emit_point_op(app, sink, at, crate::draw::draw_ops::DrawOpKind::Frame, "amber", 4.0, 30_000, "hand-back");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_point_op(
+    app: &AppHandle,
+    sink: &StatusSink,
+    at: (i32, i32, i32, i32),
+    kind: crate::draw::draw_ops::DrawOpKind,
+    color: &str,
+    line_width: f64,
+    ttl_ms: u32,
+    source: &str,
+) {
     let (label, monitor) = match (&sink.overlay, sink.monitor) {
         (Some(label), Some(monitor)) => (label.clone(), monitor),
         _ => {
@@ -961,12 +978,16 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
     };
     let Some((left, top, width, height)) = crate::draw::draw_ops::physical_rect_to_canvas(at, monitor) else { return };
     use crate::draw::draw_ops::{build_draw_payload, validate_draw_ops, DrawOpKind, RawDrawOp};
+    let (x, y, w, h) = match kind {
+        DrawOpKind::Frame => (left, top, width, height),
+        _ => (left + width / 2.0, top + height / 2.0, 0.0, 0.0),
+    };
     let raw = vec![RawDrawOp {
-        kind: DrawOpKind::Frame,
-        x: Some(left),
-        y: Some(top),
-        w: Some(width),
-        h: Some(height),
+        kind,
+        x: Some(x),
+        y: Some(y),
+        w: (w > 0.0).then_some(w),
+        h: (h > 0.0).then_some(h),
         to_x: None,
         to_y: None,
         text: None,
@@ -974,16 +995,16 @@ fn mark_field(app: &AppHandle, sink: &StatusSink, at: (i32, i32, i32, i32)) {
         to_element: None,
         id: None,
         to_id: None,
-        color: Some("amber".into()),
+        color: Some(color.into()),
         fill: None,
         closed: None,
         points: None,
-        line_width: Some(4.0),
+        line_width: Some(line_width),
         delay_ms: Some(0),
-        ttl_ms: Some(30_000),
+        ttl_ms: Some(ttl_ms),
     }];
     let Ok(ops) = validate_draw_ops(raw) else { return };
-    let payload = build_draw_payload(&ops, "hand-back");
+    let payload = build_draw_payload(&ops, source);
     let _ = app.emit_to(&label, "companion://point", payload);
 }
 

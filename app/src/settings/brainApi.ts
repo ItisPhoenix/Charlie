@@ -19,6 +19,8 @@ export interface BrainSettingsView {
   live_screen: string;
   audio_output?: string;
   delegate_hermes?: boolean;
+  pointer_url?: string;
+  pointer_model?: string;
 }
 
 /** Full brain_save payload so a page changing one field keeps every other saved brain choice. */
@@ -42,6 +44,8 @@ export function brainSaveArgs(view: BrainSettingsView, overrides: Record<string,
     liveScreen: view.live_screen,
     audioOutput: view.audio_output ?? "auto",
     delegateHermes: Boolean(view.delegate_hermes),
+    pointerUrl: view.pointer_url ?? "",
+    pointerModel: view.pointer_model ?? "",
     ...overrides,
   };
 }

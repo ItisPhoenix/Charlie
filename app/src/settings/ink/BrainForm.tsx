@@ -56,6 +56,8 @@ type BrainView = {
   live_silence_ms: number;
   live_sensitivity: string;
   live_screen: string;
+  pointer_url?: string;
+  pointer_model?: string;
 };
 
 interface BrainFields {
@@ -72,6 +74,8 @@ interface BrainFields {
   liveSilenceMs: number;
   liveSensitivity: string;
   liveScreen: string;
+  pointerUrl: string;
+  pointerModel: string;
   key: string;
   liveKey: string;
 }
@@ -136,13 +140,16 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [liveSilenceMs, setLiveSilenceMs] = useState(700);
   const [liveSensitivity, setLiveSensitivity] = useState("low");
   const [liveScreen, setLiveScreen] = useState("frames");
+  const [pointerUrl, setPointerUrl] = useState("");
+  const [pointerModel, setPointerModel] = useState("");
+  const [pointerResult, setPointerResult] = useState<{ text: string; ok: boolean } | null>(null);
   const [tested, setTested] = useState(false);
   const [testMs, setTestMs] = useState(0);
   const [backupResult, setBackupResult] = useState<{ text: string; ok: boolean } | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
   const [cliNote, setCliNote] = useState("");
-  const [busy, setBusy] = useState<"models" | "live" | "backup" | null>(null);
+  const [busy, setBusy] = useState<"models" | "live" | "backup" | "pointer" | null>(null);
   const [error, setError] = useState("");
   const loaded = useRef(false);
   const savedSnapshot = useRef("");
@@ -195,6 +202,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           liveSilenceMs: view.live_silence_ms,
           liveSensitivity: view.live_sensitivity,
           liveScreen: view.live_screen,
+          pointerUrl: view.pointer_url ?? "",
+          pointerModel: view.pointer_model ?? "",
           key: "",
           liveKey: "",
         };
@@ -218,6 +227,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setLiveSilenceMs(fields.liveSilenceMs);
         setLiveSensitivity(fields.liveSensitivity);
         setLiveScreen(fields.liveScreen);
+        setPointerUrl(fields.pointerUrl);
+        setPointerModel(fields.pointerModel);
         savedSnapshot.current = snapshotOf(fields);
         loaded.current = true;
         if (view.brain_kind === "gemini_live" && (view.has_live_key || view.has_key)) {
@@ -269,6 +280,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     liveSilenceMs,
     liveSensitivity,
     liveScreen,
+    pointerUrl,
+    pointerModel,
     key,
     liveKey,
   });
@@ -297,6 +310,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       liveSilenceMs: next.liveSilenceMs,
       liveSensitivity: next.liveSensitivity,
       liveScreen: next.liveScreen,
+      pointerUrl: next.pointerUrl,
+      pointerModel: next.pointerModel,
     };
   };
 
@@ -329,7 +344,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     return () => window.clearTimeout(timer);
     // The form saves itself whenever any field changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
+  }, [url, model, kind, liveModel, key, liveKey, providerId, backupBrain, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, pointerUrl, pointerModel, cliModel, cliProvider]);
 
   useEffect(
     () => () => {
@@ -479,6 +494,19 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     }
   };
 
+  const testPointer = async (): Promise<void> => {
+    setPointerResult(null);
+    setBusy("pointer");
+    try {
+      const reply = await invoke<string>("pointer_model_test", { url: pointerUrl, model: pointerModel });
+      setPointerResult({ text: reply, ok: true });
+    } catch (error) {
+      setPointerResult({ text: String(error), ok: false });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const connectCli = async (): Promise<void> => {
     setSigning(true);
     setCliNote("");
@@ -549,6 +577,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       : { tone: "warn" as const, ...plainError(backupResult.text, "The backup test failed. Check the settings and try again.") }
     : null;
   const cliNoteInfo = cliNote ? plainError(cliNote, "Couldn't connect that app. Try again.") : null;
+  const pointerNote = pointerResult
+    ? pointerResult.ok
+      ? { tone: "ok" as const, text: pointerResult.text, detail: undefined }
+      : { tone: "warn" as const, ...plainError(pointerResult.text, "The pointer model is unavailable.") }
+    : null;
   return (
     <>
       <Group>
@@ -608,6 +641,36 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               {backupNote && <Note tone={backupNote.tone} detail={backupNote.detail}>{backupNote.text}</Note>}
             </>
           )}
+        </Group>
+      )}
+      {variant === "settings" && (
+        <Group title="Pointer model">
+          <Field
+            label="URL"
+            value={pointerUrl}
+            onChange={(next) => {
+              setPointerUrl(next);
+              setPointerResult(null);
+            }}
+            placeholder="http://127.0.0.1:1234/v1"
+            mono
+          />
+          <Field
+            label="Model"
+            value={pointerModel}
+            onChange={(next) => {
+              setPointerModel(next);
+              setPointerResult(null);
+            }}
+            placeholder="google/gemma-4-e2b"
+            mono
+          />
+          <Buttons label="Pointer model test">
+            <Button onClick={() => void testPointer()} disabled={busy !== null}>
+              Test
+            </Button>
+          </Buttons>
+          {pointerNote && <Note tone={pointerNote.tone} detail={pointerNote.detail}>{pointerNote.text}</Note>}
         </Group>
       )}
       {variant === "settings" && (

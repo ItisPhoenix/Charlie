@@ -81,6 +81,10 @@ pub struct BrainSettings {
     pub live_screen: String,
     pub audio_output: String,
     pub delegate_hermes: bool,
+    /// Optional keyless OpenAI-compatible vision endpoint used for picture grounding regardless of main brain.
+    pub pointer_url: String,
+    /// Model id sent to `pointer_url` for picture grounding; empty disables the pointer model.
+    pub pointer_model: String,
     /// Derived from `brain_kind` for the still-legacy Gemini Live supervisor; never serialized.
     #[serde(skip)]
     pub mode: Mode,
@@ -107,6 +111,8 @@ impl Default for BrainSettings {
             live_screen: DEFAULT_LIVE_SCREEN.to_string(),
             audio_output: DEFAULT_AUDIO_OUTPUT.to_string(),
             delegate_hermes: false,
+            pointer_url: String::new(),
+            pointer_model: String::new(),
             mode: Mode::Classic,
         }
     }
@@ -152,6 +158,10 @@ struct StoredSettings {
     audio_output: Option<String>,
     #[serde(default)]
     delegate_hermes: Option<bool>,
+    #[serde(default)]
+    pointer_url: String,
+    #[serde(default)]
+    pointer_model: String,
 }
 
 impl StoredSettings {
@@ -176,6 +186,8 @@ impl StoredSettings {
             live_screen: normalize_live_screen(self.live_screen.as_deref()),
             audio_output: normalize_audio_output(self.audio_output.as_deref()),
             delegate_hermes: self.delegate_hermes.unwrap_or(hermes_configured),
+            pointer_url: self.pointer_url,
+            pointer_model: self.pointer_model,
             mode: brain_kind.legacy_mode(),
         }
     }
@@ -945,7 +957,35 @@ pub(crate) fn parse_grid_cell(content: &str, cells: u32) -> Result<u32, String> 
     Ok(cell)
 }
 
-/// Asks the configured cloud or local OpenAI-compatible vision brain which numbered grid cell holds the target.
+/// Chosen OpenAI-compatible endpoint, model, optional API key, and whether it came from the pointer model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridEndpoint {
+    base: String,
+    model: String,
+    key: Option<String>,
+    is_pointer: bool,
+}
+
+fn grid_endpoint(settings: &BrainSettings, saved_key: impl FnOnce() -> Option<String>) -> Result<GridEndpoint, String> {
+    let pointer_url = settings.pointer_url.trim();
+    let pointer_model = settings.pointer_model.trim();
+    if !pointer_url.is_empty() && !pointer_model.is_empty() {
+        let base = endpoint(pointer_url)?;
+        return Ok(GridEndpoint { base, model: pointer_model.to_string(), key: None, is_pointer: true });
+    }
+    if settings.provider != Provider::Compatible || !matches!(settings.brain_kind, BrainKind::Cloud | BrainKind::Local) {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let model = settings.model.trim();
+    if model.is_empty() || settings.base_url.trim().is_empty() {
+        return Err("the configured brain cannot pick a picture grid cell".into());
+    }
+    let base = endpoint(&settings.base_url)?;
+    let key = (origin(&settings.base_url) == origin(&base)).then(saved_key).flatten();
+    Ok(GridEndpoint { base, model: model.to_string(), key, is_pointer: false })
+}
+
+/// Asks the configured pointer model, or else the cloud/local OpenAI-compatible vision brain, which numbered grid cell holds the target.
 pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: &[u8]) -> Result<u32, String> {
     let cells = columns
         .checked_mul(rows)
@@ -956,15 +996,11 @@ pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: 
     }
     let app = crate::app_handle().ok_or("the brain is not available")?;
     let settings = load_settings(app);
-    if settings.provider != Provider::Compatible || !matches!(settings.brain_kind, BrainKind::Cloud | BrainKind::Local) {
-        return Err("the configured brain cannot pick a picture grid cell".into());
-    }
-    let model = settings.model.trim();
-    if model.is_empty() || settings.base_url.trim().is_empty() {
-        return Err("the configured brain cannot pick a picture grid cell".into());
-    }
-    let base = endpoint(&settings.base_url)?;
-    let key = (origin(&settings.base_url) == origin(&base)).then(|| load_key(app)).flatten();
+    let chosen = grid_endpoint(&settings, || load_key(app))?;
+    let base = chosen.base;
+    let model = chosen.model;
+    let key = chosen.key;
+    let is_pointer = chosen.is_pointer;
     let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
     let prompt = format!(
         "The image shows a target window with a numbered grid of {columns} columns and {rows} rows. Cells are numbered 1 to {cells}, left to right, top to bottom. Which single numbered cell contains \"{}\"? Reply with only that cell number.",
@@ -998,22 +1034,39 @@ pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: 
         .timeout(std::time::Duration::from_secs(15))
         .json(&body);
     let request = with_key(request, key, &base);
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("could not reach the brain: {}", redact(&error.to_string())))?;
+    let response = request.send().await.map_err(|error| {
+        if is_pointer {
+            format!("the pointer model is unavailable: {}", redact(&error.to_string()))
+        } else {
+            format!("could not reach the brain: {}", redact(&error.to_string()))
+        }
+    })?;
     if !response.status().is_success() {
-        return Err(refusal(response).await.message);
+        let message = refusal(response).await.message;
+        return Err(if is_pointer {
+            format!("the pointer model is unavailable: {message}")
+        } else {
+            message
+        });
     }
-    let reply: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("the brain answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let reply: Value = response.json().await.map_err(|error| {
+        if is_pointer {
+            format!("the pointer model is unavailable: {}", redact(&error.to_string()))
+        } else {
+            format!("the brain answered unreadable JSON: {}", redact(&error.to_string()))
+        }
+    })?;
     let content = reply
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
-        .ok_or_else(|| "the brain did not answer with a grid cell".to_string())?;
+        .ok_or_else(|| {
+            if is_pointer {
+                "the pointer model is unavailable: did not answer with a grid cell".to_string()
+            } else {
+                "the brain did not answer with a grid cell".to_string()
+            }
+        })?;
     parse_grid_cell(content, cells)
 }
 
@@ -1423,10 +1476,24 @@ pub fn brain_save(
     live_screen: Option<String>,
     audio_output: Option<String>,
     delegate_hermes: Option<bool>,
+    pointer_url: Option<String>,
+    pointer_model: Option<String>,
 ) -> Result<(), String> {
     crate::require_window(&window, &["island", "onboarding"])?;
     let previous = load_settings(&app);
     let base_url = resolve_base_url(&previous.base_url, &base_url, brain_kind, provider)?;
+    let pointer_url = match pointer_url {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                endpoint(trimmed)?
+            }
+        }
+        None => previous.pointer_url,
+    };
+    let pointer_model = pointer_model.map(|value| value.trim().to_string()).unwrap_or(previous.pointer_model);
     if let Some(live) = live_key.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         save_live_key(&app, live)?;
     }
@@ -1453,9 +1520,66 @@ pub fn brain_save(
         live_screen: live_screen.as_deref().map_or(previous.live_screen, |value| normalize_live_screen(Some(value))),
         audio_output: audio_output.as_deref().map_or(previous.audio_output, |value| normalize_audio_output(Some(value))),
         delegate_hermes: delegate_hermes.unwrap_or(previous.delegate_hermes),
+        pointer_url,
+        pointer_model,
         mode: brain_kind.legacy_mode(),
     };
     save(&app, &settings, key.as_deref().filter(|k| !k.trim().is_empty()))
+}
+
+/// Sends a tiny 1x1 JPEG prompt to the pointer model endpoint with a 5 s timeout.
+#[tauri::command]
+pub async fn pointer_model_test(url: String, model: String) -> Result<String, String> {
+    let trimmed_url = url.trim();
+    let trimmed_model = model.trim();
+    if trimmed_url.is_empty() || trimmed_model.is_empty() {
+        return Err("Enter both a pointer model URL and model name.".into());
+    }
+    let base = endpoint(trimmed_url)?;
+    let rgba = [128u8, 128, 128, 255];
+    let jpeg = crate::platform::capture_dxgi::jpeg_encode_rgba(&rgba, 1, 1)?;
+    let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut body = json!({
+        "model": trimmed_model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "reply OK" },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+                ]
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 8,
+        "stream": false
+    });
+    if is_local_endpoint(&base) {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let response = http()
+        .post(format!("{base}/chat/completions"))
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    if !response.status().is_success() {
+        return Err(format!("the pointer model is unavailable: {}", refusal(response).await.message));
+    }
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the pointer model answered unreadable JSON: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "the pointer model did not return a reply".to_string())?;
+    Ok(content.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2138,5 +2262,70 @@ mod tests {
         assert_eq!(turn_deadline(false).as_secs(), 45);
         let error = deadline_error(true);
         assert!(error.contains("30 seconds") && error.contains("The brain did not finish answering"), "{error}");
+    }
+
+    #[test]
+    fn old_settings_without_pointer_fields_default_empty() {
+        let parsed = parse_settings(br#"{"base_url":"http://127.0.0.1:1234/v1","model":"m","brain_kind":"local"}"#, false, false).unwrap();
+        assert_eq!(parsed.pointer_url, "");
+        assert_eq!(parsed.pointer_model, "");
+    }
+
+    #[test]
+    fn grid_endpoint_prefers_pointer_model_when_both_set() {
+        let live = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            pointer_url: "http://127.0.0.1:1234/v1/".into(),
+            pointer_model: "google/gemma-4-e2b".into(),
+            ..Default::default()
+        };
+        let chosen = grid_endpoint(&live, || Some("secret-key".into())).unwrap();
+        assert_eq!(
+            chosen,
+            GridEndpoint {
+                base: "http://127.0.0.1:1234/v1".into(),
+                model: "google/gemma-4-e2b".into(),
+                key: None,
+                is_pointer: true,
+            }
+        );
+
+        let partial = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            pointer_url: "http://127.0.0.1:1234/v1".into(),
+            pointer_model: "".into(),
+            ..Default::default()
+        };
+        assert!(grid_endpoint(&partial, || None).is_err());
+
+        let fallback = BrainSettings {
+            brain_kind: BrainKind::Cloud,
+            provider: Provider::Compatible,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            pointer_url: "http://127.0.0.1:1234/v1".into(),
+            pointer_model: "  ".into(),
+            ..Default::default()
+        };
+        let chosen = grid_endpoint(&fallback, || Some("main-key".into())).unwrap();
+        assert_eq!(
+            chosen,
+            GridEndpoint {
+                base: "https://api.openai.com/v1".into(),
+                model: "gpt-4o".into(),
+                key: Some("main-key".into()),
+                is_pointer: false,
+            }
+        );
+
+        let insecure = BrainSettings {
+            brain_kind: BrainKind::GeminiLive,
+            pointer_url: "http://example.com/v1".into(),
+            pointer_model: "google/gemma-4-e2b".into(),
+            ..Default::default()
+        };
+        assert!(grid_endpoint(&insecure, || None).is_err());
     }
 }

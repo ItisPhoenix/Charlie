@@ -330,7 +330,7 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     open.app = Some("Notepad".into());
     assert!(validate(&open).is_ok());
     assert_eq!(
-        run_reporting_traced(&[step("wait")], &|| true, &mut |_, _| Ok(()), &mut |_| {}).0,
+        run_reporting_traced(&[step("wait")], &|| true, &mut |_, _| Ok(()), &|_| {}, &mut |_| {}).0,
         Err("stopped".into())
     );
 }
@@ -952,8 +952,49 @@ fn change_elsewhere_is_not_success() {
     let overlapping = crate::frame_gate::ChangedBox { left: 120, top: 110, right: 160, bottom: 130 };
     let changed = verify_step(&step, Some("Save"), &before, &after, None, Some(overlapping), |_, _, _, _, _| false);
     assert_eq!(changed, VerifyOutcome::Changed);
-    let policy = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true);
-    assert_eq!(policy, crate::act::StepDecision::RetryViaUiaInvoke);
+    let policy_real = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, false, true);
+    assert_eq!(policy_real, crate::act::StepDecision::RetryViaPattern);
+    let policy_pattern = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true, true);
+    assert_eq!(policy_pattern, crate::act::StepDecision::RetryViaRealInput);
+}
+
+#[test]
+fn non_uia_sources_never_attach_pattern_target() {
+    for source in [ItemSource::Ocr, ItemSource::Icon, ItemSource::Ground] {
+        let element = Element {
+            id: 1,
+            role: "button",
+            name: "Save".into(),
+            value: String::new(),
+            rect: (10, 10, 90, 40),
+            window: 7,
+            window_title: "App".into(),
+            source,
+            runtime_id: Some("7,42".into()),
+            password: false,
+            enabled: true,
+            offscreen: false,
+        };
+        assert!(ResolvedTarget::from_element(&element).uia.is_none(), "{source:?} must never use UIA patterns");
+    }
+    let uia_element = Element {
+        id: 2,
+        role: "button",
+        name: "Save".into(),
+        value: String::new(),
+        rect: (10, 10, 90, 40),
+        window: 7,
+        window_title: "App".into(),
+        source: ItemSource::Uia,
+        runtime_id: Some("7,42".into()),
+        password: false,
+        enabled: true,
+        offscreen: false,
+    };
+    let resolved = ResolvedTarget::from_element(&uia_element);
+    let bg = resolved.uia.expect("UIA element with runtime id attaches pattern target");
+    assert_eq!(bg.runtime_id, "7,42");
+    assert_eq!(bg.rect, (10, 10, 90, 40));
 }
 
 #[test]
@@ -1394,6 +1435,7 @@ fn assist_and_system_steps_return_their_tool_report_without_screen_verification(
         &[step(json!({"action": "system", "args": {"op": "nope"}}))],
         &|| false,
         &mut |_, _| Ok(()),
+        &|_| {},
         &mut |_| {},
     )
     .0
@@ -1966,7 +2008,7 @@ fn bench_run_chunk(
             }
             Ok(())
         };
-        let (result, trace) = run_reporting_traced(&steps, &stop, &mut before, &mut |_| {});
+        let (result, trace) = run_reporting_traced(&steps, &stop, &mut before, &|_| {}, &mut |_| {});
         let rows = trace
             .step_ms
             .into_iter()
@@ -2112,7 +2154,8 @@ fn bench_notepad_and_edge_steps() {
     let (notepad_result, notepad_rows) = bench_run_chunk(notepad_steps, 1);
     bench_report_plan("notepad", &label, &notepad_rows);
     let notepad_report = notepad_result.unwrap_or_else(|error| panic!("notepad plan error: {error}"));
-    assert!(!notepad_report.contains("failed"), "notepad report had failure:\n{notepad_report}");
+    println!("notepad report:\n{notepad_report}");
+    assert!(!notepad_report.contains("failed") && !notepad_report.contains("Stopped"), "notepad report had failure:\n{notepad_report}");
 
     let edge_open_steps = vec![
         parse(json!({ "action": "open", "app": "msedge", "text": file_url })),
@@ -2141,7 +2184,8 @@ fn bench_notepad_and_edge_steps() {
     bench_report_plan("edge", &label, &edge_rows);
     let edge_rest_report = edge_rest_result.unwrap_or_else(|error| panic!("edge plan error: {error}"));
     let edge_report = format!("{edge_open_report}\n{edge_rest_report}");
-    assert!(!edge_report.contains("failed"), "edge report had failure:\n{edge_report}");
+    println!("edge report:\n{edge_report}");
+    assert!(!edge_report.contains("failed") && !edge_report.contains("Stopped"), "edge report had failure:\n{edge_report}");
 }
 
 #[test]

@@ -129,6 +129,8 @@ export function installMock(params: URLSearchParams): void {
     live_screen: "frames",
     audio_output: "auto",
     delegate_hermes: false,
+    pointer_url: "",
+    pointer_model: "",
   };
   let behavior = {
     mode: "drive",
@@ -223,6 +225,7 @@ export function installMock(params: URLSearchParams): void {
         },
         brain_models: () => ["LFM3 Omni 2B"],
         brain_ping: () => ({ ok: true, ms: 840 }),
+        pointer_model_test: () => "OK",
         cli_ping: () => ({ ok: true, ms: 840 }),
         live_models: () => ["Gemini 2.5 Flash Live"],
         brain_cli_account: () => ({ installed: false, signed_in: false, connected: false, who: "" }),

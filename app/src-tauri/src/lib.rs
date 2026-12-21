@@ -180,6 +180,7 @@ pub fn run() {
             brain::brain_save,
             brain::brain_models,
             brain::brain_ping,
+            brain::pointer_model_test,
             brain::providers::brain_providers,
             brain::cli::brain_cli_account,
             brain::cli::brain_cli_connect,

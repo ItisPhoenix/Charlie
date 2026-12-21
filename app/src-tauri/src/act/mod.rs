@@ -49,6 +49,8 @@ pub(crate) struct HandBack {
 pub(crate) enum PointerHint {
     Move { at: Rect, action: String },
     Click { at: Rect, action: String },
+    /// Flies the comet pointer to a target rect before a Hands-on UIA pattern action.
+    FlyTo { at: Rect },
     Clear,
 }
 
@@ -748,21 +750,24 @@ pub(crate) struct LeftWork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StepDecision {
     Continue,
-    RetryViaUiaInvoke,
+    RetryViaPattern,
+    RetryViaRealInput,
     AskHandsOn { prompt: String },
     StopAndAsk { prompt: String },
     ReportTargetLost { message: String },
 }
 
-/// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed step retries once via
-/// UIA Invoke in Drive or asks Hands on in Background, and the same step failing twice stops and asks.
+/// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed pattern press in
+/// Drive retries with real input, a failed real-input press retries via pattern on the resolved runtime id
+/// when supported, Background asks Hands on, and the same step failing twice stops and asks.
 pub(crate) fn failure_policy(
     mode: crate::behavior::ControlMode,
     action: &str,
     target: &str,
     outcome: desktop::VerifyOutcome,
     failures: u32,
-    uia_invoke_supported: bool,
+    pattern_tried: bool,
+    pattern_supported: bool,
 ) -> StepDecision {
     let verb = action.replace('_', " ");
     match outcome {
@@ -781,8 +786,13 @@ pub(crate) fn failure_policy(
                     prompt: format!("Nothing changed after {verb} \"{target}\". Do this step Hands on?"),
                 };
             }
-            if mode == crate::behavior::ControlMode::Drive && uia_invoke_supported {
-                return StepDecision::RetryViaUiaInvoke;
+            if mode == crate::behavior::ControlMode::Drive {
+                if pattern_tried {
+                    return StepDecision::RetryViaRealInput;
+                }
+                if pattern_supported {
+                    return StepDecision::RetryViaPattern;
+                }
             }
             StepDecision::StopAndAsk {
                 prompt: format!("Nothing changed after {verb} \"{target}\"; try a different way (another id, a shortcut, or look again)."),
@@ -926,8 +936,8 @@ fn background_outcome(
     if outcome.is_changed() {
         return Ok(());
     }
-    match failure_policy(crate::behavior::ControlMode::Background, &step.action, target_name, outcome, 1, false) {
-        StepDecision::Continue | StepDecision::RetryViaUiaInvoke => Ok(()),
+    match failure_policy(crate::behavior::ControlMode::Background, &step.action, target_name, outcome, 1, false, false) {
+        StepDecision::Continue | StepDecision::RetryViaPattern | StepDecision::RetryViaRealInput => Ok(()),
         StepDecision::AskHandsOn { prompt } | StepDecision::StopAndAsk { prompt } => {
             status(Status::HandBack(HandBack { why: prompt.clone(), at, resume: false }));
             Err(prompt)
@@ -1327,7 +1337,8 @@ fn run_with_behavior(
             slot.borrow_mut().take();
         }
     };
-    let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &mut emit_step);
+    let on_point = |rect: Rect| status(Status::Pointer(PointerHint::FlyTo { at: rect }));
+    let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &on_point, &mut emit_step);
     if handed_back.is_none() && take_back::stopped() {
         let index = attempted.unwrap_or(0);
         remember_resume(remaining_after(steps, index));
@@ -1555,6 +1566,7 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::NoChange,
             1,
+            false,
             true,
         );
         match decision {
@@ -1567,30 +1579,54 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::ChangedElsewhere,
             1,
+            false,
             true,
         );
         assert!(matches!(elsewhere, StepDecision::AskHandsOn { .. }));
-        assert_ne!(elsewhere, StepDecision::RetryViaUiaInvoke);
+        assert_ne!(elsewhere, StepDecision::RetryViaPattern);
+        assert_ne!(elsewhere, StepDecision::RetryViaRealInput);
         assert_ne!(elsewhere, StepDecision::Continue);
     }
 
     #[test]
     fn two_failures_stop() {
-        let first = failure_policy(
+        let pattern_first = failure_policy(
             crate::behavior::ControlMode::Drive,
             "click",
             "Save",
             desktop::VerifyOutcome::NoChange,
             1,
             true,
+            true,
         );
-        assert_eq!(first, StepDecision::RetryViaUiaInvoke);
+        assert_eq!(pattern_first, StepDecision::RetryViaRealInput);
+        let real_first = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            false,
+            true,
+        );
+        assert_eq!(real_first, StepDecision::RetryViaPattern);
+        let real_unsupported = failure_policy(
+            crate::behavior::ControlMode::Drive,
+            "click",
+            "Save",
+            desktop::VerifyOutcome::NoChange,
+            1,
+            false,
+            false,
+        );
+        assert!(matches!(real_unsupported, StepDecision::StopAndAsk { .. }));
         let second = failure_policy(
             crate::behavior::ControlMode::Drive,
             "click",
             "Save",
             desktop::VerifyOutcome::NoChange,
             2,
+            true,
             true,
         );
         match second {
@@ -1604,6 +1640,7 @@ mod tests {
             desktop::VerifyOutcome::ChangedElsewhere,
             2,
             true,
+            true,
         );
         assert!(matches!(elsewhere_second, StepDecision::StopAndAsk { .. }));
         let lost = failure_policy(
@@ -1612,6 +1649,7 @@ mod tests {
             "Save",
             desktop::VerifyOutcome::TargetLost,
             1,
+            false,
             true,
         );
         match lost {
