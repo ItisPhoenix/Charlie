@@ -1,7 +1,7 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{connecting_status, failure_status, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, LiveKeyCache, NoActionGuard, ScreenShare};
+use super::guards::{connecting_status, failure_status, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, EchoGate, GoalDecision, GoalGuard, LiveKeyCache, NoActionGuard, ScreenShare};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use crate::brain::{BrainSettings, Line};
 use crate::listen::{ListenStyle, VoiceCommand, WakeGate};
@@ -636,6 +636,7 @@ pub(super) struct LiveTurnTiming {
 pub(super) struct SessionView {
     pub(super) jpeg: Option<Vec<u8>>,
     pub(super) items: Option<String>,
+    pub(super) items_sig: Option<u64>,
     pub(super) monitor: Option<Monitor>,
     pub(super) timing: LiveTurnTiming,
 }
@@ -1145,10 +1146,14 @@ async fn run_session(
     let ledger = Arc::new(StdMutex::new(ToolLedger::default()));
     let view = Arc::new(StdMutex::new(SessionView::default()));
     let owner = Arc::new(StdMutex::new(OwnerState::default()));
+    let goal_guard = Arc::new(StdMutex::new(GoalGuard::new()));
     let share = ScreenShare::from_setting(&options.screen);
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if let Some(reason) = crate::lock_recovering(&goal_guard).keep_if_within_limits(Instant::now()) {
+            log_live("goal_stop", reason);
         }
         let (status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let status_listener = Unlisten {
@@ -1235,6 +1240,9 @@ async fn run_session(
             latest.jpeg = capture.jpeg;
             if let Some(items) = item_text {
                 latest.items = Some(items);
+            }
+            if let Some(sig) = initial_items_sig {
+                latest.items_sig = Some(sig);
             }
             latest.monitor = Some(initial_monitor);
         }
@@ -1367,6 +1375,7 @@ async fn run_session(
             activity.clone(),
             output_gate.clone(),
             wake_gate.clone(),
+            goal_guard.clone(),
         )
         .await;
 
@@ -1443,6 +1452,7 @@ async fn receive_loop(
     activity: Arc<Activity>,
     output_gate: Arc<StdMutex<EchoGate>>,
     wake_gate: Arc<StdMutex<WakeGate>>,
+    goal_guard: Arc<StdMutex<GoalGuard>>,
 ) -> Result<ConnectionEnd, String> {
     let mut held: Held = Held::new();
     let mut transcript = String::new();
@@ -1477,6 +1487,9 @@ async fn receive_loop(
         }
         if interrupt.swap(false, Ordering::AcqRel) {
             crate::lock_recovering(&no_action).interrupt();
+            if crate::lock_recovering(&goal_guard).clear() {
+                log_live("goal_stop", "interrupt");
+            }
             crate::turns::note_stop_requested();
             reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
             handled_command = None;
@@ -1632,7 +1645,7 @@ async fn receive_loop(
                 suppress_post_tool_speech = true;
                 allow_speech = false;
             }
-            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, session, non_blocking, options, &activity, &stream_done, &force_speech, &no_action, &user_text).await;
+            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, session, non_blocking, options, &activity, &stream_done, &force_speech, &no_action, &goal_guard, &user_text).await;
         }
         let content = &frame["serverContent"];
         if content.is_null() {
@@ -1641,6 +1654,9 @@ async fn receive_loop(
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             if !text.trim().is_empty() {
                 crate::lock_recovering(&no_action).user_spoke();
+                if crate::lock_recovering(&goal_guard).user_spoke(text) {
+                    log_live("goal_stop", "user_speech");
+                }
                 append_partial(&mut partial, text);
                 early::append_chunk(&mut user_text, text);
                 match (response_open, turn.as_mut()) {
@@ -1657,6 +1673,9 @@ async fn receive_loop(
                 match command {
                     VoiceCommand::Stop if handled_command != Some(VoiceCommand::Stop) => {
                         handled_command = Some(VoiceCommand::Stop);
+                        if crate::lock_recovering(&goal_guard).clear() {
+                            log_live("goal_stop", "voice_stop");
+                        }
                         crate::turns::note_stop_requested();
                         crate::jobs::cancel_local_tasks();
                         reset_live_turn(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &tool_epoch, &tasks, &ledger, &turn_active, &mut turn, &view, &wake_gate, true);
@@ -1780,6 +1799,24 @@ async fn receive_loop(
                 if !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
                     send_out(sink, nudge_message(&claim)).await?;
                     log_nudge_no_action(&claim);
+                }
+            }
+            if !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
+                let items_sig = crate::lock_recovering(&view).items_sig;
+                let decision = crate::lock_recovering(&goal_guard).turn_complete(Instant::now(), items_sig);
+                match decision {
+                    GoalDecision::None => {}
+                    GoalDecision::Continue { text, count } => {
+                        send_out(sink, goal_continue_message(&text)).await?;
+                        log_live("goal_continue", &format!("round={count}"));
+                    }
+                    GoalDecision::Cleared { reason } => {
+                        log_live("goal_stop", reason);
+                    }
+                    GoalDecision::Stuck { text, reason } => {
+                        send_out(sink, goal_stuck_message(&text)).await?;
+                        log_live("goal_stuck", reason);
+                    }
                 }
             }
         }

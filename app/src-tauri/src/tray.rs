@@ -119,18 +119,26 @@ fn quit(app: &AppHandle) {
 }
 
 /// Prevents any window close from exiting Charlie; Settings folds back into the notch and onboarding hides.
+/// Overlay DPI changes flag the input loop to re-sync overlay positions and sizes.
 pub(crate) fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
-    api.prevent_close();
-    match close_action(window.label()) {
-        CloseAction::HideSettings => {
-            let _ = window.set_skip_taskbar(true);
-            let _ = window.app_handle().emit_to(window.label(), "notch://settings-closed", ());
+    match event {
+        tauri::WindowEvent::ScaleFactorChanged { .. } if window.label().starts_with("overlay-") => {
+            crate::companion::mark_layout_dirty();
         }
-        CloseAction::HideWindow => {
-            let _ = window.hide();
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            match close_action(window.label()) {
+                CloseAction::HideSettings => {
+                    let _ = window.set_skip_taskbar(true);
+                    let _ = window.app_handle().emit_to(window.label(), "notch://settings-closed", ());
+                }
+                CloseAction::HideWindow => {
+                    let _ = window.hide();
+                }
+                CloseAction::KeepOpen => {}
+            }
         }
-        CloseAction::KeepOpen => {}
+        _ => {}
     }
 }
 

@@ -347,6 +347,9 @@ async fn finish_upload(
     if let Some(items) = item_text {
         latest.items = Some(items);
     }
+    if let Some(sig) = *last_items_sig {
+        latest.items_sig = Some(sig);
+    }
     true
 }
 

@@ -206,7 +206,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }),
         json!({
             "name": "task",
-            "description": "Runs a long multi-step UI job (forms, many clicks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick single actions stay on act.",
+            "description": "Runs a long, slow, many-screen UI job (long forms, multi-page tasks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick actions stay on act.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -215,6 +215,18 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
                     "data_needed": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional form field names the task needs; filled from memory, missing ones asked once." },
                 },
                 "required": ["goal"],
+            },
+        }),
+        json!({
+            "name": "goal",
+            "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal, met or stop clears it. Quick 1-4 action requests need no goal.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "state": { "type": "STRING", "enum": ["open", "met", "stop"] },
+                    "text": { "type": "STRING", "description": "The open-ended goal to keep going on, or a short label when closing it." },
+                },
+                "required": ["state", "text"],
             },
         }),
         json!({
@@ -288,7 +300,7 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     }));
     if options.non_blocking {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("delegate" | "task")) {
+            if matches!(tool["name"].as_str(), Some("delegate" | "task" | "goal")) {
                 tool["behavior"] = json!("NON_BLOCKING");
             }
         }

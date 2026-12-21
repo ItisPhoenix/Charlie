@@ -284,13 +284,17 @@ pub(crate) fn screen_fraction_to_pixel(fx: f64, fy: f64, vs: VirtualScreen) -> (
 
 /// Physical pixels to SendInput absolute-normalized coordinates
 /// (0..=65535 over the virtual desktop; pure, clamped).
+/// Windows maps `MOUSEEVENTF_VIRTUALDESK` value `n` back to
+/// `origin + floor(n * span / 65536)`, so aiming at the pixel centre avoids
+/// landing 1 px left/up from truncation.
 pub(crate) fn normalized_absolute(px: i32, py: i32, vs: VirtualScreen) -> (u32, u32) {
     let normalize = |p: i32, origin: i32, span: u32| -> u32 {
         if span <= 1 {
             return 0;
         }
         let relative = (p - origin).clamp(0, span as i32 - 1) as i64;
-        ((relative * 65535) / i64::from(span - 1)) as u32
+        let span = i64::from(span);
+        (((2 * relative + 1) * 65536) / (2 * span)).clamp(0, 65535) as u32
     };
     (
         normalize(px, vs.x, vs.width),
@@ -994,13 +998,40 @@ mod tests {
         assert_eq!(screen_fraction_to_pixel(0.5, 0.5, vs), (0, 540));
         // Out-of-range clamps to the rect edges.
         assert_eq!(screen_fraction_to_pixel(2.0, -1.0, vs), (1919, 0));
-        assert_eq!(normalized_absolute(-1920, 0, vs), (0, 0));
-        assert_eq!(normalized_absolute(1919, 1079, vs), (65535, 65535));
+        let centre_n = |rel: i64, span: u32| -> u32 {
+            (((2 * rel + 1) * 65536) / (2 * i64::from(span))).clamp(0, 65535) as u32
+        };
+        assert_eq!(normalized_absolute(-1920, 0, vs), (centre_n(0, vs.width), centre_n(0, vs.height)));
+        let max_x = centre_n(i64::from(vs.width) - 1, vs.width);
+        let max_y = centre_n(i64::from(vs.height) - 1, vs.height);
+        assert_eq!(normalized_absolute(1919, 1079, vs), (max_x, max_y));
         assert_eq!(normalized_absolute(0, 540, vs).0, 32776);
-        assert_eq!(normalized_absolute(99999, -50, vs), (65535, 0));
+        assert_eq!(normalized_absolute(99999, -50, vs), (max_x, centre_n(0, vs.height)));
         assert!(mouse_fraction_valid(0.0, 1.0));
         assert!(!mouse_fraction_valid(1.5, 0.0));
         assert!(!mouse_fraction_valid(f64::NAN, 0.0));
+    }
+
+    #[test]
+    fn normalized_absolute_round_trips_every_pixel_under_windows_inverse() {
+        for span in [1366u32, 1920, 2560, 3840, 5120] {
+            let origin = -(span as i32 / 2);
+            let vs = VirtualScreen {
+                x: origin,
+                y: origin,
+                width: span,
+                height: span,
+            };
+            for relative in 0..span {
+                let px = origin + relative as i32;
+                let (nx, ny) = normalized_absolute(px, px, vs);
+                assert!(nx <= 65535 && ny <= 65535, "span {span} relative {relative}: ({nx},{ny})");
+                let recovered_x = ((u64::from(nx) * u64::from(span)) / 65536) as u32;
+                let recovered_y = ((u64::from(ny) * u64::from(span)) / 65536) as u32;
+                assert_eq!(recovered_x, relative, "x mismatch at span {span} relative {relative} (n={nx})");
+                assert_eq!(recovered_y, relative, "y mismatch at span {span} relative {relative} (n={ny})");
+            }
+        }
     }
 
     #[test]
@@ -1045,10 +1076,12 @@ mod tests {
                 assert!(nx <= 65535 && ny <= 65535, "normalized range: ({nx},{ny})");
             }
         }
-        // Corner round-trip: last pixel maps to the normalized maximum.
+        // Corner round-trip: last pixel maps back to the last pixel under the Windows inverse.
         let vs = screens[0];
         let (px, py) = screen_fraction_to_pixel(1.0, 1.0, vs);
-        assert_eq!(normalized_absolute(px, py, vs), (65535, 65535));
+        let (nx, ny) = normalized_absolute(px, py, vs);
+        assert_eq!(vs.x + ((u64::from(nx) * u64::from(vs.width)) / 65536) as i32, px);
+        assert_eq!(vs.y + ((u64::from(ny) * u64::from(vs.height)) / 65536) as i32, py);
     }
 
     #[test]

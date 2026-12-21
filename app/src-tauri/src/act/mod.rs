@@ -188,9 +188,17 @@ fn map_step_in_space(step: &mut Step, monitor: (i32, i32, u32, u32), vs: input::
     }
 }
 
-/// The model points at the screenshot it saw; its x,y move onto the desktop scale for the monitor that screenshot came from.
+/// Re-reads the live physical rect of the monitor containing `frame`'s centre, falling back to `frame` when unavailable.
+fn live_monitor_rect(frame: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let cx = frame.0.saturating_add((frame.2 / 2) as i32);
+    let cy = frame.1.saturating_add((frame.3 / 2) as i32);
+    crate::platform::monitors::monitor_rect_for_point(cx, cy).unwrap_or(frame)
+}
+
+/// The model points at the screenshot it saw; its x,y move onto the desktop scale for the live rect of the monitor that screenshot came from.
 pub(crate) fn on_monitor(mut steps: Vec<Step>, monitor: (i32, i32, u32, u32)) -> Vec<Step> {
     let Some(vs) = input::virtual_screen() else { return steps };
+    let monitor = live_monitor_rect(monitor);
     for step in &mut steps {
         map_step_in_space(step, monitor, vs);
     }
@@ -1467,6 +1475,21 @@ mod tests {
         assert!((px - 0.0).abs() < 0.001 && (py - 0.0).abs() < 0.001);
         let (sx, sy) = to_physical(space_to_desktop((1000.0, 1000.0), scaled, vs));
         assert!((sx - 4480.0).abs() < 0.001 && (sy - 1440.0).abs() < 0.001, "{sx},{sy}");
+    }
+
+    #[test]
+    fn secondary_negative_monitor_maps_centre_using_fresh_rect() {
+        let vs = input::VirtualScreen { x: -2560, y: 0, width: 4480, height: 1440 };
+        let fresh_secondary = (-2560, 0, 2560, 1440);
+        let mapped = space_to_desktop((500.0, 500.0), fresh_secondary, vs);
+        let px = vs.x as f64 + mapped.0 * f64::from(vs.width) / 1000.0;
+        let py = vs.y as f64 + mapped.1 * f64::from(vs.height) / 1000.0;
+        assert!((px - (-1280.0)).abs() < 0.001 && (py - 720.0).abs() < 0.001, "{mapped:?} -> ({px},{py})");
+        let mut step: Step = serde_json::from_value(serde_json::json!({ "action": "click", "x": 500, "y": 500 })).unwrap();
+        map_step_in_space(&mut step, fresh_secondary, vs);
+        let step_px = vs.x as f64 + step.x.unwrap() * f64::from(vs.width) / 1000.0;
+        let step_py = vs.y as f64 + step.y.unwrap() * f64::from(vs.height) / 1000.0;
+        assert!((step_px - (-1280.0)).abs() < 0.001 && (step_py - 720.0).abs() < 0.001, "{step_px},{step_py}");
     }
 
     #[test]

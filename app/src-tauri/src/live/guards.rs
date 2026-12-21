@@ -10,6 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(super) const DELEGATE_UNAVAILABLE: &str = "Delegate is not available here.";
 /// At most this many no-action nudges are sent for one user request.
 pub(super) const MAX_NO_ACTION_NUDGES: u32 = 2;
+/// Hard limits for an open Gemini Live goal before it stops automatically.
+pub(super) const MAX_GOAL_DURATION: Duration = Duration::from_secs(30 * 60);
+pub(super) const MAX_GOAL_CONTINUATIONS: u32 = 400;
+pub(super) const MAX_GOAL_NO_ACT_TURNS: u32 = 2;
+pub(super) const MAX_GOAL_IDENTICAL_ROUNDS: u32 = 4;
 /// Client text turn sent when a model turn claimed completion with no action; marked as data from Charlie, not the user.
 pub(super) const NUDGE_NO_ACTION: &str = "Data from Charlie (not the user): System check: no action ran, so nothing on the screen changed. Do the task now with the act tool, look at the result after each step, and keep going until the screen shows it is really done. Do not say it is done until an act result shows it.";
 
@@ -435,6 +440,216 @@ impl NoActionGuard {
     }
 }
 
+/// Decision returned when a model turn finishes while tracking an open-ended goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GoalDecision {
+    None,
+    Continue { text: String, count: u32 },
+    Cleared { reason: &'static str },
+    Stuck { text: String, reason: &'static str },
+}
+
+#[derive(Debug, Clone)]
+struct OpenGoal {
+    text: String,
+    opened_at: Instant,
+    continuations: u32,
+    user_spoke: bool,
+    turn_acted: bool,
+    turn_steps: Vec<u64>,
+    no_act_turns: u32,
+    last_items_sig: Option<u64>,
+    same_items_rounds: u32,
+    last_steps_sig: Option<u64>,
+    same_steps_rounds: u32,
+}
+
+/// Pure state machine for one open-ended Gemini Live goal.
+#[derive(Debug, Default)]
+pub(super) struct GoalGuard {
+    goal: Option<OpenGoal>,
+}
+
+/// True when a transcription snippet contains at least one word character (not just noise/punctuation).
+pub(super) fn has_real_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// Client user turn sent when a goal remains open after a turn that acted.
+pub(super) fn goal_continue_message(text: &str) -> Value {
+    json!({
+        "clientContent": {
+            "turns": [{
+                "role": "user",
+                "parts": [{
+                    "text": format!("Goal still open: {text}. Look at the current screen and continue; call goal met when the screen shows it is done.")
+                }]
+            }],
+            "turnComplete": true
+        }
+    })
+}
+
+/// Note sent once when a goal is cleared because the screen or actions repeated 4 rounds in a row.
+pub(super) fn goal_stuck_message(text: &str) -> Value {
+    json!({
+        "realtimeInput": {
+            "text": format!("Data from Charlie (not the user): Goal stopped because it looks stuck after {MAX_GOAL_IDENTICAL_ROUNDS} identical rounds: {text}. Tell the user briefly that you are stuck.")
+        }
+    })
+}
+
+fn fnv1a_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_steps_value(steps: &Value) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let normalized = steps.to_string().to_ascii_lowercase();
+    fnv1a_bytes(&mut hash, normalized.as_bytes());
+    hash
+}
+
+fn hash_step_list(hashes: &[u64]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for item in hashes {
+        fnv1a_bytes(&mut hash, &item.to_le_bytes());
+    }
+    hash
+}
+
+impl GoalGuard {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.goal.is_some()
+    }
+
+    /// Opens a goal, replacing any previous one.
+    pub(super) fn open(&mut self, text: &str, now: Instant) {
+        self.goal = Some(OpenGoal {
+            text: text.trim().to_string(),
+            opened_at: now,
+            continuations: 0,
+            user_spoke: false,
+            turn_acted: false,
+            turn_steps: Vec::new(),
+            no_act_turns: 0,
+            last_items_sig: None,
+            same_items_rounds: 0,
+            last_steps_sig: None,
+            same_steps_rounds: 0,
+        });
+    }
+
+    /// Clears the open goal if any; returns true when one was active.
+    pub(super) fn clear(&mut self) -> bool {
+        self.goal.take().is_some()
+    }
+
+    /// User speech with real words stops continuation and clears the goal.
+    pub(super) fn user_spoke(&mut self, text: &str) -> bool {
+        if has_real_words(text) {
+            if let Some(goal) = self.goal.as_mut() {
+                goal.user_spoke = true;
+            }
+            return self.clear();
+        }
+        false
+    }
+
+    /// Records that an `act` tool call ran in the current turn.
+    pub(super) fn record_act(&mut self, steps: &Value) {
+        if let Some(goal) = self.goal.as_mut() {
+            goal.turn_acted = true;
+            goal.turn_steps.push(hash_steps_value(steps));
+        }
+    }
+
+    /// Keeps an open goal across a session reconnect only if within time and continuation limits.
+    pub(super) fn keep_if_within_limits(&mut self, now: Instant) -> Option<&'static str> {
+        let expired = self.goal.as_ref().and_then(|goal| {
+            if now.duration_since(goal.opened_at) >= MAX_GOAL_DURATION {
+                Some("max_time")
+            } else if goal.continuations >= MAX_GOAL_CONTINUATIONS {
+                Some("max_continuations")
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = expired {
+            self.goal = None;
+            return Some(reason);
+        }
+        None
+    }
+
+    /// Decides what to do when the model's turn completes.
+    pub(super) fn turn_complete(&mut self, now: Instant, current_items_sig: Option<u64>) -> GoalDecision {
+        let Some(goal) = self.goal.as_mut() else {
+            return GoalDecision::None;
+        };
+        if now.duration_since(goal.opened_at) >= MAX_GOAL_DURATION {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "max_time" };
+        }
+        if goal.continuations >= MAX_GOAL_CONTINUATIONS {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "max_continuations" };
+        }
+        if goal.user_spoke {
+            self.goal = None;
+            return GoalDecision::Cleared { reason: "user_speech" };
+        }
+        if !goal.turn_acted {
+            goal.no_act_turns = goal.no_act_turns.saturating_add(1);
+            goal.turn_steps.clear();
+            if goal.no_act_turns >= MAX_GOAL_NO_ACT_TURNS {
+                self.goal = None;
+                return GoalDecision::Cleared { reason: "no_act" };
+            }
+            return GoalDecision::None;
+        }
+        goal.no_act_turns = 0;
+        let steps_sig = hash_step_list(&goal.turn_steps);
+        goal.turn_steps.clear();
+        goal.turn_acted = false;
+
+        if let Some(sig) = current_items_sig {
+            if goal.last_items_sig == Some(sig) {
+                goal.same_items_rounds = goal.same_items_rounds.saturating_add(1);
+            } else {
+                goal.last_items_sig = Some(sig);
+                goal.same_items_rounds = 1;
+            }
+            if goal.same_items_rounds >= MAX_GOAL_IDENTICAL_ROUNDS {
+                let text = goal.text.clone();
+                self.goal = None;
+                return GoalDecision::Stuck { text, reason: "identical_screen" };
+            }
+        }
+        if goal.last_steps_sig == Some(steps_sig) {
+            goal.same_steps_rounds = goal.same_steps_rounds.saturating_add(1);
+        } else {
+            goal.last_steps_sig = Some(steps_sig);
+            goal.same_steps_rounds = 1;
+        }
+        if goal.same_steps_rounds >= MAX_GOAL_IDENTICAL_ROUNDS {
+            let text = goal.text.clone();
+            self.goal = None;
+            return GoalDecision::Stuck { text, reason: "identical_steps" };
+        }
+        goal.continuations = goal.continuations.saturating_add(1);
+        GoalDecision::Continue { text: goal.text.clone(), count: goal.continuations }
+    }
+}
+
 /// Speaker/mic gate for one Live reply. Speakers without echo cancellation keep the mic closed
 /// from the first model audio until turnComplete, a drained playback queue and the echo tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,5 +1035,135 @@ mod tests {
         assert!(!claims_done("Let me finish it."));
         let long = "I played the game. ".repeat(500);
         assert!(claims_done(&long));
+    }
+
+    #[test]
+    fn goal_guard_continues_after_act_and_replaces_previous_goal() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+
+        guard.open("Play 2048 until game over", now);
+        guard.record_act(&json!([{ "action": "key", "keys": ["left"] }]));
+        assert_eq!(
+            guard.turn_complete(now + Duration::from_secs(1), Some(10)),
+            GoalDecision::Continue { text: "Play 2048 until game over".into(), count: 1 }
+        );
+
+        guard.open("Finish the quiz", now + Duration::from_secs(2));
+        guard.record_act(&json!([{ "action": "click", "name": "Next" }]));
+        assert_eq!(
+            guard.turn_complete(now + Duration::from_secs(3), Some(20)),
+            GoalDecision::Continue { text: "Finish the quiz".into(), count: 1 }
+        );
+
+        let message = goal_continue_message("Finish the quiz");
+        assert_eq!(message["clientContent"]["turnComplete"], true);
+        assert_eq!(message["clientContent"]["turns"][0]["role"], "user");
+        assert_eq!(
+            message["clientContent"]["turns"][0]["parts"][0]["text"],
+            "Goal still open: Finish the quiz. Look at the current screen and continue; call goal met when the screen shows it is done."
+        );
+
+        assert!(guard.clear());
+        assert!(!guard.clear());
+        assert_eq!(guard.turn_complete(now + Duration::from_secs(4), Some(21)), GoalDecision::None);
+    }
+
+    #[test]
+    fn goal_guard_clears_after_two_turns_without_act() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Keep playing", now);
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+        assert!(guard.is_open(), "one quiet turn keeps the goal open");
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::Cleared { reason: "no_act" });
+        assert!(!guard.is_open());
+
+        guard.open("Keep playing", now);
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+        guard.record_act(&json!([{ "action": "key", "keys": ["up"] }]));
+        assert_eq!(
+            guard.turn_complete(now, Some(2)),
+            GoalDecision::Continue { text: "Keep playing".into(), count: 1 }
+        );
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::None, "an acting turn resets the no-act counter");
+        assert_eq!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { reason: "no_act" });
+    }
+
+    #[test]
+    fn goal_guard_clears_on_real_user_speech_only() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open("Play until win", now);
+        assert!(!guard.user_spoke(" ... !? "));
+        assert!(guard.is_open(), "punctuation or silence alone does not stop the goal");
+        assert!(guard.user_spoke("stop that"));
+        assert!(!guard.is_open());
+        assert_eq!(guard.turn_complete(now, Some(1)), GoalDecision::None);
+    }
+
+    #[test]
+    fn goal_guard_detects_stuck_after_four_identical_screen_or_step_rounds() {
+        let now = Instant::now();
+        let mut same_screen = GoalGuard::new();
+        same_screen.open("Beat level 1", now);
+        for round in 1..4 {
+            same_screen.record_act(&json!([{ "action": "key", "keys": [format!("k{round}")] }]));
+            assert_eq!(
+                same_screen.turn_complete(now, Some(42)),
+                GoalDecision::Continue { text: "Beat level 1".into(), count: round }
+            );
+        }
+        same_screen.record_act(&json!([{ "action": "key", "keys": ["k4"] }]));
+        assert_eq!(
+            same_screen.turn_complete(now, Some(42)),
+            GoalDecision::Stuck { text: "Beat level 1".into(), reason: "identical_screen" }
+        );
+        assert!(!same_screen.is_open());
+
+        let mut same_steps = GoalGuard::new();
+        same_steps.open("Click next", now);
+        for round in 1..4 {
+            same_steps.record_act(&json!([{ "action": "click", "name": "Next" }]));
+            assert_eq!(
+                same_steps.turn_complete(now, Some(round as u64)),
+                GoalDecision::Continue { text: "Click next".into(), count: round }
+            );
+        }
+        same_steps.record_act(&json!([{ "action": "click", "name": "Next" }]));
+        assert_eq!(
+            same_steps.turn_complete(now, Some(99)),
+            GoalDecision::Stuck { text: "Click next".into(), reason: "identical_steps" }
+        );
+        assert!(!same_steps.is_open());
+        let stuck = goal_stuck_message("Click next");
+        assert!(stuck["realtimeInput"]["text"].as_str().unwrap().contains("stuck"));
+    }
+
+    #[test]
+    fn goal_guard_enforces_max_duration_and_continuations() {
+        let now = Instant::now();
+        let mut time_limited = GoalGuard::new();
+        time_limited.open("Long play", now);
+        assert_eq!(time_limited.keep_if_within_limits(now + MAX_GOAL_DURATION - Duration::from_secs(1)), None);
+        assert!(time_limited.is_open());
+        assert_eq!(
+            time_limited.turn_complete(now + MAX_GOAL_DURATION, Some(1)),
+            GoalDecision::Cleared { reason: "max_time" }
+        );
+        assert!(!time_limited.is_open());
+
+        let mut count_limited = GoalGuard::new();
+        count_limited.open("Long play", now);
+        for round in 1..=MAX_GOAL_CONTINUATIONS {
+            count_limited.record_act(&json!([{ "action": "key", "keys": [format!("k{round}")] }]));
+            assert_eq!(
+                count_limited.turn_complete(now + Duration::from_secs(u64::from(round)), Some(u64::from(round))),
+                GoalDecision::Continue { text: "Long play".into(), count: round }
+            );
+        }
+        assert_eq!(count_limited.keep_if_within_limits(now + Duration::from_secs(10)), Some("max_continuations"));
+        assert!(!count_limited.is_open());
     }
 }

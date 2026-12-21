@@ -28,7 +28,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::brain::{Line, TurnInput};
 use crate::draw::draw_ops::RawDrawOp;
-use guards::{delegate_result, log_nudge_no_action, nudge_message, NoActionGuard, DELEGATE_UNAVAILABLE};
+use guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, GoalDecision, GoalGuard, NoActionGuard, DELEGATE_UNAVAILABLE};
 
 static SETTINGS_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -758,6 +758,7 @@ where
         let mut heard_audio = false;
         let mut first_logged = false;
         let mut no_action = NoActionGuard::new();
+        let mut goal_guard = GoalGuard::new();
         no_action.user_spoke();
         loop {
             if !live() {
@@ -818,8 +819,18 @@ where
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
                             let crate::act::ActResult { report: act_report, photo, first_action_at, .. } = crate::act::call_with_goal(&steps, &goal, live.clone(), hands).await;
-                            if first_action_at.is_some() && live() {
-                                no_action.action_ran();
+                            if !live() {
+                                if goal_guard.clear() {
+                                    log_live("goal_stop", "interrupted");
+                                }
+                            } else {
+                                if first_action_at.is_some() {
+                                    no_action.action_ran();
+                                    goal_guard.record_act(&steps);
+                                }
+                                if tools::report_stopped_goal(&act_report) && goal_guard.clear() {
+                                    log_live("goal_stop", "act_stopped");
+                                }
                             }
                             if let Some(jpeg) = photo {
                                 let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -839,6 +850,26 @@ where
                                 .unwrap_or_else(|error| format!("System failed: {error}"))
                         }
                         (Some("delegate"), _) if !options.delegate => DELEGATE_UNAVAILABLE.to_string(),
+                        (Some("goal"), _) => match tools::goal_args(&call["args"]) {
+                            Err(error) => error,
+                            Ok(tools::GoalCommand::Open(text)) => {
+                                goal_guard.open(&text, Instant::now());
+                                log_live("goal_open", "open");
+                                "Goal open.".to_string()
+                            }
+                            Ok(tools::GoalCommand::Met) => {
+                                if goal_guard.clear() {
+                                    log_live("goal_met", "met");
+                                }
+                                "Goal met.".to_string()
+                            }
+                            Ok(tools::GoalCommand::Stop) => {
+                                if goal_guard.clear() {
+                                    log_live("goal_stop", "stop");
+                                }
+                                "Goal stopped.".to_string()
+                            }
+                        },
                         (Some("task"), _) => match crate::executor::TaskSpec::parse(&call["args"]) {
                             Err(error) => error,
                             Ok(spec) => match app {
@@ -899,7 +930,7 @@ where
                     let mut response = json!({ "id": call["id"], "name": call["name"], "response": { "result": result } });
                     if non_blocking {
                         match call["name"].as_str() {
-                            Some("task") => response["scheduling"] = json!("SILENT"),
+                            Some("task" | "goal") => response["scheduling"] = json!("SILENT"),
                             Some("delegate") => response["scheduling"] = json!("WHEN_IDLE"),
                             _ => {}
                         }
@@ -973,7 +1004,30 @@ where
                 if after_tool {
                     after_tool = false;
                     ending = Some(Instant::now() + AFTER_TOOL_WAIT);
+                } else if live() {
+                    match goal_guard.turn_complete(Instant::now(), None) {
+                        GoalDecision::None => break,
+                        GoalDecision::Continue { text, count } => {
+                            send_json(&mut warm.ws, goal_continue_message(&text)).await?;
+                            log_live("goal_continue", &format!("round={count}"));
+                            after_tool = false;
+                            ending = None;
+                            continue;
+                        }
+                        GoalDecision::Cleared { reason } => {
+                            log_live("goal_stop", reason);
+                            break;
+                        }
+                        GoalDecision::Stuck { text, reason } => {
+                            send_json(&mut warm.ws, goal_stuck_message(&text)).await?;
+                            log_live("goal_stuck", reason);
+                            break;
+                        }
+                    }
                 } else {
+                    if goal_guard.clear() {
+                        log_live("goal_stop", "interrupted");
+                    }
                     break;
                 }
             }
@@ -1210,10 +1264,14 @@ mod tests {
     fn non_blocking_setup_declares_behavior_and_fallback_omits_it() {
         let value = setup_with("gemini-4-live", None, true, &SetupOptions::default());
         let tools = value["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["delegate", "task"] {
+        for name in ["delegate", "task", "goal"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");
         }
+        let goal = tools.iter().find(|tool| tool["name"] == "goal").unwrap();
+        assert_eq!(goal["parameters"]["required"], json!(["state", "text"]));
+        assert_eq!(goal["parameters"]["properties"]["state"]["enum"], json!(["open", "met", "stop"]));
+        assert_eq!(goal["parameters"]["properties"]["text"]["type"], "STRING");
         let task = tools.iter().find(|tool| tool["name"] == "task").unwrap();
         assert_eq!(task["parameters"]["required"], json!(["goal"]));
         assert_eq!(task["parameters"]["properties"]["checklist"]["items"]["type"], "STRING");
@@ -1223,10 +1281,10 @@ mod tests {
         assert_eq!(delegate["parameters"]["properties"]["needs_screen"]["type"], "BOOLEAN");
         let reply = tools.iter().find(|tool| tool["name"] == "delegate_reply").expect("delegate_reply declared");
         assert_eq!(reply["parameters"]["required"], json!(["job_id", "answer"]));
-        assert!(reply.get("behavior").is_none(), "only delegate and task are async");
+        assert!(reply.get("behavior").is_none(), "only delegate, task and goal are async");
         let fallback = setup_with("gemini-4-live", None, true, &SetupOptions { non_blocking: false, ..SetupOptions::default() });
         let tools = fallback["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
-        for name in ["delegate", "task"] {
+        for name in ["delegate", "task", "goal"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert!(tool.get("behavior").is_none(), "fallback {name} uses blocking declarations");
         }
@@ -1247,7 +1305,7 @@ mod tests {
         assert!(body["inputAudioTranscription"].is_null(), "hold-to-talk does not stream input transcription");
         let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.contains(&"assist") && names.contains(&"act") && names.contains(&"task") && names.contains(&"delegate"), "{names:?}");
+        assert!(names.contains(&"assist") && names.contains(&"act") && names.contains(&"task") && names.contains(&"goal") && names.contains(&"delegate"), "{names:?}");
         assert!(["draw", "draw3d", "ui"].iter().all(|removed| !names.contains(removed)), "{names:?}");
         let blocks = body["tools"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "no Google Search grounding: it has its own quota and breaks connects without it");
@@ -1319,6 +1377,9 @@ mod tests {
         assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
         assert!(!PROMPT.contains("0..1000 across the desktop"));
+        assert!(PROMPT.contains("Long, slow, many-screen jobs"));
+        assert!(PROMPT.contains("call `goal` open first"));
+        assert!(!PROMPT.contains("for games keep playing round after round"));
     }
 
     #[test]
@@ -1463,7 +1524,7 @@ mod tests {
         let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            let async_tool = matches!(name, "delegate" | "task");
+            let async_tool = matches!(name, "delegate" | "task" | "goal");
             assert_eq!(tool.get("behavior").is_some(), async_tool, "{name}");
             if async_tool {
                 assert_eq!(tool["behavior"], "NON_BLOCKING", "{name}");

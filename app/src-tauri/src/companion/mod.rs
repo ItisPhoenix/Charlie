@@ -78,6 +78,14 @@ static SAVED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 /// Per overlay, the CSS-pixel boxes of its open chat card and next-step pills; the input loop takes the pointer only while the cursor is over one.
 static POINTER_CAPTURE: Mutex<Vec<(String, Vec<Region>)>> = Mutex::new(Vec::new());
 static OVERLAYS: Mutex<Vec<Overlay>> = Mutex::new(Vec::new());
+type MonitorLayoutEntry = (i32, i32, u32, u32, u64);
+static LAST_LAYOUT: Mutex<Vec<MonitorLayoutEntry>> = Mutex::new(Vec::new());
+static LAYOUT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Flags overlay geometry for immediate re-sync on the input loop (used by ScaleFactorChanged).
+pub(crate) fn mark_layout_dirty() {
+    LAYOUT_DIRTY.store(true, Ordering::Release);
+}
 static LAST_AUDIO: Mutex<Option<mic::Take>> = Mutex::new(None);
 /// Once per Gemini Live disconnect period, the backup notice is spoken.
 static BACKUP_NOTICE: Mutex<crate::brain::adapter::DisconnectNotice> = Mutex::new(crate::brain::adapter::DisconnectNotice::new());
@@ -179,27 +187,82 @@ pub struct Region {
     pub height: f64,
 }
 
+fn build_overlay_window(app: &AppHandle, label: &str, monitor: &tauri::Monitor) -> tauri::Result<bool> {
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .title("Charlie")
+        .transparent(true)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()?;
+    window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
+    window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
+    use crate::platform::traits::{backend, OverlayExclude};
+    Ok(OverlayExclude::exclude_window(backend(), &window))
+}
+
+fn monitor_layout(monitors: &[tauri::Monitor]) -> Vec<MonitorLayoutEntry> {
+    monitors
+        .iter()
+        .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height, m.scale_factor().to_bits()))
+        .collect()
+}
+
+/// Resizes existing overlays and adds/removes windows when monitors or DPI change.
+fn sync_overlays(app: &AppHandle, force: bool) {
+    let Ok(monitors) = app.available_monitors() else { return };
+    let layout = monitor_layout(&monitors);
+    {
+        let mut last = crate::lock_recovering(&LAST_LAYOUT);
+        if !force && *last == layout {
+            return;
+        }
+        *last = layout;
+    }
+    let mut topology_changed = false;
+    let mut built_excluded = true;
+    let mut built_any = false;
+    for (index, monitor) in monitors.iter().enumerate() {
+        let label = format!("overlay-{index}");
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y));
+            let _ = window.set_size(overlay_size(monitor.size().width, monitor.size().height));
+        } else if let Ok(excluded) = build_overlay_window(app, &label, monitor) {
+            built_excluded &= excluded;
+            built_any = true;
+            topology_changed = true;
+        }
+    }
+    for (label, window) in app.webview_windows() {
+        let Some(index) = label.strip_prefix("overlay-").and_then(|s| s.parse::<usize>().ok()) else { continue };
+        if index >= monitors.len() {
+            let _ = window.destroy();
+            topology_changed = true;
+        }
+    }
+    if built_any {
+        let current = crate::platform::screen_capture::overlay_capture_excluded();
+        crate::platform::screen_capture::set_overlay_capture_state(true, current && built_excluded);
+    }
+    if topology_changed {
+        #[cfg(windows)]
+        keep_on_top(app);
+    }
+}
+
 /// Creates one overlay per monitor and starts the input thread.
 pub fn start(app: &AppHandle) -> tauri::Result<()> {
+    let monitors = app.available_monitors()?;
     let mut all_excluded = true;
-    for (index, monitor) in app.available_monitors()?.iter().enumerate() {
+    for (index, monitor) in monitors.iter().enumerate() {
         let label = format!("overlay-{index}");
-        let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .title("Charlie")
-            .transparent(true)
-            .decorations(false)
-            .resizable(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(false)
-            .focused(false)
-            .visible(false)
-            .build()?;
-        window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
-        window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
-        use crate::platform::traits::{backend, OverlayExclude};
-        all_excluded &= OverlayExclude::exclude_window(backend(), &window);
+        all_excluded &= build_overlay_window(app, &label, monitor)?;
     }
+    *crate::lock_recovering(&LAST_LAYOUT) = monitor_layout(&monitors);
     crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
     refresh_overlays(app);
     let input_app = app.clone();
@@ -346,7 +409,9 @@ fn input_loop(app: AppHandle) {
     let mut last_debug_gen: Option<u64> = None;
     let mut esc_was = false;
     loop {
-        if last_refresh.elapsed() >= GEOMETRY_REFRESH {
+        let dirty = LAYOUT_DIRTY.swap(false, Ordering::AcqRel);
+        if dirty || last_refresh.elapsed() >= GEOMETRY_REFRESH {
+            sync_overlays(&app, dirty);
             refresh_overlays(&app);
             last_refresh = Instant::now();
         }

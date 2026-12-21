@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
-use super::guards::{delegate_result, steps_request_screen, Activity, NoActionGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, log_live, steps_request_screen, Activity, GoalGuard, NoActionGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{LiveOptions, ToolLedger};
@@ -61,6 +61,42 @@ pub(super) fn same_step(a: &Value, b: &Value) -> bool {
             .all(|key| a.get(*key) == b.get(*key))
 }
 
+/// True when an `act` report stopped (failure, hard stop, "Your turn", Esc, mouse take-back or blocked action).
+pub(super) fn report_stopped_goal(report: &str) -> bool {
+    if report_failed(report) {
+        return true;
+    }
+    let lower = report.to_ascii_lowercase();
+    ["stopped", "your turn", "took over", "moved the mouse", "user cancelled", "captcha", "card", "administrator", "uac"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Parsed command for the Live `goal` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GoalCommand {
+    Open(String),
+    Met,
+    Stop,
+}
+
+/// Pure: validates the `goal` tool arguments (`state` in open/met/stop, non-empty `text` when opening).
+pub(super) fn goal_args(args: &Value) -> Result<GoalCommand, String> {
+    let state = args.get("state").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+    match state.as_str() {
+        "open" => {
+            if text.is_empty() || text.chars().count() > 500 {
+                return Err("Goal open needs text of 1 to 500 characters.".into());
+            }
+            Ok(GoalCommand::Open(text.to_string()))
+        }
+        "met" => Ok(GoalCommand::Met),
+        "stop" => Ok(GoalCommand::Stop),
+        _ => Err("Goal state must be open, met or stop.".into()),
+    }
+}
+
 /// Pure: `delegate` carries a non-empty task and an explicit boolean deciding whether it needs this PC's screen.
 pub(super) fn delegate_args(args: &Value) -> Result<(String, bool), String> {
     let task = args.get("task").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -102,6 +138,7 @@ pub(super) async fn handle_tool_calls(
     stream_done: &Arc<StdMutex<Vec<Value>>>,
     force_speech: &Arc<AtomicBool>,
     no_action: &Arc<StdMutex<NoActionGuard>>,
+    goal_guard: &Arc<StdMutex<GoalGuard>>,
     goal: &str,
 ) {
     let mut responses = Vec::new();
@@ -155,6 +192,7 @@ pub(super) async fn handle_tool_calls(
                 let task_activity = activity.clone();
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
+                let task_goal_guard = goal_guard.clone();
                 let task_goal = goal.to_string();
                 let brain_ms = crate::lock_recovering(&task_stats)
                     .timing
@@ -173,12 +211,19 @@ pub(super) async fn handle_tool_calls(
                     };
                     let result = crate::act::call_with_goal(&steps, &task_goal, live, &hands).await;
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch || task_stop.load(Ordering::Acquire) {
+                        if crate::lock_recovering(&task_goal_guard).clear() {
+                            log_live("goal_stop", "interrupted");
+                        }
                         return;
                     }
                     if result.first_action_at.is_some() {
                         crate::lock_recovering(&task_no_action).action_ran();
+                        crate::lock_recovering(&task_goal_guard).record_act(&steps);
                     }
                     let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, step_ms, .. } = result;
+                    if report_stopped_goal(&report) && crate::lock_recovering(&task_goal_guard).clear() {
+                        log_live("goal_stop", "act_stopped");
+                    }
                     super::guards::log_act(&steps, &report, act_ms, brain_ms, &step_ms);
                     let report = format!("{report}\n{}", crate::act::desktop_map());
                     {
@@ -256,6 +301,45 @@ pub(super) async fn handle_tool_calls(
             }
             "delegate" if !options.delegate => {
                 let response = json!({ "id": id, "name": name, "response": { "result": DELEGATE_UNAVAILABLE } });
+                crate::lock_recovering(ledger).remember(&id, response.clone());
+                responses.push(response);
+            }
+            "goal" => {
+                if !crate::lock_recovering(ledger).reserve(&id) {
+                    continue;
+                }
+                let response = match goal_args(&args) {
+                    Err(error) => with_scheduling(
+                        json!({ "id": id, "name": name, "response": { "result": error } }),
+                        non_blocking.then_some("WHEN_IDLE"),
+                    ),
+                    Ok(GoalCommand::Open(text)) => {
+                        crate::lock_recovering(goal_guard).open(&text, std::time::Instant::now());
+                        log_live("goal_open", "open");
+                        with_scheduling(
+                            json!({ "id": id, "name": name, "response": { "result": "Goal open." } }),
+                            non_blocking.then_some("SILENT"),
+                        )
+                    }
+                    Ok(GoalCommand::Met) => {
+                        if crate::lock_recovering(goal_guard).clear() {
+                            log_live("goal_met", "met");
+                        }
+                        with_scheduling(
+                            json!({ "id": id, "name": name, "response": { "result": "Goal met." } }),
+                            non_blocking.then_some("SILENT"),
+                        )
+                    }
+                    Ok(GoalCommand::Stop) => {
+                        if crate::lock_recovering(goal_guard).clear() {
+                            log_live("goal_stop", "stop");
+                        }
+                        with_scheduling(
+                            json!({ "id": id, "name": name, "response": { "result": "Goal stopped." } }),
+                            non_blocking.then_some("SILENT"),
+                        )
+                    }
+                };
                 crate::lock_recovering(ledger).remember(&id, response.clone());
                 responses.push(response);
             }
@@ -450,6 +534,20 @@ mod tests {
         assert!(delegate_args(&json!({ "task": "Research" })).is_err(), "needs_screen is required");
         assert!(delegate_args(&json!({ "task": "Research", "needs_screen": "yes" })).is_err(), "needs_screen must be boolean");
         assert!(delegate_args(&json!({ "task": " ", "needs_screen": true })).is_err());
+    }
+
+    #[test]
+    fn goal_args_and_stopped_detection_validate_inputs() {
+        assert_eq!(goal_args(&json!({ "state": "open", "text": "Play 2048" })).unwrap(), GoalCommand::Open("Play 2048".into()));
+        assert_eq!(goal_args(&json!({ "state": "met", "text": "Play 2048" })).unwrap(), GoalCommand::Met);
+        assert_eq!(goal_args(&json!({ "state": "stop", "text": "" })).unwrap(), GoalCommand::Stop);
+        assert!(goal_args(&json!({ "state": "open", "text": "  " })).is_err());
+        assert!(goal_args(&json!({ "state": "pause", "text": "Play" })).is_err());
+
+        assert!(report_stopped_goal("Stopped before step 2: your turn."));
+        assert!(report_stopped_goal("Hard stop — password field."));
+        assert!(report_stopped_goal("Stopped because user took over."));
+        assert!(!report_stopped_goal("Step 1 pressed left [12 ms]."));
     }
 }
 
