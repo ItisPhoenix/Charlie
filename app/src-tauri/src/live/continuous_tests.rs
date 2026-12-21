@@ -638,7 +638,7 @@ fn failure_backoff_clears_when_live_config_changes() {
     let mut state = FailureState::default();
     let base = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&base), None);
-    assert_eq!(state.record(base.clone(), false), 1);
+    assert_eq!(state.record(base.clone(), false, "Gemini Live did not answer.".into()), 1);
     assert!(state.backoff_remaining(&base).is_some(), "same config keeps backing off");
     let updated_revision = (2, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&updated_revision), None, "changed settings revision retries immediately");
@@ -798,4 +798,18 @@ fn a_stale_close_after_a_resumed_socket_reconnects_fresh_without_failing() {
         super::SessionNext::Rotate(Some("h-new".into()))
     );
     assert_eq!(super::next_session(Ok(super::ConnectionEnd::Stopped), true), super::SessionNext::Stopped);
+}
+
+#[test]
+fn failure_state_keeps_error_caption_after_three_consecutive_failures() {
+    let mut state = super::FailureState::default();
+    let cfg = (1, "gemini-live".into(), LiveOptions::default(), ListenStyle::Always);
+    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 1);
+    assert_eq!(state.sticky_error(), None);
+    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 2);
+    assert_eq!(state.sticky_error(), None);
+    assert_eq!(state.record(cfg, false, "Gemini Live did not answer.".into()), 3);
+    assert_eq!(state.sticky_error(), Some("Gemini Live did not answer."));
+    state.reset();
+    assert_eq!(state.sticky_error(), None);
 }

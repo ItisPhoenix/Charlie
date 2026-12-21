@@ -1410,17 +1410,50 @@ async fn plan_compatible(base: &str, model: &str, key: Option<String>, local: bo
     Ok(content.to_string())
 }
 
+/// Returns the last 3 characters of a saved key for display, or None when empty.
+pub(crate) fn key_tail(key: Option<&str>) -> Option<String> {
+    let trimmed = key?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = chars.len().saturating_sub(3);
+    Some(chars[start..].iter().collect())
+}
+
+/// Pure: drops transcripts that are empty, under 2 real words, or mostly non-letters before they reach any brain.
+pub(crate) fn clean_transcript(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let real_words = trimmed.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).count();
+    if real_words < 2 {
+        return None;
+    }
+    let mut letters = 0usize;
+    let mut non_space = 0usize;
+    for ch in trimmed.chars() {
+        if !ch.is_whitespace() {
+            non_space += 1;
+            if ch.is_alphabetic() {
+                letters += 1;
+            }
+        }
+    }
+    if non_space == 0 || letters * 2 <= non_space {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Classic voice transcript: one local STT pass before any brain request.
 pub(crate) async fn transcribe_wav(wav: Vec<u8>) -> Result<String, String> {
     if !crate::voice::stt_installed() {
         return Err("Download local speech-to-text in Settings → Downloads to ask by voice.".into());
     }
     let text = tauri::async_runtime::spawn_blocking(move || crate::voice::transcribe_wav(&wav)).await.map_err(|error| error.to_string())??;
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("I couldn't make out the question; try again a little closer to the microphone.".into());
-    }
-    Ok(text)
+    clean_transcript(&text).ok_or_else(|| "I couldn't make out the question; try again a little closer to the microphone.".into())
 }
 
 #[derive(Serialize)]
@@ -1429,13 +1462,22 @@ pub struct BrainView {
     settings: BrainSettings,
     has_key: bool,
     has_live_key: bool,
+    key_tail: Option<String>,
+    live_key_tail: Option<String>,
 }
 
 #[tauri::command]
 pub fn brain_settings(app: AppHandle) -> BrainView {
     let settings = load_settings(&app);
-    let has_live_key = load_live_key(&app).is_some() || (origin(&settings.base_url).as_deref() == Some(GOOGLE) && load_key(&app).is_some());
-    BrainView { settings, has_key: load_key(&app).is_some(), has_live_key }
+    let key = load_key(&app);
+    let live_key = load_live_key(&app).or_else(|| (origin(&settings.base_url).as_deref() == Some(GOOGLE)).then(|| key.clone()).flatten());
+    BrainView {
+        settings,
+        has_key: key.is_some(),
+        has_live_key: live_key.is_some(),
+        key_tail: key_tail(key.as_deref()),
+        live_key_tail: key_tail(live_key.as_deref()),
+    }
 }
 
 /// The endpoint URL hidden for Gemini Live and CLI keeps the previous valid URL instead of an invalid page value.
@@ -2327,5 +2369,32 @@ mod tests {
             ..Default::default()
         };
         assert!(grid_endpoint(&insecure, || None).is_err());
+    }
+
+    #[test]
+    fn key_tail_returns_at_most_last_three_chars() {
+        assert_eq!(key_tail(None), None);
+        assert_eq!(key_tail(Some("")), None);
+        assert_eq!(key_tail(Some("   ")), None);
+        assert_eq!(key_tail(Some("a")), Some("a".into()));
+        assert_eq!(key_tail(Some("ab")), Some("ab".into()));
+        assert_eq!(key_tail(Some("abc")), Some("abc".into()));
+        assert_eq!(key_tail(Some("sk-secret-xyz")), Some("xyz".into()));
+        assert_eq!(key_tail(Some("  sk-1234  ")), Some("234".into()));
+        assert_eq!(key_tail(Some("key-αβγδ")), Some("βγδ".into()));
+    }
+
+    #[test]
+    fn clean_transcript_drops_empty_short_and_non_letter_noise() {
+        assert_eq!(clean_transcript(""), None);
+        assert_eq!(clean_transcript("   "), None);
+        assert_eq!(clean_transcript("hello"), None);
+        assert_eq!(clean_transcript("Thank."), None);
+        assert_eq!(clean_transcript("[BLANK_AUDIO]"), None);
+        assert_eq!(clean_transcript("... ??? !!!"), None);
+        assert_eq!(clean_transcript("123 456 hi"), None);
+        assert_eq!(clean_transcript("uh... ??? ..."), None);
+        assert_eq!(clean_transcript("hello world"), Some("hello world".into()));
+        assert_eq!(clean_transcript("  Open notepad please?  "), Some("Open notepad please?".into()));
     }
 }

@@ -5,6 +5,7 @@ import { Row } from "./Row";
 interface SelectOption {
   value: string;
   label: string;
+  group?: string;
 }
 
 interface InkSelectProps {
@@ -134,21 +135,27 @@ export function Select({ label, hint, value, options, onChange, placeholder = "C
             {options.length === 0 ? (
               <div className="ink-select-empty">{placeholder}</div>
             ) : (
-              options.map((option, index) => (
-                <button
-                  key={option.value}
-                  id={`${listId}-${index}`}
-                  type="button"
-                  role="option"
-                  aria-selected={option.value === value}
-                  className={`ink-select-option${option.value === value ? " selected" : ""}${index === active ? " active" : ""}`}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => setActive(index)}
-                  onClick={() => choose(option)}
-                >
-                  {option.label}
-                </button>
-              ))
+              options.map((option, index) => {
+                const previousGroup = index > 0 ? options[index - 1]?.group : undefined;
+                const showGroup = option.group && option.group !== previousGroup;
+                return (
+                  <div key={option.value} className="ink-select-item">
+                    {showGroup && <div className="ink-select-group" role="presentation">{option.group}</div>}
+                    <button
+                      id={`${listId}-${index}`}
+                      type="button"
+                      role="option"
+                      aria-selected={option.value === value}
+                      className={`ink-select-option${option.value === value ? " selected" : ""}${index === active ? " active" : ""}`}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => setActive(index)}
+                      onClick={() => choose(option)}
+                    >
+                      {option.label}
+                    </button>
+                  </div>
+                );
+              })
             )}
           </div>
         )}

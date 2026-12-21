@@ -31,9 +31,11 @@ import {
   HINDSIGHT_BUDGET_OPTIONS,
   HINDSIGHT_MEMORY_MODE_OPTIONS,
   hindsightStatusLine,
+  isCliProviderId,
   joinTags,
   listenLineFor,
   localAppHint,
+  savedKeyPlaceholder,
   splitTags,
   tryCopy,
   voiceSourceHint,
@@ -80,12 +82,14 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain('aria-label="Mode"');
     expect(brainForm).not.toContain("setMode(");
     expect(brainForm).not.toContain("brainKind: BrainKind");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("On this PC");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("Online");
-    expect(brainForm + read("src/settings/settingsModel.ts")).toContain("Gemini Live");
-    expect(brainForm).toContain("Coding apps as the brain");
+    expect(brainForm).toContain("On this PC");
+    expect(brainForm).toContain("Online");
+    expect(brainForm).toContain("Sign-in apps");
+    expect(brainForm).toContain('title="Live"');
+    expect(brainForm).toContain('label="Source"');
+    expect(brainForm).not.toContain("Coding apps as the brain");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
-    expect(brainForm).toMatch(/brainKind:\s*next\.kind/);
+    expect(brainForm).toMatch(/brainKind:\s*nextKind/);
     expect(brainForm).toMatch(/invoke\("brain_save"/);
     expect(brainForm).toContain("brain_kind");
     expect(brainForm).not.toMatch(/invoke\("brain_save",\s*\{[^}]*\bmode\b/);
@@ -106,15 +110,21 @@ describe("brain kind settings", () => {
     expect(BRAIN_HINTS.cloud).toBe("Pick from 26 services. You need a key from that service.");
     expect(BRAIN_HINTS.gemini_live).toBe("Talks back fast and sees your screen. Needs a Gemini key.");
     expect(LOCAL_APPS.map((option) => option.label)).toEqual(["LM Studio", "Ollama", "Other"]);
-    expect(brainForm).toMatch(/Segmented label="Brain"[^>]*value=\{displayKind\}[^>]*options=\{BRAIN_OPTIONS\}/);
-    expect(brainForm).toMatch(/setKind\(next\)/);
+    expect(brainForm).not.toContain("options={BRAIN_OPTIONS}");
+    expect(brainForm).toContain("sourceOptions");
+    expect(brainForm).toContain("savedKeyPlaceholder");
+    expect(brainForm).not.toContain("3f9a");
+    expect(brainForm).not.toContain("a71c");
+    expect(savedKeyPlaceholder("xyz")).toBe("••••••••xyz");
+    expect(savedKeyPlaceholder(null)).toBe("••••••••");
+    expect(savedKeyPlaceholder(undefined)).toBe("••••••••");
     expect(brainApi).toMatch(/brainKind:\s*view\.brain_kind/);
     expect(localAppHint("lmstudio")).toBe("Models loaded in LM Studio");
   });
 
   it("live model picker is fetched and can be refreshed", () => {
     expect(brainForm).toContain("const fetchLiveModels");
-    expect(brainForm).toMatch(/invoke<string\[\]>\("live_models", \{ baseUrl: GEMINI_OPENAI_URL, key: key \|\| null \}\)/);
+    expect(brainForm).toMatch(/invoke<string\[\]>\("live_models", \{ baseUrl: GEMINI_OPENAI_URL, key: cleanKey \|\| null \}\)/);
     expect(brainForm).toContain("setLiveModels(list)");
     expect(brainForm).toMatch(/<Row label="Model">[\s\S]*?<Select bare label="Model" value=\{liveModel\} options=\{liveOptions\}/);
     expect(brainForm).toContain('aria-label="Refresh the model list"');
@@ -131,29 +141,36 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain("liveLanguage");
     expect(brainForm).not.toContain('label="Language"');
     expect(brainApi).not.toContain("liveLanguage");
-    expect(brainForm).toContain('title="Gemini Live only"');
+    expect(brainForm).toContain('title="Live"');
+    expect(brainForm).toContain("LIVE_PROVIDERS");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
-    expect(brainForm).toContain("Coding apps as the brain");
+    expect(brainForm).not.toContain("Coding apps as the brain");
   });
 
   it("gemini_live_backup_reuses_classic_fields_and_cli_provider", () => {
     expect(brainProvider("gemini_live", "cli", "claude")).toBe("claude");
     expect(brainProvider("gemini_live", "cli", "codex")).toBe("codex");
+    expect(brainProvider("gemini_live", "cli", "antigravity")).toBe("antigravity");
     expect(brainProvider("gemini_live", "cloud", "claude")).toBe("compatible");
     expect(brainProvider("gemini_live", "local", "claude")).toBe("compatible");
     expect(brainProvider("gemini_live", null, "claude")).toBe("compatible");
     expect(brainProvider("cli", null, "claude")).toBe("claude");
-    expect(brainForm).toMatch(/provider:\s*brainProvider\(kind, backupBrain, cliProvider\)/);
-    expect(brainForm).toMatch(/provider:\s*brainProvider\(view\.brain_kind, loadedBackupBrain, loadedCli\)/);
-    expect(brainForm).toMatch(/const localFields = \(/);
-    expect(brainForm).toMatch(/const cloudFields = \(/);
-    expect(brainForm).toMatch(/\{displayKind === "local" && localFields\}/);
-    expect(brainForm).toMatch(/\{displayKind === "cloud" && cloudFields\}/);
-    expect(brainForm).toMatch(/label="Long tasks and backup"[\s\S]*\{backupBrain === "local" && localFields\}[\s\S]*\{backupBrain === "cloud" && cloudFields\}[\s\S]*\{backupBrain === "cli" &&/);
-    expect(brainForm).toMatch(/<Field label="Model" hint=\{`\$\{appName\} · empty uses the app's default`\} value=\{cliModel\} onChange=\{setCliModel\}/);
-    expect(CLI_APP_OPTIONS.map((option) => option.value)).toEqual(["codex", "claude"]);
-    expect(brainForm).toMatch(/<Segmented label="App"[^>]*options=\{CLI_APP_OPTIONS\}/);
-    expect(brainForm).toContain('hint="Also picks the app for a Gemini Live backup"');
+    expect(brainForm).toMatch(/provider:\s*brainProvider\(effectiveKind, effectiveBackup, cliProvider\)/);
+    expect(brainForm).toMatch(/textKind === "local"/);
+    expect(brainForm).toMatch(/textKind === "cloud"/);
+    expect(brainForm).toMatch(/textKind === "cli"/);
+    expect(CLI_APP_OPTIONS.map((option) => [option.value, option.label])).toEqual([
+      ["codex", "ChatGPT (Codex)"],
+      ["claude", "Claude Code"],
+      ["antigravity", "Antigravity"],
+      ["geminicli", "Gemini CLI"],
+      ["grok", "Grok"],
+      ["copilot", "GitHub Copilot"],
+    ]);
+    expect(isCliProviderId("copilot")).toBe(true);
+    expect(isCliProviderId("unknown")).toBe(false);
+    expect(brainForm).toContain("installedClis");
+    expect(brainForm).not.toContain("not installed");
   });
 
   it("gemini_live_backup_saves_endpoint_fields_without_touching_live", () => {
@@ -162,20 +179,21 @@ describe("brain kind settings", () => {
     expect(brainEndpointKind("gemini_live", "cli")).toBe("gemini_live");
     expect(brainEndpointKind("gemini_live", null)).toBe("gemini_live");
     expect(brainEndpointKind("cloud", "local")).toBe("cloud");
-    expect(brainForm).toContain("brainEndpointKind(next.kind, next.backupBrain)");
+    expect(brainForm).toContain("brainEndpointKind(nextKind, nextBackup)");
     expect(brainForm).toMatch(/key: typedKey \|\| null/);
     expect(brainForm).toMatch(/liveKey: typedLive \|\| null/);
     expect(brainForm).toMatch(/providerId: next\.providerId/);
-    expect(brainForm).toMatch(/displayKind === "gemini_live"[\s\S]*live_models[\s\S]*liveKey\.trim/);
+    expect(brainForm).toMatch(/live_models/);
+    expect(brainForm).toMatch(/liveKey/);
   });
 
   it("pointer_model_group_saves_and_tests_keylessly", () => {
-    expect(brainForm).toContain('title="Pointer model"');
-    expect(brainForm).toContain('placeholder="http://127.0.0.1:1234/v1"');
-    expect(brainForm).toContain('placeholder="google/gemma-4-e2b"');
-    expect(brainForm).toContain('invoke<string>("pointer_model_test"');
-    expect(brainForm).toContain("pointerUrl: next.pointerUrl");
-    expect(brainForm).toContain("pointerModel: next.pointerModel");
+    expect(brainForm).not.toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('placeholder="http://127.0.0.1:1234/v1"');
+    expect(advancedPage).toContain('placeholder="google/gemma-4-e2b"');
+    expect(advancedPage).toContain('invoke<string>("pointer_model_test"');
+    expect(advancedPage).toContain("pointerUrl, pointerModel");
     expect(brainApi).toContain('pointerUrl: view.pointer_url ?? ""');
     expect(brainApi).toContain('pointerModel: view.pointer_model ?? ""');
   });
@@ -302,10 +320,12 @@ describe("Ink settings pages", () => {
     expect(connectionsPage).toContain("formatLatency");
     expect(connectionsPage).toContain('label="TinyFish key"');
     expect(connectionsPage).toContain('label="Hand long tasks to Hermes"');
+    expect(connectionsPage).toContain("savedKeyPlaceholder");
+    expect(connectionsPage).toContain("StatusChip");
     expect(connectionsPage).toMatch(/hindsight_connect", \{ endpoint: hindsightEndpoint, bank: hindsightBank, key: hindsightKey \}/);
     expect(brainForm).toContain('invoke<Ping>("brain_ping"');
     expect(brainForm).toContain('invoke<Ping>("cli_ping"');
-    expect(brainForm).toContain("Works · ${formatLatency(testMs)}");
+    expect(brainForm).toContain("StatusChip");
     expect(connectionsPage).toContain("Works · ${formatLatency(saved.ms ?? 0)}");
   });
 
@@ -342,7 +362,8 @@ describe("Ink settings pages", () => {
     expect(PAGES.map((page) => page.id)).toEqual(["brain", "voice", "control", "island", "downloads", "shortcuts", "connections", "advanced", "diagnostics", "about"]);
     expect(PAGES.map((page) => page.name)).toEqual(["Brain", "Voice", "Control", "Island", "Downloads", "Shortcuts", "Connections", "Advanced", "Diagnostics", "About"]);
     expect(PAGES.find((page) => page.id === "connections")?.line).toBe("Web search, Hermes and Hindsight memory.");
-    expect(PAGES.find((page) => page.id === "advanced")?.line).toBe("Click check and routines.");
+    expect(PAGES.find((page) => page.id === "advanced")?.line).toBe("");
+    expect(PAGES.find((page) => page.id === "shortcuts")?.line).toBe("");
     expect(settingsShell).toContain("PAGES.map");
     for (const page of ["BrainPage", "VoicePage", "ControlPage", "IslandPage", "DownloadsPage", "ShortcutsPage", "ConnectionsPage", "AdvancedPage", "DiagnosticsPage", "AboutPage"]) {
       expect(settingsShell).toContain(page);
@@ -362,9 +383,7 @@ describe("Ink settings pages", () => {
       "How Charlie uses your mouse and keyboard.",
       "The notch, the island and where text shows.",
       "Other models Charlie runs on this PC.",
-      "Keys that work anywhere.",
       "Web search, Hermes and Hindsight memory.",
-      "Click check and routines.",
       "Help when something is not working.",
       "Version, updates and the welcome tour.",
       "Holding Ctrl+Alt talks in all three.",
@@ -381,13 +400,7 @@ describe("Ink settings pages", () => {
       "The last 50, on this PC",
       "Search installed apps",
       "Speech and voice models are in Voice. Charlie is MIT, and each model keeps its own licence.",
-      "Works in every listening style",
-      "The last 50 answers",
-      "Stops speaking and acting",
       "Off by default. Without it, Charlie stops after a few steps and tells you what is left.",
-      "Runs your saved routines while you work",
-      "Check before every click",
-      "A small model on this PC makes sure Charlie clicks the right thing",
       "Only counts are saved, never pictures of your screen.",
       "Copy them into a bug report",
       "Draws a box around every item Charlie can click",
@@ -441,12 +454,14 @@ describe("Ink settings pages", () => {
     expect(controlPage).toContain('invoke<BehaviorView>("behavior_save"');
     expect(islandPage).toContain('invoke("ui_prefs_save"');
     expect(connectionsPage).toContain("saveDelegate");
-    expect(advancedPage).toContain("saveJudge");
+    expect(advancedPage).not.toContain("saveJudge");
     expect(advancedPage).not.toContain("saveDelegate");
     expect(advancedPage).not.toContain("Hand long tasks to Hermes");
     expect(advancedPage).not.toContain("Coding apps as the brain");
-    expect(advancedPage).toContain('title="Click check"');
-    expect(advancedPage).toContain('title="Routines"');
+    expect(advancedPage).not.toContain('title="Click check"');
+    expect(advancedPage).not.toContain('title="Routines"');
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Startup"');
     expect(diagnosticsPage).toContain('invoke("ui_prefs_save"');
     expect(settingsShell).toContain("markSaved");
     expect(settingsShell).toMatch(/1500/);
@@ -456,7 +471,7 @@ describe("Ink settings pages", () => {
       expect(source).not.toMatch(/>\s*Save\s*</);
       expect(source).not.toMatch(/label="Save"/);
     }
-    expect(brainForm).toContain("Test");
+    expect(advancedPage).toContain("Test");
   });
 
   it("read_only_rows_are_sentences", () => {
@@ -598,12 +613,15 @@ describe("island and advanced settings", () => {
     expect(themeCss + inkTokens).toBeTruthy();
   });
 
-  it("click_check_maps_judge_enabled", () => {
-    expect(advancedPage).toMatch(/label="Check before every click"/);
-    expect(advancedPage).toMatch(/judgeEnabled:\s*next/);
-    expect(advancedPage).toContain('invoke<BehaviorView>("behavior_save"');
-    expect(advancedPage).toContain("judge_enabled");
-    expect(advancedPage).toContain("Click check");
+  it("advanced_page_has_pointer_model_and_startup_only", () => {
+    expect(advancedPage).toContain('title="Pointer model"');
+    expect(advancedPage).toContain('title="Startup"');
+    expect(advancedPage).not.toContain('title="Click check"');
+    expect(advancedPage).not.toContain('title="Routines"');
+    expect(advancedPage).not.toContain("judge_enabled");
+    expect(shortcutsPage).not.toContain("hint=");
+    expect(shortcutsPage).not.toContain("Keys that work anywhere.");
+    expect(shortcutsPage).toContain('extra="drag"');
   });
 
   it("privacy_note_only_for_local_brain", () => {
@@ -611,9 +629,6 @@ describe("island and advanced settings", () => {
     expect(clickCheckNote(false, true)).toBe("Uses Laya first. If Laya is not sure, your brain makes the call. Laya runs on this PC.");
     expect(clickCheckNote(false, true)).not.toContain("Nothing leaves your PC.");
     expect(clickCheckNote(true, false)).toBe("Charlie clicks without a second check. It may click the wrong thing more often.");
-    expect(advancedPage).toContain("clickCheckNote(localBrain, judge)");
-    expect(advancedPage).toContain('brain?.brain_kind === "local"');
-    expect(advancedPage).toMatch(/tone=\{judge \? "info" : "warn"\}/);
   });
 
   it("diagnostics_logs_are_wired", () => {

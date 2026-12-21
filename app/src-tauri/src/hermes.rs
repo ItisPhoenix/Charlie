@@ -72,13 +72,16 @@ pub struct Status {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
+    #[serde(rename = "key_tail")]
+    pub key_tail: Option<String>,
 }
 
 #[tauri::command]
 pub fn hermes_status() -> Status {
     let config = load();
     let state = if config.is_some() { crate::lock_recovering(&LINK).0 } else { "unconfigured" };
-    Status { configured: config.is_some(), url: config.map(|c| c.url), state, message: None, ms: None }
+    let key_tail = crate::brain::key_tail(config.as_ref().map(|c| c.key.as_str()));
+    Status { configured: config.is_some(), url: config.map(|c| c.url), state, message: None, ms: None, key_tail }
 }
 
 fn client() -> Result<reqwest::Client, String> {

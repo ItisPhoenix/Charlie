@@ -1,5 +1,5 @@
 import type { ListenStyle } from "../notch/model";
-import type { BrainKind } from "./brainUrl";
+import type { BrainKind, CliProviderId } from "./brainUrl";
 
 export type PageId = "brain" | "voice" | "control" | "island" | "downloads" | "shortcuts" | "connections" | "advanced" | "diagnostics" | "about";
 
@@ -17,9 +17,9 @@ export const PAGES: readonly PageDef[] = [
   { id: "control", name: "Control", line: "How Charlie uses your mouse and keyboard.", icon: "M5 3l14 7-6 2-2 6z" },
   { id: "island", name: "Island", line: "The notch, the island and where text shows.", icon: "M3 5h18v14H3zM9 5v2.5a1.5 1.5 0 0 0 1.5 1.5h3A1.5 1.5 0 0 0 15 7.5V5" },
   { id: "downloads", name: "Downloads", line: "Other models Charlie runs on this PC.", icon: "M12 4v11M7 10l5 5 5-5M5 20h14" },
-  { id: "shortcuts", name: "Shortcuts", line: "Keys that work anywhere.", icon: "M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8" },
+  { id: "shortcuts", name: "Shortcuts", line: "", icon: "M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8" },
   { id: "connections", name: "Connections", line: "Web search, Hermes and Hindsight memory.", icon: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" },
-  { id: "advanced", name: "Advanced", line: "Click check and routines.", icon: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" },
+  { id: "advanced", name: "Advanced", line: "", icon: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4" },
   { id: "diagnostics", name: "Diagnostics", line: "Help when something is not working.", icon: "M3 12h4l2-5 4 10 2-5h6" },
   { id: "about", name: "About", line: "Version, updates and the welcome tour.", icon: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01" },
 ];
@@ -36,8 +36,18 @@ export const BRAIN_HINTS: Record<string, string> = {
   gemini_live: "Talks back fast and sees your screen. Needs a Gemini key.",
 };
 
-/** The provider saved with the brain: a Gemini Live coding-app backup reuses cliProvider. */
-export function brainProvider(kind: BrainKind, backupBrain: string | null | undefined, cliProvider: "codex" | "claude"): "compatible" | "codex" | "claude" {
+/** Placeholder shown for saved API keys, revealing only the real tail returned by the backend. */
+export function savedKeyPlaceholder(tail?: string | null): string {
+  const suffix = (tail ?? "").trim();
+  return `••••••••${suffix}`;
+}
+
+export const LIVE_PROVIDERS = [
+  { value: "gemini", label: "Gemini" },
+] as const;
+
+/** The provider saved with the brain: a Gemini Live sign-in-app backup reuses cliProvider. */
+export function brainProvider(kind: BrainKind, backupBrain: string | null | undefined, cliProvider: CliProviderId): "compatible" | CliProviderId {
   return kind === "cli" || (kind === "gemini_live" && backupBrain === "cli") ? cliProvider : "compatible";
 }
 
@@ -235,10 +245,18 @@ export function hindsightStatusLine(connected: boolean | undefined, bank: string
   return parts.join(" · ");
 }
 
-export const CLI_APP_OPTIONS = [
-  { value: "codex", label: "Codex" },
+export const CLI_APP_OPTIONS: ReadonlyArray<{ value: CliProviderId; label: string }> = [
+  { value: "codex", label: "ChatGPT (Codex)" },
   { value: "claude", label: "Claude Code" },
-] as const;
+  { value: "antigravity", label: "Antigravity" },
+  { value: "geminicli", label: "Gemini CLI" },
+  { value: "grok", label: "Grok" },
+  { value: "copilot", label: "GitHub Copilot" },
+];
+
+export function isCliProviderId(value: string): value is CliProviderId {
+  return CLI_APP_OPTIONS.some((option) => option.value === value);
+}
 
 /** Formats a Test round trip: milliseconds under a second, one-decimal seconds at 1000 ms and above. */
 export function formatLatency(ms: number): string {
@@ -247,7 +265,7 @@ export function formatLatency(ms: number): string {
 }
 
 export function cliAppName(provider: string): string {
-  return provider === "claude" ? "Claude Code" : "Codex";
+  return CLI_APP_OPTIONS.find((option) => option.value === provider)?.label ?? "ChatGPT (Codex)";
 }
 
 const CLICK_CHECK_NOTE = "Uses Laya first. If Laya is not sure, your brain makes the call.";

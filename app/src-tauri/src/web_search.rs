@@ -64,6 +64,7 @@ fn validate_key(key: &str) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
     pub connected: bool,
+    pub key_tail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,7 +76,11 @@ pub struct TestResult {
 }
 
 fn status() -> Status {
-    Status { connected: configured() }
+    let config = load();
+    Status {
+        connected: config.is_some(),
+        key_tail: crate::brain::key_tail(config.as_ref().map(|c| c.key.as_str())),
+    }
 }
 
 #[tauri::command]

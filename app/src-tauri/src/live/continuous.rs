@@ -58,7 +58,11 @@ struct FailureState {
     config: Option<(u64, String, LiveOptions, ListenStyle)>,
     /// Google refused for quota: retrying every few seconds cannot help and may count against the limit.
     quota: bool,
+    last_error: Option<String>,
 }
+
+/// After this many consecutive failed connects, keep retrying with backoff but keep showing the error caption.
+const STICKY_ERROR_AFTER: u32 = 3;
 
 /// How long to wait after Google reports the key's quota is used up.
 const QUOTA_BACKOFF: Duration = Duration::from_secs(10 * 60);
@@ -89,10 +93,14 @@ impl FailureState {
         (at.elapsed() < wait).then(|| wait.saturating_sub(at.elapsed()))
     }
 
-    fn record(&mut self, config: (u64, String, LiveOptions, ListenStyle), quota: bool) -> u32 {
+    fn record(&mut self, config: (u64, String, LiveOptions, ListenStyle), quota: bool, error: String) -> u32 {
         let count = (self.count + 1).min(5);
-        *self = Self { count, at: Some(Instant::now()), config: Some(config), quota };
+        *self = Self { count, at: Some(Instant::now()), config: Some(config), quota, last_error: Some(error) };
         count
+    }
+
+    fn sticky_error(&self) -> Option<&str> {
+        (self.count >= STICKY_ERROR_AFTER).then_some(self.last_error.as_deref()).flatten()
     }
 }
 
@@ -483,9 +491,17 @@ pub(crate) fn sync(app: &AppHandle) {
         }
     }
     if running.is_none() {
-        if let Some(remaining) = crate::lock_recovering(failures()).backoff_remaining(&config) {
+        let retry = {
+            let mut state = crate::lock_recovering(failures());
+            state.backoff_remaining(&config).map(|remaining| (remaining, state.sticky_error().map(str::to_string)))
+        };
+        if let Some((remaining, sticky)) = retry {
             WAS_LIVE.store(true, Ordering::Release);
-            crate::notch::emit_state(app, reconnecting_status(remaining, &output_label()));
+            let status = match sticky {
+                Some(err) => failure_status(&err, remaining, &output_label()),
+                None => reconnecting_status(remaining, &output_label()),
+            };
+            crate::notch::emit_state(app, status);
             return;
         }
     }
@@ -516,9 +532,17 @@ pub(crate) fn sync(app: &AppHandle) {
         }
         return;
     }
-    if let Some(remaining) = crate::lock_recovering(failures()).backoff_remaining(&config) {
+    let retry = {
+        let mut state = crate::lock_recovering(failures());
+        state.backoff_remaining(&config).map(|remaining| (remaining, state.sticky_error().map(str::to_string)))
+    };
+    if let Some((remaining, sticky)) = retry {
         WAS_LIVE.store(true, Ordering::Release);
-        crate::notch::emit_state(app, reconnecting_status(remaining, &output_label()));
+        let status = match sticky {
+            Some(err) => failure_status(&err, remaining, &output_label()),
+            None => reconnecting_status(remaining, &output_label()),
+        };
+        crate::notch::emit_state(app, status);
         return;
     }
     let Some(key) = key else { return };
@@ -559,7 +583,7 @@ pub(crate) fn sync(app: &AppHandle) {
         if let Err(error) = result {
             eprintln!("charlie live: hands-free session stopped; retrying later");
             let quota = is_quota_error(&error);
-            let count = crate::lock_recovering(failures()).record(config, quota);
+            let count = crate::lock_recovering(failures()).record(config, quota, error.clone());
             crate::lock_recovering(key_cache()).end_session();
             WAS_LIVE.store(true, Ordering::Release);
             let wait = if quota { QUOTA_BACKOFF } else { backoff(count) };
@@ -1172,6 +1196,8 @@ async fn run_session(
         let wake_gate = Arc::new(StdMutex::new(WakeGate::new()));
         if quiet_connect {
             quiet_connect = false;
+        } else if let Some(sticky) = crate::lock_recovering(failures()).sticky_error().map(str::to_string) {
+            crate::notch::emit_state(app, failure_status(&sticky, Duration::from_secs(0), &output_label()));
         } else {
             crate::notch::emit_state(app, connecting_status(&output_label()));
         }

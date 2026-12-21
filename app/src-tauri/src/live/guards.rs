@@ -807,9 +807,43 @@ pub(super) fn log_nudge_no_action(claimed: &str) {
     log_live("nudge_no_action", &nudge_log_reason(claimed));
 }
 
+/// Maps raw Live connection errors to short plain-English status captions.
+pub(super) fn friendly_live_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no such host is known")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("dns")
+    {
+        "Can't reach Google: no internet or DNS".to_string()
+    } else if lower.contains("requested entity was not found") || (lower.contains("1008") && lower.contains("not found")) {
+        "Gemini Live model not found: pick another live model".to_string()
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("api key not valid")
+        || lower.contains("api_key_invalid")
+        || lower.contains("invalid api key")
+        || lower.contains("key rejected")
+        || lower.contains("unauthenticated")
+    {
+        "Gemini key rejected".to_string()
+    } else if lower.contains("exceeded your current quota")
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("429")
+    {
+        "Gemini quota used up".to_string()
+    } else if lower.contains("did not answer") || lower.contains("timed out") || lower.contains("timeout") {
+        "Gemini Live didn't answer".to_string()
+    } else {
+        format!("Gemini Live: {}", crate::brain::redact(error))
+    }
+}
+
 pub(super) fn status_message(error: Option<&str>, retry_in: Option<Duration>) -> String {
     if let Some(error) = error {
-        format!("Gemini Live: {}", crate::brain::redact(error))
+        friendly_live_error(error)
     } else if let Some(retry) = retry_in {
         let secs = retry.as_secs_f64().ceil().max(1.0) as u64;
         format!("Gemini Live: reconnecting in {secs} s")
@@ -1165,5 +1199,22 @@ mod tests {
         }
         assert_eq!(count_limited.keep_if_within_limits(now + Duration::from_secs(10)), Some("max_continuations"));
         assert!(!count_limited.is_open());
+    }
+
+    #[test]
+    fn live_error_status_maps_to_plain_words() {
+        assert_eq!(
+            status_message(Some("Could not reach Gemini Live: IO error: No such host is known. (os error 11001)"), None),
+            "Can't reach Google: no internet or DNS"
+        );
+        assert_eq!(
+            status_message(Some("Gemini Live refused (1008): Requested entity was not found."), None),
+            "Gemini Live model not found: pick another live model"
+        );
+        assert_eq!(status_message(Some("HTTP 401 unauthorized"), None), "Gemini key rejected");
+        assert_eq!(status_message(Some("HTTP 403 API key not valid"), None), "Gemini key rejected");
+        assert_eq!(status_message(Some("HTTP 429 exceeded your current quota"), None), "Gemini quota used up");
+        assert_eq!(status_message(Some("Gemini Live did not answer."), None), "Gemini Live didn't answer");
+        assert_eq!(status_message(Some("something unusual"), None), "Gemini Live: something unusual");
     }
 }

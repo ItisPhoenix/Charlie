@@ -1,13 +1,15 @@
-import type { BrainKind } from "./brainUrl";
+import type { BrainKind, CliProviderId } from "./brainUrl";
 
 export interface BrainSettingsView {
   base_url: string;
   model: string;
   has_key: boolean;
+  key_tail?: string | null;
   has_live_key: boolean;
+  live_key_tail?: string | null;
   brain_kind: BrainKind;
   live_model: string;
-  provider: "compatible" | "codex" | "claude";
+  provider: "compatible" | CliProviderId;
   cli_model: string;
   provider_id?: string;
   backup_brain?: string | null;

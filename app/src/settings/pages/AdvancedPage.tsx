@@ -1,31 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { plainError } from "../../ui/plainError";
 import { listen } from "@tauri-apps/api/event";
-import type { BrainSettingsView } from "../brainApi";
+import { plainError } from "../../ui/plainError";
+import { brainSaveArgs, type BrainSettingsView } from "../brainApi";
 import { Button, Buttons } from "../ink/Buttons";
 import { Field } from "../ink/Field";
 import { Group } from "../ink/Group";
 import { Note } from "../ink/Note";
-import { Row } from "../ink/Row";
 import { useSaved } from "../ink/saved";
 import { Toggle } from "../ink/Toggle";
-import type { BehaviorView } from "./ControlPage";
-import { clickCheckNote } from "../settingsModel";
-
-type Routine = { id: string; task: string; interval_minutes: number; enabled: boolean };
 
 export function AdvancedPage() {
   const markSaved = useSaved();
   const [brain, setBrain] = useState<BrainSettingsView | null>(null);
-  const [behavior, setBehavior] = useState<BehaviorView | null>(null);
-  const [judge, setJudge] = useState(true);
-  const [routinesOpen, setRoutinesOpen] = useState(false);
-  const [routines, setRoutines] = useState<Routine[]>([]);
-  const [routineTask, setRoutineTask] = useState("");
-  const [routineMinutes, setRoutineMinutes] = useState("30");
+  const [pointerUrl, setPointerUrl] = useState("");
+  const [pointerModel, setPointerModel] = useState("");
+  const [pointerResult, setPointerResult] = useState<{ text: string; ok: boolean } | null>(null);
+  const [testingPointer, setTestingPointer] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [error, setError] = useState("");
+  const loadedPointer = useRef(false);
+  const savedPointer = useRef("");
 
   useEffect(() => {
     let alive = true;
@@ -48,21 +43,14 @@ export function AdvancedPage() {
     let alive = true;
     void invoke<BrainSettingsView>("brain_settings").then(
       (saved) => {
-        if (alive) setBrain(saved);
-      },
-      () => undefined,
-    );
-    void invoke<BehaviorView>("behavior_get").then(
-      (saved) => {
         if (!alive) return;
-        setBehavior(saved);
-        setJudge(saved.judge_enabled !== false);
-      },
-      () => undefined,
-    );
-    void invoke<Routine[]>("routines_list").then(
-      (list) => {
-        if (alive) setRoutines(list);
+        const url = saved.pointer_url ?? "";
+        const model = saved.pointer_model ?? "";
+        setBrain(saved);
+        setPointerUrl(url);
+        setPointerModel(model);
+        savedPointer.current = JSON.stringify({ pointerUrl: url, pointerModel: model });
+        loadedPointer.current = true;
       },
       () => undefined,
     );
@@ -71,57 +59,36 @@ export function AdvancedPage() {
     };
   }, []);
 
-  const saveJudge = (next: boolean): void => {
-    setJudge(next);
-    const base: BehaviorView = behavior ?? {
-      mode: "drive",
-      judge_enabled: true,
-    };
-    setError("");
-    void invoke<BehaviorView>("behavior_save", {
-      mode: base.mode,
-      judgeEnabled: next,
-    }).then(
-      (saved) => {
-        setBehavior({ ...base, ...saved, judge_enabled: next });
-        markSaved();
-      },
-      (error_: unknown) => setError(String(error_)),
-    );
-  };
+  useEffect(() => {
+    if (!loadedPointer.current || !brain) return;
+    const snap = JSON.stringify({ pointerUrl, pointerModel });
+    if (snap === savedPointer.current) return;
+    const timer = window.setTimeout(() => {
+      setError("");
+      void invoke("brain_save", brainSaveArgs(brain, { pointerUrl, pointerModel })).then(
+        () => {
+          savedPointer.current = snap;
+          setBrain((current) => (current ? { ...current, pointer_url: pointerUrl, pointer_model: pointerModel } : current));
+          markSaved();
+        },
+        (error_: unknown) => setError(String(error_)),
+      );
+    }, 350);
+    return () => window.clearTimeout(timer);
+    // Saves whenever either pointer model field changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pointerUrl, pointerModel]);
 
-  const loadRoutines = async (): Promise<void> => {
+  const testPointer = async (): Promise<void> => {
+    setPointerResult(null);
+    setTestingPointer(true);
     try {
-      setRoutines(await invoke<Routine[]>("routines_list"));
-    } catch (error) {
-      setError(String(error));
-    }
-  };
-
-  const addRoutine = async (): Promise<void> => {
-    setError("");
-    try {
-      const list = await invoke<Routine[]>("routines_add", { task: routineTask, intervalMinutes: Number(routineMinutes) || 0 });
-      setRoutines(list);
-      setRoutineTask("");
-    } catch (error) {
-      setError(String(error));
-    }
-  };
-
-  const toggleRoutine = async (routine: Routine): Promise<void> => {
-    try {
-      setRoutines(await invoke<Routine[]>("routines_toggle", { id: routine.id, enabled: !routine.enabled }));
-    } catch (error) {
-      setError(String(error));
-    }
-  };
-
-  const removeRoutine = async (routine: Routine): Promise<void> => {
-    try {
-      setRoutines(await invoke<Routine[]>("routines_remove", { id: routine.id }));
-    } catch (error) {
-      setError(String(error));
+      const reply = await invoke<string>("pointer_model_test", { url: pointerUrl, model: pointerModel });
+      setPointerResult({ text: reply, ok: true });
+    } catch (error_) {
+      setPointerResult({ text: String(error_), ok: false });
+    } finally {
+      setTestingPointer(false);
     }
   };
 
@@ -143,50 +110,48 @@ export function AdvancedPage() {
     );
   };
 
-  const localBrain = brain?.brain_kind === "local";
+  const pointerNote = pointerResult
+    ? pointerResult.ok
+      ? { tone: "ok" as const, text: pointerResult.text, detail: undefined }
+      : { tone: "warn" as const, ...plainError(pointerResult.text, "The pointer model is unavailable.") }
+    : null;
   const errorInfo = error ? plainError(error, "Couldn't save that. Try again.") : null;
+
   return (
     <>
       <div className="ink-page-head">
         <h2>Advanced</h2>
-        <p>Click check and routines.</p>
       </div>
-      <Group title="Click check">
-        <Toggle label="Check before every click" hint="A small model on this PC makes sure Charlie clicks the right thing" checked={judge} onChange={saveJudge} />
-        <Note tone={judge ? "info" : "warn"}>{clickCheckNote(localBrain, judge)}</Note>
-      </Group>
-      <Group title="Routines">
-        <Buttons label="Routines" hint="Runs your saved routines while you work">
-          <Button onClick={() => {
-            setRoutinesOpen((open) => {
-              if (!open) void loadRoutines();
-              return !open;
-            });
-          }}>
-            {routinesOpen ? "Hide" : "Manage"}
+      <Group title="Pointer model">
+        <Field
+          label="URL"
+          value={pointerUrl}
+          onChange={(next) => {
+            setPointerUrl(next);
+            setPointerResult(null);
+          }}
+          placeholder="http://127.0.0.1:1234/v1"
+          mono
+        />
+        <Field
+          label="Model"
+          value={pointerModel}
+          onChange={(next) => {
+            setPointerModel(next);
+            setPointerResult(null);
+          }}
+          placeholder="google/gemma-4-e2b"
+          mono
+        />
+        <Buttons label="Pointer model test">
+          <Button onClick={() => void testPointer()} disabled={testingPointer}>
+            Test
           </Button>
         </Buttons>
-        {routinesOpen && (
-          <>
-            {routines.length === 0 && <Note>No routines yet.</Note>}
-            {routines.map((routine) => (
-              <Row key={routine.id} label={routine.task} hint={`Every ${routine.interval_minutes} minutes`}>
-                <Button onClick={() => void toggleRoutine(routine)}>{routine.enabled ? "Pause" : "Resume"}</Button>
-                <Button onClick={() => void removeRoutine(routine)}>Remove</Button>
-              </Row>
-            ))}
-            <Field label="New routine" value={routineTask} onChange={setRoutineTask} placeholder="What should Charlie do?" width={240} />
-            <Field label="Every (minutes)" value={routineMinutes} onChange={setRoutineMinutes} width={90} />
-            <Buttons label="Add routine">
-              <Button primary disabled={!routineTask.trim()} onClick={() => void addRoutine()}>
-                Add
-              </Button>
-            </Buttons>
-          </>
-        )}
+        {pointerNote && <Note tone={pointerNote.tone} detail={pointerNote.detail}>{pointerNote.text}</Note>}
       </Group>
       <Group title="Startup">
-        <Toggle label="Start with Windows" hint="Open in the tray when you sign in" checked={autostart} onChange={saveAutostart} />
+        <Toggle label="Start with Windows" checked={autostart} onChange={saveAutostart} />
       </Group>
       {errorInfo && (
         <Group>

@@ -1281,6 +1281,10 @@ pub(crate) async fn ask_inner(
     let mut using_live = selected.live_path();
     if using_live {
         if let Some(choice) = &live_down {
+            if !adapter::backup_request_allowed(settings.listen, &source, hands_free) {
+                let _ = app.emit_to(&label, "companion://say-end", turn);
+                return Ok(());
+            }
             adapter = adapter::for_kind(choice.kind);
             using_live = false;
         }

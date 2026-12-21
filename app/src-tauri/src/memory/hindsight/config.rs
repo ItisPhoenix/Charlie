@@ -385,6 +385,7 @@ pub struct HindsightStatus {
     pub ms: Option<u64>,
     pub saved: bool,
     pub key_saved: bool,
+    pub key_tail: Option<String>,
     pub upload_prompt: bool,
     pub upload_counts: UploadCounts,
     pub settings: HindsightSettingsView,
