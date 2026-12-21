@@ -715,6 +715,7 @@ fn act_log_includes_brain_and_step_stage_timings() {
         see: 12,
         read: 18,
         resolve: 3,
+        pointer_ms: 0,
         act: 45,
         check: 21,
         settle: 40,
@@ -725,7 +726,7 @@ fn act_log_includes_brain_and_step_stage_timings() {
     assert_eq!(entry["brain_ms"], 310);
     assert_eq!(
         entry["step_ms"],
-        json!([{ "see": 12, "read": 18, "resolve": 3, "act": 45, "check": 21, "settle": 40, "total": 139 }])
+        json!([{ "see": 12, "read": 18, "resolve": 3, "pointer_ms": 0, "act": 45, "check": 21, "settle": 40, "total": 139 }])
     );
 }
 

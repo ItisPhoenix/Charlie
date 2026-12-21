@@ -6,6 +6,11 @@ pub fn force_foreground(_hwnd: isize) -> bool {
 }
 
 #[cfg(not(windows))]
+pub fn restore_foreground(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn allow_foreground_for_any() {}
 
 #[cfg(not(windows))]
@@ -117,6 +122,14 @@ pub fn force_foreground(hwnd: isize) -> bool {
     unsafe { SwitchToThisWindow(hwnd, 1) };
     wait_foreground(hwnd, 500)
 }
+/// Returns focus softly without SwitchToThisWindow, SW_RESTORE or synthetic Alt presses so other windows are never minimized or reordered.
+pub fn restore_foreground(hwnd: isize) -> bool {
+    if hwnd == 0 || unsafe { IsWindow(hwnd as HWND) } == 0 || unsafe { IsIconic(hwnd as HWND) } != 0 {
+        return false;
+    }
+    unsafe { SetForegroundWindow(hwnd as HWND) != 0 }
+}
+
 /// Lets the app a launch starts take the foreground, so it does not open behind the current window.
 pub fn allow_foreground_for_any() {
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -156,7 +169,7 @@ pub fn set_no_activate(hwnd: isize, on: bool) {
 }
 
 #[cfg(windows)]
-pub use win::{allow_foreground_for_any, force_foreground, set_no_activate, verify_foreground};
+pub use win::{allow_foreground_for_any, force_foreground, restore_foreground, set_no_activate, verify_foreground};
 
 /// The notch window. It is left out of screen frames, so the model aims at what lies under it.
 static NOTCH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);

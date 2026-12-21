@@ -7,6 +7,13 @@ use serde_json::{json, Value};
 
 pub(super) const DEFAULT_LIVE_SILENCE_MS: u32 = 700;
 pub(super) const DEFAULT_LIVE_SENSITIVITY: &str = "low";
+/// Explicit default prebuilt voice so reconnects and resumptions keep one voice even when live_voice is unset.
+pub(super) const DEFAULT_LIVE_VOICE: &str = "Puck";
+
+/// Pure: Gemini Live native-audio models support `proactivity: { proactiveAudio: true }`.
+pub(super) fn supports_proactivity(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("native-audio")
+}
 
 /// Settings threaded into every Live socket setup and tool decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +25,7 @@ pub(crate) struct LiveOptions {
     pub(crate) silence_ms: u32,
     pub(crate) sensitivity: String,
     pub(crate) screen: String,
+    pub(crate) proactive: bool,
 }
 
 impl Default for LiveOptions {
@@ -30,6 +38,7 @@ impl Default for LiveOptions {
             silence_ms: DEFAULT_LIVE_SILENCE_MS,
             sensitivity: DEFAULT_LIVE_SENSITIVITY.to_string(),
             screen: "frames".to_string(),
+            proactive: true,
         }
     }
 }
@@ -45,6 +54,7 @@ impl LiveOptions {
             silence_ms: settings.live_silence_ms,
             sensitivity: settings.live_sensitivity.clone(),
             screen: settings.live_screen.clone(),
+            proactive: true,
         }
     }
 }
@@ -58,6 +68,8 @@ pub(super) struct SetupOptions<'a> {
     pub(super) sensitivity: &'a str,
     /// Declare the async tools NON_BLOCKING; setup retries without it for servers/models that reject it.
     pub(super) non_blocking: bool,
+    /// Request proactive audio on native-audio models; setup retries without it if rejected.
+    pub(super) proactive: bool,
     /// The exact capability block sent in the system instruction, reused to dedupe live status updates.
     pub(super) status_block: Option<String>,
 }
@@ -72,6 +84,7 @@ impl Default for SetupOptions<'_> {
             silence_ms: DEFAULT_LIVE_SILENCE_MS,
             sensitivity: DEFAULT_LIVE_SENSITIVITY,
             non_blocking: true,
+            proactive: true,
             status_block: None,
         }
     }
@@ -87,6 +100,7 @@ impl<'a> SetupOptions<'a> {
             silence_ms: options.silence_ms,
             sensitivity: &options.sensitivity,
             non_blocking: true,
+            proactive: options.proactive,
             status_block: None,
         }
     }
@@ -106,25 +120,22 @@ pub(super) fn status_block() -> String {
 /// Tool text follows the active Control mode instead of always claiming real mouse control.
 fn act_description(mode: ControlMode) -> &'static str {
     match mode {
-        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y from 0 to 1000 across the screenshot.",
-        ControlMode::Background => "Operates the PC with UI Automation controls without moving the user's mouse (clicks only), step by step, and reports what happened with the fresh screen controls afterwards.",
+        ControlMode::Drive => "Operates the PC with the real mouse and keyboard, step by step, and reports what happened with the fresh screen controls afterwards. A click or type target can be an exact visible name, an id from the last list, or x,y from 0 to 1000 across the screenshot. For x,y clicks, put a short description of what is clicked in target (e.g. \"tile grid\", \"Start button\") so the point can be refined.",
+        ControlMode::Background => "Operates the PC with UI Automation controls without moving the user's mouse (clicks only), step by step, and reports what happened with the fresh screen controls afterwards. For x,y clicks, put a short description of what is clicked in target (e.g. \"tile grid\", \"Start button\") so the point can be refined.",
     }
 }
 
-fn speech_config(voice: &str, language: &str) -> Option<Value> {
+fn speech_config(voice: &str, language: &str) -> Value {
     let voice = voice.trim();
+    let voice = if voice.is_empty() { DEFAULT_LIVE_VOICE } else { voice };
+    let mut config = json!({
+        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } }
+    });
     let language = language.trim();
-    if voice.is_empty() && language.is_empty() {
-        return None;
-    }
-    let mut config = json!({});
-    if !voice.is_empty() {
-        config["voiceConfig"] = json!({ "prebuiltVoiceConfig": { "voiceName": voice } });
-    }
     if !language.is_empty() {
         config["languageCode"] = json!(language);
     }
-    Some(config)
+    config
 }
 
 /// Test helper matching the former defaults; production builds `SetupOptions` from `LiveOptions`.
@@ -305,10 +316,10 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             }
         }
     }
-    let mut generation = json!({ "responseModalities": ["AUDIO"] });
-    if let Some(speech) = speech_config(options.voice, options.language) {
-        generation["speechConfig"] = speech;
-    }
+    let generation = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": speech_config(options.voice, options.language),
+    });
     let capabilities = options.status_block.clone().unwrap_or_else(status_block);
     let system = format!("{PROMPT}\n\n{capabilities}");
     let mut body = json!({ "setup": {
@@ -325,6 +336,9 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     if continuous {
         // Hands-free input transcription lets the local early lane act on a settled explicit command while the user is still talking.
         body["setup"]["inputAudioTranscription"] = json!({});
+        if options.proactive && supports_proactivity(model) {
+            body["setup"]["proactivity"] = json!({ "proactiveAudio": true });
+        }
     }
     body
 }

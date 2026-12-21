@@ -3,9 +3,9 @@
 .island {
   --sh: 20px;
   --island-fill: var(--ink-islandBg);
-  /* Ambience shows the playing art's colour clearly while the island stays dark ink; glass lets more of it through. */
-  --isl-amb-opacity: .35;
-  --isl-amb-scrim: rgba(0, 0, 0, .72);
+  /* Ambience shows the playing art's colour clearly while the island stays readable in every look. */
+  --isl-amb-opacity: var(--ink-amb-opacity);
+  --isl-amb-scrim: var(--ink-amb-scrim);
   --isl-bar: color-mix(in srgb, var(--ink-pFg) 16%, transparent);
   position: absolute;
   top: 0;
@@ -31,11 +31,11 @@
     opacity 160ms ease;
 }
 html[data-theme="light"] .island {
-  --isl-amb-opacity: .35;
-  --isl-amb-scrim: rgba(255, 255, 255, .78);
+  --isl-amb-opacity: var(--ink-amb-opacity);
+  --isl-amb-scrim: var(--ink-amb-scrim);
 }
-.island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(0, 0, 0, .5); }
-html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(255, 255, 255, .6); }
+.island[data-surface="glass"] { --isl-amb-opacity: var(--ink-amb-opacity); --isl-amb-scrim: var(--ink-amb-scrim); }
+html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: var(--ink-amb-opacity); --isl-amb-scrim: var(--ink-amb-scrim); }
 /* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
    own fill through --island-fill and are cut by one mask, so light and dark always match. */
 .island::before,
@@ -74,16 +74,16 @@ html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; 
 .island[data-mode="hidden"] { opacity: 0; transform: translateX(-50%) scale(0.94); pointer-events: none; }
 .island[data-surface="glass"] {
   /* A fixed-height sheen shared with the shoulders through --island-fill, so body and shoulders meet without a step. */
-  --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
-  /* No hairline: it could only run along the straight body and would stop at the curved shoulders. */
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 28px), var(--ink-glassBg);
+  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 .island[data-surface="glass"][data-mode="idle"][data-idle="line"] { --island-fill: var(--ink-glassBg); }
 .island[data-surface="glass"]::before,
 .island[data-surface="glass"]::after {
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 .isl-content, .isl-out { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; z-index: 3; }
 .isl-out { pointer-events: none; z-index: 4; }

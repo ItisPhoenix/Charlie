@@ -1167,6 +1167,115 @@ pub(crate) async fn pick_grid_cell(target: &str, columns: u32, rows: u32, jpeg: 
     parse_grid_cell(content, cells)
 }
 
+/// Parses a pointer model's 0..=1000 coordinate reply: UI-TARS `click(start_box='(x,y)')` or plain `(x,y)`.
+pub(crate) fn parse_pointer_point(reply: &str) -> Option<(f64, f64)> {
+    let text = reply.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Prefer an explicit start_box='(x,y)' / start_box="(x,y)" payload when present.
+    let candidate = if let Some(idx) = text.find("start_box") {
+        let after = &text[idx + "start_box".len()..];
+        extract_paren_pair(after)
+    } else {
+        extract_paren_pair(text)
+    }?;
+    let mut parts = candidate.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if x.is_finite() && y.is_finite() && (0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y) {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+fn extract_paren_pair(text: &str) -> Option<&str> {
+    let start = text.find('(')?;
+    let rest = &text[start + 1..];
+    let end = rest.find(')')?;
+    Some(rest[..end].trim())
+}
+
+/// True when both `pointer_url` and `pointer_model` are configured in brain settings.
+pub(crate) fn pointer_model_configured() -> bool {
+    let Some(app) = crate::app_handle() else {
+        return false;
+    };
+    let settings = load_settings(app);
+    !settings.pointer_url.trim().is_empty() && !settings.pointer_model.trim().is_empty()
+}
+
+/// Asks only the explicitly configured pointer model for the exact 0..=1000 point of `target` inside a cropped frame.
+pub(crate) async fn refine_pointer_point(
+    target: &str,
+    jpeg: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(f64, f64), String> {
+    if jpeg.is_empty() {
+        return Err("no crop screenshot is available".into());
+    }
+    let app = crate::app_handle().ok_or("the brain is not available")?;
+    let settings = load_settings(app);
+    let chosen = grid_endpoint(&settings, || None)?;
+    if !chosen.is_pointer {
+        return Err("no pointer model is configured".into());
+    }
+    let image = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let prompt = format!(
+        "Locate \"{}\". Reply with only click(start_box='(x,y)') using coordinates from 0 to 1000 inside this image.",
+        target.trim()
+    );
+    let mut body = json!({
+        "model": chosen.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Find the exact center of the described target in the cropped image. Reply with only click(start_box='(x,y)') in 0-1000 coordinates."
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image}") } }
+                ]
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 64,
+        "stream": false
+    });
+    if is_local_endpoint(&chosen.base) {
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let request = http()
+        .post(format!("{}/chat/completions", chosen.base))
+        .timeout(timeout)
+        .json(&body);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    if !response.status().is_success() {
+        let message = refusal(response).await.message;
+        return Err(format!("the pointer model is unavailable: {message}"));
+    }
+    let reply: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the pointer model is unavailable: {}", redact(&error.to_string())))?;
+    let content = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/choices/0/text").and_then(Value::as_str))
+        .ok_or_else(|| "the pointer model did not answer with coordinates".to_string())?;
+    parse_pointer_point(content).ok_or_else(|| "the pointer model did not answer with valid coordinates".to_string())
+}
+
 /// Builds the user message parts after an act round, gated so an unchanged screen sends text only.
 fn round_content_with(gate: &mut crate::frame_gate::FrameGate, fresh: &crate::act::ActResult, forced: bool, last: bool, local: bool) -> Vec<Value> {
     let bytes = fresh.photo.as_ref().map_or(0, Vec::len);
@@ -2392,6 +2501,18 @@ mod tests {
         let pretty = reply_lines("{\n  \"say\": \"Pretty.\",\n  \"draw\": [{\"kind\":\"circle\",\"x\":10,\"y\":20}]\n}");
         assert_eq!(pretty.len(), 1);
         assert_eq!((pretty[0].say.as_str(), pretty[0].draw.len()), ("Pretty.", 1));
+    }
+
+    #[test]
+    fn parse_pointer_point_handles_uitars_and_plain_coords() {
+        assert_eq!(parse_pointer_point("click(start_box='(420, 680)')"), Some((420.0, 680.0)));
+        assert_eq!(parse_pointer_point("click(start_box=\"(125.5,333.2)\")"), Some((125.5, 333.2)));
+        assert_eq!(parse_pointer_point("(500, 500)"), Some((500.0, 500.0)));
+        assert_eq!(parse_pointer_point("Thought: center.\nAction: click(start_box='(0,1000)')"), Some((0.0, 1000.0)));
+        assert_eq!(parse_pointer_point("click(start_box='(1050, 200)')"), None);
+        assert_eq!(parse_pointer_point("click(start_box='(-10, 200)')"), None);
+        assert_eq!(parse_pointer_point("no coordinates here"), None);
+        assert_eq!(parse_pointer_point(""), None);
     }
 
     #[test]

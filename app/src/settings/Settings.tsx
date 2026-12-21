@@ -20,6 +20,7 @@ import { IslandPage } from "./pages/IslandPage";
 import { ShortcutsPage } from "./pages/ShortcutsPage";
 import { VoicePage } from "./pages/VoicePage";
 import { PAGES, type PageId } from "./settingsModel";
+import { readCachedUiPrefs, writeCachedUiPrefs } from "./settingsCache";
 
 const BODY: Record<PageId, () => ReactNode> = {
   brain: BrainPage,
@@ -89,15 +90,22 @@ export function Settings({ onClose, initialPage }: { onClose?: () => void; initi
 
   useEffect(() => {
     let alive = true;
+    const cached = readCachedUiPrefs();
+    if (cached) {
+      applyTheme(cached.theme);
+      applyGlass(cached.glassNotch);
+    }
     void invoke<UiPrefs>("ui_prefs").then(
       (prefs) => {
         if (!alive) return;
+        writeCachedUiPrefs(prefs);
         applyTheme(prefs.theme);
         applyGlass(prefs.glassNotch);
       },
       () => undefined,
     );
     const stop = listen<UiPrefs>("ui://prefs", ({ payload }) => {
+      writeCachedUiPrefs(payload);
       applyTheme(payload.theme);
       applyGlass(payload.glassNotch);
     });

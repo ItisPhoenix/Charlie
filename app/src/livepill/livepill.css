@@ -21,6 +21,7 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 .livepill-controls,
 .livepill-job,
 .livepill-status-detail {
+  position: relative;
   flex: none;
   width: 100%;
   min-width: 0;
@@ -51,9 +52,16 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 .livepill[data-surface="glass"] .livepill-status-detail {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
   border-color: var(--ink-glassBorder);
-  box-shadow: inset 0 1px 0 var(--ink-glassHi);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
+}
+
+.livepill-controls > :not(.amb-tint),
+.livepill-job > :not(.amb-tint),
+.livepill-status-detail > :not(.amb-tint) {
+  position: relative;
+  z-index: 1;
 }
 
 .livepill-controls .pill-card { width: 100%; height: 100%; min-width: 0; }

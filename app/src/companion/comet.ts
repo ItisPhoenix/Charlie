@@ -4,8 +4,8 @@ const TRAIL_MS = 380;
 const REST_ANGLE = -0.75;
 const FLIGHT_LIFT = 0.2;
 const FLIGHT_GROW = 0.22;
-const FLIGHT_MIN_MS = 420;
-const FLIGHT_MAX_MS = 1200;
+const FLIGHT_MIN_MS = 50;
+const FLIGHT_MAX_MS = 90;
 /** Base scale for the symmetric pointer silhouette (~1.5x the previous 1.4 scale). */
 export const COMET_BASE_SCALE = 2.1;
 
@@ -25,7 +25,7 @@ export function flightControl(from: FlightPoint, to: FlightPoint): FlightPoint {
 }
 
 export function flightDuration(distance: number): number {
-  return Math.max(FLIGHT_MIN_MS, Math.min(FLIGHT_MAX_MS, 320 + distance * 0.9));
+  return Math.max(FLIGHT_MIN_MS, Math.min(FLIGHT_MAX_MS, FLIGHT_MIN_MS + Math.max(0, distance) * 0.04));
 }
 
 /** Point along the quadratic Bezier flight at eased progress `t`. */

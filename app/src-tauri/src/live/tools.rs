@@ -61,15 +61,28 @@ pub(super) fn same_step(a: &Value, b: &Value) -> bool {
             .all(|key| a.get(*key) == b.get(*key))
 }
 
-/// True when an `act` report stopped (failure, hard stop, "Your turn", Esc, mouse take-back or blocked action).
+/// True when an `act` report stopped for a user stop or hard stop (mouse take-back, Esc/cancel,
+/// "Your turn", password, CAPTCHA, card, UAC). Generic "Not done: stopped." or transient step
+/// failures (e.g. target_lost or a superseded call) do not clear an open goal.
 pub(super) fn report_stopped_goal(report: &str) -> bool {
-    if report_failed(report) {
-        return true;
-    }
     let lower = report.to_ascii_lowercase();
-    ["stopped", "your turn", "took over", "moved the mouse", "user cancelled", "captcha", "card", "administrator", "uac"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "your turn",
+        "hard stop",
+        "took over",
+        "moved the mouse",
+        "user cancelled",
+        "user canceled",
+        "pressed esc",
+        "password",
+        "captcha",
+        "card",
+        "payment",
+        "administrator",
+        "uac",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Parsed command for the Live `goal` tool.
@@ -139,6 +152,7 @@ pub(super) async fn handle_tool_calls(
     force_speech: &Arc<AtomicBool>,
     no_action: &Arc<StdMutex<NoActionGuard>>,
     goal_guard: &Arc<StdMutex<GoalGuard>>,
+    act_lock: &Arc<tokio::sync::Mutex<()>>,
     goal: &str,
 ) {
     let mut responses = Vec::new();
@@ -193,12 +207,16 @@ pub(super) async fn handle_tool_calls(
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
                 let task_goal_guard = goal_guard.clone();
+                let task_act_lock = act_lock.clone();
                 let task_goal = goal.to_string();
                 let brain_ms = crate::lock_recovering(&task_stats)
                     .timing
                     .last_input_at
                     .map(crate::turns::elapsed_ms);
                 let handle = tokio::spawn(async move {
+                    // Serialize overlapping act calls so two calls never fight over the single acting lock
+                    // and return a spurious "Not done: stopped." to the goal guard.
+                    let _act_guard = task_act_lock.lock().await;
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();
                     let cancel_flag = task_cancel.clone();
@@ -209,6 +227,9 @@ pub(super) async fn handle_tool_calls(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
+                    if !live() {
+                        return;
+                    }
                     let result = crate::act::call_with_goal(&steps, &task_goal, live, &hands).await;
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch || task_stop.load(Ordering::Acquire) {
                         if crate::lock_recovering(&task_goal_guard).clear() {
@@ -547,7 +568,38 @@ mod tests {
         assert!(report_stopped_goal("Stopped before step 2: your turn."));
         assert!(report_stopped_goal("Hard stop — password field."));
         assert!(report_stopped_goal("Stopped because user took over."));
+        assert!(report_stopped_goal("Stopped: you moved the mouse, so Charlie stopped."));
+        assert!(report_stopped_goal("Stopped: user cancelled."));
+        assert!(!report_stopped_goal("Not done: stopped."), "superseded or generic stop must not clear an open goal");
+        assert!(!report_stopped_goal("Step 1 failed: target_lost"), "transient step failure must not clear an open goal");
         assert!(!report_stopped_goal("Step 1 pressed left [12 ms]."));
+    }
+
+    #[test]
+    fn act_lock_serializes_overlapping_calls_without_dropping_either() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let active = Arc::new(AtomicU64::new(0));
+            let max_active = Arc::new(AtomicU64::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let lock = lock.clone();
+                let active = active.clone();
+                let max_active = max_active.clone();
+                handles.push(tokio::spawn(async move {
+                    let _guard = lock.lock().await;
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_active.fetch_max(now, Ordering::AcqRel);
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }));
+            }
+            for handle in handles {
+                handle.await.unwrap();
+            }
+            assert_eq!(max_active.load(Ordering::Acquire), 1, "overlapping act calls must run one at a time");
+        });
     }
 }
 

@@ -15,7 +15,7 @@ import { Onboarding } from "../onboarding/Onboarding";
 import { OVERLAY_STYLE } from "../companion/overlay";
 import { Settings } from "../settings/Settings";
 import type { PageId } from "../settings/settingsModel";
-import { applyGlass, applyTheme } from "../ui/themeMode";
+import { applyAmbient, applyGlass, applyTheme, ambientTintHtml } from "../ui/themeMode";
 import { installMock } from "./mock";
 
 const params = new URLSearchParams(window.location.search);
@@ -49,6 +49,8 @@ const SAMPLE_COVER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 </svg>`;
 const SAMPLE_COVER = `data:image/svg+xml,${encodeURIComponent(SAMPLE_COVER_SVG)}`;
 const previewCover = (): string | null => (params.get("cover") === "none" ? null : SAMPLE_COVER);
+const ambientEnabled = params.get("ambient") === "true";
+applyAmbient(ambientEnabled, previewCover());
 
 function ReplayChrome() {
   return (
@@ -97,7 +99,8 @@ function SettingsScene() {
       <div className="pv-panel-hang">
         <span className="pv-shoulder left" aria-hidden="true" />
         <span className="pv-shoulder right" aria-hidden="true" />
-        <div className="pv-settings-shell">
+        <div className="pv-settings-shell" data-ambient={ambientEnabled ? "on" : "off"}>
+          {ambientEnabled && <div dangerouslySetInnerHTML={{ __html: ambientTintHtml(true) }} />}
           <Settings initialPage={page} />
         </div>
       </div>
@@ -347,8 +350,9 @@ function PillsScene() {
         {items.map((item) => (
           <figure className="pv-pill-figure" key={item.cap}>
             <div className="pv-pill-wrap" style={{ width: item.w }}>
-              <div className="notch pv-pill-notch" data-kind={item.kind} data-surface={surface} style={{ width: item.w, height: item.h }}>
+              <div className="notch pv-pill-notch" data-kind={item.kind} data-surface={surface} data-ambient={ambientEnabled && item.kind !== "hand" ? "on" : "off"} style={{ width: item.w, height: item.h }}>
                 <div className="notch-surface">
+                  {ambientEnabled && item.kind !== "hand" && <div dangerouslySetInnerHTML={{ __html: ambientTintHtml(true) }} />}
                   <div className="notch-pill" dangerouslySetInnerHTML={{ __html: item.render.html }} />
                 </div>
               </div>
@@ -447,9 +451,10 @@ function LivepillScene() {
               <div
                 className="livepill"
                 data-surface={surface}
+                data-ambient={ambientEnabled ? "on" : "off"}
                 data-tauri-drag-region="deep"
                 style={{ width: row.width ?? 300, height: row.height }}
-                dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now, row.status ?? null, row.expanded ?? false) }}
+                dangerouslySetInnerHTML={{ __html: livePillHtml(row.listen, row.job, now, row.status ?? null, row.expanded ?? false, ambientEnabled) }}
               />
             </div>
             <figcaption style={{ fontSize: 12.5, color: "var(--ink-pFg)" }}>{row.cap}</figcaption>

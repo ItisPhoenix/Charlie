@@ -82,26 +82,56 @@ textarea:focus-visible,
   }
 }
 
-/* Glass finish: floating surfaces take a translucent graphite or paper fill with a light hairline and faint top sheen. */
+/* Glass finish: frosted translucent graphite or paper fill with inner highlight, subtle shadow and backdrop blur. */
 html[data-glass="true"] :is(.bubble, .chat) {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
   border: 1px solid var(--ink-glassBorder);
-  box-shadow: var(--ink-glassSh);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 html[data-glass="true"] .ob {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
   border: 1px solid var(--ink-glassBorder);
-  box-shadow: var(--ink-glassSh);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 html[data-glass="true"] .ob-try-pill {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 60%), var(--ink-glassBg);
   border-color: var(--ink-glassBorder);
+  box-shadow: var(--ink-glassInner);
 }
 html[data-glass="true"] :is(.ink-select-menu, .ink-model-details, .ink-voice-panel) {
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: var(--ink-glassBlur);
+  -webkit-backdrop-filter: var(--ink-glassBlur);
+}
+
+/* Shared ambient cover tint layer for surfaces outside the island (notch, pills, Settings, live pill). */
+.amb-tint {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 460ms ease;
+}
+.amb-tint.on { opacity: 1; }
+.amb-tint-art {
+  position: absolute;
+  inset: -48px;
+  background-image: var(--ambient-art, none);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: blur(42px) saturate(1.35);
+  transform: scale(1.15);
+  opacity: var(--ink-amb-opacity);
+}
+.amb-tint-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--ink-amb-scrim);
 }

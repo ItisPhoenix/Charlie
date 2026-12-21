@@ -556,13 +556,14 @@ describe("Ink foundation", () => {
   it("glass_finish_is_optional_and_uses_the_margin_notes_palette", () => {
     const tokens = read("src/ui/ink-tokens.css");
     const theme = read("src/ui/theme.css");
-    expect(tokens).toContain("--ink-glassBg: rgba(24,24,26,.72);");
-    expect(tokens).toContain("--ink-glassBorder: rgba(244,241,234,.24);");
-    expect(tokens).toContain("--ink-glassHi: rgba(255,255,255,.10);");
-    expect(tokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
+    expect(tokens).toContain("--ink-glassBg: rgba(22,22,28,.70);");
+    expect(tokens).toContain("--ink-glassBorder: rgba(244,241,234,.22);");
+    expect(tokens).toContain("--ink-glassHi: rgba(255,255,255,.16);");
+    expect(tokens).toContain("--ink-glassInner:");
+    expect(tokens).toContain("--ink-glassBlur: blur(28px) saturate(160%);");
+    expect(tokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.72\);/);
     expect(tokens).toMatch(/html\[data-theme="light"\]\[data-glass="true"\]\s*\{[^}]*--ink-pFg2: #33302b;/);
-    expect(theme).toContain("backdrop-filter: blur(22px) saturate(140%);");
-    expect(theme).not.toMatch(/saturate\((1[5-9]\d|[2-9]\d\d)%\)/);
+    expect(theme).toContain("backdrop-filter: var(--ink-glassBlur);");
   });
 
   it("rewind_card_matches_mockup", () => {

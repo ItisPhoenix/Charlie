@@ -148,6 +148,7 @@ pub(crate) fn start(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else { return };
     crate::platform::screen_capture::exclude_window_from_capture(&window);
     crate::notch::set_no_activate(&window, true);
+    let _ = window.set_always_on_top(true);
     let _ = window.hide();
 }
 
@@ -185,7 +186,7 @@ fn realtime_continuous(app: &AppHandle) -> bool {
 }
 
 fn listening_controls(runtime: &Runtime, realtime_continuous: bool) -> bool {
-    let live_listen = runtime.live_active && runtime.last_live.as_ref().is_some_and(is_always_listen);
+    let live_listen = runtime.live_active && (runtime.last_listen.is_some() || runtime.last_live.as_ref().is_some_and(is_always_listen));
     let local_listen = runtime.local_active && runtime.local_listen.is_some();
     show_controls(live_listen || local_listen, runtime.live_active, realtime_continuous)
 }
@@ -249,9 +250,12 @@ pub(crate) fn refresh(app: &AppHandle) {
             apply_reposition(&window, size);
         } else {
             place_first_show(app, &window, size);
+            let _ = window.set_always_on_top(true);
             if let Err(error) = crate::companion::show_without_focus(&window) {
                 eprintln!("charlie livepill: {error}");
             }
+            #[cfg(windows)]
+            crate::platform::topmost::reassert();
         }
         let mut runtime = crate::lock_recovering(&RUNTIME);
         runtime.shown = true;
@@ -260,6 +264,10 @@ pub(crate) fn refresh(app: &AppHandle) {
         if !was_shown {
             let _ = app.emit_to(LABEL, "livepill://visibility", true);
         }
+    } else if visible && was_shown {
+        let _ = window.set_always_on_top(true);
+        #[cfg(windows)]
+        crate::platform::topmost::reassert();
     } else if !visible && was_shown {
         let _ = window.hide();
         let mut runtime = crate::lock_recovering(&RUNTIME);
@@ -582,5 +590,20 @@ mod tests {
         apply_state(&mut local_runtime, &local);
         apply_state(&mut local_runtime, &json!({ "kind": "idle", "from": "listen" }));
         assert!(!local_runtime.local_active && local_runtime.status.is_none());
+    }
+
+    #[test]
+    fn paused_and_transient_live_states_keep_the_pill_visible() {
+        let paused = json!({ "kind": "listen", "continuous": true, "style": "always", "paused": true, "screen_paused": true, "cloud_audio": true, "from": "live" });
+        assert!(is_always_listen(&paused), "a paused always-listening state is still active listening");
+        let mut runtime = Runtime::default();
+        apply_state(&mut runtime, &paused);
+        assert!(listening_controls(&runtime, false), "paused live listening stays visible");
+        // A transient speak/status event must not hide controls while last_listen is held.
+        apply_state(&mut runtime, &json!({ "kind": "speak", "caption": "Okay", "from": "live" }));
+        assert!(listening_controls(&runtime, false), "transient non-listen live state keeps controls when last_listen exists");
+        // Only an explicit idle hides the controls.
+        apply_state(&mut runtime, &json!({ "kind": "idle", "from": "live" }));
+        assert!(!listening_controls(&runtime, false));
     }
 }

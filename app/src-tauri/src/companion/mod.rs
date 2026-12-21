@@ -713,8 +713,9 @@ pub(crate) fn emit_tick(app: &AppHandle, label: &str) {
 }
 
 /// Presents one local fast-lane report: silent tick on verified success unless the user asked a question,
-/// otherwise the short spoken/caption report (unverified clicks keep "nothing changed").
-pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report: &str, asked_question: bool) {
+/// otherwise the short caption/report. When Gemini Live owns the voice (`voiced = true`), the overlay shows
+/// the caption without invoking local Windows TTS.
+pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report: &str, asked_question: bool, voiced: bool) {
     let verified = fast_lane_verified_changed(report);
     match step_feedback(verified, asked_question, report) {
         StepFeedback::Tick => emit_tick(app, label),
@@ -727,7 +728,7 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
             let _ = app.emit_to(
                 label,
                 "companion://say",
-                Say { turn, say: spoken, draw: None, next: Vec::new(), voiced: false, hands_free: false },
+                Say { turn, say: spoken, draw: None, next: Vec::new(), voiced, hands_free: voiced },
             );
         }
     }
@@ -1357,7 +1358,7 @@ pub(crate) async fn ask_inner(
                 let local = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&typed)).await.ok().flatten();
                 match local {
                     Some(report) => {
-                        present_fast_lane(&app, &label, turn, &report, false);
+                        present_fast_lane(&app, &label, turn, &report, false, true);
                         crate::live::note_continuous(&format!("The user typed: {text}. Charlie already did it: {report} Do not do it again."));
                     }
                     None => crate::live::note_continuous(&format!("The user asks: {text}")),
@@ -1438,7 +1439,7 @@ pub(crate) async fn ask_inner(
         if let Some(local) = tauri::async_runtime::spawn_blocking(move || crate::local_command::try_run(&spoken)).await.ok().flatten() {
             let elapsed = crate::turns::elapsed_ms(started);
             let action_ms = crate::turns::elapsed_ms(request_started);
-            present_fast_lane(&app, &label, turn, &local, question_asked);
+            present_fast_lane(&app, &label, turn, &local, question_asked, using_live);
             log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
             let _ = app.emit_to(&label, "companion://say-end", turn);
             return Ok(());
@@ -1547,7 +1548,7 @@ pub(crate) async fn ask_inner(
                     if let Some(local) = local {
                         let elapsed = crate::turns::elapsed_ms(fallback_started);
                         let action_ms = crate::turns::elapsed_ms(request_started);
-                        present_fast_lane(&app, &label, turn, &local, fallback_question);
+                        present_fast_lane(&app, &label, turn, &local, fallback_question, false);
                         log_fast_lane_turn(brain_kind_of(adapter), listen_style_of(&settings), action_ms, elapsed);
                         fast_lane_logged = true;
                         Ok(())

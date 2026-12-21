@@ -14,19 +14,24 @@ import { useSaved } from "../ink/saved";
 import { Segmented } from "../ink/Segmented";
 import { Toggle } from "../ink/Toggle";
 import { CLOSED_STYLE_OPTIONS, PLACE_OPTIONS, THEME_OPTIONS } from "../settingsModel";
+import { readCachedUiPrefs, writeCachedUiPrefs } from "../settingsCache";
 
 const DOCK_MAX = 8;
 const DOCK_RESULTS = 8;
 
 export function IslandPage() {
   const markSaved = useSaved();
-  const [prefs, setPrefs] = useState<UiPrefs>(DEFAULT_PREFS);
-  const current = useRef<UiPrefs>(DEFAULT_PREFS);
+  const initialPrefs = (): UiPrefs => {
+    const cached = readCachedUiPrefs();
+    return cached ? { ...DEFAULT_PREFS, ...cached } : DEFAULT_PREFS;
+  };
+  const [prefs, setPrefs] = useState<UiPrefs>(initialPrefs);
+  const current = useRef<UiPrefs>(prefs);
   const [pinned, setPinned] = useState<string[]>([]);
   const [installed, setInstalled] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
-  const loaded = useRef(false);
+  const loaded = useRef(readCachedUiPrefs() !== null);
 
   useEffect(() => {
     let alive = true;
@@ -36,6 +41,7 @@ export function IslandPage() {
         const next = { ...DEFAULT_PREFS, ...saved };
         current.current = next;
         setPrefs(next);
+        writeCachedUiPrefs(next);
         applyTheme(next.theme);
         applyGlass(next.glassNotch);
         loaded.current = true;
@@ -66,6 +72,7 @@ export function IslandPage() {
     const next = { ...current.current, ...patch };
     current.current = next;
     setPrefs(next);
+    writeCachedUiPrefs(next);
     applyTheme(next.theme);
     applyGlass(next.glassNotch);
     setError("");
@@ -104,7 +111,7 @@ export function IslandPage() {
       <Group title="Look">
         <Segmented label="Closed style" value={prefs.closedStyle} options={CLOSED_STYLE_OPTIONS} onChange={(next) => changePrefs({ closedStyle: next as UiPrefs["closedStyle"] })} />
         <Toggle label="Glass" checked={prefs.glassNotch} onChange={(glassNotch) => changePrefs({ glassNotch })} />
-        <Toggle label="Ambient art" checked={prefs.ambientArt} onChange={(ambientArt) => changePrefs({ ambientArt })} />
+        <Toggle label="Ambient mode" checked={prefs.ambientArt} onChange={(ambientArt) => changePrefs({ ambientArt })} />
         <Toggle label="Bigger player when music plays" checked={prefs.expandPlayer} onChange={(expandPlayer) => changePrefs({ expandPlayer })} />
       </Group>
       <Group title="Theme">

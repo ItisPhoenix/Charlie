@@ -35,6 +35,13 @@ import { useSaved } from "./saved";
 import { Segmented } from "./Segmented";
 import { Select } from "./Select";
 import { StatusChip, type ConnectionState } from "./StatusChip";
+import {
+  notifyBrainChanged,
+  readCachedBrainSettings,
+  readCachedConnection,
+  writeCachedBrainSettings,
+  writeCachedConnection,
+} from "../settingsCache";
 
 type TextKind = "local" | "cloud" | "cli";
 type BrainSection = "live" | "classic";
@@ -88,6 +95,16 @@ interface BrainFields {
 
 const snapshotOf = (fields: BrainFields): string => JSON.stringify(fields);
 
+const liveConfigKey = (model: string, hasKey: boolean): string => `live:${model.trim()}:${hasKey ? "1" : "0"}`;
+const brainConfigKey = (
+  kind: TextKind,
+  url: string,
+  model: string,
+  cliProvider: CliProviderId,
+  cliModel: string,
+  hasKey: boolean,
+): string => (kind === "cli" ? `cli:${cliProvider}:${cliModel.trim()}` : `${kind}:${url.trim()}:${model.trim()}:${hasKey ? "1" : "0"}`);
+
 const LIVE_VOICES = [
   "Zephyr",
   "Puck",
@@ -133,41 +150,61 @@ function normalizeCliProvider(raw: string): CliProviderId {
 /** One Brain form for Settings and the welcome card, saving every change in place. */
 export function BrainForm({ variant = "settings" }: { variant?: "settings" | "welcome" }) {
   const markSaved = useSaved();
+  const [cachedBrain, setCachedBrain] = useState<BrainSettingsView | null>(() => readCachedBrainSettings());
+  const cachedBrainRef = useRef<BrainSettingsView | null>(cachedBrain);
+  const initialLiveOn = cachedBrain?.brain_kind === "gemini_live";
+  const initialBackup = cachedBrain?.backup_brain;
+  const initialTextKind: TextKind = initialLiveOn
+    ? initialBackup === "cloud" || initialBackup === "cli" || initialBackup === "local"
+      ? initialBackup
+      : "local"
+    : cachedBrain?.brain_kind === "cloud" || cachedBrain?.brain_kind === "cli"
+      ? cachedBrain.brain_kind
+      : "local";
+  const initialUrl = cachedBrain?.base_url || LOCAL_APP_URLS.lmstudio;
+  const initialCli = normalizeCliProvider(cachedBrain?.provider ?? "codex");
+
   const [section, setSection] = useState<BrainSection>(() => readLastSection());
-  const [liveOn, setLiveOn] = useState(false);
+  const [liveOn, setLiveOn] = useState(() => initialLiveOn);
   const [liveProvider, setLiveProvider] = useState<string>(LIVE_PROVIDERS[0].value);
-  const [textKind, setTextKind] = useState<TextKind>("local");
-  const [app, setApp] = useState<"lmstudio" | "ollama" | "other">("lmstudio");
+  const [textKind, setTextKind] = useState<TextKind>(() => initialTextKind);
+  const [app, setApp] = useState<"lmstudio" | "ollama" | "other">(() => localAppFrom(cachedBrain?.provider_id ?? "", initialUrl));
   const [providers, setProviders] = useState<ModelProvider[]>([]);
-  const [providerId, setProviderId] = useState("lmstudio");
-  const [url, setUrl] = useState(LOCAL_APP_URLS.lmstudio);
-  const [model, setModel] = useState("");
-  const [models, setModels] = useState<string[]>([]);
+  const [providerId, setProviderId] = useState(() => cachedBrain?.provider_id || "lmstudio");
+  const [url, setUrl] = useState(() => initialUrl);
+  const [model, setModel] = useState(() => cachedBrain?.model ?? "");
+  const [models, setModels] = useState<string[]>(() => (cachedBrain?.model ? [cachedBrain.model] : []));
   const [key, setKey] = useState("");
-  const [hasKey, setHasKey] = useState(false);
-  const [keyTail, setKeyTail] = useState<string | null>(null);
-  const [keyTails, setKeyTails] = useState<Record<string, string>>({});
+  const [hasKey, setHasKey] = useState(() => Boolean(cachedBrain?.has_key));
+  const [keyTail, setKeyTail] = useState<string | null>(() => cachedBrain?.key_tail ?? null);
+  const [keyTails, setKeyTails] = useState<Record<string, string>>(() => ({ ...(cachedBrain?.key_tails ?? {}) }));
   const [liveKey, setLiveKey] = useState("");
-  const [hasLiveKey, setHasLiveKey] = useState(false);
-  const [liveKeyTail, setLiveKeyTail] = useState<string | null>(null);
-  const [liveModel, setLiveModel] = useState("");
-  const [liveModels, setLiveModels] = useState<string[]>([]);
-  const [cliProvider, setCliProvider] = useState<CliProviderId>("codex");
-  const [cliModel, setCliModel] = useState("");
+  const [hasLiveKey, setHasLiveKey] = useState(() => Boolean(cachedBrain?.has_live_key));
+  const [liveKeyTail, setLiveKeyTail] = useState<string | null>(() => cachedBrain?.live_key_tail ?? null);
+  const [liveModel, setLiveModel] = useState(() => cachedBrain?.live_model ?? "");
+  const [liveModels, setLiveModels] = useState<string[]>(() => (cachedBrain?.live_model ? [cachedBrain.live_model] : []));
+  const [cliProvider, setCliProvider] = useState<CliProviderId>(() => initialCli);
+  const [cliModel, setCliModel] = useState(() => cachedBrain?.cli_model ?? "");
   const [cliModelOptions, setCliModelOptions] = useState<CliModelOption[]>([]);
   const [installedClis, setInstalledClis] = useState<CliProviderId[]>([]);
-  const [listen, setListen] = useState<"hold" | "wake" | "always">("hold");
-  const [liveVoice, setLiveVoice] = useState("");
-  const [liveEchoTailMs, setLiveEchoTailMs] = useState(600);
-  const [liveSilenceMs, setLiveSilenceMs] = useState(700);
-  const [liveSensitivity, setLiveSensitivity] = useState("low");
-  const [liveScreen, setLiveScreen] = useState("frames");
-  const [audioOutput, setAudioOutput] = useState("auto");
-  const [delegateHermes, setDelegateHermes] = useState(false);
-  const [pointerUrl, setPointerUrl] = useState("");
-  const [pointerModel, setPointerModel] = useState("");
-  const [liveStatus, setLiveStatus] = useState<ConnectionState>({ kind: "not_set" });
-  const [brainStatus, setBrainStatus] = useState<ConnectionState>({ kind: "not_set" });
+  const [listen, setListen] = useState<"hold" | "wake" | "always">(() => cachedBrain?.listen ?? "hold");
+  const [liveVoice, setLiveVoice] = useState(() => cachedBrain?.live_voice ?? "");
+  const [liveEchoTailMs, setLiveEchoTailMs] = useState(() => cachedBrain?.live_echo_tail_ms ?? 600);
+  const [liveSilenceMs, setLiveSilenceMs] = useState(() => cachedBrain?.live_silence_ms ?? 700);
+  const [liveSensitivity, setLiveSensitivity] = useState(() => cachedBrain?.live_sensitivity ?? "low");
+  const [liveScreen, setLiveScreen] = useState(() => cachedBrain?.live_screen ?? "frames");
+  const [audioOutput, setAudioOutput] = useState(() => cachedBrain?.audio_output ?? "auto");
+  const [delegateHermes, setDelegateHermes] = useState(() => Boolean(cachedBrain?.delegate_hermes));
+  const [pointerUrl, setPointerUrl] = useState(() => cachedBrain?.pointer_url ?? "");
+  const [pointerModel, setPointerModel] = useState(() => cachedBrain?.pointer_model ?? "");
+  const [liveStatus, setLiveStatus] = useState<ConnectionState>(() => {
+    if (!cachedBrain) return { kind: "not_set" };
+    return readCachedConnection(liveConfigKey(cachedBrain.live_model, cachedBrain.has_live_key)) ?? { kind: "not_set" };
+  });
+  const [brainStatus, setBrainStatus] = useState<ConnectionState>(() => {
+    if (!cachedBrain) return { kind: "not_set" };
+    return readCachedConnection(brainConfigKey(initialTextKind, initialUrl, cachedBrain.model, initialCli, cachedBrain.cli_model, cachedBrain.has_key)) ?? { kind: "not_set" };
+  });
   const [account, setAccount] = useState<Account | null>(null);
   const [signing, setSigning] = useState(false);
   const [busy, setBusy] = useState<"models" | "live" | "cliModels" | null>(null);
@@ -208,14 +245,16 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setLiveModels(list);
       const picked = currentModel || list[0] || "";
       if (!currentModel && list[0]) setLiveModel(list[0]);
-      if (list.length === 0) {
-        setLiveStatus({ kind: "error", message: "No Gemini Live models were found." });
-      } else {
-        setLiveStatus({ kind: "connected", label: picked || undefined, ms });
-      }
+      const result: ConnectionState = list.length === 0
+        ? { kind: "error", message: "No Gemini Live models were found." }
+        : { kind: "connected", label: picked || undefined, ms };
+      setLiveStatus(result);
+      writeCachedConnection(liveConfigKey(picked, hasSavedKey || Boolean(cleanKey)), result);
     } catch (error_) {
       if (seq !== liveCheckSeq.current) return;
-      setLiveStatus({ kind: "error", message: errorMessage(error_, "Couldn't reach Gemini Live.") });
+      const result: ConnectionState = { kind: "error", message: errorMessage(error_, "Couldn't reach Gemini Live.") };
+      setLiveStatus(result);
+      writeCachedConnection(liveConfigKey(currentModel, hasSavedKey || Boolean(cleanKey)), result);
     }
   }, []);
 
@@ -230,17 +269,20 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         return;
       }
       setBrainStatus({ kind: "checking" });
+      const cfgKey = brainConfigKey(kind, opts.url, opts.model, opts.cliProvider, opts.cliModel, opts.hasKey);
       try {
         const result = await invoke<Ping>("cli_ping", { provider: opts.cliProvider });
         if (seq !== brainCheckSeq.current) return;
-        if (result.ok) {
-          setBrainStatus({ kind: "connected", label: opts.cliModel || cliAppName(opts.cliProvider), ms: result.ms });
-        } else {
-          setBrainStatus({ kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't reach that app.") });
-        }
+        const next: ConnectionState = result.ok
+          ? { kind: "connected", label: opts.cliModel || cliAppName(opts.cliProvider), ms: result.ms }
+          : { kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't reach that app.") };
+        setBrainStatus(next);
+        writeCachedConnection(cfgKey, next);
       } catch (error_) {
         if (seq !== brainCheckSeq.current) return;
-        setBrainStatus({ kind: "error", message: errorMessage(error_, "Couldn't reach that app.") });
+        const next: ConnectionState = { kind: "error", message: errorMessage(error_, "Couldn't reach that app.") };
+        setBrainStatus(next);
+        writeCachedConnection(cfgKey, next);
       }
       return;
     }
@@ -250,18 +292,21 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setBrainStatus({ kind: "not_set" });
       return;
     }
+    const cfgKey = brainConfigKey(kind, opts.url, opts.model, opts.cliProvider, opts.cliModel, opts.hasKey || Boolean(cleanKey));
     setBrainStatus({ kind: "checking" });
     try {
       const result = await invoke<Ping>("brain_ping", { baseUrl: opts.url, key: cleanKey || null, model: opts.model });
       if (seq !== brainCheckSeq.current) return;
-      if (result.ok) {
-        setBrainStatus({ kind: "connected", label: opts.model || undefined, ms: result.ms });
-      } else {
-        setBrainStatus({ kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't connect.") });
-      }
+      const next: ConnectionState = result.ok
+        ? { kind: "connected", label: opts.model || undefined, ms: result.ms }
+        : { kind: "error", message: errorMessage(result.error ?? "Test failed.", "Couldn't connect.") };
+      setBrainStatus(next);
+      writeCachedConnection(cfgKey, next);
     } catch (error_) {
       if (seq !== brainCheckSeq.current) return;
-      setBrainStatus({ kind: "error", message: errorMessage(error_, "Couldn't connect.") });
+      const next: ConnectionState = { kind: "error", message: errorMessage(error_, "Couldn't connect.") };
+      setBrainStatus(next);
+      writeCachedConnection(cfgKey, next);
     }
   }, []);
 
@@ -363,23 +408,18 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setPointerUrl(fields.pointerUrl);
         setPointerModel(fields.pointerModel);
         savedSnapshot.current = snapshotOf(fields);
+        prevSavedRef.current = fields;
+        cachedBrainRef.current = view;
+        setCachedBrain(view);
+        writeCachedBrainSettings(view);
         loaded.current = true;
 
         if (loadedTextKind === "cli") {
           void loadCliModels(loadedCli);
         }
-        if (loadedLiveOn) {
-          void checkLive("", view.has_live_key, view.live_model);
-        }
-        void checkBrain(loadedTextKind, {
-          url: base,
-          key: "",
-          hasKey: view.has_key,
-          model: view.model,
-          cliProvider: loadedCli,
-          cliModel: view.cli_model,
-          accountConnected: Boolean(selectedAccount?.connected),
-        });
+        // Never auto-test on page open; show the last cached result for the current config if known.
+        setLiveStatus(readCachedConnection(liveConfigKey(view.live_model, view.has_live_key)) ?? { kind: "not_set" });
+        setBrainStatus(readCachedConnection(brainConfigKey(loadedTextKind, base, view.model, loadedCli, view.cli_model, view.has_key)) ?? { kind: "not_set" });
       } catch (error_) {
         if (alive) setError(String(error_));
       }
@@ -478,8 +518,67 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             setHasLiveKey(true);
             setLiveKeyTail(typedLive.slice(-3));
           }
+          const savedView = cachedBrainRef.current;
+          if (savedView) {
+            const updatedView: BrainSettingsView = {
+              ...savedView,
+              brain_kind: next.liveOn ? "gemini_live" : next.textKind,
+              base_url: savedBase,
+              model: next.model,
+              live_model: next.liveModel,
+              provider: next.provider,
+              cli_model: next.cliModel,
+              provider_id: next.providerId,
+              backup_brain: next.liveOn ? next.textKind : null,
+              listen: next.listen,
+              live_voice: next.liveVoice,
+              live_echo_tail_ms: next.liveEchoTailMs,
+              live_silence_ms: next.liveSilenceMs,
+              live_sensitivity: next.liveSensitivity,
+              live_screen: next.liveScreen,
+              audio_output: next.audioOutput,
+              delegate_hermes: next.delegateHermes,
+              has_key: typedKey ? true : hasKey,
+              has_live_key: typedLive ? true : hasLiveKey,
+            };
+            cachedBrainRef.current = updatedView;
+            setCachedBrain(updatedView);
+            writeCachedBrainSettings(updatedView);
+          }
+          notifyBrainChanged(next.liveOn ? "gemini_live" : next.textKind);
           setError("");
           markSaved();
+
+          // Re-test only after the user explicitly changes and saves a key, address or model (debounced).
+          const prevParsed = prevSavedRef.current;
+          const brainKeyUrlModelChanged = prevParsed
+            && (prevParsed.key !== next.key || prevParsed.baseUrl !== next.baseUrl || prevParsed.model !== next.model || prevParsed.cliModel !== next.cliModel);
+          if (brainKeyUrlModelChanged) {
+            brainCheckSeq.current += 1;
+            window.clearTimeout(recheckBrainTimer.current);
+            recheckBrainTimer.current = window.setTimeout(() => {
+              void checkBrain(next.textKind, {
+                url: savedBase,
+                key: next.key,
+                hasKey: Boolean(typedKey) || hasKey,
+                model: next.model,
+                cliProvider: next.provider === "compatible" ? cliProvider : next.provider,
+                cliModel: next.cliModel,
+                accountConnected: Boolean(account?.connected),
+              });
+            }, RECHECK_DEBOUNCE_MS);
+          }
+          const liveKeyModelChanged = prevParsed
+            && next.liveOn
+            && (prevParsed.liveKey !== next.liveKey || prevParsed.liveModel !== next.liveModel);
+          if (liveKeyModelChanged) {
+            liveCheckSeq.current += 1;
+            window.clearTimeout(recheckLiveTimer.current);
+            recheckLiveTimer.current = window.setTimeout(() => {
+              void checkLive(next.liveKey, Boolean(typedLive) || hasLiveKey, next.liveModel);
+            }, RECHECK_DEBOUNCE_MS);
+          }
+          prevSavedRef.current = next;
         },
         (error_: unknown) => setError(String(error_)),
       );
@@ -489,35 +588,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, model, liveOn, textKind, liveModel, key, liveKey, providerId, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
 
-  // Debounced auto-recheck for Classic brain config changes.
-  useEffect(() => {
-    if (!loaded.current) return;
-    brainCheckSeq.current += 1;
-    window.clearTimeout(recheckBrainTimer.current);
-    recheckBrainTimer.current = window.setTimeout(() => {
-      void checkBrain(textKind, {
-        url,
-        key,
-        hasKey,
-        model,
-        cliProvider,
-        cliModel,
-        accountConnected: Boolean(account?.connected),
-      });
-    }, RECHECK_DEBOUNCE_MS);
-    return () => window.clearTimeout(recheckBrainTimer.current);
-  }, [textKind, url, key, hasKey, model, cliProvider, cliModel, account?.connected, checkBrain]);
-
-  // Debounced auto-recheck for Live config changes.
-  useEffect(() => {
-    if (!loaded.current || !liveOn) return;
-    liveCheckSeq.current += 1;
-    window.clearTimeout(recheckLiveTimer.current);
-    recheckLiveTimer.current = window.setTimeout(() => {
-      void checkLive(liveKey, hasLiveKey, liveModel);
-    }, RECHECK_DEBOUNCE_MS);
-    return () => window.clearTimeout(recheckLiveTimer.current);
-  }, [liveOn, liveKey, hasLiveKey, liveModel, checkLive]);
+  const prevSavedRef = useRef<BrainFields | null>(null);
 
   useEffect(
     () => () => {
@@ -556,19 +627,19 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         ? `cli:${cliProvider}`
         : `cloud:${providerById(cloudProviders, providerId) ? providerId : CUSTOM_PROVIDER}`;
 
-  const clearBrainStatus = (): void => {
+  const showCachedBrainStatus = (kind: TextKind, nextUrl: string, nextModel: string, nextCli: CliProviderId, nextCliModel: string, nextHasKey: boolean): void => {
     brainCheckSeq.current += 1;
     window.clearTimeout(recheckBrainTimer.current);
-    setBrainStatus({ kind: "checking" });
+    setBrainStatus(readCachedConnection(brainConfigKey(kind, nextUrl, nextModel, nextCli, nextCliModel, nextHasKey)) ?? { kind: "not_set" });
   };
 
   const pickSource = (next: string): void => {
     setError("");
     const [group, id] = next.split(":");
     if (!group || !id) return;
-    clearBrainStatus();
     if (group === "local") {
       const nextApp = id === "ollama" ? "ollama" : id === "other" ? "other" : "lmstudio";
+      const nextUrl = nextApp === "other" ? url : LOCAL_APP_URLS[nextApp] ?? "";
       setTextKind("local");
       setApp(nextApp);
       setKey("");
@@ -578,10 +649,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setProviderId(CUSTOM_PROVIDER);
       } else {
         setProviderId(nextApp);
-        setUrl(LOCAL_APP_URLS[nextApp] ?? "");
+        setUrl(nextUrl);
       }
       setModels([]);
       setModel("");
+      showCachedBrainStatus("local", nextUrl, "", cliProvider, cliModel, false);
       return;
     }
     if (group === "cloud") {
@@ -593,6 +665,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         const savedTail = orig ? keyTails[orig] ?? null : null;
         setHasKey(Boolean(savedTail));
         setKeyTail(savedTail);
+        showCachedBrainStatus("cloud", url, model, cliProvider, cliModel, Boolean(savedTail));
         return;
       }
       const picked = providerById(cloudProviders, id);
@@ -605,6 +678,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       const savedTail = orig ? keyTails[orig] ?? null : null;
       setHasKey(Boolean(savedTail));
       setKeyTail(savedTail);
+      showCachedBrainStatus("cloud", picked.baseUrl, "", cliProvider, cliModel, Boolean(savedTail));
       return;
     }
     if (group === "cli" && isCliProviderId(id)) {
@@ -612,22 +686,13 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       setCliProvider(id);
       setCliModelOptions([]);
       void loadCliModels(id);
+      showCachedBrainStatus("cli", url, model, id, cliModel, false);
       void invoke<Account>("brain_cli_account", { provider: id }).then(
         (found) => {
           setAccount(found);
-          void checkBrain("cli", {
-            url,
-            key,
-            hasKey,
-            model,
-            cliProvider: id,
-            cliModel,
-            accountConnected: found.connected,
-          });
         },
         () => {
           setAccount(null);
-          setBrainStatus({ kind: "not_set" });
         },
       );
     }
@@ -728,8 +793,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               onClick={() => {
                 const next = !liveOn;
                 setLiveOn(next);
-                if (next) void checkLive(liveKey, hasLiveKey, liveModel);
-                else setLiveStatus({ kind: "not_set" });
+                if (next) {
+                  setLiveStatus(readCachedConnection(liveConfigKey(liveModel, hasLiveKey)) ?? { kind: "not_set" });
+                } else {
+                  setLiveStatus({ kind: "not_set" });
+                }
               }}
             >
               <span className="ink-knob" aria-hidden="true" />

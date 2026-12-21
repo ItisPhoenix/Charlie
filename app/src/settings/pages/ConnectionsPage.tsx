@@ -18,8 +18,11 @@ import {
   savedKeyPlaceholder,
   splitTags,
 } from "../settingsModel";
+import { readCachedConnection, writeCachedConnection } from "../settingsCache";
 
-const RECHECK_DEBOUNCE_MS = 800;
+const tinyfishConfigKey = (connected: boolean): string => `tinyfish:${connected ? "1" : "0"}`;
+const hermesConfigKey = (url: string, configured: boolean): string => `hermes:${url.trim()}:${configured ? "1" : "0"}`;
+const hindsightConfigKey = (address: string, bank: string, hasKey: boolean): string => `hindsight:${address.trim()}:${bank.trim()}:${hasKey ? "1" : "0"}`;
 
 type TinyfishStatus = { connected: boolean; key_tail?: string | null };
 type TinyfishTest = { ok: boolean; ms: number; error?: string };
@@ -120,9 +123,6 @@ export function ConnectionsPage() {
   const tinyfishSeq = useRef(0);
   const hermesSeq = useRef(0);
   const hindsightSeq = useRef(0);
-  const tinyfishTimer = useRef(0);
-  const hermesTimer = useRef(0);
-  const hindsightTimer = useRef(0);
 
   const applyHindsight = useCallback((saved: HindsightStatus): void => {
     const settings = { ...HINDSIGHT_DEFAULTS, ...(saved.settings ?? {}) };
@@ -153,21 +153,7 @@ export function ConnectionsPage() {
         if (!alive) return;
         setTinyfish(saved);
         loadedTinyfish.current = true;
-        if (saved.connected) {
-          const seq = ++tinyfishSeq.current;
-          setTinyfishChip({ kind: "checking" });
-          void invoke<TinyfishTest>("tinyfish_test", { key: null }).then(
-            (result) => {
-              if (!alive || seq !== tinyfishSeq.current) return;
-              setTinyfishChip(result.ok ? { kind: "connected", ms: result.ms } : { kind: "error", message: errorText(result.error ?? "Test failed.", "Couldn't reach TinyFish.") });
-            },
-            (error_: unknown) => {
-              if (alive && seq === tinyfishSeq.current) setTinyfishChip({ kind: "error", message: errorText(error_, "Couldn't reach TinyFish.") });
-            },
-          );
-        } else {
-          setTinyfishChip({ kind: "not_set" });
-        }
+        setTinyfishChip(saved.connected ? (readCachedConnection(tinyfishConfigKey(true)) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
@@ -177,22 +163,7 @@ export function ConnectionsPage() {
         setHermes(saved);
         setHermesUrl(saved.url ?? "");
         loadedHermes.current = true;
-        if (saved.configured) {
-          const seq = ++hermesSeq.current;
-          setHermesChip({ kind: "checking" });
-          void invoke<HermesStatus>("hermes_test").then(
-            (tested) => {
-              if (!alive || seq !== hermesSeq.current) return;
-              setHermes(tested);
-              setHermesChip({ kind: "connected", ms: tested.ms });
-            },
-            (error_: unknown) => {
-              if (alive && seq === hermesSeq.current) setHermesChip({ kind: "error", message: errorText(error_, "Couldn't reach Hermes.") });
-            },
-          );
-        } else {
-          setHermesChip({ kind: "not_set" });
-        }
+        setHermesChip(saved.configured ? (readCachedConnection(hermesConfigKey(saved.url ?? "", true)) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
@@ -201,30 +172,13 @@ export function ConnectionsPage() {
         if (!alive) return;
         applyHindsight(saved);
         loadedHindsight.current = true;
-        if (saved.connected || saved.key_saved) {
-          const seq = ++hindsightSeq.current;
-          setHindsightChip({ kind: "checking" });
-          void invoke<HindsightStatus>("hindsight_test").then(
-            (tested) => {
-              if (!alive || seq !== hindsightSeq.current) return;
-              applyHindsight(tested);
-              setHindsightChip({ kind: "connected", ms: tested.ms });
-            },
-            (error_: unknown) => {
-              if (alive && seq === hindsightSeq.current) setHindsightChip({ kind: "error", message: errorText(error_, "Couldn't reach Hindsight.") });
-            },
-          );
-        } else {
-          setHindsightChip({ kind: "not_set" });
-        }
+        const active = Boolean(saved.connected || saved.key_saved);
+        setHindsightChip(active ? (readCachedConnection(hindsightConfigKey(saved.endpoint ?? "", saved.bank ?? "", Boolean(saved.key_saved))) ?? { kind: "not_set" }) : { kind: "not_set" });
       },
       () => undefined,
     );
     return () => {
       alive = false;
-      window.clearTimeout(tinyfishTimer.current);
-      window.clearTimeout(hermesTimer.current);
-      window.clearTimeout(hindsightTimer.current);
     };
   }, [applyHindsight]);
 
@@ -248,13 +202,17 @@ export function ConnectionsPage() {
     try {
       const result = await invoke<TinyfishTest>("tinyfish_test", { key: keyOverride ?? (tinyfishKey.trim() || null) });
       if (seq !== tinyfishSeq.current) return;
-      setTinyfishChip(result.ok ? { kind: "connected", ms: result.ms } : { kind: "error", message: errorText(result.error ?? "Test failed.", "Couldn't reach TinyFish.") });
+      const next: ConnectionState = result.ok ? { kind: "connected", ms: result.ms } : { kind: "error", message: errorText(result.error ?? "Test failed.", "Couldn't reach TinyFish.") };
+      setTinyfishChip(next);
+      writeCachedConnection(tinyfishConfigKey(Boolean(tinyfish?.connected || keyOverride || tinyfishKey.trim())), next);
     } catch (error) {
       if (seq !== tinyfishSeq.current) return;
       setTinyfishNote(String(error));
-      setTinyfishChip({ kind: "error", message: errorText(error, "Couldn't reach TinyFish.") });
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach TinyFish.") };
+      setTinyfishChip(next);
+      writeCachedConnection(tinyfishConfigKey(Boolean(tinyfish?.connected || keyOverride || tinyfishKey.trim())), next);
     }
-  }, [tinyfishKey]);
+  }, [tinyfishKey, tinyfish]);
 
   const saveTinyfish = async (): Promise<void> => {
     const key = tinyfishKey.trim();
@@ -286,17 +244,22 @@ export function ConnectionsPage() {
     const seq = ++hermesSeq.current;
     setHermesNote("");
     setHermesChip({ kind: "checking" });
+    const cfgKey = hermesConfigKey(hermesUrl, Boolean(hermes?.configured));
     try {
       const saved = await invoke<HermesStatus>("hermes_test");
       if (seq !== hermesSeq.current) return;
       setHermes(saved);
-      setHermesChip({ kind: "connected", ms: saved.ms });
+      const next: ConnectionState = { kind: "connected", ms: saved.ms };
+      setHermesChip(next);
+      writeCachedConnection(hermesConfigKey(saved.url ?? hermesUrl, true), next);
     } catch (error) {
       if (seq !== hermesSeq.current) return;
       setHermesNote(String(error));
-      setHermesChip({ kind: "error", message: errorText(error, "Couldn't reach Hermes.") });
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach Hermes.") };
+      setHermesChip(next);
+      writeCachedConnection(cfgKey, next);
     }
-  }, []);
+  }, [hermesUrl, hermes]);
 
   const saveHermes = async (): Promise<void> => {
     setHermesNote("");
@@ -334,49 +297,24 @@ export function ConnectionsPage() {
     const seq = ++hindsightSeq.current;
     setHindsightNote("");
     setHindsightChip({ kind: "checking" });
+    const cfgKey = hindsightConfigKey(hindsightEndpoint, hindsightBank, Boolean(hindsight?.key_saved));
     try {
       const saved = await invoke<HindsightStatus>("hindsight_test");
       if (seq !== hindsightSeq.current) return;
       applyHindsight(saved);
-      setHindsightChip({ kind: "connected", ms: saved.ms });
+      const next: ConnectionState = { kind: "connected", ms: saved.ms };
+      setHindsightChip(next);
+      writeCachedConnection(hindsightConfigKey(saved.endpoint ?? hindsightEndpoint, saved.bank ?? hindsightBank, Boolean(saved.key_saved)), next);
     } catch (error) {
       if (seq !== hindsightSeq.current) return;
       setHindsightNote(String(error));
-      setHindsightChip({ kind: "error", message: errorText(error, "Couldn't reach Hindsight.") });
+      const next: ConnectionState = { kind: "error", message: errorText(error, "Couldn't reach Hindsight.") };
+      setHindsightChip(next);
+      writeCachedConnection(cfgKey, next);
     }
-  }, [applyHindsight]);
+  }, [applyHindsight, hindsightEndpoint, hindsightBank, hindsight]);
 
-  // Debounced auto-recheck when TinyFish, Hermes or Hindsight config changes.
-  useEffect(() => {
-    if (!loadedTinyfish.current) return;
-    tinyfishSeq.current += 1;
-    window.clearTimeout(tinyfishTimer.current);
-    if (!tinyfishKey.trim() && !tinyfish?.connected) return;
-    tinyfishTimer.current = window.setTimeout(() => {
-      void testTinyfish();
-    }, RECHECK_DEBOUNCE_MS);
-    return () => window.clearTimeout(tinyfishTimer.current);
-  }, [tinyfishKey, tinyfish?.connected, testTinyfish]);
-
-  useEffect(() => {
-    if (!loadedHermes.current || !delegate || !hermes?.configured) return;
-    hermesSeq.current += 1;
-    window.clearTimeout(hermesTimer.current);
-    hermesTimer.current = window.setTimeout(() => {
-      void testHermes();
-    }, RECHECK_DEBOUNCE_MS);
-    return () => window.clearTimeout(hermesTimer.current);
-  }, [delegate, hermesUrl, hermesKey, hermes?.configured, testHermes]);
-
-  useEffect(() => {
-    if (!loadedHindsight.current || !hindsight?.connected) return;
-    hindsightSeq.current += 1;
-    window.clearTimeout(hindsightTimer.current);
-    hindsightTimer.current = window.setTimeout(() => {
-      void testHindsight();
-    }, RECHECK_DEBOUNCE_MS);
-    return () => window.clearTimeout(hindsightTimer.current);
-  }, [hindsightEndpoint, hindsightBank, hindsightKey, hindsight?.connected, testHindsight]);
+  // Tests run only on explicit Test press or right after saving a changed key/address/bank (no auto-test on open or toggle).
 
   const connectHindsight = async (): Promise<void> => {
     setHindsightNote("");

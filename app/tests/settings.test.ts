@@ -89,7 +89,7 @@ describe("brain kind settings", () => {
     expect(brainForm).toContain('charlie.settings.brainSection');
     expect(brainForm).toContain('cli_models');
     expect(settingsShell).toContain('charlie.settings.page');
-    expect(islandPage).toContain('label="Ambient art"');
+    expect(islandPage).toContain('label="Ambient mode"');
     expect(brainForm).toContain('label="Source"');
     expect(brainForm).not.toContain("Coding apps as the brain");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
@@ -149,7 +149,7 @@ describe("brain kind settings", () => {
     expect(brainForm).toContain('charlie.settings.brainSection');
     expect(brainForm).toContain('cli_models');
     expect(settingsShell).toContain('charlie.settings.page');
-    expect(islandPage).toContain('label="Ambient art"');
+    expect(islandPage).toContain('label="Ambient mode"');
     expect(brainForm).toContain("LIVE_PROVIDERS");
     expect(brainForm).not.toContain("Codex and Claude Code are in Advanced.");
     expect(brainForm).not.toContain("Coding apps as the brain");
@@ -333,7 +333,7 @@ describe("Ink settings pages", () => {
     expect(brainForm).toContain('invoke<Ping>("cli_ping"');
     expect(brainForm).toContain("StatusChip");
     expect(connectionsPage).toContain("ms: saved.ms");
-    expect(connectionsPage).toContain("ms: tested.ms");
+    expect(connectionsPage).toContain("ms: saved.ms");
     expect(connectionsPage).toContain("ms: result.ms");
   });
 
@@ -400,7 +400,7 @@ describe("Ink settings pages", () => {
       "Added by you, not checked by Charlie.",
       "Notch, island, Settings and cursor chat",
       "Closed style",
-      "Ambient art",
+      "Ambient mode",
       "Bigger player when music plays",
       "The soft tail behind Charlie's cursor",
       "The last 50, on this PC",
@@ -560,24 +560,24 @@ describe("island and advanced settings", () => {
     const notch = read("src/notch/notch.ts");
     expect(notch).toContain('shape.dataset.surface = next.glassNotch ? "glass" : "solid"');
     expect(notch).toContain('surface: prefs.glassNotch ? "glass" : "solid"');
-    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*blur\(22px\)/);
-    expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*blur\(22px\)/);
-    expect(inkTokens).toContain("--ink-glassBg: rgba(24,24,26,.72);");
-    expect(inkTokens).toContain("--ink-glassBorder: rgba(244,241,234,.24);");
-    expect(inkTokens).toContain("--ink-glassHi: rgba(255,255,255,.10);");
-    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.86\);/);
-    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(255,255,255,\.80\);/);
-    expect(themeCss).toContain("backdrop-filter: blur(22px) saturate(140%);");
-    expect(themeCss).not.toContain("saturate(160%)");
+    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(inkTokens).toContain("--ink-glassBg: rgba(22,22,28,.70);");
+    expect(inkTokens).toContain("--ink-glassBorder: rgba(244,241,234,.22);");
+    expect(inkTokens).toContain("--ink-glassHi: rgba(255,255,255,.16);");
+    expect(inkTokens).toContain("--ink-glassBlur: blur(28px) saturate(160%);");
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBg: rgba\(246,243,236,\.72\);/);
+    expect(inkTokens).toMatch(/html\[data-theme="light"\][\s\S]*--ink-glassBorder: rgba\(26,26,26,\.14\);/);
+    expect(themeCss).toContain("backdrop-filter: var(--ink-glassBlur);");
   });
 
   it("glass_light_keeps_body_and_muted_text_readable", () => {
-    const paperGlass = composite([246, 243, 236], 0.86, "#14161f");
+    const paperGlass = composite([246, 243, 236], 0.72, "#14161f");
     expect(contrast("#1a1a1a", paperGlass)).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#33302b", paperGlass)).toBeGreaterThanOrEqual(4.5);
-    const graphiteGlass = composite([24, 24, 26], 0.72, "#ffffff");
+    const graphiteGlass = composite([22, 22, 28], 0.70, "#ffffff");
     expect(contrast("#f4f1ea", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#dedad0", graphiteGlass)).toBeGreaterThanOrEqual(4.5);
   });
@@ -593,7 +593,7 @@ describe("island and advanced settings", () => {
     expect(look).toContain('label="Closed style"');
     expect(look).toContain("CLOSED_STYLE_OPTIONS");
     expect(look).toContain('label="Glass"');
-    expect(look).toContain('label="Ambient art"');
+    expect(look).toContain('label="Ambient mode"');
     expect(look).toContain('label="Bigger player when music plays"');
     expect(look).not.toContain("Minimized");
     expect(look).not.toContain("Expanded media player");
@@ -703,6 +703,37 @@ function collectHints(): string[] {
   hints.push(...hintAttrs, "Hears \"Hey Charlie\" on this PC.");
   return hints;
 }
+
+describe("owner regression fixes", () => {
+  it("voice_page_refreshes_brain_kind_live_when_changed", () => {
+    expect(voicePage).toContain("BRAIN_CHANGED_EVENT");
+    expect(voicePage).toContain('listenEvent<unknown>("capabilities://changed"');
+    expect(brainForm).toContain("notifyBrainChanged(");
+    expect(voicePage).toContain('const live = brain?.brain_kind === "gemini_live";');
+  });
+
+  it("settings_render_from_cache_without_auto_testing_connections_on_open", () => {
+    expect(settingsShell).toContain("readCachedUiPrefs");
+    expect(islandPage).toContain("readCachedUiPrefs");
+    expect(voicePage).toContain("readCachedVoiceModels");
+    expect(voicePage).toContain("readCachedBrainSettings");
+    expect(brainForm).toContain("readCachedConnection");
+    expect(connectionsPage).toContain("readCachedConnection");
+    // Connections page never invokes tests inside its initial mount effect.
+    const mountBlock = connectionsPage.slice(connectionsPage.indexOf("useEffect(() => {"), connectionsPage.indexOf("const saveDelegate"));
+    expect(mountBlock).not.toContain('"tinyfish_test"');
+    expect(mountBlock).not.toContain('"hermes_test"');
+    expect(mountBlock).not.toContain('"hindsight_test"');
+  });
+
+  it("opening_settings_closes_the_island_and_hiding_clears_hover", () => {
+    const notch = read("src/notch/notch.ts");
+    const openFn = notch.slice(notch.indexOf("const openSettings = ()"), notch.indexOf("const closeSettings = ()"));
+    expect(openFn).toContain("island.close();");
+    const islandSrc = read("src/island/island.ts");
+    expect(islandSrc).toMatch(/if \(mode === "hidden"\)\s*\{[^}]*this\.hover = false;/);
+  });
+});
 
 function channel(value: number): number {
   const normalized = value / 255;

@@ -292,11 +292,11 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     assert!(!click_alignment(Some(9), 7));
 }
 
-#[test] fn partial_coordinates_are_rejected_for_typing() {
+#[test] fn stray_partial_coordinates_on_typing_are_ignored() {
     let mut partial = step("type");
     partial.text = Some("hi".into());
     partial.x = Some(500.0);
-    assert!(validate(&partial).unwrap_err().contains("x and y must be given together"));
+    assert!(validate(&partial).is_ok(), "a lone x on a type step must not reject the whole batch");
     partial.y = Some(250.0);
     assert!(validate(&partial).is_ok());
 }
@@ -1826,7 +1826,7 @@ fn step_validation_bounds_nan_unicode_and_empty_values() {
     assert!(valid(json!({"action": "wait", "text": "é".repeat(200), "state": "appear"})));
     assert!(invalid(json!({"action": "wait", "text": format!("{}é", "é".repeat(200)), "state": "appear"})));
     assert!(invalid(json!({"action": "wait", "text": "Done\nNow", "state": "appear"})));
-    assert!(invalid(json!({"action": "wait", "text": "Done", "state": "disappear", "x": 1})));
+    assert!(valid(json!({"action": "wait", "text": "Done", "state": "disappear", "x": 1})), "stray geometry on a text wait is ignored");
 
     assert!(valid(json!({"action": "wait", "state": "color", "color": "00FF80", "x": 100, "y": 100, "w": 10, "h": 10, "tolerance": 0})));
     assert!(valid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": 255})));
@@ -1834,7 +1834,7 @@ fn step_validation_bounds_nan_unicode_and_empty_values() {
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff8", "x": 100, "y": 100})));
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "tolerance": -1})));
     assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100.5, "y": 100, "w": 1000, "h": 1})));
-    assert!(invalid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "w": 10})));
+    assert!(valid(json!({"action": "wait", "state": "color", "color": "#00ff80", "x": 100, "y": 100, "w": 10})), "a lone w falls back to the default sample box");
     assert!(invalid(json!({"action": "wait", "state": "sound", "amount": -1})));
     assert!(invalid(json!({"action": "wait", "state": "sound", "amount": 4294967296.0})));
 
@@ -2359,5 +2359,121 @@ fn expand_state_change_is_verified() {
         panic!("judge.done must not run when expand state changed");
     });
     assert_eq!(outcome, VerifyOutcome::Changed);
+}
+
+#[test]
+fn stray_geometry_is_ignored_on_non_geometric_and_wait_steps() {
+    let parse = |value: serde_json::Value| -> Step { lift_point(serde_json::from_value(value).unwrap()) };
+    // The exact failure pattern from act.jsonl: wait change with x, y, and stray w without h.
+    let wait_change = parse(json!({"action": "wait", "amount": 5000, "state": "change", "w": 200, "x": 500, "y": 200}));
+    assert!(validate(&wait_change).is_ok());
+    assert_eq!((wait_change.x, wait_change.y, wait_change.w, wait_change.h), (Some(500.0), Some(200.0), None, None));
+
+    // Actions ignoring geometry drop stray x/y/w/h instead of rejecting the batch.
+    for step in [
+        parse(json!({"action": "wait", "amount": 200, "x": 100, "w": 50})),
+        parse(json!({"action": "key", "keys": ["esc"], "x": 500, "y": 400, "w": 100})),
+        parse(json!({"action": "press", "keys": ["space"], "w": 200})),
+        parse(json!({"action": "type", "text": "hello", "x": 100, "w": 200})),
+    ] {
+        assert!(validate(&step).is_ok(), "expected {:?} to validate", step.action);
+    }
+
+    // Track still strictly requires paired w and h.
+    let bad_track = parse(json!({"action": "track", "x": 100, "y": 100, "w": 200, "then": "report"}));
+    assert!(validate(&bad_track).unwrap_err().contains("w and h must be given together"));
+}
+
+#[test]
+fn already_selected_item_click_is_success() {
+    let step = click_step();
+    let before = StepSignals {
+        target_present: true,
+        target_name: Some("Inbox".into()),
+        target_selected: Some(true),
+        ..Default::default()
+    };
+    let after = StepSignals {
+        target_present: true,
+        target_name: Some("Inbox".into()),
+        target_selected: Some(true),
+        ..Default::default()
+    };
+    assert!(is_already_selected_click(&step, &before, &after));
+    assert!(uia_evidence(&step, &before, &after, "Inbox", None).contains(&"already_selected"));
+    let outcome = verify_step(&step, Some("Inbox"), &before, &after, None, None, |_, _, _, _, _| {
+        panic!("judge.done must not run for an already-selected click");
+    });
+    assert_eq!(outcome, VerifyOutcome::Changed);
+
+    // A non-selected item with no change is still NoChange.
+    let unselected_before = StepSignals { target_selected: Some(false), ..before.clone() };
+    let unselected_after = StepSignals { target_selected: Some(false), ..after.clone() };
+    assert!(!is_already_selected_click(&step, &unselected_before, &unselected_after));
+    assert_eq!(verify_step(&step, Some("Inbox"), &unselected_before, &unselected_after, None, None, |_, _, _, _, _| false), VerifyOutcome::NoChange);
+}
+
+#[test]
+fn tolerant_prefix_matching_requires_boundary_min_len_and_uniqueness() {
+    let make = |id: usize, role: &'static str, name: &str| Element {
+        id,
+        role,
+        name: name.into(),
+        value: String::new(),
+        rect: (10, 10, 110, 40),
+        window: 1,
+        window_title: String::new(),
+        source: ItemSource::Uia,
+        runtime_id: None,
+        password: false,
+        enabled: true,
+        offscreen: false,
+    };
+    // Hover suffix appended to a tab name still matches uniquely in both directions.
+    assert!(prefix_name_matches("Project Dashboard - Memory usage - 99.8 MB", "Project Dashboard"));
+    assert!(prefix_name_matches("Project Dashboard", "Project Dashboard - Memory usage - 99.8 MB"));
+    // Shorter than 8 chars or non-boundary does not match.
+    assert!(!prefix_name_matches("Settings page", "Setting"));
+    assert!(!prefix_name_matches("Dashboarding", "Dashboard"));
+    assert!(!prefix_name_matches("Short", "Short - extra"));
+
+    // Unique match succeeds; ambiguous prefix returns empty.
+    let unique = vec![make(1, "tab", "Project Dashboard - Memory usage - 99.8 MB"), make(2, "tab", "Other Page")];
+    assert_eq!(tolerant_prefix_match_indices(&unique, "Project Dashboard", Some("tab")), vec![0]);
+
+    let ambiguous = vec![
+        make(1, "tab", "Project Dashboard - One"),
+        make(2, "tab", "Project Dashboard - Two"),
+    ];
+    assert!(tolerant_prefix_match_indices(&ambiguous, "Project Dashboard", Some("tab")).is_empty());
+
+    // rematch_element re-acquires a tab whose label grew a suffix at the same rect.
+    let stale = make(1, "tab", "Project Dashboard");
+    assert_eq!(rematch_element(&stale, &unique).map(|e| e.name), Some("Project Dashboard - Memory usage - 99.8 MB".into()));
+}
+
+#[test]
+fn pointer_crop_and_skip_rules_work_purely() {
+    // Skip empty, document, and repeated batches.
+    assert!(!should_refine_plain_click("", false));
+    assert!(!should_refine_plain_click("document", false));
+    assert!(!should_refine_plain_click("document \"Some Page\"", false));
+    assert!(!should_refine_plain_click("button \"Save\"", true));
+    assert!(should_refine_plain_click("button \"Save\"", false));
+
+    // Crop clamps cleanly inside frame bounds.
+    assert_eq!(pointer_crop_bounds(500, 400, 1920, 1080, 600), Some((200, 100, 800, 700)));
+    assert_eq!(pointer_crop_bounds(50, 50, 1920, 1080, 600), Some((0, 0, 600, 600)));
+    assert_eq!(pointer_crop_bounds(1900, 1060, 1920, 1080, 600), Some((1320, 480, 1920, 1080)));
+    assert_eq!(pointer_crop_bounds(10, 10, 0, 1080, 600), None);
+
+    // 0..=1000 crop coord maps back to physical desktop pixels inside the crop.
+    let crop = (200, 100, 800, 700);
+    assert_eq!(map_pointer_crop_point(crop, 500.0, 500.0, 0, 0), Some((500, 400)));
+    assert_eq!(map_pointer_crop_point(crop, 0.0, 0.0, -1920, 0), Some((-1720, 100)));
+    assert_eq!(map_pointer_crop_point(crop, 1000.0, 1000.0, 0, 0), Some((800, 700)));
+    assert_eq!(map_pointer_crop_point(crop, 1001.0, 500.0, 0, 0), None);
+    assert_eq!(map_pointer_crop_point(crop, -1.0, 500.0, 0, 0), None);
+    assert_eq!(map_pointer_crop_point(crop, f64::NAN, 500.0, 0, 0), None);
 }
 

@@ -1507,6 +1507,7 @@ async fn receive_loop(
     let mut browser_front = BrowserFrontCache::default();
     let mut last_skills_key = String::new();
     let no_action = Arc::new(StdMutex::new(NoActionGuard::new()));
+    let act_lock = Arc::new(tokio::sync::Mutex::new(()));
     loop {
         if sink.failed() {
             return Err(SEND_TIMED_OUT.to_string());
@@ -1577,11 +1578,13 @@ async fn receive_loop(
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
                 let task_goal = user_text.clone();
+                let task_act_lock = act_lock.clone();
                 let brain_ms = stream_changed_at
                     .or_else(|| crate::lock_recovering(&view).timing.last_input_at)
                     .map(crate::turns::elapsed_ms);
                 let epoch = tool_epoch.load(Ordering::Acquire);
                 let handle = tokio::spawn(async move {
+                    let _act_guard = task_act_lock.lock().await;
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();
                     let cancel_flag = task_cancel.clone();
@@ -1592,6 +1595,9 @@ async fn receive_loop(
                             && epoch_flag.load(Ordering::Acquire) == epoch
                             && crate::companion::current_generation() == generation
                     };
+                    if !live() {
+                        return;
+                    }
                     let result = crate::act::call_with_goal(&Value::Array(new_steps.clone()), &task_goal, live, &hands).await;
                     super::guards::log_act(&Value::Array(new_steps.clone()), &result.report, result.act_ms, brain_ms, &result.step_ms);
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch || task_stop.load(Ordering::Acquire) {
@@ -1677,7 +1683,7 @@ async fn receive_loop(
                 suppress_post_tool_speech = true;
                 allow_speech = false;
             }
-            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, session, non_blocking, options, &activity, &stream_done, &force_speech, &no_action, &goal_guard, &user_text).await;
+            tools::handle_tool_calls(app, sink, calls, &ledger, queue, &view, &owner, &stop, &cancel, &tool_epoch, &tasks, &turn_active, session, non_blocking, options, &activity, &stream_done, &force_speech, &no_action, &goal_guard, &act_lock, &user_text).await;
         }
         let content = &frame["serverContent"];
         if content.is_null() {

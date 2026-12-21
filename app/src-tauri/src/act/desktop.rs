@@ -312,15 +312,103 @@ fn point_element_matches(
     target_area > 0 && point_area > 0 && point_area <= target_area.saturating_mul(2)
 }
 
-/// Pure: snaps a plain x,y click to a small named clickable control's aim point; leaves large panes and
-/// non-clickable controls at the exact requested coordinates.
-fn snap_plain_point(requested: (i32, i32), role: &str, name: &str, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+const POINTER_CROP_SIZE_PX: u32 = 600;
+const POINTER_TIMEOUT_MS: u64 = 1500;
+
+thread_local! {
+    static IN_REPEAT_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RepeatBatchGuard(bool);
+
+impl RepeatBatchGuard {
+    fn enter(active: bool) -> Self {
+        let prev = IN_REPEAT_BATCH.with(|flag| {
+            let old = flag.get();
+            if active {
+                flag.set(true);
+            }
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for RepeatBatchGuard {
+    fn drop(&mut self) {
+        IN_REPEAT_BATCH.with(|flag| flag.set(self.0));
+    }
+}
+
+fn in_repeat_batch() -> bool {
+    IN_REPEAT_BATCH.with(std::cell::Cell::get)
+}
+
+/// Pure: whether a plain x,y click qualifies for pointer-model crop refinement.
+fn should_refine_plain_click(description: &str, repeated: bool) -> bool {
+    if repeated {
+        return false;
+    }
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower != "document" && !lower.starts_with("document \"")
+}
+
+/// Pure: whether a control is a small named clickable control eligible for UIA snapping.
+fn is_small_snap_control(role: &str, name: &str, rect: (i32, i32, i32, i32)) -> bool {
     let area = rect_area(rect);
-    if !name.trim().is_empty()
+    !name.trim().is_empty()
         && CLICKABLE.iter().any(|candidate| role.eq_ignore_ascii_case(candidate))
         && area > 0
         && area < PLAIN_SNAP_MAX_AREA
-    {
+}
+
+/// Pure: computes a clamped crop box (left, top, right, bottom) centered near `(px, py)` inside a `frame_w x frame_h` frame.
+fn pointer_crop_bounds(px: i32, py: i32, frame_w: u32, frame_h: u32, size: u32) -> Option<(i32, i32, i32, i32)> {
+    if frame_w == 0 || frame_h == 0 || size == 0 {
+        return None;
+    }
+    let crop_w = size.min(frame_w) as i32;
+    let crop_h = size.min(frame_h) as i32;
+    let max_left = (frame_w as i32).saturating_sub(crop_w);
+    let max_top = (frame_h as i32).saturating_sub(crop_h);
+    let left = (px - crop_w / 2).clamp(0, max_left);
+    let top = (py - crop_h / 2).clamp(0, max_top);
+    Some((left, top, left + crop_w, top + crop_h))
+}
+
+/// Pure: maps a 0..=1000 coordinate inside a crop `(left, top, right, bottom)` back to desktop physical pixels.
+/// Returns `None` if the point is non-finite, out of `0..=1000`, or outside the crop bounds.
+fn map_pointer_crop_point(
+    crop: (i32, i32, i32, i32),
+    norm_x: f64,
+    norm_y: f64,
+    origin_x: i32,
+    origin_y: i32,
+) -> Option<(i32, i32)> {
+    if !norm_x.is_finite() || !norm_y.is_finite() || !(0.0..=1000.0).contains(&norm_x) || !(0.0..=1000.0).contains(&norm_y) {
+        return None;
+    }
+    let width = crop.2.saturating_sub(crop.0);
+    let height = crop.3.saturating_sub(crop.1);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let cx = f64::from(crop.0) + (norm_x / 1000.0) * f64::from(width);
+    let cy = f64::from(crop.1) + (norm_y / 1000.0) * f64::from(height);
+    if cx < f64::from(crop.0) || cx > f64::from(crop.2) || cy < f64::from(crop.1) || cy > f64::from(crop.3) {
+        return None;
+    }
+    Some((origin_x + cx.round() as i32, origin_y + cy.round() as i32))
+}
+
+/// Pure: snaps a plain x,y click to a small named clickable control's aim point; leaves large panes and
+/// non-clickable controls at the exact requested coordinates.
+fn snap_plain_point(requested: (i32, i32), role: &str, name: &str, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    if is_small_snap_control(role, name, rect) {
         aim_point(role, rect)
     } else {
         requested
@@ -356,10 +444,21 @@ fn check_aim_against_elements(
         let short = label.split(',').next().unwrap_or(&label).trim();
         label == wanted || short == wanted
     };
-    let matches: Vec<&Element> = elements
-        .iter()
-        .filter(|element| role_ok(element) && name_ok(element))
-        .collect();
+    let matches: Vec<&Element> = {
+        let exact: Vec<&Element> = elements
+            .iter()
+            .filter(|element| role_ok(element) && name_ok(element))
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            let prefix: Vec<&Element> = elements
+                .iter()
+                .filter(|element| role_ok(element) && prefix_name_matches(&element.name, name))
+                .collect();
+            if prefix.len() == 1 { prefix } else { exact }
+        }
+    };
     if let Some(hit) = matches.iter().find(|element| has_area(element.rect) && point_inside_rect(point, element.rect)) {
         return Ok((*hit).clone());
     }
@@ -467,8 +566,21 @@ fn validate_repeat_until(until: &Until) -> Result<(), String> {
     Ok(())
 }
 
-/// Pure validation of one step; the error names the fix.
-/// Pure: models often send a pointer step's point as `at: {x, y}`; outside track that is just the step's x,y.
+/// Pure: whether a step's action ignores x/y/w/h geometry completely.
+fn action_ignores_geometry(step: &Step) -> bool {
+    match step.action.as_str() {
+        "look" | "photo" | "focus" | "snap" | "open" | "key" | "press" | "repeat" | "assist" | "system" => true,
+        "wait" => match step.state.as_deref() {
+            Some("change" | "color") => false,
+            None => step.color.is_none() && step.tolerance.is_none(),
+            Some(_) => true,
+        },
+        _ => false,
+    }
+}
+
+/// Pure: normalizes step geometry before validation. Models often send `at: {x, y}` outside track,
+/// or attach stray x/y/w/h to steps that do not use them.
 pub(crate) fn lift_point(mut step: Step) -> Step {
     if step.action != "track" && step.x.is_none() && step.y.is_none() {
         if let Some(At { x: Some(x), y: Some(y) }) = step.at {
@@ -477,27 +589,62 @@ pub(crate) fn lift_point(mut step: Step) -> Step {
             step.at = None;
         }
     }
+    if action_ignores_geometry(&step) {
+        step.x = None;
+        step.y = None;
+        step.w = None;
+        step.h = None;
+    } else if step.action == "wait" && step.w.is_some() != step.h.is_some() {
+        // Drop a lone w/h on a wait condition so the batch still watches the (x, y) point.
+        step.w = None;
+        step.h = None;
+    } else if step.action == "type" {
+        step.w = None;
+        step.h = None;
+        if step.x.is_some() != step.y.is_some() {
+            step.x = None;
+            step.y = None;
+        }
+    }
     step
 }
 
 pub(crate) fn validate(step: &Step) -> Result<(), String> {
     let has_name = step.name.as_deref().is_some_and(|name| !name.trim().is_empty());
-    let target = step.id.is_some() || has_name || (step.x.is_some() && step.y.is_some());
+    let ignores_geom = action_ignores_geometry(step);
+    let target = step.id.is_some() || has_name || (!ignores_geom && step.x.is_some() && step.y.is_some());
     let in_scale = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && (0.0..=1000.0).contains(&v));
-    if !in_scale(step.x) || !in_scale(step.y) || !in_scale(step.w) || !in_scale(step.h) || !in_scale(step.to_x) || !in_scale(step.to_y) {
+    if !in_scale(step.to_x) || !in_scale(step.to_y) {
         return Err("x and y are positions from 0 to 1000 across the desktop, never pixels".into());
     }
-    if step.x.is_some() != step.y.is_some() || step.to_x.is_some() != step.to_y.is_some() {
+    if step.to_x.is_some() != step.to_y.is_some() {
         return Err("x and y must be given together".into());
     }
-    if step.w.is_some() != step.h.is_some() {
-        return Err("w and h must be given together".into());
-    }
-    if (step.w.is_some() || step.h.is_some()) && (step.x.is_none() || step.y.is_none()) {
-        return Err("w and h need x and y".into());
-    }
-    if let (Some(x), Some(y), Some(w), Some(h)) = (step.x, step.y, step.w, step.h) {
-        validate_region_values(x, y, w, h)?;
+    if !ignores_geom {
+        let is_type = step.action == "type";
+        let is_wait = step.action == "wait";
+        let check_xy = !(is_type && (step.id.is_some() || has_name || step.x.is_some() != step.y.is_some()));
+        let check_wh = !is_type && !(is_wait && step.w.is_some() != step.h.is_some());
+        if check_xy && (!in_scale(step.x) || !in_scale(step.y)) {
+            return Err("x and y are positions from 0 to 1000 across the desktop, never pixels".into());
+        }
+        if check_wh && (!in_scale(step.w) || !in_scale(step.h)) {
+            return Err("x and y are positions from 0 to 1000 across the desktop, never pixels".into());
+        }
+        if check_xy && step.x.is_some() != step.y.is_some() {
+            return Err("x and y must be given together".into());
+        }
+        if check_wh && step.w.is_some() != step.h.is_some() {
+            return Err("w and h must be given together".into());
+        }
+        if check_wh && (step.w.is_some() || step.h.is_some()) && (step.x.is_none() || step.y.is_none()) {
+            return Err("w and h need x and y".into());
+        }
+        if check_xy && check_wh {
+            if let (Some(x), Some(y), Some(w), Some(h)) = (step.x, step.y, step.w, step.h) {
+                validate_region_values(x, y, w, h)?;
+            }
+        }
     }
     if (step.until.is_some() || !step.steps.is_empty()) && step.action != "repeat" {
         return Err("until and steps are only for repeat".into());
@@ -511,7 +658,7 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
     if (step.color.is_some() || step.tolerance.is_some()) && step.action != "wait" {
         return Err("color and tolerance on a repeat go inside until; otherwise only wait takes them".into());
     }
-    if (step.w.is_some() || step.h.is_some()) && !matches!(step.action.as_str(), "wait" | "track") {
+    if !ignores_geom && step.action != "type" && (step.w.is_some() || step.h.is_some()) && !matches!(step.action.as_str(), "wait" | "track") {
         return Err("w and h are only for wait and track regions".into());
     }
     if step.duration.is_some() && !matches!(step.action.as_str(), "repeat" | "track" | "press") {
@@ -840,6 +987,7 @@ pub(crate) fn run_reporting_traced(
             if step.steps.iter().any(|inner| !matches!(inner.action.as_str(), "wait" | "look" | "photo")) {
                 note_first_action(&mut trace);
             }
+            let _repeat_guard = RepeatBatchGuard::enter(step.amount.unwrap_or(0) > 1 || step.until.is_some());
             let outcome = perform_repeat(step, stop, &mut |inner| before(inner, true));
             match outcome {
                 Ok(line) => {
@@ -1101,6 +1249,11 @@ fn perform_real_verified(
         return Err("stopped".into());
     }
     let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals_for(step, cached, true));
+    let line = if is_already_selected_click(step, &before, &after) && !line.contains("already selected") {
+        format!("{line} (already selected)")
+    } else {
+        line
+    };
     let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
     let frame_after = if uia_verified(step, &before, &after, target_name, event_name.as_deref()) { None } else { capture_frame_probe() };
@@ -1375,6 +1528,11 @@ pub(crate) fn verify_background_action(
         wait_until_settled(&watch, step_navigates(step), &|| false, desktop_frame_arrived)
     });
     let mut after = super::stages::timed(super::stages::Stage::Check, || observe_background_signals(step, target, true));
+    let line = if is_already_selected_click(step, &before, &after) && !line.contains("already selected") {
+        format!("{line} (already selected)")
+    } else {
+        line
+    };
     let target_name = before.target_name.as_deref().or(after.target_name.as_deref());
     let event_name = watch.last_name();
     let frame_after = if uia_verified(step, &before, &after, target_name, event_name.as_deref()) { None } else { capture_frame_probe() };
@@ -1534,7 +1692,12 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
     }
     if target.source.is_none() && step.id.is_none() && step.name.is_none() {
         if let Some((point_role, point_name, point_rect)) = uia_point_info(target.point) {
-            return Ok(snap_plain_point(target.point, &point_role, &point_name, point_rect));
+            if is_small_snap_control(&point_role, &point_name, point_rect) {
+                return Ok(snap_plain_point(target.point, &point_role, &point_name, point_rect));
+            }
+        }
+        if matches!(step.action.as_str(), "click" | "double_click" | "right_click") {
+            return Ok(try_refine_plain_click_with_pointer(target.point, &target.name));
         }
         return Ok(target.point);
     }
@@ -1545,6 +1708,60 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
         return Ok(target.point);
     }
     Ok(target.point)
+}
+
+#[cfg(windows)]
+fn try_refine_plain_click_with_pointer(point: (i32, i32), description: &str) -> (i32, i32) {
+    if !should_refine_plain_click(description, in_repeat_batch()) || !crate::brain::pointer_model_configured() {
+        return point;
+    }
+    super::stages::timed(super::stages::Stage::Pointer, || {
+        let Some(monitor) = crate::platform::monitors::monitor_rect_for_point(point.0, point.1)
+            .or_else(crate::platform::monitors::front_monitor_rect)
+        else {
+            return point;
+        };
+        let Ok(frame) = crate::platform::screen_capture::with_overlay_protected(|| {
+            crate::platform::capture_dxgi::capture_monitor_bgra(Some(monitor))
+        }) else {
+            return point;
+        };
+        let local_x = point.0 - monitor.0;
+        let local_y = point.1 - monitor.1;
+        let Some(crop) = pointer_crop_bounds(local_x, local_y, frame.width, frame.height, POINTER_CROP_SIZE_PX) else {
+            return point;
+        };
+        let Some((crop_w, crop_h, crop_bgra)) = crate::platform::screen_capture::crop_bgra_frame(
+            &frame,
+            (monitor.0 + crop.0, monitor.1 + crop.1, monitor.0 + crop.2, monitor.1 + crop.3),
+        ) else {
+            return point;
+        };
+        let Ok(jpeg) = crate::platform::capture_dxgi::jpeg_encode_bgra(&crop_bgra, crop_w, crop_h) else {
+            return point;
+        };
+        let desc = description.to_string();
+        let timeout = Duration::from_millis(POINTER_TIMEOUT_MS);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("charlie-pointer-refine".into())
+            .spawn(move || {
+                let result = tauri::async_runtime::block_on(crate::brain::refine_pointer_point(&desc, &jpeg, timeout));
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            return point;
+        }
+        let Ok(Ok((norm_x, norm_y))) = receiver.recv_timeout(timeout) else {
+            return point;
+        };
+        map_pointer_crop_point(crop, norm_x, norm_y, monitor.0, monitor.1).unwrap_or(point)
+    })
+}
+
+#[cfg(not(windows))]
+fn try_refine_plain_click_with_pointer(point: (i32, i32), _description: &str) -> (i32, i32) {
+    point
 }
 
 #[cfg(not(windows))]
@@ -1756,6 +1973,50 @@ fn sync_snapshot_to_foreground(before: isize, click_root: Option<isize>) {
     }
 }
 
+/// Minimum shared prefix length for tolerant word-boundary name matching.
+const TOLERANT_PREFIX_MIN_CHARS: usize = 8;
+
+/// Pure: whether two names match by prefix on a word boundary when the shorter is at least 8 chars.
+/// Handles dynamic suffixes appended to item names (e.g. tab tooltips or status suffixes) without app-specific rules.
+pub(crate) fn prefix_name_matches(a: &str, b: &str) -> bool {
+    let a = a.trim().to_lowercase();
+    let b = b.trim().to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (shorter, longer) = if a.len() <= b.len() { (a.as_str(), b.as_str()) } else { (b.as_str(), a.as_str()) };
+    if shorter.chars().count() < TOLERANT_PREFIX_MIN_CHARS {
+        return false;
+    }
+    let Some(rest) = longer.strip_prefix(shorter) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let last_short = shorter.chars().next_back();
+    let first_rest = rest.chars().next();
+    last_short.is_some_and(|c| !c.is_alphanumeric()) || first_rest.is_some_and(|c| !c.is_alphanumeric())
+}
+
+/// Pure: unique tolerant prefix match (word boundary, min 8 chars). Returns empty when zero or multiple items match.
+fn tolerant_prefix_match_indices(elements: &[Element], name: &str, role: Option<&str>) -> Vec<usize> {
+    let matches: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| {
+            role.is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
+                && prefix_name_matches(&element.name, name)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if matches.len() == 1 {
+        matches
+    } else {
+        Vec::new()
+    }
+}
+
 /// Unique whole-word phrase match inside a control's label (e.g. "reload page" matches "Reload this page").
 fn phrase_matching_indices(elements: &[Element], name: &str, role: Option<&str>) -> Vec<usize> {
     let wanted = name.trim().to_ascii_lowercase();
@@ -1921,8 +2182,16 @@ fn step_label(step: &Step) -> String {
     format!("{} {}", step.action.replace('_', " "), what).trim().to_string()
 }
 
+/// Pure: clicking a selection-type item that was already selected before and after the click is a success.
+fn is_already_selected_click(step: &Step, before: &StepSignals, after: &StepSignals) -> bool {
+    step.action == "click" && before.target_selected == Some(true) && after.target_selected == Some(true)
+}
+
 fn uia_evidence(step: &Step, before: &StepSignals, after: &StepSignals, target_name: &str, event_target: Option<&str>) -> Vec<&'static str> {
     let mut evidence: Vec<&str> = Vec::new();
+    if is_already_selected_click(step, before, after) {
+        evidence.push("already_selected");
+    }
     if event_target.is_some_and(|event| names_target(event, target_name)) {
         evidence.push("uia_event_target");
     }
@@ -2642,13 +2911,16 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
     let thresholds = crate::behavior::judge_thresholds();
     let element = match matches.as_slice() {
         [index] => (*index + 1, elements[*index].clone()),
-        [] => match phrase_matching_indices(elements, name, role).as_slice() {
+        [] => match tolerant_prefix_match_indices(elements, name, role).as_slice() {
             [index] => (*index + 1, elements[*index].clone()),
-            _ => match ground_named_canvas(&snapshot, name) {
-                Some(element) => (element.id, element),
-                None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
-                    Ok(element) => (element.id, element),
-                    Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+            _ => match phrase_matching_indices(elements, name, role).as_slice() {
+                [index] => (*index + 1, elements[*index].clone()),
+                _ => match ground_named_canvas(&snapshot, name) {
+                    Some(element) => (element.id, element),
+                    None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
+                        Ok(element) => (element.id, element),
+                        Err(error) => return Err(named_grounding_error(name, role, elements, error)),
+                    },
                 },
             },
         },
@@ -2804,7 +3076,7 @@ fn rematch_element(stale: &Element, fresh: &[Element]) -> Option<Element> {
             .max_by(|a, b| rect_iou(a.rect, stale.rect).total_cmp(&rect_iou(b.rect, stale.rect)))
             .cloned();
     }
-    fresh
+    let exact = fresh
         .iter()
         .filter(|element| {
             element.role == stale.role
@@ -2812,7 +3084,23 @@ fn rematch_element(stale: &Element, fresh: &[Element]) -> Option<Element> {
                 && rect_iou(element.rect, stale.rect) >= 0.5
         })
         .max_by(|a, b| rect_iou(a.rect, stale.rect).total_cmp(&rect_iou(b.rect, stale.rect)))
-        .cloned()
+        .cloned();
+    if exact.is_some() {
+        return exact;
+    }
+    let tolerant: Vec<&Element> = fresh
+        .iter()
+        .filter(|element| {
+            element.role == stale.role
+                && prefix_name_matches(&element.name, &stale.name)
+                && rect_iou(element.rect, stale.rect) >= 0.5
+        })
+        .collect();
+    if tolerant.len() == 1 {
+        Some(tolerant[0].clone())
+    } else {
+        None
+    }
 }
 
 fn reacquire_element(
@@ -5832,6 +6120,19 @@ fn listed_target_for(step: &Step) -> Option<ItemSnapshot> {
             .collect();
         if matches.len() == 1 {
             return Some(matches[0].clone());
+        }
+        if matches.is_empty() {
+            let prefix: Vec<&ItemSnapshot> = summary
+                .items
+                .iter()
+                .filter(|item| {
+                    prefix_name_matches(&item.name, name)
+                        && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
+                })
+                .collect();
+            if prefix.len() == 1 {
+                return Some(prefix[0].clone());
+            }
         }
         return summary.items.iter().find(|item| item.name.trim().to_lowercase() == wanted).cloned();
     }

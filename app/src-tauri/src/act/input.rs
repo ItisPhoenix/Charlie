@@ -111,8 +111,8 @@ fn modifier_vk(name: &str) -> Option<u16> {
     match name.to_ascii_lowercase().as_str() {
         "ctrl" | "control" => Some(0x11),
         "shift" => Some(0x10),
-        "alt" => Some(0x12),
-        "win" | "windows" => Some(0x5B),
+        "alt" | "option" | "opt" => Some(0x12),
+        "win" | "windows" | "cmd" | "command" | "meta" | "super" => Some(0x5B),
         _ => None,
     }
 }
@@ -122,15 +122,16 @@ fn key_vk(name: &str) -> Option<u16> {
     let lowered = name.to_ascii_lowercase();
     let named = match lowered.as_str() {
         "enter" | "return" => Some(0x0D),
-        "escape" => Some(0x1B),
+        "escape" | "esc" => Some(0x1B),
         "tab" => Some(0x09),
         "space" => Some(0x20),
         "backspace" => Some(0x08),
-        "delete" => Some(0x2E),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
         "home" => Some(0x24),
         "end" => Some(0x23),
-        "pageup" => Some(0x21),
-        "pagedown" => Some(0x22),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
         "arrowup" | "up" => Some(0x26),
         "arrowdown" | "down" => Some(0x28),
         "arrowleft" | "left" => Some(0x25),
@@ -497,11 +498,18 @@ pub(crate) fn mouse_click_pixels_button(
     verified_mouse_send(sent, px, py)
 }
 
-/// Pure: canonical hotkey key names; Windows/Super/Meta aliases all mean "win".
+/// Pure: canonical hotkey key names; Windows/Super/Meta/Cmd and Option/common short aliases map to canonical names.
 fn normalize_hotkey_keys(keys: &[String]) -> Vec<String> {
     keys.iter()
         .map(|key| match key.trim().to_ascii_lowercase().as_str() {
             "meta" | "windows" | "#" | "super" | "cmd" | "command" | "start" => "win".to_owned(),
+            "option" | "opt" => "alt".to_owned(),
+            "esc" => "escape".to_owned(),
+            "del" => "delete".to_owned(),
+            "ins" => "insert".to_owned(),
+            "pgup" => "pageup".to_owned(),
+            "pgdn" => "pagedown".to_owned(),
+            "return" => "enter".to_owned(),
             other => other.to_owned(),
         })
         .collect()
@@ -955,6 +963,25 @@ mod tests {
         assert_eq!(drag_modifier_vks(&names(&["Shift", "ctrl"])), Some(vec![0x10, 0x11]));
         assert_eq!(drag_modifier_vks(&names(&["win"])), None);
         assert_eq!(drag_modifier_vks(&names(&["alt", "alt"])), None);
+    }
+
+    #[test]
+    fn key_aliases_map_to_expected_virtual_keys() {
+        let owned = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        assert_eq!(global_hotkey_vks(&owned(&["esc"])), Ok(vec![0x1B]));
+        assert_eq!(global_hotkey_vks(&owned(&["escape"])), Ok(vec![0x1B]));
+        assert_eq!(global_hotkey_vks(&owned(&["return"])), Ok(vec![0x0D]));
+        assert_eq!(global_hotkey_vks(&owned(&["del"])), Ok(vec![0x2E]));
+        assert_eq!(global_hotkey_vks(&owned(&["ins"])), Ok(vec![0x2D]));
+        assert_eq!(global_hotkey_vks(&owned(&["pgup"])), Ok(vec![0x21]));
+        assert_eq!(global_hotkey_vks(&owned(&["pgdn"])), Ok(vec![0x22]));
+        assert_eq!(global_hotkey_vks(&owned(&["win"])), Ok(vec![0x5B]));
+        assert_eq!(global_hotkey_vks(&owned(&["cmd"])), Ok(vec![0x5B]));
+        assert_eq!(global_hotkey_vks(&owned(&["cmd", "c"])), Ok(vec![0x5B, 0x43]));
+        assert_eq!(global_hotkey_vks(&owned(&["option", "arrowup"])), Ok(vec![0x12, 0x26]));
+        assert_eq!(global_hotkey_vks(&owned(&["arrowdown"])), Ok(vec![0x28]));
+        assert_eq!(global_hotkey_vks(&owned(&["arrowleft"])), Ok(vec![0x25]));
+        assert_eq!(global_hotkey_vks(&owned(&["arrowright"])), Ok(vec![0x27]));
     }
 
     #[test]

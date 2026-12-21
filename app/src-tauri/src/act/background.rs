@@ -192,13 +192,25 @@ pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_
     }
     if let Some(name) = step.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         if !snapshot.is_empty() {
-            let snapshot_matches: Vec<&SnapshotItem> = snapshot
+            let exact: Vec<&SnapshotItem> = snapshot
                 .iter()
                 .filter(|item| {
                     item.name.trim().eq_ignore_ascii_case(name)
                         && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
                 })
                 .collect();
+            let snapshot_matches = if !exact.is_empty() {
+                exact
+            } else {
+                let prefix: Vec<&SnapshotItem> = snapshot
+                    .iter()
+                    .filter(|item| {
+                        super::desktop::prefix_name_matches(&item.name, name)
+                            && step.role.as_deref().is_none_or(|role| item.role.eq_ignore_ascii_case(role.trim()))
+                    })
+                    .collect();
+                if prefix.len() == 1 { prefix } else { exact }
+            };
             return match snapshot_matches.as_slice() {
                 [item] => resolve_snapshot_item(item, uia),
                 [] => Err(format!(
@@ -216,13 +228,25 @@ pub(crate) fn resolve_target(step: &Step, snapshot: &[SnapshotItem], foreground_
         let fresh = uia
             .read_root(foreground_root)
             .map_err(|error| format!("target_lost: could not re-read the front window: {error}"))?;
-        let matches: Vec<&BgElement> = fresh
+        let exact: Vec<&BgElement> = fresh
             .iter()
             .filter(|element| {
                 element.name.trim().eq_ignore_ascii_case(name)
                     && step.role.as_deref().is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
             })
             .collect();
+        let matches = if !exact.is_empty() {
+            exact
+        } else {
+            let prefix: Vec<&BgElement> = fresh
+                .iter()
+                .filter(|element| {
+                    super::desktop::prefix_name_matches(&element.name, name)
+                        && step.role.as_deref().is_none_or(|role| element.role.eq_ignore_ascii_case(role.trim()))
+                })
+                .collect();
+            if prefix.len() == 1 { prefix } else { exact }
+        };
         return match matches.as_slice() {
             [element] => resolved_from(element, foreground_root),
             [] => Err(format!(

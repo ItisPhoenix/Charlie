@@ -334,8 +334,16 @@ pub(crate) fn non_blocking_rejected(error: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Pure: whether a setup failure names the proactivity field or proactiveAudio option.
+pub(crate) fn proactivity_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["proactiv", "proactiveaudio", "proactive_audio"].iter().any(|needle| lower.contains(needle))
+}
+
 static NON_BLOCKING_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+static PROACTIVITY_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 static REJECTED_MODELS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
+static REJECTED_PROACTIVITY_MODELS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
 
 fn rejected_model(model: &str) -> bool {
     crate::lock_recovering(REJECTED_MODELS.get_or_init(|| StdMutex::new(Vec::new()))).iter().any(|item| item == model)
@@ -351,10 +359,31 @@ fn remember_rejected(model: &str) {
     }
 }
 
+fn rejected_proactivity(model: &str) -> bool {
+    crate::lock_recovering(REJECTED_PROACTIVITY_MODELS.get_or_init(|| StdMutex::new(Vec::new()))).iter().any(|item| item == model)
+}
+
+fn remember_rejected_proactivity(model: &str) {
+    let mut models = crate::lock_recovering(REJECTED_PROACTIVITY_MODELS.get_or_init(|| StdMutex::new(Vec::new())));
+    if !models.iter().any(|item| item == model) {
+        if models.len() >= 64 {
+            models.remove(0);
+        }
+        models.push(model.to_string());
+    }
+}
+
 fn log_non_blocking_fallback(error: &str) {
     if !NON_BLOCKING_FALLBACK_LOGGED.swap(true, Ordering::AcqRel) {
         eprintln!("charlie live: NON_BLOCKING tools rejected; using blocking tools");
         guards::log_live("non_blocking_fallback", &crate::brain::redact(error).chars().take(200).collect::<String>());
+    }
+}
+
+fn log_proactivity_fallback(error: &str) {
+    if !PROACTIVITY_FALLBACK_LOGGED.swap(true, Ordering::AcqRel) {
+        eprintln!("charlie live: proactivity rejected; continuing without proactiveAudio");
+        guards::log_live("proactivity_fallback", &crate::brain::redact(error).chars().take(200).collect::<String>());
     }
 }
 
@@ -427,7 +456,7 @@ async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &
     send_json(&mut warm.ws, value).await
 }
 
-async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool) -> Result<(Ws, String), String> {
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool, proactive: bool) -> Result<(Ws, String), String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
@@ -437,6 +466,7 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     let status_block = setup::status_block();
     let mut setup_options = SetupOptions::from_live(options);
     setup_options.non_blocking = non_blocking;
+    setup_options.proactive = proactive;
     setup_options.status_block = Some(status_block.clone());
     send_json(&mut ws, setup_with(model, resumption, continuous, &setup_options)).await?;
     let deadline = Instant::now() + CONNECT_LIMIT;
@@ -462,21 +492,25 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
     }
 }
 
-/// Opens with NON_BLOCKING async tool declarations, automatically falling back to blocking declarations once when rejected.
+/// Opens with NON_BLOCKING async tool declarations and native-audio proactivity, falling back cleanly when rejected.
 async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<(Ws, bool, String), String> {
-    if rejected_model(model) {
-        let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
-        return Ok((ws, false, status_block));
-    }
-    match open_socket(key, model, resumption, continuous, options, true).await {
-        Ok((ws, status_block)) => Ok((ws, true, status_block)),
-        Err(error) if non_blocking_rejected(&error) => {
-            remember_rejected(model);
-            log_non_blocking_fallback(&error);
-            let (ws, status_block) = open_socket(key, model, resumption, continuous, options, false).await?;
-            Ok((ws, false, status_block))
+    let mut non_blocking = !rejected_model(model);
+    let mut proactive = options.proactive && setup::supports_proactivity(model) && !rejected_proactivity(model);
+    loop {
+        match open_socket(key, model, resumption, continuous, options, non_blocking, proactive).await {
+            Ok((ws, status_block)) => return Ok((ws, non_blocking, status_block)),
+            Err(error) if proactive && proactivity_rejected(&error) => {
+                remember_rejected_proactivity(model);
+                log_proactivity_fallback(&error);
+                proactive = false;
+            }
+            Err(error) if non_blocking && non_blocking_rejected(&error) => {
+                remember_rejected(model);
+                log_non_blocking_fallback(&error);
+                non_blocking = false;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -1395,9 +1429,26 @@ mod tests {
         let language_only = setup_with("gemini-4-live", None, true, &SetupOptions { language: "fr-FR", ..SetupOptions::default() });
         let speech = &language_only["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["languageCode"], "fr-FR");
-        assert!(speech.get("voiceConfig").is_none(), "empty voice stays Gemini's default");
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], setup::DEFAULT_LIVE_VOICE, "empty voice pins the default voice");
         let empty = setup_with("gemini-4-live", None, true, &SetupOptions { voice: "", language: "", ..SetupOptions::default() });
-        assert!(empty["setup"]["generationConfig"].get("speechConfig").is_none());
+        let speech = &empty["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], setup::DEFAULT_LIVE_VOICE, "always send an explicit voice across reconnects");
+        assert!(speech.get("languageCode").is_none());
+    }
+
+    #[test]
+    fn setup_enables_proactivity_on_native_audio_models_with_fallback() {
+        let native = setup_with("gemini-2.5-flash-native-audio-latest", None, true, &SetupOptions::default());
+        assert_eq!(native["setup"]["proactivity"]["proactiveAudio"], true);
+        let non_native = setup_with("gemini-4-live", None, true, &SetupOptions::default());
+        assert!(non_native["setup"].get("proactivity").is_none());
+        let hold = setup_with("gemini-2.5-flash-native-audio-latest", None, false, &SetupOptions::default());
+        assert!(hold["setup"].get("proactivity").is_none(), "proactivity only runs in continuous hands-free mode");
+        let disabled = setup_with("gemini-2.5-flash-native-audio-latest", None, true, &SetupOptions { proactive: false, ..SetupOptions::default() });
+        assert!(disabled["setup"].get("proactivity").is_none());
+        assert!(proactivity_rejected("Gemini Live setup error: Unknown name \"proactivity\""));
+        assert!(proactivity_rejected("proactiveAudio is not supported"));
+        assert!(!proactivity_rejected("API key not valid"));
     }
 
     #[test]

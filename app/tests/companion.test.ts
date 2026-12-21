@@ -52,6 +52,12 @@ describe("comet follow", () => {
     expect(flightScale(0.5)).toBeGreaterThan(1);
     expect(flightScale(1)).toBe(1);
 
+    // Flights stay snappy (at most 90 ms) and never block clicks.
+    expect(flightDuration(0)).toBeGreaterThanOrEqual(50);
+    expect(flightDuration(0)).toBeLessThanOrEqual(90);
+    expect(flightDuration(distance)).toBeLessThanOrEqual(90);
+    expect(flightDuration(5000)).toBeLessThanOrEqual(90);
+
     const comet = new Comet();
     comet.showTrail = false;
     comet.flyTo(300, 100, 0);
@@ -80,7 +86,7 @@ describe("comet follow", () => {
     // Turning reduced motion on mid-flight snaps to the final point.
     const flying = new Comet();
     flying.flyTo(280, 120, 0);
-    flying.update(100);
+    flying.update(20);
     expect(flying.x).toBeLessThan(280);
     flying.setReducedMotion(true);
     expect(flying.x).toBe(280);

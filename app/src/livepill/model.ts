@@ -1,6 +1,7 @@
 import { mmss } from "../island/model";
 import { liveButtonsHtml, pillView } from "../notch/pills";
 import { listeningStatusSummary, type LiveStatusState, type NotchState } from "../notch/model";
+import { ambientTintHtml } from "../ui/themeMode";
 
 export type LiveListenState = Extract<NotchState, { kind: "listen" }>;
 export type LivePillStatus = LiveStatusState;
@@ -109,16 +110,17 @@ function statusRowView(listen: LiveListenState | null, status: LivePillStatus, e
 }
 
 /** The full reason shown under the pill after tapping the status text; hover shows the same title. */
-function statusDetailView(status: LivePillStatus): string {
+function statusDetailView(status: LivePillStatus, ambient = false): string {
   const summary = listeningStatusSummary(status);
-  return `<div class="livepill-status-detail" role="note" data-tauri-drag-region="deep">${esc(summary.full)}</div>`;
+  return `<div class="livepill-status-detail" role="note" data-tauri-drag-region="deep">${ambientTintHtml(ambient)}<span>${esc(summary.full)}</span></div>`;
 }
 
 /** The pill's HTML: live listening controls (or a listening status row) when active, then a second row for the newest running job. */
-export function livePillHtml(listen: LiveListenState | null, job: Job | null, nowMs: number, status: LivePillStatus | null = null, statusExpanded = false): string {
+export function livePillHtml(listen: LiveListenState | null, job: Job | null, nowMs: number, status: LivePillStatus | null = null, statusExpanded = false, ambient = false): string {
+  const tint = ambientTintHtml(ambient);
   const controls = status ? statusRowView(listen, status, statusExpanded) : listen ? (pillView(listen)?.html ?? "") : "";
-  const controlsHtml = controls ? `<div class="livepill-controls" data-tauri-drag-region="deep">${controls}</div>` : "";
-  const detailHtml = status && statusExpanded ? statusDetailView(status) : "";
-  const jobHtml = job ? `<div class="livepill-job" data-tauri-drag-region="deep">${jobRowView(job, nowMs)}</div>` : "";
+  const controlsHtml = controls ? `<div class="livepill-controls" data-tauri-drag-region="deep">${tint}${controls}</div>` : "";
+  const detailHtml = status && statusExpanded ? statusDetailView(status, ambient) : "";
+  const jobHtml = job ? `<div class="livepill-job" data-tauri-drag-region="deep">${tint}${jobRowView(job, nowMs)}</div>` : "";
   return controlsHtml + detailHtml + jobHtml;
 }
