@@ -34,8 +34,9 @@ html[data-theme="light"] .island {
   --isl-amb-opacity: var(--ink-amb-opacity);
   --isl-amb-scrim: var(--ink-amb-scrim);
 }
-.island[data-surface="glass"] { --isl-amb-opacity: var(--ink-amb-opacity); --isl-amb-scrim: var(--ink-amb-scrim); }
-html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: var(--ink-amb-opacity); --isl-amb-scrim: var(--ink-amb-scrim); }
+/* Glass lets more of the playing art through. */
+.island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(0, 0, 0, .5); }
+html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(255, 255, 255, .6); }
 /* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
    own fill through --island-fill and are cut by one mask, so light and dark always match. */
 .island::before,
@@ -74,8 +75,8 @@ html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: var(
 .island[data-mode="hidden"] { opacity: 0; transform: translateX(-50%) scale(0.94); pointer-events: none; }
 .island[data-surface="glass"] {
   /* A fixed-height sheen shared with the shoulders through --island-fill, so body and shoulders meet without a step. */
-  --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 28px), var(--ink-glassBg);
-  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
+  /* No hairline or drop shadow: either could only run along the straight body and would stop at the curved shoulders. */
   backdrop-filter: var(--ink-glassBlur);
   -webkit-backdrop-filter: var(--ink-glassBlur);
 }

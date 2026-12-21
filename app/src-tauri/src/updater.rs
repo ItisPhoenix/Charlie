@@ -18,7 +18,7 @@ const MAX_RELEASES_BYTES: usize = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const DEFAULT_MANIFEST_URL: &str = "https://github.com/ItisPhoenix/Charlie/releases/latest/download/latest.json";
 pub(crate) const BETA_RELEASES_URL: &str = "https://api.github.com/repos/ItisPhoenix/Charlie/releases";
-pub(crate) const DEFAULT_PUBLIC_KEY: &str = "n7NzOM7TUKzI4cKn0A2PUpVRTqkSd9CGlEN47LwSALo=";
+pub(crate) const DEFAULT_PUBLIC_KEY: &str = "d8WDajB0JdV80s4lysnm7x8bpqSCprPXt2XZJEBto+U=";
 const START_DELAY: Duration = Duration::from_secs(60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const UPDATE_AVAILABLE_EVENT: &str = "update://available";
@@ -507,6 +507,15 @@ async fn install_update(app: tauri::AppHandle) -> Result<String, String> {
     outcome
 }
 
+/// Pure: the hidden `cmd` arguments that run the installer silently, wait for it, then reopen Charlie.
+fn update_command(installer: &std::path::Path, relaunch: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["/C", "start", "", "/wait"].iter().map(Into::into).collect();
+    args.push(installer.into());
+    args.extend(["/S", "&&", "start", ""].iter().map(Into::into));
+    args.push(relaunch.into());
+    args
+}
+
 async fn install_update_inner(app: &tauri::AppHandle) -> Result<String, String> {
     let config = load();
     let (info, manifest_url) = fetch_manifest(&config).await?;
@@ -514,8 +523,18 @@ async fn install_update_inner(app: &tauri::AppHandle) -> Result<String, String> 
         return Err("Charlie is already up to date.".into());
     }
     let installer = download_verified(&info, &manifest_url).await?;
-    let installer_path = installer.clone();
-    tauri::async_runtime::spawn_blocking(move || std::process::Command::new(&installer_path).arg("/S").spawn().map(|_| ()))
+    let relaunch = std::env::current_exe().map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut command = std::process::Command::new("cmd");
+        command.args(update_command(&installer, &relaunch));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        command.spawn().map(|_| ())
+    })
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("The installer could not start: {error}"))?;
@@ -581,6 +600,13 @@ mod tests {
     }
 
     #[test]
+    fn an_update_installs_silently_then_reopens_charlie() {
+        let args = update_command(std::path::Path::new("C:/tmp/Charlie setup.exe"), std::path::Path::new("C:/Apps/Charlie/charlie.exe"));
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["/C", "start", "", "/wait", "C:/tmp/Charlie setup.exe", "/S", "&&", "start", "", "C:/Apps/Charlie/charlie.exe"]);
+    }
+
+    #[test]
     fn version_comparison_detects_newer_versions_only() {
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(is_newer("0.1.10", "0.1.9"));
@@ -607,7 +633,7 @@ mod tests {
             "https://github.com/ItisPhoenix/Charlie/releases/latest/download/latest.json"
         );
         assert_eq!(effective_public_key(&config), DEFAULT_PUBLIC_KEY);
-        assert_eq!(DEFAULT_PUBLIC_KEY, "n7NzOM7TUKzI4cKn0A2PUpVRTqkSd9CGlEN47LwSALo=");
+        assert_eq!(DEFAULT_PUBLIC_KEY, "d8WDajB0JdV80s4lysnm7x8bpqSCprPXt2XZJEBto+U=");
         assert!(verify_public_key(DEFAULT_PUBLIC_KEY).is_ok());
     }
 

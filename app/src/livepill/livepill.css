@@ -59,10 +59,27 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
 .livepill[data-surface="glass"] .livepill-status-detail {
   background: linear-gradient(180deg, var(--ink-glassHi), transparent 48%), var(--ink-glassBg);
   border-color: var(--ink-glassBorder);
-  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  /* Inner edge only: the window is cut to the pill's exact box, so an outer drop shadow would be clipped into square corners. */
+  box-shadow: var(--ink-glassInner);
   backdrop-filter: var(--ink-glassBlur);
   -webkit-backdrop-filter: var(--ink-glassBlur);
 }
+
+/* The to-do list floats as bare text over the screen: no card, border, glass or tint. A soft halo keeps it readable on any background. */
+.livepill .livepill-goal,
+.livepill[data-surface="glass"] .livepill-goal {
+  background: none;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  text-shadow: 0 0 3px rgba(0, 0, 0, 0.55), 0 0 1px rgba(0, 0, 0, 0.7);
+  /* Never sets the pill's width: it takes exactly the controls' width and long items end in an ellipsis. */
+  width: 0;
+  min-width: 100%;
+}
+html[data-theme="light"] .livepill .livepill-goal { text-shadow: 0 0 3px rgba(255, 255, 255, 0.8), 0 0 1px rgba(255, 255, 255, 0.9); }
+.livepill-goal > .amb-tint { display: none; }
 
 .livepill-controls > :not(.amb-tint),
 .livepill-goal > :not(.amb-tint),
@@ -187,11 +204,10 @@ html, body { margin: 0; width: 100%; height: 100%; background: transparent; over
   font-size: 11px;
   text-align: center;
 }
+/* A long step wraps onto another line at the pill's width instead of being cut off. */
 .pill-goal-text {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .pill-goal-item.is-done { color: var(--ink-pFg2); }
 .pill-goal-item.is-done .pill-goal-text { text-decoration: line-through; }

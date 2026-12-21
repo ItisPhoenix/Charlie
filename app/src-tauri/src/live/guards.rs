@@ -469,6 +469,8 @@ struct OpenGoal {
     paused: bool,
     /// The utterance that paused the list; a growing cumulative transcript of it stays paused.
     paused_text: String,
+    /// The utterance the list was opened from; more words of that same utterance neither pause nor discard it.
+    origin: String,
 }
 
 /// What user speech did to an open goal.
@@ -499,6 +501,25 @@ pub(super) struct GoalStep {
 #[derive(Debug, Default)]
 pub(super) struct GoalGuard {
     goal: Option<OpenGoal>,
+    /// Acts started but not finished; Live's turn ends before a background act does, so the goal waits for them.
+    acts_in_flight: usize,
+}
+
+/// Held by a running act; counts it as in flight until dropped, on every exit path.
+pub(super) struct ActInFlight(Arc<StdMutex<GoalGuard>>);
+
+impl ActInFlight {
+    pub(super) fn start(guard: &Arc<StdMutex<GoalGuard>>) -> Self {
+        crate::lock_recovering(guard).act_dispatched();
+        Self(Arc::clone(guard))
+    }
+}
+
+impl Drop for ActInFlight {
+    fn drop(&mut self) {
+        let mut guard = crate::lock_recovering(&self.0);
+        guard.acts_in_flight = guard.acts_in_flight.saturating_sub(1);
+    }
 }
 
 /// True when a transcription snippet contains at least one word character (not just noise/punctuation).
@@ -645,7 +666,6 @@ impl GoalGuard {
         Self::default()
     }
 
-    #[cfg(test)]
     pub(super) fn is_open(&self) -> bool {
         self.goal.is_some()
     }
@@ -674,8 +694,17 @@ impl GoalGuard {
             current: 0,
             paused: false,
             paused_text: String::new(),
+            origin: String::new(),
             items,
         });
+    }
+
+    /// Opens a to-do list Charlie split from the user's own multi-part request.
+    pub(super) fn open_from_speech(&mut self, text: &str, items: Vec<String>, now: Instant) {
+        self.open_with_items(text, items, now);
+        if let Some(goal) = self.goal.as_mut() {
+            goal.origin = normalize_words(text);
+        }
     }
 
     /// Clears the open goal if any; returns true when one was active.
@@ -684,6 +713,15 @@ impl GoalGuard {
     }
 
     /// Applies a `goal` step update to the item list and returns its new summary.
+    /// Clears an item list whose every item is crossed off; any other goal stays. True when it cleared.
+    pub(super) fn clear_if_finished(&mut self) -> bool {
+        let finished = self.goal.as_ref().is_some_and(|goal| !goal.items.is_empty() && next_open_item(goal).is_none());
+        if finished {
+            self.goal = None;
+        }
+        finished
+    }
+
     pub(super) fn step(&mut self, step: GoalStep) -> Result<String, String> {
         let goal = self.goal.as_mut().ok_or("No goal is open.")?;
         if goal.items.is_empty() {
@@ -723,6 +761,9 @@ impl GoalGuard {
         let Some(goal) = self.goal.as_mut() else {
             return GoalSpeech::None;
         };
+        if !goal.origin.is_empty() && normalized.starts_with(&goal.origin) {
+            return GoalSpeech::None;
+        }
         if is_continue_phrase(text) {
             if goal.paused {
                 goal.paused = false;
@@ -809,6 +850,15 @@ impl GoalGuard {
     }
 
     /// Records that an `act` tool call ran in the current turn.
+    /// An act was started this turn. Acts run in the background and finish after Live's turn has already
+    /// completed, so the turn counts as acting from the moment it starts one, not when the result lands.
+    fn act_dispatched(&mut self) {
+        self.acts_in_flight += 1;
+        if let Some(goal) = self.goal.as_mut() {
+            goal.turn_acted = true;
+        }
+    }
+
     pub(super) fn record_act(&mut self, steps: &Value) {
         if let Some(goal) = self.goal.as_mut() {
             goal.turn_acted = true;
@@ -847,7 +897,7 @@ impl GoalGuard {
             self.goal = None;
             return GoalDecision::Cleared { reason: "max_continuations" };
         }
-        if goal.paused {
+        if goal.paused || self.acts_in_flight > 0 {
             return GoalDecision::None;
         }
         if !goal.turn_acted {
@@ -1455,6 +1505,32 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_starts_an_act_keeps_the_list_before_the_act_finishes() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
+        guard.act_dispatched();
+        assert!(!matches!(guard.turn_complete(now, Some(1)), GoalDecision::Cleared { .. }));
+        guard.act_dispatched();
+        assert!(!matches!(guard.turn_complete(now, Some(2)), GoalDecision::Cleared { .. }));
+        assert!(guard.is_open(), "turns that started acts are not quiet turns");
+    }
+
+    #[test]
+    fn turns_ending_while_an_act_runs_never_count_as_a_stuck_screen() {
+        let now = Instant::now();
+        let shared = Arc::new(StdMutex::new(GoalGuard::new()));
+        crate::lock_recovering(&shared).open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
+        let running = ActInFlight::start(&shared);
+        for _ in 0..6 {
+            assert_eq!(crate::lock_recovering(&shared).turn_complete(now, Some(7)), GoalDecision::None, "a slow app launch is not a stuck screen");
+        }
+        drop(running);
+        crate::lock_recovering(&shared).record_act(&json!([{ "action": "open", "app": "x" }]));
+        assert!(matches!(crate::lock_recovering(&shared).turn_complete(now, Some(8)), GoalDecision::Continue { .. }));
+    }
+
+    #[test]
     fn goal_guard_clears_after_two_turns_without_act() {
         let now = Instant::now();
         let mut guard = GoalGuard::new();
@@ -1516,6 +1592,31 @@ mod tests {
         assert_eq!(guard.user_spoke("open spotify"), GoalSpeech::Discarded, "a different new request discards the list");
         assert!(!guard.is_open());
         assert!(guard.pill().is_none());
+    }
+
+    #[test]
+    fn a_list_clears_only_once_every_item_is_crossed_off() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
+        guard.step(GoalStep { done: Some(0), current: None }).unwrap();
+        guard.step(GoalStep { done: Some(1), current: None }).unwrap();
+        assert!(!guard.clear_if_finished(), "one item still open");
+        guard.step(GoalStep { done: Some(2), current: None }).unwrap();
+        assert!(guard.clear_if_finished());
+        assert!(!guard.is_open());
+        guard.open_with_items("open goal", Vec::new(), now);
+        assert!(!guard.clear_if_finished(), "a goal without a list is not finished by ticks");
+    }
+
+    #[test]
+    fn a_list_split_from_speech_survives_the_rest_of_that_utterance() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_from_speech("close this tab and switch to the first tab", vec!["close this tab".into(), "switch to the first tab".into()], now);
+        assert_eq!(guard.user_spoke("close this tab and switch to the first tab please"), GoalSpeech::None, "more words of the same request keep it");
+        assert!(guard.is_open());
+        assert_eq!(guard.user_spoke("wait"), GoalSpeech::Paused, "a new interjection still pauses it");
     }
 
     #[test]

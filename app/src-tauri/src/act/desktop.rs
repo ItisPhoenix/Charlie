@@ -700,7 +700,8 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         }
         "click" | "double_click" | "right_click" if target => Ok(()),
         "click" | "double_click" | "right_click" => Err(format!("{} needs id, name, or x and y", step.action)),
-        "type" if step.state.as_deref().is_some_and(|state| state != "append") => Err("type state can only be \"append\"".into()),
+        // "replace" is what typing does anyway, so it is accepted rather than costing the model a retry.
+        "type" if step.state.as_deref().is_some_and(|state| !matches!(state, "append" | "replace")) => Err("type state can only be \"append\" or \"replace\"".into()),
         "type" => match step.text.as_deref() {
             Some(text) if !text.is_empty() && text.chars().count() <= TYPE_LIMIT => Ok(()),
             _ => Err(format!("type needs text of 1 to {TYPE_LIMIT} characters")),
@@ -4453,11 +4454,11 @@ fn aim_point(role: &str, rect: (i32, i32, i32, i32)) -> (i32, i32) {
     (cx, cy)
 }
 
-/// The window's own caption buttons say so, so "close the tab" never picks the button that closes the whole window.
+/// The window's own caption buttons say they act on the whole app, so "close the tab" never picks the one that quits it.
 fn caption_button_name(role: &str, name: &str, rect: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> Option<String> {
     let caption = matches!(name, "Close" | "Minimize" | "Maximize" | "Restore");
     let top_right = rect.1 - window.1 < 60 && window.2 - rect.2 < 200;
-    (role == "button" && caption && top_right).then(|| format!("{name} window"))
+    (role == "button" && caption && top_right).then(|| format!("{name} whole app"))
 }
 
 fn centre(rect: (i32, i32, i32, i32)) -> (i32, i32) {

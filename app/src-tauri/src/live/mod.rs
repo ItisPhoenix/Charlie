@@ -1371,7 +1371,7 @@ mod tests {
         let assist = tools.iter().find(|tool| tool["name"] == "assist").unwrap();
         assert_eq!(
             assist["description"],
-            "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking."
+            "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, learn (save a lesson from the user's correction), web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking."
         );
         let params = &assist["parameters"];
         assert_eq!(params["type"], "OBJECT");
@@ -1379,7 +1379,7 @@ mod tests {
         let actions = params["properties"]["action"]["enum"].as_array().unwrap();
         assert_eq!(json!(crate::assist::ACTIONS), json!(actions), "assist schema enum must be the registered actions");
         for action in [
-            "now", "timer", "alarm", "remind", "stopwatch", "list", "cancel", "note", "search", "recall", "remember", "forget", "edit_memory",
+            "now", "timer", "alarm", "remind", "stopwatch", "list", "cancel", "note", "search", "recall", "remember", "learn", "forget", "edit_memory",
             "undo_memory", "reflect", "list_documents", "skills", "forget_skill", "timeline", "fetch", "explore",
         ] {
             assert!(actions.iter().any(|value| value == action), "assist action missing {action}");
@@ -1435,6 +1435,11 @@ mod tests {
         assert!(!PROMPT.contains("draw3d"));
         assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
+        assert!(PROMPT.contains("Don't bring up being an AI"), "Charlie talks like an assistant, not about being a model");
+        assert!(PROMPT.contains("If they sincerely ask what you are"), "a sincere question still gets an honest answer");
+        assert!(PROMPT.contains("save the takeaway with assist learn"), "corrections become lessons");
+        assert!(PROMPT.contains("never say you are \"just a language model\""), "refusals stay in Charlie's own voice");
+        assert!(PROMPT.contains("use the page's own search box, filters, tabs and sort buttons"), "sites are searched and filtered on the page, not through the address bar");
         assert!(PROMPT.contains("then answer that same question from the new screen"), "an act toward a question ends in the answer");
         assert!(PROMPT.contains("innermost thing the user is looking at"), "close it means the picture or dialog, not the window");
         assert!(PROMPT.contains("pick one and give the visible reason"), "an either-or question gets a pick, not a dodge");

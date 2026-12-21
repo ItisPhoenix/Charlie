@@ -354,6 +354,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "search",
     "recall",
     "remember",
+    "learn",
     "forget",
     "edit_memory",
     "undo_memory",
@@ -897,6 +898,7 @@ pub(crate) async fn run(args: &Value) -> String {
     match action.as_str() {
         "recall" => memory_tools::recall(args).await,
         "remember" => memory_tools::remember(args),
+        "learn" => memory_tools::learn(args),
         "forget" => memory_tools::forget(args).await,
         "edit_memory" => memory_tools::edit_memory(args).await,
         "undo_memory" => memory_tools::undo_memory().await,

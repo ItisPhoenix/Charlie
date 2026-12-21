@@ -101,6 +101,18 @@ pub(super) fn remember(args: &Value) -> String {
     }
 }
 
+/// Saves a lesson from the user's correction; local memory is always on, so this works in every memory mode.
+pub(super) fn learn(args: &Value) -> String {
+    let text = match required_text_arg(args, "Learn") {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    match crate::memory::add_lesson(&text) {
+        Ok(()) => "Learned.".to_string(),
+        Err(error) => error,
+    }
+}
+
 pub(super) async fn reflect(args: &Value) -> String {
     let query = match required_text_arg(args, "Reflect") {
         Ok(query) => query,

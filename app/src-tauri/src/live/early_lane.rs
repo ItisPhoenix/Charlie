@@ -55,10 +55,10 @@ pub(super) fn fast_spoken_clauses(
 
 /// Verbs an unquoted comma may introduce, so "open YouTube, play the video" splits but
 /// "type hello, world" stays one clause.
-const IMPERATIVE_WORDS: [&str; 32] = [
-    "back", "check", "click", "close", "copy", "focus", "go", "launch", "maximize", "minimize",
+const IMPERATIVE_WORDS: [&str; 34] = [
+    "back", "check", "click", "close", "copy", "find", "focus", "go", "launch", "maximize", "minimize",
     "mute", "next", "open", "paste", "pause", "play", "press", "refresh", "reload", "save",
-    "scroll", "select", "snap", "start", "stop", "switch", "tap", "turn", "type", "unmute",
+    "scroll", "search", "select", "snap", "start", "stop", "switch", "tap", "turn", "type", "unmute",
     "volume", "write",
 ];
 
@@ -380,6 +380,32 @@ impl StreamDispatch {
     }
 }
 
+/// The parts of a request with three or more commands, in order, for the pill to-do list; empty otherwise.
+pub(super) fn request_parts(text: &str) -> Vec<String> {
+    let parts: Vec<String> = split_clauses(text, true)
+        .into_iter()
+        .map(|(clause, _)| strip_filler(clause.trim()).to_string())
+        .filter(|clause| starts_imperative(clause))
+        .map(|clause| as_progress(&clause))
+        .collect();
+    if parts.len() >= 3 { parts } else { Vec::new() }
+}
+
+/// "open YouTube on Brave" → "Opening YouTube on Brave": a to-do item reads as what Charlie is doing.
+fn as_progress(clause: &str) -> String {
+    let (verb, rest) = clause.split_once(' ').unwrap_or((clause, ""));
+    let lower = verb.to_ascii_lowercase();
+    let gerund = match lower.as_str() {
+        "back" | "next" | "volume" => lower.clone(),
+        "stop" | "tap" | "snap" => format!("{lower}{}ing", &lower[lower.len() - 1..]),
+        word if word.ends_with('e') && !word.ends_with("ee") => format!("{}ing", &word[..word.len() - 1]),
+        word => format!("{word}ing"),
+    };
+    let mut chars = gerund.chars();
+    let capital = chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default();
+    if rest.is_empty() { capital } else { format!("{capital} {rest}") }
+}
+
 /// Log reason for an early-lane dispatch: timing and count only, never the spoken text.
 pub(super) fn stream_dispatch_reason(from_speech_ms: u64, steps: usize) -> String {
     format!("ms={from_speech_ms} steps={steps}")
@@ -692,6 +718,25 @@ mod tests {
             vec![step("Save")],
             "a real repetition runs again"
         );
+    }
+
+    #[test]
+    fn multi_part_requests_become_ordered_to_do_items() {
+        assert_eq!(
+            request_parts("open Brave and open YouTube on Brave and search for my favorite artist and play the second video"),
+            vec![
+                "Opening Brave".to_string(),
+                "Opening YouTube on Brave".to_string(),
+                "Searching for my favorite artist".to_string(),
+                "Playing the second video".to_string()
+            ]
+        );
+        assert_eq!(as_progress("close it"), "Closing it");
+        assert_eq!(as_progress("stop the music"), "Stopping the music");
+        assert_eq!(as_progress("go back"), "Going back");
+        assert_eq!(request_parts("open YouTube, play the video, then pause it").len(), 3);
+        assert!(request_parts("close this tab and switch to the first tab").is_empty(), "two quick commands need no list");
+        assert!(request_parts("what is playing and who sings it").is_empty(), "questions are not commands");
     }
 
     #[test]

@@ -43,22 +43,6 @@ pub(crate) fn should_auto_undo(mode: ControlMode, outcome: VerifyOutcome, action
     mode == ControlMode::Drive && outcome == VerifyOutcome::ChangedElsewhere && action == "type" && undo_supported
 }
 
-pub(crate) const UNASKED_DISCARD_NOTE: &str =
-    "Not run: reloading the page or closing a tab or window throws away the user's place, and the user did not ask for that. Undo your own mistake (Ctrl+Z or Back) and carry on from the page as it is.";
-
-/// Pure: a key press that reloads the page or closes a tab or window when the user's words never asked to.
-pub(crate) fn unasked_discard(keys: &[String], goal: &str) -> bool {
-    let keys: Vec<String> = keys.iter().map(|key| key.trim().to_ascii_lowercase()).collect();
-    let has = |key: &str| keys.iter().any(|k| k == key);
-    let ctrl = has("ctrl") || has("control");
-    let discards = has("f5") || (ctrl && (has("r") || has("w") || has("f4") || has("f5")));
-    if !discards {
-        return false;
-    }
-    let goal = goal.to_ascii_lowercase();
-    !["reload", "refresh", "restart", "close", "start over", "start again", "remove", "get rid", "shut"].iter().any(|word| goal.contains(word))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,19 +71,5 @@ mod tests {
         for action in ["click", "scroll", "drag", "key"] {
             assert!(!should_auto_undo(ControlMode::Drive, VerifyOutcome::ChangedElsewhere, action, true), "{action}");
         }
-    }
-
-    #[test]
-    fn reload_and_close_keys_need_the_user_to_ask() {
-        let keys = |list: &[&str]| list.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        assert!(unasked_discard(&keys(&["ctrl", "r"]), "play the next round"));
-        assert!(unasked_discard(&keys(&["Ctrl", "W"]), "find Elon Musk by clicking links"));
-        assert!(unasked_discard(&keys(&["f5"]), ""));
-        assert!(!unasked_discard(&keys(&["ctrl", "r"]), "reload the page"));
-        assert!(!unasked_discard(&keys(&["ctrl", "w"]), "close this tab"));
-        assert!(!unasked_discard(&keys(&["ctrl", "w"]), "remove the duplicate tabs"), "asking to remove tabs is asking to close them");
-        assert!(!unasked_discard(&keys(&["ctrl", "w"]), "get rid of these tabs"));
-        assert!(!unasked_discard(&keys(&["ctrl", "z"]), "play the next round"));
-        assert!(!unasked_discard(&keys(&["r"]), "type r"));
     }
 }

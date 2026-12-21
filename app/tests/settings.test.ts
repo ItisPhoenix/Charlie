@@ -81,8 +81,11 @@ describe("brain kind settings", () => {
     expect(brainForm).toContain("On this PC");
     expect(brainForm).toContain("Online");
     expect(brainForm).toContain("Sign-in apps");
-    expect(brainForm).toContain('title="Classic"');
-    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('"Backup brain" : "Classic"');
+    // The top Live | Classic switch is the brain itself, not a view tab: choosing Classic turns Live off.
+    expect(brainForm).not.toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('value={liveOn ? "live" : "classic"}');
+    expect(brainForm).toContain('onChange={(next) => setLive(next === "live")}');
     expect(brainForm).toContain('cli_models');
     expect(settingsShell).toContain('charlie.settings.page');
     expect(islandPage).toContain('label="Ambient mode"');
@@ -137,8 +140,11 @@ describe("brain kind settings", () => {
     expect(brainForm).not.toContain("liveLanguage");
     expect(brainForm).not.toContain('label="Language"');
     expect(brainApi).not.toContain("liveLanguage");
-    expect(brainForm).toContain('title="Classic"');
-    expect(brainForm).toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('"Backup brain" : "Classic"');
+    // The top Live | Classic switch is the brain itself, not a view tab: choosing Classic turns Live off.
+    expect(brainForm).not.toContain('charlie.settings.brainSection');
+    expect(brainForm).toContain('value={liveOn ? "live" : "classic"}');
+    expect(brainForm).toContain('onChange={(next) => setLive(next === "live")}');
     expect(brainForm).toContain('cli_models');
     expect(settingsShell).toContain('charlie.settings.page');
     expect(islandPage).toContain('label="Ambient mode"');
@@ -435,6 +441,14 @@ describe("Ink settings pages", () => {
     for (const copy of expected) expect(settingsCopy, copy).toContain(copy);
     expect(tryCopy("wake").line).toBe('Say: "Hey Charlie, what is on my screen?"');
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
+  });
+
+  it("brain_autosave_is_ready_before_slow_sign_in_checks", () => {
+    // Toggling Live off right after opening Settings must save, not be reverted when the CLI probes finish.
+    const ready = brainForm.indexOf("loaded.current = true;");
+    expect(ready).toBeGreaterThan(-1);
+    expect(brainForm.indexOf('"brain_cli_account"')).toBeGreaterThan(ready);
+    expect(brainForm).not.toMatch(/await Promise\.all\(\s*CLI_APP_OPTIONS/);
   });
 
   it("pages_autosave_without_save_button", () => {

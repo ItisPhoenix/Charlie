@@ -42,7 +42,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 }
 .notch[hidden]::before,
 .notch[hidden]::after { display: none; }
-.notch[data-surface="glass"] { --notch-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 28px), var(--ink-glassBg); }
+.notch[data-surface="glass"] { --notch-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 17px), var(--ink-glassBg); }
 .notch[data-surface="glass"]::before,
 .notch[data-surface="glass"]::after {
   backdrop-filter: var(--ink-glassBlur);
@@ -61,7 +61,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   overflow: hidden;
 }
 .notch[data-surface="glass"] .notch-surface {
-  box-shadow: var(--ink-glassInner), var(--ink-glassSh);
+  /* The glass fill comes from --notch-fill on .notch, so the shoulders inherit the same sheen and base; no hairline or
+     drop shadow, which would stop where the curved shoulders start. */
   backdrop-filter: var(--ink-glassBlur);
   -webkit-backdrop-filter: var(--ink-glassBlur);
 }

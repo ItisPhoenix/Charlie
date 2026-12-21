@@ -30,31 +30,11 @@ import {
 } from "../settingsCache";
 
 type TextKind = "local" | "cloud" | "cli";
-type BrainSection = "live" | "classic";
 type Account = { installed: boolean; signed_in: boolean; connected: boolean; who: string };
 type Ping = { ok: boolean; ms: number; error?: string };
 type CliModelOption = { value: string; label: string };
 
-const BRAIN_SECTION_KEY = "charlie.settings.brainSection";
 const RECHECK_DEBOUNCE_MS = 800;
-
-function readLastSection(): BrainSection {
-  try {
-    const saved = window.localStorage.getItem(BRAIN_SECTION_KEY);
-    if (saved === "live" || saved === "classic") return saved;
-  } catch {
-    // Ignore storage errors in restricted environments.
-  }
-  return "classic";
-}
-
-function saveLastSection(section: BrainSection): void {
-  try {
-    window.localStorage.setItem(BRAIN_SECTION_KEY, section);
-  } catch {
-    // Ignore storage errors in restricted environments.
-  }
-}
 
 interface BrainFields {
   baseUrl: string;
@@ -150,7 +130,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const initialUrl = cachedBrain?.base_url || LOCAL_APP_URLS.lmstudio;
   const initialCli = normalizeCliProvider(cachedBrain?.provider ?? "codex");
 
-  const [section, setSection] = useState<BrainSection>(() => readLastSection());
   const [liveOn, setLiveOn] = useState(() => initialLiveOn);
   const [liveProvider, setLiveProvider] = useState<string>(LIVE_PROVIDERS[0].value);
   const [textKind, setTextKind] = useState<TextKind>(() => initialTextKind);
@@ -315,16 +294,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
       try {
         const list = await invoke<ModelProvider[]>("brain_providers");
         const view = await invoke<BrainSettingsView>("brain_settings");
-        const accountEntries = await Promise.all(
-          CLI_APP_OPTIONS.map(async (option) => {
-            try {
-              const found = await invoke<Account>("brain_cli_account", { provider: option.value });
-              return { id: option.value, found };
-            } catch {
-              return { id: option.value, found: null };
-            }
-          }),
-        );
         if (!alive) return;
 
         const base = view.base_url || LOCAL_APP_URLS.lmstudio;
@@ -341,8 +310,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             ? view.brain_kind
             : "local";
 
-        const installed = accountEntries.filter((entry) => entry.found?.installed).map((entry) => entry.id);
-        const selectedAccount = accountEntries.find((entry) => entry.id === loadedCli)?.found ?? null;
         const loadedTails = { ...(view.key_tails ?? {}) };
         const baseOrigin = originOf(base);
         if (view.has_key && view.key_tail && baseOrigin && !loadedTails[baseOrigin]) {
@@ -377,8 +344,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         };
 
         setProviders(list);
-        setInstalledClis(installed);
-        setAccount(selectedAccount);
         setLiveOn(loadedLiveOn);
         setTextKind(loadedTextKind);
         setApp(loadedApp);
@@ -412,6 +377,22 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setCachedBrain(view);
         writeCachedBrainSettings(view);
         loaded.current = true;
+
+        // Sign-in app checks start each CLI and can take seconds; the saved settings and autosave never wait on them,
+        // so a change made right after opening is saved instead of overwritten when the load lands.
+        void Promise.all(
+          CLI_APP_OPTIONS.map(async (option) => {
+            try {
+              return { id: option.value, found: await invoke<Account>("brain_cli_account", { provider: option.value }) };
+            } catch {
+              return { id: option.value, found: null };
+            }
+          }),
+        ).then((accountEntries) => {
+          if (!alive) return;
+          setInstalledClis(accountEntries.filter((entry) => entry.found?.installed).map((entry) => entry.id));
+          setAccount(accountEntries.find((entry) => entry.id === loadedCli)?.found ?? null);
+        });
 
         if (loadedTextKind === "cli") {
           void loadCliModels(loadedCli);
@@ -765,48 +746,35 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
   const errorNote = error ? plainError(error, "Couldn't save that. Try again.") : null;
   const appName = cliAppName(cliProvider);
-  const chooseSection = (next: string): void => {
-    const picked: BrainSection = next === "live" ? "live" : "classic";
-    setSection(picked);
-    saveLastSection(picked);
+  // The one brain switch: Live answers with Gemini Live (the Classic brain is its backup); Classic answers with the Classic brain.
+  const setLive = (next: boolean): void => {
+    setLiveOn(next);
+    setLiveStatus(next ? (readCachedConnection(liveConfigKey(liveModel, hasLiveKey)) ?? { kind: "not_set" }) : { kind: "not_set" });
   };
 
   return (
     <>
       {variant === "settings" && (
         <Segmented
-          label="Section"
-          value={section}
+          label="Brain"
+          value={liveOn ? "live" : "classic"}
           options={[
             { value: "live", label: "Live" },
             { value: "classic", label: "Classic" },
           ]}
-          onChange={chooseSection}
+          onChange={(next) => setLive(next === "live")}
         />
       )}
 
-      {(variant === "welcome" || section === "live") && (
+      {(variant === "welcome" || liveOn) && (
         <Group title="Live">
-          <Row label="Live">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={liveOn}
-              aria-label="Live"
-              className="ink-toggle"
-              onClick={() => {
-                const next = !liveOn;
-                setLiveOn(next);
-                if (next) {
-                  setLiveStatus(readCachedConnection(liveConfigKey(liveModel, hasLiveKey)) ?? { kind: "not_set" });
-                } else {
-                  setLiveStatus({ kind: "not_set" });
-                }
-              }}
-            >
-              <span className="ink-knob" aria-hidden="true" />
-            </button>
-          </Row>
+          {variant === "welcome" && (
+            <Row label="Live">
+              <button type="button" role="switch" aria-checked={liveOn} aria-label="Live" className="ink-toggle" onClick={() => setLive(!liveOn)}>
+                <span className="ink-knob" aria-hidden="true" />
+              </button>
+            </Row>
+          )}
           {liveOn && (
             <>
               <div className="ink-status-row">
@@ -865,8 +833,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         </Group>
       )}
 
-      {(variant === "welcome" || section === "classic") && (
-        <Group title="Classic">
+        <Group title={liveOn ? "Backup brain" : "Classic"}>
           <Row label="Source">
             <Select bare label="Source" value={currentSource} options={sourceOptions} onChange={pickSource} width={220} />
           </Row>
@@ -947,7 +914,6 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           )}
           {errorNote && <Note tone="warn" detail={errorNote.detail}>{errorNote.text}</Note>}
         </Group>
-      )}
     </>
   );
 }

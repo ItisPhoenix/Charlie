@@ -8,6 +8,7 @@ mod act;
 mod assist;
 mod autostart;
 mod awareness;
+mod health;
 mod behavior;
 mod brain;
 mod capabilities;
@@ -89,6 +90,7 @@ pub fn run() {
         .on_window_event(tray::on_window_event)
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
+            health::start(app.handle().clone());
             eprintln!("charlie dpi: {}", crate::platform::monitors::dpi_awareness_label());
             autostart::ensure_default(app.handle());
             tray::init(app.handle())?;

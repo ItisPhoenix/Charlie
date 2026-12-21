@@ -2,7 +2,9 @@
 
 ## 0.1.0
 
-First public release of Charlie, an open-source MIT cursor companion for Windows.
+First release of Charlie, an open-source MIT cursor companion for Windows.
+
+**Platforms:** tested and shipped for Windows 10/11 x64 only. Linux code compiles and passes unit tests but has not been run as an app; macOS is not supported yet.
 
 ### Highlights
 

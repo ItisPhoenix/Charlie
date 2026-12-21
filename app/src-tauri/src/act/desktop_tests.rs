@@ -1804,7 +1804,7 @@ fn step_validation_bounds_nan_unicode_and_empty_values() {
     assert!(invalid(json!({"action": "type", "text": format!("{long}é")})));
     assert!(invalid(json!({"action": "type", "text": ""})));
     assert!(valid(json!({"action": "type", "text": "  ", "state": "append"})));
-    assert!(invalid(json!({"action": "type", "text": "hi", "state": "replace"})));
+    assert!(valid(json!({"action": "type", "text": "hi", "state": "replace"})), "replace is the default and never refused");
     assert!(invalid(json!({"action": "type", "id": 1, "name": "Search", "text": "x", "state": "other"})));
 
     assert!(invalid(json!({"action": "focus", "window": ""})));
@@ -1945,8 +1945,8 @@ fn a_background_frame_read_never_renumbers_the_list_the_model_holds() {
 #[test]
 fn window_caption_buttons_are_named_as_window_buttons() {
     let window = (0, 0, 1920, 1080);
-    assert_eq!(caption_button_name("button", "Close", (1874, 0, 1920, 40), window).as_deref(), Some("Close window"));
-    assert_eq!(caption_button_name("button", "Minimize", (1782, 0, 1828, 40), window).as_deref(), Some("Minimize window"));
+    assert_eq!(caption_button_name("button", "Close", (1874, 0, 1920, 40), window).as_deref(), Some("Close whole app"));
+    assert_eq!(caption_button_name("button", "Minimize", (1782, 0, 1828, 40), window).as_deref(), Some("Minimize whole app"));
     assert_eq!(caption_button_name("button", "Close", (900, 500, 960, 530), window), None, "a dialog's own Close stays");
     assert_eq!(caption_button_name("tab", "Close", (1874, 0, 1920, 40), window), None);
     assert_eq!(caption_button_name("button", "Close tab", (1874, 0, 1920, 40), window), None);

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { activeJob, jobElapsed, JOB_RESULT_MS, livePillHtml, visibleJob, type Job, type LiveListenState, type LivePillStatus } from "../src/livepill/model";
 
@@ -197,6 +198,33 @@ describe("livepill view", () => {
     const failed = livePillHtml(null, { ...finished, status: "failed", output: "network down" }, 6_000);
     expect(failed).toContain("is-failed");
     expect(failed).toContain("network down");
+  });
+
+  it("keeps the pill's glass shadow inside its window so the rounded corners are not clipped", () => {
+    const css = readFileSync("src/livepill/livepill.css", "utf8");
+    const rule = css.slice(css.indexOf('.livepill[data-surface="glass"] .livepill-controls,'));
+    const body = rule.slice(0, rule.indexOf("}"));
+    expect(body).toContain("box-shadow: var(--ink-glassInner);");
+    expect(body).not.toContain("--ink-glassSh");
+  });
+
+  it("floats the to-do list as bare text at the pill's own width", () => {
+    const css = readFileSync("src/livepill/livepill.css", "utf8");
+    const rule = css.slice(css.indexOf('.livepill[data-surface="glass"] .livepill-goal {'));
+    const body = rule.slice(0, rule.indexOf("}"));
+    expect(body).toContain("background: none");
+    expect(body).toContain("border: none");
+    expect(body).toContain("width: 0");
+    expect(body).toContain("min-width: 100%");
+  });
+
+  it("wraps a long to-do step at the pill's width instead of cutting it off", () => {
+    const css = readFileSync("src/livepill/livepill.css", "utf8");
+    const rule = css.slice(css.indexOf(".pill-goal-text {"));
+    const body = rule.slice(0, rule.indexOf("}"));
+    expect(body).toContain("overflow-wrap: anywhere");
+    expect(body).not.toContain("nowrap");
+    expect(body).not.toContain("ellipsis");
   });
 
   it("renders the multi-part goal list with done, current, waiting and paused states", () => {

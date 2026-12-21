@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
-use super::guards::{delegate_result, log_live, steps_request_screen, Activity, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
+use super::guards::{delegate_result, log_live, steps_request_screen, ActInFlight, Activity, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
 use super::screen::{request_screen, OwnerState};
 use super::playback::Queue;
 use super::{LiveOptions, ToolLedger};
@@ -238,6 +238,7 @@ pub(super) async fn handle_tool_calls(
                 let task_force_speech = force_speech.clone();
                 let task_no_action = no_action.clone();
                 let task_goal_guard = goal_guard.clone();
+                let in_flight = ActInFlight::start(goal_guard);
                 let task_act_lock = act_lock.clone();
                 let task_goal = goal.to_string();
                 let brain_ms = crate::lock_recovering(&task_stats)
@@ -247,6 +248,7 @@ pub(super) async fn handle_tool_calls(
                 let handle = tokio::spawn(async move {
                     // Serialize overlapping act calls so two calls never fight over the single acting lock
                     // and return a spurious "Not done: stopped." to the goal guard.
+                    let _in_flight = in_flight;
                     let _act_guard = task_act_lock.lock().await;
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();
@@ -387,6 +389,15 @@ pub(super) async fn handle_tool_calls(
                             Ok(summary) => log_live("goal_step", summary),
                             Err(error) => log_live("goal_step", error),
                         }
+                        // With every item crossed off, the pill shows the finished list for a moment, then hides it.
+                        let guard = Arc::clone(goal_guard);
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            if crate::lock_recovering(&guard).clear_if_finished() {
+                                log_live("goal_met", "all_items_done");
+                                super::guards::publish_goal(&guard);
+                            }
+                        });
                         with_scheduling(
                             json!({ "id": id, "name": name, "response": { "result": result.unwrap_or_else(|error| error) } }),
                             non_blocking.then_some("SILENT"),

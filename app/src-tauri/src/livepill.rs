@@ -200,9 +200,10 @@ fn snapshot(app: &AppHandle) -> (bool, bool, Option<Value>, Option<Value>) {
     (controls, runtime.shown, state, status)
 }
 
+/// Rounds up, so a fractional display scale never makes the window a pixel smaller than the pill and clips its rounded corners.
 fn apply_size(window: &tauri::WebviewWindow, width: f64, height: f64) -> (u32, u32) {
     let scale = window.scale_factor().unwrap_or(1.0);
-    let physical = ((width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32);
+    let physical = ((width * scale).ceil().max(1.0) as u32, (height * scale).ceil().max(1.0) as u32);
     let _ = window.set_size(PhysicalSize::new(physical.0, physical.1));
     physical
 }

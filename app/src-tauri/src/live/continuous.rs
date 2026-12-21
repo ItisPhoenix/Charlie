@@ -1,7 +1,7 @@
 //! Hands-free Realtime: one persistent Gemini Live session listens continuously through server voice-activity detection, streams changed screen frames, and runs tool calls while the user keeps talking.
 
 use super::*;
-use super::guards::{connecting_status, failure_status, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, BargeInDetector, BargeInStats, EchoGate, GoalDecision, GoalGuard, GoalInterrupt, GoalSpeech, LiveKeyCache, NoActionGuard, PendingBarge, ScreenShare, BARGE_IN_SERVER_WAIT};
+use super::guards::{connecting_status, failure_status, goal_continue_message, goal_stuck_message, log_live, log_nudge_no_action, nudge_message, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, BargeInDetector, BargeInStats, EchoGate, ActInFlight, GoalDecision, GoalGuard, GoalInterrupt, GoalSpeech, LiveKeyCache, NoActionGuard, PendingBarge, ScreenShare, BARGE_IN_SERVER_WAIT};
 use super::early_lane::{fast_spoken_clauses, stream_dispatch_reason, strip_filler, StreamDispatch};
 use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
 use super::speech;
@@ -1420,6 +1420,18 @@ async fn receive_loop(
         if !user_text.trim().is_empty() && crate::listen::parse_voice_command(&user_text).is_none() {
             let settled = stream_changed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(280));
             if settled {
+                // A request with several commands gets its to-do list on the pill at once, without waiting on Gemini.
+                let parts = super::early_lane::request_parts(&user_text);
+                if !parts.is_empty() && !crate::lock_recovering(&goal_guard).is_open() {
+                    let list = parts.iter().enumerate().map(|(index, part)| format!("{}. {part}", index + 1)).collect::<Vec<_>>().join("; ");
+                    crate::lock_recovering(&goal_guard).open_from_speech(&user_text, parts, Instant::now());
+                    log_live("goal_open", "speech_parts");
+                    super::guards::publish_goal(&goal_guard);
+                    let note = format!("Charlie opened a to-do list for this request: {list}. Do the parts in order and mark each with goal step done.");
+                    if send_out(sink, context_note(&note)).await.is_err() {
+                        return Err(SEND_TIMED_OUT.to_string());
+                    }
+                }
                 let scope = crate::learning::current_scope();
                 let skills = crate::learning::skills_for_current(Some(&user_text));
                 let key = format!("{scope}|{user_text}");
@@ -1442,6 +1454,7 @@ async fn receive_loop(
             if !new_steps.is_empty() {
                 let from_speech_ms = stream_started_at.map_or(0, |at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                 log_live("stream_dispatch", &stream_dispatch_reason(from_speech_ms, new_steps.len()));
+                let in_flight = ActInFlight::start(&goal_guard);
                 let (overlay, monitor) = crate::lock_recovering(&owner).target_for_tool(false);
                 let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay), Some(monitor));
                 let generation = crate::companion::current_generation();
@@ -1462,6 +1475,7 @@ async fn receive_loop(
                     .map(crate::turns::elapsed_ms);
                 let epoch = tool_epoch.load(Ordering::Acquire);
                 let handle = tokio::spawn(async move {
+                    let _in_flight = in_flight;
                     let _act_guard = task_act_lock.lock().await;
                     let _acting = task_activity.start_acting();
                     let flag = task_stop.clone();

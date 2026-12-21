@@ -18,6 +18,8 @@ const KEYWORD_WEIGHT: f32 = 1.2;
 const SEMANTIC_WEIGHT: f32 = 0.6;
 const SEMANTIC_MATCH: f32 = 0.35;
 const MAX_FACTS_RETURNED: usize = 200;
+const LESSON_SOURCE: &str = "lesson";
+const MAX_LESSONS_SHOWN: usize = 12;
 const MAX_CHATS_KEPT: usize = 200;
 const MAX_UNIQUE_FACTS: usize = 2000;
 const MAX_QUEUE_ITEMS: usize = 500;
@@ -270,6 +272,15 @@ impl Store {
                 Ok(FactView { id: row.get(0)?, text: row.get(1)?, source: row.get(2)?, updated_at: row.get::<_, i64>(3)? as u64 })
             })
             .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+    }
+
+    fn lessons(&self, limit: usize) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT text FROM facts WHERE source = ?1 ORDER BY updated_at DESC LIMIT ?2")
+            .map_err(|error| error.to_string())?;
+        let rows = statement.query_map(params![LESSON_SOURCE, limit as i64], |row| row.get::<_, String>(0)).map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
     }
 
@@ -717,6 +728,21 @@ pub fn memory_add_fact(text: String, source: Option<String>) -> Result<MemoryVie
     add_fact_and_view(&text, source.as_deref(), &[])
 }
 
+/// A lesson from the user's own correction, kept as a local fact (source "lesson") so it shows, edits and deletes in Memory.
+pub(crate) fn add_lesson(text: &str) -> Result<(), String> {
+    add_fact_and_view(text, Some(LESSON_SOURCE), &["kind:lesson".to_string()]).map(|_| ())
+}
+
+/// The newest lessons for every brain's context; empty when there are none.
+pub(crate) fn lessons_block() -> String {
+    let lessons = with_store(|store| store.lessons(MAX_LESSONS_SHOWN)).unwrap_or_default();
+    if lessons.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = lessons.iter().map(|lesson| format!("- {lesson}")).collect();
+    format!("Lessons from the user's corrections (their preferences; follow unless they now say otherwise):\n{}", lines.join("\n"))
+}
+
 pub(crate) fn add_fact_with_tags(text: &str, extra_tags: &[String]) -> Result<(), String> {
     add_fact_and_view(text, Some("assistant"), extra_tags).map(|_| ())
 }
@@ -798,6 +824,17 @@ mod tests {
 
     fn store() -> Store {
         Store::in_memory().expect("memory store")
+    }
+
+    #[test]
+    fn lessons_are_listed_newest_first_apart_from_other_facts() {
+        let store = Store::in_memory().unwrap();
+        store.add_fact("my sister is Riya", "user").unwrap();
+        store.add_fact("close only the tab when I say close it", LESSON_SOURCE).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.add_fact("pick one when I ask A or B", LESSON_SOURCE).unwrap();
+        assert_eq!(store.lessons(12).unwrap(), vec!["pick one when I ask A or B".to_string(), "close only the tab when I say close it".to_string()]);
+        assert_eq!(store.lessons(1).unwrap().len(), 1);
     }
 
     #[test]

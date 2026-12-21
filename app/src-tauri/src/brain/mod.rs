@@ -1357,7 +1357,9 @@ where
     let progress = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
     let mut schema_available = compatible && sends_local_schema(&settings) && !schema_refused_before(&base, &settings.model);
     let memory = crate::memory::recall_context(input.text.as_deref()).await;
+    let lessons = crate::memory::lessons_block();
     let capabilities = crate::capabilities::describe(&crate::capabilities::gather());
+    let capabilities = if lessons.is_empty() { capabilities } else { format!("{capabilities}\n\n{lessons}") };
     let skills = crate::learning::skills_for_current(input.text.as_deref());
     let goal = input.text.clone().unwrap_or_default();
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages_for(&input, &memory, &capabilities, &skills, local_fast), 0, false);
