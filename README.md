@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://itisphoenix.github.io/Charlie/"><strong>Website</strong></a> ·
   <a href="#install">Install</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
