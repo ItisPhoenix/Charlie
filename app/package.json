@@ -2,7 +2,7 @@
   "name": "charlie",
   "private": true,
   "license": "MIT",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "description": "Charlie cursor companion (Tauri 2 + React)",

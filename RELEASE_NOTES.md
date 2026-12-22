@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.1.1
+
+- **Talks and works at the same time:** in Realtime mode one Gemini Live session listens and answers while a second one does the screen work.
+- **Open-ended goals:** "keep playing until you reach 512" goes on round after round; side requests run in between, and "go back to it" carries on from where the work stands.
+- **To-do list:** finished items stay ticked until the whole list is done, stopped work leaves the list, and Pause holds the work until Resume.
+- **Your clicks always land:** the drawing layer steps aside the moment the pointer is on the taskbar, a window preview or a menu.
+- **Drag, move and resize windows**, a soft screen glow while Charlie has control, and a "Show Charlie in recordings" switch (off by default).
+- **Fewer wrong actions:** browser autocomplete no longer changes a typed address, and one-off clicks are no longer learned as how-tos.
+- **Lighter on Gemini's limits:** only what changed on the screen is sent again, and old turns are dropped early.
+
 ## 0.1.0
 
 First release of Charlie, an open-source MIT cursor companion for Windows.

@@ -5,7 +5,7 @@
 <h3 align="center">A cursor companion for Windows that sees your screen, talks with you and uses your PC.</h3>
 
 <p align="center">
-  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-7F77DD?style=flat-square">
+  <img alt="Version 0.1.1" src="https://img.shields.io/badge/version-0.1.1-7F77DD?style=flat-square">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.92+-000000?style=flat-square&logo=rust&logoColor=white">
@@ -31,7 +31,7 @@
 
 ---
 
-Charlie is an open-source AI companion that lives on your mouse pointer. A comet rides on top of the Windows cursor, reads the screen through UI Automation and OCR, answers out loud, and clicks, types and scrolls for you while you stay in control. Talk to it hands-free with **Gemini Live**, or run a **Classic** brain on your own PC (LM Studio, Ollama), an online provider, or the Codex / Claude Code CLI.
+Charlie is an open-source AI companion that lives on your mouse pointer. A comet rides beside the Windows cursor, reads the screen through UI Automation and OCR, answers out loud, and clicks, types and scrolls for you while you stay in control. Talk to it hands-free with **Gemini Live**, or run a **Classic** brain on your own PC (LM Studio, Ollama), an online provider, or the Codex / Claude Code CLI.
 
 ## See it work
 
@@ -72,10 +72,10 @@ Watch them on the [website](https://itisphoenix.github.io/Charlie/#demo).
 
 ## Install
 
-1. Download `Charlie_0.1.0_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
+1. Download `Charlie_0.1.1_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
 2. Optional: check the download.
    ```powershell
-   Get-FileHash .\Charlie_0.1.0_x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\Charlie_0.1.1_x64-setup.exe -Algorithm SHA256
    ```
    Compare it with `SHA256SUMS.txt` on the release.
 3. If Windows SmartScreen says "Windows protected your PC", that is because the installer isn't code-signed yet. Check the hash above, then choose **More info → Run anyway**.
@@ -95,7 +95,7 @@ Updates arrive by themselves: Charlie checks a signed manifest, installs silentl
 <details open>
 <summary><b>Brains</b></summary>
 
-- **Realtime (Gemini Live):** one warm session with Gemini's own hearing and voice, screen sharing (when it changes, only when asked, or never), and live tool calls for acting, checking, memory and delegation. A text brain can be the backup and long-task brain. On speakers an echo gate and WebRTC AEC3 keep Charlie from hearing itself; on earphones you can talk over it.
+- **Realtime (Gemini Live):** two warm sessions, one that talks and one that works on the screen, with Gemini's own hearing and voice, screen sharing (when it changes, only when asked, or never), and live tool calls for acting, checking, memory and delegation. A text brain can be the backup and long-task brain. On speakers an echo gate and WebRTC AEC3 keep Charlie from hearing itself; on earphones you can talk over it.
 - **Classic:** local speech-to-text and voice with a text brain:
   - **On this PC:** LM Studio, Ollama or any local OpenAI-compatible server.
   - **Online:** a built-in 26-provider catalogue or your own endpoint.
@@ -206,7 +206,7 @@ Also: [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`SECURITY.md`](SECURITY.md), [`CO
 
 ## Contribute
 
-Charlie is at 0.1.0 and there is plenty to do. Good places to start:
+Charlie is at 0.1.1 and there is plenty to do. Good places to start:
 
 - **Try it and report what breaks.** [Open an issue](https://github.com/ItisPhoenix/Charlie/issues/new) with what you asked for, what happened and your Windows version.
 - **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux compiles but hasn't been run as an app; macOS has no backend yet.
