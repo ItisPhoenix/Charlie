@@ -18,6 +18,11 @@ body { font: 400 1.0625rem/1.6 Geist, system-ui, sans-serif; color: var(--ink); 
 img, video, svg { display: block; max-width: 100%; height: auto; }
 a { color: inherit; text-underline-offset: .22em; text-decoration-color: var(--lavender); text-decoration-thickness: 1px; }
 a:hover { text-decoration-thickness: 2px; }
+/* Charlie's own pointer: the browser draws it, so it never lags. Its tip is at 4 4. */
+html { cursor: url(assets/cursor.svg) 4 4, auto; }
+a, button { cursor: url(assets/cursor-link.svg) 4 4, pointer; }
+code { cursor: text; }
+.trail { position: fixed; z-index: 40; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 ::selection { color: #0e0e11; background: var(--lavender); }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 6px; }
 h1, h2, h3 { font-weight: 600; text-wrap: balance; }
@@ -42,7 +47,7 @@ code, kbd { font-family: "Geist Mono", ui-monospace, monospace; }
 .notch nav a:hover, .notch nav a[aria-current] { color: var(--ink); }
 .notch nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--lavender); }
 
-.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 1.35rem; font: 500 1rem Geist, system-ui, sans-serif; color: var(--ink); background: rgb(14 14 17 / .72); border: 1px solid #4a4a55; border-radius: 12px; text-decoration: none; cursor: pointer; transition: border-color .15s, background-color .15s; }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 1.35rem; font: 500 1rem Geist, system-ui, sans-serif; color: var(--ink); background: rgb(14 14 17 / .72); border: 1px solid #4a4a55; border-radius: 12px; text-decoration: none; transition: border-color .15s, background-color .15s; }
 .btn:hover { border-color: var(--lavender); }
 .btn.primary { color: #0e0e11; background: var(--ink); border-color: var(--ink); }
 .btn.primary:hover { background: #fff; border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
@@ -61,7 +66,7 @@ code, kbd { font-family: "Geist Mono", ui-monospace, monospace; }
 .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem; margin-top: 2.2rem; }
 .lead, .fine { text-wrap: balance; }
 .fine { margin-top: 1.2rem; text-shadow: 0 0 12px var(--ground), 0 0 4px var(--ground); }
-.motion { position: absolute; right: 1.25rem; bottom: 1.25rem; padding: .5rem .8rem; font: 400 .875rem Geist, sans-serif; color: var(--soft); background: none; border: 0; cursor: pointer; }
+.motion { position: absolute; right: 1.25rem; bottom: 1.25rem; padding: .5rem .8rem; font: 400 .875rem Geist, sans-serif; color: var(--soft); background: none; border: 0; }
 .motion:hover { color: var(--ink); }
 
 .stats { margin-top: clamp(3rem, 7vw, 6rem); }
@@ -85,7 +90,7 @@ code, kbd { font-family: "Geist Mono", ui-monospace, monospace; }
 .demo { margin-top: var(--gap); }
 .film { min-width: 0; }
 .frame { position: relative; }
-.play { position: absolute; inset: 0; display: grid; place-content: end start; place-items: center; width: 100%; padding: 1rem; background: none; border: 0; border-radius: 14px; cursor: pointer; }
+.play { position: absolute; inset: 0; display: grid; place-content: end start; place-items: center; width: 100%; padding: 1rem; background: none; border: 0; border-radius: 14px; }
 .play::before { content: ""; grid-area: 1 / 1; width: 48px; height: 48px; background: rgb(14 14 17 / .9); border: 1px solid #6b6b78; border-radius: 50%; transition: border-color .15s; }
 .play svg { grid-area: 1 / 1; width: 18px; height: 18px; margin-left: 3px; fill: var(--ink); z-index: 1; }
 .play:hover::before { border-color: var(--cyan); }
@@ -110,7 +115,7 @@ code, kbd { font-family: "Geist Mono", ui-monospace, monospace; }
 .island, .desk { background: linear-gradient(150deg, #37315a, #1f2a44 55%, #15424e); }
 #island-panel { width: min(512px, 100%); }
 .tabs { position: absolute; z-index: 1; top: 0; left: 50%; translate: -50%; width: min(512px, 100%); aspect-ratio: 512 / 55; }
-.tabs button { position: absolute; top: 24%; height: 62%; min-height: 24px; padding: 0; color: transparent; background: none; border: 0; border-radius: 8px; cursor: pointer; }
+.tabs button { position: absolute; top: 24%; height: 62%; min-height: 24px; padding: 0; color: transparent; background: none; border: 0; border-radius: 8px; }
 .tabs button:not([aria-selected=true]):hover { box-shadow: inset 0 -1px var(--lavender); border-radius: 0; }
 .tabs button:nth-child(1) { left: 5.5%; width: 11%; }
 .tabs button:nth-child(2) { left: 17%; width: 9.5%; }

@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    # The website has no app code to check.
+    branches-ignore: [website]
   pull_request:
 
 permissions:

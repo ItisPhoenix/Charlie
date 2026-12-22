@@ -114,3 +114,42 @@ const reading = new IntersectionObserver((entries) => {
   }
 }, { rootMargin: "-45% 0px -54%" });
 links.forEach((a) => reading.observe($(a.hash)));
+
+// The soft tail behind Charlie's pointer. The pointer itself is a CSS cursor.
+const TRAIL_MS = 380;
+const trail = document.createElement("canvas");
+trail.className = "trail";
+trail.setAttribute("aria-hidden", "true");
+document.body.append(trail);
+const g = trail.getContext("2d");
+let points = [], frame = 0;
+function fit() {
+  const scale = devicePixelRatio;
+  trail.width = innerWidth * scale;
+  trail.height = innerHeight * scale;
+  g.setTransform(scale, 0, 0, scale, 0, 0);
+  g.strokeStyle = "#c4b5fd";
+}
+function drawTrail() {
+  const now = performance.now();
+  points = points.filter((p) => now - p.t < TRAIL_MS);
+  g.clearRect(0, 0, innerWidth, innerHeight);
+  for (let i = 1; i < points.length; i++) {
+    const life = Math.max(0, 1 - (now - points[i].t) / TRAIL_MS);
+    g.globalAlpha = life * life * 0.4;
+    g.lineWidth = 3.5 * life;
+    g.beginPath();
+    g.moveTo(points[i - 1].x, points[i - 1].y);
+    g.lineTo(points[i].x, points[i].y);
+    g.stroke();
+  }
+  frame = points.length ? requestAnimationFrame(drawTrail) : 0;
+}
+addEventListener("resize", fit);
+addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse" || reduced.matches) return;
+  points.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+  frame ||= requestAnimationFrame(drawTrail);
+});
+document.documentElement.addEventListener("pointerleave", () => { points = []; });
+fit();
