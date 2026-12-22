@@ -29,6 +29,18 @@ export const STATE_COLORS: Readonly<Record<CometState, readonly [string, string]
 export const HAND: readonly [string, string] = STATE_COLORS.hand;
 export const BLEND_MS = 450;
 
+export type ActionKind = "press" | "type" | "move" | "open" | "look" | "hand";
+
+/** Colour pairs for each kind of control work; unknown actions fall back to `press`. */
+export const ACTION_COLORS: Readonly<Record<ActionKind, readonly [string, string]>> = {
+  press: ["#818cf8", "#f0abfc"],
+  type: ["#2dd4bf", "#93c5fd"],
+  move: ["#60a5fa", "#5eead4"],
+  open: ["#a78bfa", "#22d3ee"],
+  look: ["#c084fc", "#fda4af"],
+  hand: HAND,
+};
+
 type Rgb = [number, number, number];
 
 function hexToRgb(hex: string): Rgb {

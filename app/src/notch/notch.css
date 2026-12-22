@@ -2,6 +2,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .notch[hidden] { display: none; }
 .notch {
   --sh: 20px;
+  --hang-r: var(--ink-nR);
   --notch-fill: var(--ink-islandBg);
   position: absolute;
   top: 0;
@@ -19,63 +20,32 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
   overflow: visible;
   transition: width var(--ink-dur) var(--ink-ease), height var(--ink-dur) var(--ink-ease);
 }
-.notch::before,
-.notch::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  width: calc(var(--sh) * var(--ink-shW));
-  height: calc(var(--sh) * var(--ink-shH));
-  pointer-events: none;
-  z-index: 1;
-  background: var(--notch-fill);
-}
-.notch::before {
-  left: calc(-1 * var(--sh) * var(--ink-shW));
-  -webkit-mask: var(--ink-shL);
-  mask: var(--ink-shL);
-}
-.notch::after {
-  right: calc(-1 * var(--sh) * var(--ink-shW));
-  -webkit-mask: var(--ink-shR);
-  mask: var(--ink-shR);
-}
-.notch[hidden]::before,
-.notch[hidden]::after { display: none; }
+.notch::before { background: var(--notch-fill); }
+/* The Settings panel has its own paper; the shoulders take it too. */
+.notch[data-kind="settings"] { --notch-fill: var(--ink-pBg); }
 .notch[data-surface="glass"] { --notch-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 17px), var(--ink-glassBg); }
-.notch[data-surface="glass"]::before,
-.notch[data-surface="glass"]::after {
-  backdrop-filter: var(--ink-glassBlur);
-  -webkit-backdrop-filter: var(--ink-glassBlur);
-}
 
 .notch-surface {
   position: absolute;
   inset: 0;
   box-sizing: border-box;
-  background: var(--notch-fill);
   color: var(--ink-pFg);
   border: 0;
-  border-radius: 0 0 var(--ink-nR) var(--ink-nR);
+  border-radius: 0 0 var(--hang-r) var(--hang-r);
   box-shadow: none;
   overflow: hidden;
 }
-.notch[data-surface="glass"] .notch-surface {
-  /* The glass fill comes from --notch-fill on .notch, so the shoulders inherit the same sheen and base; no hairline or
-     drop shadow, which would stop where the curved shoulders start. */
-  backdrop-filter: var(--ink-glassBlur);
-  -webkit-backdrop-filter: var(--ink-glassBlur);
-}
-.notch[data-kind="rewind"] .notch-surface,
-.notch[data-kind="settings"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
+.notch[data-kind="rewind"],
+.notch[data-kind="settings"],
+.notch[data-kind="hand"] { --hang-r: var(--ink-pR); }
 /* Settings window bounds equal the visible card, so no shadow extends outside it. */
 .notch[data-kind="settings"] .notch-surface { box-shadow: none; }
 .notch[data-surface="glass"][data-kind="settings"] .notch-surface { box-shadow: none; }
-.notch[data-kind="rewind"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
+.notch[data-kind="rewind"] { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
 /* Your turn: the notch itself turns amber, like the board's pill. */
 .notch[data-kind="hand"] { --notch-fill: var(--ink-turnBg); }
-.notch[data-kind="hand"] .notch-surface { border-radius: 0 0 var(--ink-pR) var(--ink-pR); }
-.notch.open[data-kind="settings"] .notch-surface { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
+.notch[data-kind="hand"] .amb-tint { display: none; }
+.notch.open[data-kind="settings"] { animation: cdrop var(--ink-drop) var(--ink-ease) backwards; }
 
 .notch-pill { position: absolute; inset: 0; z-index: 1; }
 .notch.tick .notch-pill { animation: ink-tick 240ms var(--ink-ease, ease); }
@@ -140,7 +110,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 .pill-live.is-paused .pill-dot { opacity: .5; }
 .pill-sep { flex: none; width: 1px; height: 18px; background: var(--ink-pLine); }
 .notch[data-float="true"] { top: 10px; }
-.notch[data-float="true"]::before, .notch[data-float="true"]::after { display: none; }
+.notch[data-float="true"]::before, .notch[data-float="true"] .amb-tint { inset: 0; border-radius: 999px; clip-path: none; }
 .notch[data-float="true"] .notch-surface { border-top: var(--ink-pBd); border-radius: 999px; }
 
 .pill-act { padding: 0 6px 0 12px; }
@@ -294,8 +264,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
     animation: none !important;
     transition: opacity .15s ease !important;
   }
-  .notch.open[data-kind="settings"] .notch-surface,
-  .notch[data-kind="rewind"] .notch-surface,
+  .notch.open[data-kind="settings"],
+  .notch[data-kind="rewind"],
   .notch .pill-card {
     animation: ink-reduced-fade .15s ease both !important;
   }

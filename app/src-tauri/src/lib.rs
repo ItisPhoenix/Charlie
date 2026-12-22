@@ -1,3 +1,6 @@
+// The act tool schema is one deep `json!` value.
+#![recursion_limit = "256"]
+
 use std::sync::OnceLock;
 use tauri::AppHandle;
 
@@ -216,6 +219,7 @@ pub fn run() {
             voice_preview::live_voice_preview,
             notch::ui_prefs,
             notch::ui_prefs_save,
+            companion::overlay_private,
             system::media_thumbnail,
             system::media_state,
             system::media_control,

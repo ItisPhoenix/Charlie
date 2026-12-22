@@ -11,7 +11,7 @@ import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import { applyAmbient, applyGlass, applyTheme, ambientTintHtml } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, afterHandTimeout, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, afterHandTimeout, effectiveCaptions, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
 import { createLiveControls } from "./liveControls";
 import "./notch.css";
@@ -35,8 +35,8 @@ export function startNotch(): void {
   panel.innerHTML = `<div class="panel-shell"><div class="settings-host"></div></div>`;
   const settingsHost = panel.querySelector<HTMLElement>(".settings-host");
   if (!settingsHost) return;
-  surface.append(ambientTint, content, panel);
-  shape.append(surface);
+  surface.append(content, panel);
+  shape.append(ambientTint, surface);
   document.body.append(shape);
 
   let state: NotchState = { kind: "idle" };
@@ -221,7 +221,7 @@ export function startNotch(): void {
       const entry = rewind.entries[rewind.index];
       view = rewindCardView(entry, rewind.index, rewind.entries.length);
     } else {
-      view = pillView(state, { captions: prefs.captions, livePaused, liveScreenPaused });
+      view = pillView(state, { captions: effectiveCaptions(prefs), livePaused, liveScreenPaused });
     }
     const html = view?.html ?? "";
     if (html !== shownKey) {

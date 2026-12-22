@@ -212,6 +212,14 @@ impl OverlayExclude for WindowsBackend {
         unsafe { SetWindowDisplayAffinity(hwnd.0 as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
     }
 
+    fn include_window(&self, window: &tauri::WebviewWindow) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_NONE,
+        };
+        let Ok(hwnd) = window.hwnd() else { return false };
+        unsafe { SetWindowDisplayAffinity(hwnd.0 as _, WDA_NONE) != 0 }
+    }
+
     fn set_capture_state(&self, wanted: bool, native_excluded: bool) {
         screen_capture::set_overlay_capture_state_storage(wanted, native_excluded);
     }

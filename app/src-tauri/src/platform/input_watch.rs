@@ -177,6 +177,26 @@ pub(crate) fn available() -> bool {
     AVAILABLE.load(Ordering::Acquire)
 }
 
+/// Time elapsed since the last mouse or keyboard input anywhere on the desktop.
+/// Returns `None` off Windows or if Windows does not report a timestamp.
+pub(crate) fn idle_for() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if unsafe { GetLastInputInfo(&mut info) } == 0 {
+            return None;
+        }
+        let elapsed_ms = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
+        Some(std::time::Duration::from_millis(u64::from(elapsed_ms)))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
 fn spawn_windows() {
     if SPAWNED.swap(true, Ordering::AcqRel) {

@@ -45,6 +45,83 @@ pub(crate) fn acting(generation: u64) {
     ACTING.store(generation, Ordering::Release);
 }
 
+/// Delay before emitting `control: end` after an act finishes, so back-to-back acts of one job do not flicker.
+const CONTROL_END_DEBOUNCE: Duration = Duration::from_millis(1200);
+static CONTROL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONTROL_END_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Per-overlay override set while a private UI (e.g. chat card) is open with `showInRecordings` on.
+static PRIVATE_OVERLAYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn emit_control(app: &AppHandle, payload: serde_json::Value) {
+    for overlay in overlays() {
+        let _ = app.emit_to(&overlay.label, "companion://control", payload.clone());
+    }
+}
+
+fn control_start(app: &AppHandle, action: &str) {
+    *crate::lock_recovering(&CONTROL_END_AT) = None;
+    CONTROL_ACTIVE.store(true, Ordering::Release);
+    emit_control(app, serde_json::json!({ "kind": "start", "action": action }));
+}
+
+fn control_hand(app: &AppHandle) {
+    *crate::lock_recovering(&CONTROL_END_AT) = None;
+    CONTROL_ACTIVE.store(true, Ordering::Release);
+    emit_control(app, serde_json::json!({ "kind": "hand" }));
+}
+
+fn control_end_now(app: &AppHandle) {
+    *crate::lock_recovering(&CONTROL_END_AT) = None;
+    if CONTROL_ACTIVE.swap(false, Ordering::AcqRel) {
+        emit_control(app, serde_json::json!({ "kind": "end" }));
+    }
+}
+
+/// Schedules `control: end` after a short grace period so sequential acts of one job stay lit.
+pub(crate) fn control_act_finished() {
+    if CONTROL_ACTIVE.load(Ordering::Acquire) {
+        *crate::lock_recovering(&CONTROL_END_AT) = Some(Instant::now() + CONTROL_END_DEBOUNCE);
+    }
+}
+
+/// Ends the control light immediately (used on stop, Esc or mouse take-back).
+pub(crate) fn control_end_stopped() {
+    if let Some(app) = crate::app_handle() {
+        control_end_now(app);
+    } else {
+        *crate::lock_recovering(&CONTROL_END_AT) = None;
+        CONTROL_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn overlay_is_private(label: &str) -> bool {
+    crate::lock_recovering(&PRIVATE_OVERLAYS).iter().any(|l| l == label)
+}
+
+/// Applies the `showInRecordings` preference to overlay windows only.
+/// Other Charlie windows (notch, pill, onboarding) always stay excluded from capture.
+pub(crate) fn apply_show_in_recordings(app: &AppHandle, show: bool) {
+    use crate::platform::traits::{backend, OverlayExclude};
+    let overlay_backend = backend();
+    let mut all_excluded = true;
+    for (label, window) in app.webview_windows() {
+        if !label.starts_with("overlay-") {
+            continue;
+        }
+        if show && !overlay_is_private(&label) {
+            let _ = OverlayExclude::include_window(overlay_backend, &window);
+        } else {
+            all_excluded &= OverlayExclude::exclude_window(overlay_backend, &window);
+        }
+    }
+    if show {
+        // Never hide overlays for Charlie's own screen frames while they are intentionally visible.
+        crate::platform::screen_capture::set_overlay_capture_state(false, false);
+    } else {
+        crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
+    }
+}
+
 /// Clears `ACTING` when its question ends, however it ends, unless a newer question has taken it.
 pub(crate) struct ActingEnds(u64);
 
@@ -67,7 +144,7 @@ fn still_current(generation: u64) -> bool {
 
 /// The overlay under a global physical point and its full monitor rectangle.
 pub(crate) fn overlay_for_point(x: i32, y: i32) -> Option<(String, (i32, i32, u32, u32))> {
-    let overlay = overlays().into_iter().find(|overlay| overlay.contains(x, y))?;
+    let overlay = overlays().into_iter().find(|overlay| overlay.contains_cursor(x, y))?;
     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
     Some((overlay.label, monitor))
 }
@@ -183,6 +260,18 @@ impl Overlay {
         x >= self.x && y >= self.y && x < self.x + self.width as i32 && y < self.y + self.height as i32
     }
 
+    /// Cursor hit test: overlays are 1 px shorter than their monitor to avoid full-screen detection,
+    /// so treat the monitor's very last pixel row as inside this overlay.
+    fn contains_cursor(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width as i32 && y <= self.y + self.height as i32
+    }
+
+    /// Global physical pixels to this window's CSS pixels, clamping the monitor's bottom row into the overlay.
+    fn cursor_to_local(&self, x: i32, y: i32) -> (f64, f64) {
+        let clamped_y = y.clamp(self.y, self.y + self.height.saturating_sub(1) as i32);
+        self.to_local(x, clamped_y)
+    }
+
     /// Global physical pixels to this window's CSS pixels.
     fn to_local(&self, x: i32, y: i32) -> (f64, f64) {
         ((x - self.x) as f64 / self.scale, (y - self.y) as f64 / self.scale)
@@ -204,6 +293,17 @@ pub struct Region {
     pub height: f64,
 }
 
+/// Keeps a helper window out of the taskbar and Alt+Tab. Call before its first show.
+pub(crate) fn hide_from_taskbar(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let hwnd = hwnd.0 as isize;
+        let _ = window.run_on_main_thread(move || crate::platform::topmost::hide_from_taskbar(hwnd));
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 fn build_overlay_window(app: &AppHandle, label: &str, monitor: &tauri::Monitor) -> tauri::Result<bool> {
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Charlie")
@@ -216,10 +316,17 @@ fn build_overlay_window(app: &AppHandle, label: &str, monitor: &tauri::Monitor) 
         .focused(false)
         .visible(false)
         .build()?;
+    hide_from_taskbar(&window);
     window.set_position(PhysicalPosition::new(monitor.position().x, monitor.position().y))?;
     window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
     use crate::platform::traits::{backend, OverlayExclude};
-    Ok(OverlayExclude::exclude_window(backend(), &window))
+    let show = crate::notch::load_prefs(app).show_in_recordings;
+    if show && !overlay_is_private(label) {
+        let _ = OverlayExclude::include_window(backend(), &window);
+        Ok(false)
+    } else {
+        Ok(OverlayExclude::exclude_window(backend(), &window))
+    }
 }
 
 fn monitor_layout(monitors: &[tauri::Monitor]) -> Vec<MonitorLayoutEntry> {
@@ -262,8 +369,12 @@ fn sync_overlays(app: &AppHandle, force: bool) {
         }
     }
     if built_any {
-        let current = crate::platform::screen_capture::overlay_capture_excluded();
-        crate::platform::screen_capture::set_overlay_capture_state(true, current && built_excluded);
+        if crate::notch::load_prefs(app).show_in_recordings {
+            crate::platform::screen_capture::set_overlay_capture_state(false, false);
+        } else {
+            let current = crate::platform::screen_capture::overlay_capture_excluded();
+            crate::platform::screen_capture::set_overlay_capture_state(true, current && built_excluded);
+        }
     }
     if topology_changed {
         #[cfg(windows)]
@@ -280,7 +391,11 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         all_excluded &= build_overlay_window(app, &label, monitor)?;
     }
     *crate::lock_recovering(&LAST_LAYOUT) = monitor_layout(&monitors);
-    crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
+    if crate::notch::load_prefs(app).show_in_recordings {
+        crate::platform::screen_capture::set_overlay_capture_state(false, false);
+    } else {
+        crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
+    }
     refresh_overlays(app);
     let input_app = app.clone();
     std::thread::Builder::new().name("charlie-input".into()).spawn(move || input_loop(input_app))?;
@@ -296,9 +411,9 @@ fn overlay_size(width: u32, height: u32) -> PhysicalSize<u32> {
 /// The overlays first, then the Live pill, then the notch last so the notch ends on top of every Charlie window and ordinary app.
 #[cfg(windows)]
 pub(crate) fn keep_on_top(app: &AppHandle) {
-    let mut windows: Vec<isize> = app.webview_windows().into_iter().filter(|(label, _)| label.starts_with("overlay-")).filter_map(|(_, w)| w.hwnd().ok().map(|h| h.0 as isize)).collect();
-    windows.extend(app.get_webview_window("livepill").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize));
-    windows.extend(app.get_webview_window("island").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize));
+    let mut windows: Vec<(isize, bool)> = app.webview_windows().into_iter().filter(|(label, _)| label.starts_with("overlay-")).filter_map(|(_, w)| w.hwnd().ok().map(|h| (h.0 as isize, true))).collect();
+    windows.extend(app.get_webview_window("livepill").and_then(|w| w.hwnd().ok()).map(|h| (h.0 as isize, false)));
+    windows.extend(app.get_webview_window("island").and_then(|w| w.hwnd().ok()).map(|h| (h.0 as isize, false)));
     crate::platform::topmost::bind(windows);
     crate::platform::topmost::reassert();
     crate::platform::topmost::spawn_watch();
@@ -425,6 +540,8 @@ fn input_loop(app: AppHandle) {
     let mut last_debug = Instant::now();
     let mut last_debug_gen: Option<u64> = None;
     let mut esc_was = false;
+    let mut last_press_seen: Option<Instant> = crate::act::input::last_press();
+    let mut was_mouse_held = false;
     loop {
         let tick = Instant::now();
         let dirty = LAYOUT_DIRTY.swap(false, Ordering::AcqRel);
@@ -442,17 +559,44 @@ fn input_loop(app: AppHandle) {
         }
         let cursor = cursor_position();
         if let Some((x, y)) = cursor.filter(|_| cursor != last_cursor) {
+            crate::platform::topmost::pointer_moved();
             let previous = last_cursor;
             last_cursor = cursor;
             for overlay in &overlays {
-                let inside = overlay.contains(x, y);
-                let was_inside = previous.is_some_and(|(px, py)| overlay.contains(px, py));
+                let inside = overlay.contains_cursor(x, y);
+                let was_inside = previous.is_some_and(|(px, py)| overlay.contains_cursor(px, py));
                 // Skip IPC for monitors the cursor was already outside.
                 if !inside && !was_inside {
                     continue;
                 }
-                let (lx, ly) = overlay.to_local(x, y);
+                let (lx, ly) = overlay.cursor_to_local(x, y);
                 let _ = app.emit_to(&overlay.label, "companion://cursor", serde_json::json!({ "x": lx, "y": ly, "inside": inside }));
+            }
+        }
+        // Poll-based control light events so click/drag hot paths do zero IPC.
+        let now_press = crate::act::input::last_press();
+        if now_press != last_press_seen {
+            last_press_seen = now_press;
+            if now_press.is_some() && CONTROL_ACTIVE.load(Ordering::Acquire) {
+                emit_control(&app, serde_json::json!({ "kind": "press" }));
+            }
+        }
+        let now_held = crate::act::input::mouse_held();
+        if now_held != was_mouse_held {
+            was_mouse_held = now_held;
+            if CONTROL_ACTIVE.load(Ordering::Acquire) {
+                let kind = if now_held { "hold" } else { "release" };
+                emit_control(&app, serde_json::json!({ "kind": kind }));
+            }
+        }
+        if CONTROL_ACTIVE.load(Ordering::Acquire) {
+            if crate::act::take_back::stopped() {
+                control_end_now(&app);
+            } else {
+                let due = crate::lock_recovering(&CONTROL_END_AT).is_some_and(|at| Instant::now() >= at);
+                if due && !crate::act::is_acting() {
+                    control_end_now(&app);
+                }
             }
         }
         if last_debug.elapsed() >= Duration::from_millis(250) {
@@ -483,9 +627,10 @@ fn input_loop(app: AppHandle) {
             crate::turns::note_stop_requested();
         }
         if esc_pressed && crate::live::continuous_active() {
-            crate::live::interrupt_continuous();
+            crate::live::interrupt_continuous("esc");
         }
         if esc_pressed {
+            control_end_now(&app);
             for overlay in &overlays {
                 let _ = app.emit_to(&overlay.label, "companion://ui-escape", ());
             }
@@ -587,21 +732,24 @@ fn cancel_dictation(app: &AppHandle) {
 fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
     match event {
         GestureEvent::TalkStart => {
-            GENERATION.fetch_add(1, Ordering::AcqRel);
+            let settings = crate::brain::load_settings(app);
+            let live_path = crate::brain::adapter::select(&settings).live_path();
+            let hands_free = live_path && crate::live::continuous_active();
+            if !hands_free {
+                GENERATION.fetch_add(1, Ordering::AcqRel);
+            }
             crate::lock_recovering(&LAST_AUDIO).take();
             remember_foreground();
             crate::listen_loop::set_hold(true);
             let mut stream = None;
-            let settings = crate::brain::load_settings(app);
-            let live_path = crate::brain::adapter::select(&settings).live_path();
             if live_path {
                 if let Some(overlay) = overlays().into_iter().find(|o| o.label == owner) {
                     let monitor = (overlay.x, overlay.y, overlay.width, overlay.height + 1);
                     let focus = crate::act::Focus { cursor: cursor_position(), region: None };
                     if crate::live::continuous_active() {
-                        // Hands-free is already listening and streaming: holding the chord stops Charlie's current voice
-                        // (so the speaker cannot loop back into the mic) and points the next reply at this screen.
-                        crate::live::interrupt_continuous();
+                        // Hands-free is already listening and streaming: holding the chord hushes Charlie's voice
+                        // without cancelling running work or muting, and points the next reply at this screen.
+                        crate::live::hush_continuous();
                         crate::live::focus_continuous(owner, monitor, focus);
                     } else {
                         let (tx, rx) = tokio::sync::mpsc::channel(crate::companion::mic::MAX_PENDING_CHUNKS);
@@ -612,7 +760,7 @@ fn on_gesture(app: &AppHandle, owner: &str, event: GestureEvent) {
             } else {
                 begin_pending_snapshot();
             }
-            if !crate::live::continuous_active() || !live_path {
+            if !hands_free {
                 mic::start_with_stream(stream);
             }
         }
@@ -725,13 +873,30 @@ pub(crate) fn present_fast_lane(app: &AppHandle, label: &str, turn: u32, report:
             if spoken.is_empty() || !crate::tts_text::accept_shared_speech(&spoken, Instant::now()) {
                 return;
             }
-            let _ = app.emit_to(
-                label,
-                "companion://say",
-                Say { turn, say: spoken, draw: None, next: Vec::new(), voiced, hands_free: voiced },
-            );
+            let say = Say { turn, say: spoken.clone(), draw: None, next: Vec::new(), voiced: !windows_voice_speaks(voiced, crate::tts::ready()), hands_free: voiced };
+            if voiced || !crate::tts::ready() {
+                let _ = app.emit_to(label, "companion://say", say);
+                return;
+            }
+            // Synthesis and playback outlast the command, so they run on their own thread.
+            let (thread_app, thread_label) = (app.clone(), label.to_string());
+            let _ = std::thread::Builder::new().name("charlie-report-voice".into()).spawn(move || {
+                let mut voice = LocalVoice::start(thread_app.clone(), thread_label.clone(), turn, false);
+                if !voice.as_mut().is_some_and(|voice| voice.speak_line(&spoken, &spoken, None, Vec::new())) {
+                    let _ = thread_app.emit_to(&thread_label, "companion://say", say);
+                }
+                if let Some(mut voice) = voice {
+                    voice.finish();
+                }
+            });
         }
     }
+}
+
+/// Pure: the Windows voice speaks only when no other voice does, so Charlie never changes voice between two lines.
+/// With a local voice installed, a line it cannot speak is shown silently instead.
+fn windows_voice_speaks(voiced_elsewhere: bool, local_voice_installed: bool) -> bool {
+    !voiced_elsewhere && !local_voice_installed
 }
 
 struct LocalLine {
@@ -970,7 +1135,7 @@ impl TurnSink {
                     return;
                 }
                 let fits_full = spoken == full_say.trim();
-                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, next, !fits_full);
+                self.emit_caption(if fits_full { spoken } else { full_say.clone() }, draw, next, !fits_full || !windows_voice_speaks(false, crate::tts::ready()));
                 return;
             }
         }
@@ -1024,11 +1189,15 @@ pub(crate) fn status_reporter(app: AppHandle, from: &str, overlay: Option<String
 
 fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
     match status {
-        crate::act::Status::Doing(what) => {
+        crate::act::Status::Doing { what, light } => {
+            if let Some(action) = light {
+                control_start(app, &action);
+            }
             crate::notch::emit_state(app, serde_json::json!({ "kind": "act", "caption": what, "from": sink.from }));
         }
-        crate::act::Status::Pointer(hint) => emit_actor(app, sink, hint),
+        crate::act::Status::Pointer(hint) => emit_actor(app, hint),
         crate::act::Status::HandBack(hand) => {
+            control_hand(app);
             crate::notch::emit_state(app, serde_json::json!({ "kind": "hand", "caption": hand.why, "resume": hand.resume, "from": sink.from }));
             if let Some(at) = hand.at {
                 mark_field(app, sink, at);
@@ -1037,8 +1206,8 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
     }
 }
 
-/// Draws Charlie's own cursor on the overlay under a Background-mode target or flies the comet to a Drive-mode pattern target.
-fn emit_actor(app: &AppHandle, sink: &StatusSink, hint: crate::act::PointerHint) {
+/// Draws Charlie's own cursor on the overlay under a Background-mode target; Hands-on mode uses the control light around the real pointer instead.
+fn emit_actor(app: &AppHandle, hint: crate::act::PointerHint) {
     match hint {
         crate::act::PointerHint::Clear => {
             for overlay in overlays() {
@@ -1047,9 +1216,6 @@ fn emit_actor(app: &AppHandle, sink: &StatusSink, hint: crate::act::PointerHint)
         }
         crate::act::PointerHint::Move { at, action } => emit_actor_at(app, at, &action, "move"),
         crate::act::PointerHint::Click { at, action } => emit_actor_at(app, at, &action, "click"),
-        crate::act::PointerHint::FlyTo { at } => {
-            emit_point_op(app, sink, at, crate::draw::draw_ops::DrawOpKind::Target, "amber", 2.0, 600, "act-target");
-        }
     }
 }
 
@@ -1176,9 +1342,10 @@ pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> R
 /// Stops Charlie's speech, marks and acting runs without asking a brain; short voice commands run locally.
 pub(crate) fn stop_locally(app: &AppHandle) {
     crate::turns::note_stop_requested();
+    control_end_now(app);
     let _ = cancel_generation();
     crate::jobs::cancel_local_tasks();
-    crate::live::interrupt_continuous();
+    crate::live::interrupt_continuous("local_stop");
     crate::act::clear_resume();
     crate::live::clear_graphics(Some(app));
     crate::turns::note_stop_halted();
@@ -1218,6 +1385,30 @@ pub fn live_continuous_active() -> bool {
 
 /// Largest hit-region batch one overlay may send (chat card, pills and all live UI kit item rects).
 const MAX_OVERLAY_REGIONS: usize = 80;
+
+/// Temporarily excludes this overlay window from screen recordings (e.g. while a chat card is open) even when `showInRecordings` is on.
+#[tauri::command]
+pub fn overlay_private(window: tauri::WebviewWindow, app: AppHandle, active: bool) -> Result<(), String> {
+    if !window.label().starts_with("overlay-") {
+        return Err("Not available here.".to_owned());
+    }
+    let label = window.label().to_string();
+    {
+        let mut private = crate::lock_recovering(&PRIVATE_OVERLAYS);
+        private.retain(|item| item != &label);
+        if active {
+            private.push(label);
+        }
+    }
+    use crate::platform::traits::{backend, OverlayExclude};
+    let show = crate::notch::load_prefs(&app).show_in_recordings;
+    if active || !show {
+        let _ = OverlayExclude::exclude_window(backend(), &window);
+    } else {
+        let _ = OverlayExclude::include_window(backend(), &window);
+    }
+    Ok(())
+}
 
 /// Lets this overlay receive pointer events over its open chat card, suggestion pills and kit item rects only; the input loop applies it through the single click-through owner.
 #[tauri::command]
@@ -1713,6 +1904,13 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_voice_never_joins_an_installed_local_voice() {
+        assert!(windows_voice_speaks(false, false));
+        assert!(!windows_voice_speaks(false, true));
+        assert!(!windows_voice_speaks(true, false));
+    }
+
+    #[test]
     fn cursor_maps_into_each_monitors_css_pixels() {
         let o = overlay();
         assert_eq!(o.to_local(1920 + 300, -200 + 150), (200.0, 100.0));
@@ -1807,6 +2005,20 @@ mod tests {
         assert_eq!(debug_emit_step(true, Some(1), Some(2)), (Some(2), true), "a fresh read is sent at once");
         assert_eq!(debug_emit_step(false, Some(2), None), (None, true), "turning it off clears the boxes");
         assert_eq!(debug_emit_step(false, None, None), (None, false), "stays quiet while off");
+    }
+
+    #[test]
+    fn overlay_cursor_hit_test_includes_bottom_monitor_row_and_clamps_local_y() {
+        let overlay = Overlay { label: "overlay-0".into(), x: 0, y: 0, width: 1920, height: 1079, scale: 1.0 };
+        assert!(!overlay.contains(500, 1079), "window itself is 1 px short");
+        assert!(overlay.contains_cursor(500, 1079), "last monitor pixel row stays inside for cursor");
+        assert!(!overlay.contains_cursor(500, 1080), "row below monitor is outside");
+        assert!(!overlay.contains_cursor(1920, 500), "column past right edge is outside");
+        assert_eq!(overlay.cursor_to_local(500, 1079), (500.0, 1078.0));
+        assert_eq!(overlay.cursor_to_local(500, 1078), (500.0, 1078.0));
+        let scaled = Overlay { label: "overlay-1".into(), x: 1920, y: 0, width: 2560, height: 1439, scale: 2.0 };
+        assert!(scaled.contains_cursor(2000, 1439));
+        assert_eq!(scaled.cursor_to_local(2000, 1439), (40.0, 719.0));
     }
 
     #[test]

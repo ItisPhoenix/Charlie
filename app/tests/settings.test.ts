@@ -22,7 +22,9 @@ import {
   VOICE_SOURCE_OPTIONS,
   audioOutputNote,
   audioOutputSetting,
+  backupToSave,
   brainEndpointKind,
+  savedBackup,
   brainProvider,
   controlModeNote,
   formatLatency,
@@ -176,6 +178,17 @@ describe("brain kind settings", () => {
     expect(isCliProviderId("unknown")).toBe(false);
     expect(brainForm).toContain("installedClis");
     expect(brainForm).not.toContain("not installed");
+  });
+
+  it("live_can_run_without_a_backup_brain", () => {
+    // "none" is sent outright: leaving the field out keeps the earlier backup.
+    expect(backupToSave(true, false, "cloud")).toBe("none");
+    expect(backupToSave(true, true, "cloud")).toBe("cloud");
+    expect(backupToSave(false, false, "local")).toBeNull();
+    expect([savedBackup(null), savedBackup("none"), savedBackup("cli")]).toEqual([null, null, "cli"]);
+    expect(brainProvider("gemini_live", "none", "claude")).toBe("compatible");
+    expect(brainEndpointKind("gemini_live", "none")).toBe("gemini_live");
+    expect(brainForm).toContain('...(liveOn ? [{ value: NO_BACKUP, label: "None" }] : [])');
   });
 
   it("gemini_live_backup_saves_endpoint_fields_without_touching_live", () => {
@@ -562,8 +575,8 @@ describe("island and advanced settings", () => {
     const notch = read("src/notch/notch.ts");
     expect(notch).toContain('shape.dataset.surface = next.glassNotch ? "glass" : "solid"');
     expect(notch).toContain('surface: prefs.glassNotch ? "glass" : "solid"');
-    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\] \.notch-surface\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
-    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
+    expect(read("src/notch/notch.css")).toMatch(/\.notch\[data-surface="glass"\]\s*\{[^}]*--notch-fill:[^;]*var\(--ink-glassBg\)/);
+    expect(read("src/island/island.css")).toMatch(/\.island\[data-surface="glass"\]\s*\{[^}]*--island-fill:[^;]*var\(--ink-glassBg\)/);
     expect(read("src/livepill/livepill.css")).toMatch(/\.livepill\[data-surface="glass"\] \.livepill-controls[\s\S]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
     expect(read("src/preview/preview.css")).toMatch(/html\[data-glass="true"\] \.pv-settings-shell\s*\{[^}]*backdrop-filter:\s*var\(--ink-glassBlur\)/);
     expect(inkTokens).toContain("--ink-glassBg: rgba(22,22,28,.70);");
@@ -617,6 +630,7 @@ describe("island and advanced settings", () => {
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
     expect(islandPage).toMatch(/label="Captions"[^>]*options=\{PLACE_OPTIONS\}/);
     expect(islandPage).toMatch(/label="Chat"[^>]*options=\{PLACE_OPTIONS\}/);
+    expect(islandPage).toContain('label="Show Charlie in recordings"');
     expect(islandPage).toContain("THEME_OPTIONS");
     expect(THEME_OPTIONS.map((option) => option.label)).toEqual(["Dark", "Light", "System"]);
     expect(themeCss + inkTokens).toBeTruthy();

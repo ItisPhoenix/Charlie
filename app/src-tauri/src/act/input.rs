@@ -405,6 +405,8 @@ pub(crate) fn send_mouse_native_windows(
 // ponytail: one process-wide flag, fine while one acting lock runs one click at a time.
 static PRESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_PRESS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// True while Charlie holds a mouse button down (e.g. during a drag); lock-free for the input loop.
+static MOUSE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Runs a click with no hover before the press: a reaction to a screen watch must land at once.
 pub(crate) fn without_hover<T>(click: impl FnOnce() -> T) -> T {
@@ -417,6 +419,11 @@ pub(crate) fn without_hover<T>(click: impl FnOnce() -> T) -> T {
 /// When the last mouse button press was sent.
 pub(crate) fn last_press() -> Option<std::time::Instant> {
     *crate::lock_recovering(&LAST_PRESS)
+}
+
+/// True while Charlie holds a mouse button down during a drag.
+pub(crate) fn mouse_held() -> bool {
+    MOUSE_HELD.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Pure: pause before mouse batch `index` (1 press, 2 release, 3 second press, 4 second release); a reaction
@@ -468,8 +475,9 @@ impl Travel {
 }
 
 /// Pure: the comet's lifted quadratic Bezier from `from` to `to` (midpoint lifted 20% of the distance,
-/// eased in and out, exactly as the overlay flies it) sampled as real cursor moves inside the flight.
-pub(crate) fn travel_plan(from: (i32, i32), to: (i32, i32)) -> Travel {
+/// eased in and out, exactly as the overlay flies it) sampled as real cursor moves inside the flight,
+/// clamped inside `bounds` when provided so the path never leaves the virtual screen.
+pub(crate) fn travel_plan(from: (i32, i32), to: (i32, i32), bounds: Option<VirtualScreen>) -> Travel {
     let distance = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
     let control = (
         (f64::from(from.0) + f64::from(to.0)) / 2.0,
@@ -480,9 +488,16 @@ pub(crate) fn travel_plan(from: (i32, i32), to: (i32, i32)) -> Travel {
     for index in 0..=steps {
         let eased = ease_in_out(index as f64 / steps as f64);
         let rest = 1.0 - eased;
-        let x = rest * rest * f64::from(from.0) + 2.0 * rest * eased * control.0 + eased * eased * f64::from(to.0);
-        let y = rest * rest * f64::from(from.1) + 2.0 * rest * eased * control.1 + eased * eased * f64::from(to.1);
-        points.push((x.round() as i32, y.round() as i32));
+        let x = (rest * rest * f64::from(from.0) + 2.0 * rest * eased * control.0 + eased * eased * f64::from(to.0)).round() as i32;
+        let y = (rest * rest * f64::from(from.1) + 2.0 * rest * eased * control.1 + eased * eased * f64::from(to.1)).round() as i32;
+        let point = match bounds {
+            Some(vs) => (
+                x.clamp(vs.x, vs.x.saturating_add(vs.width.saturating_sub(1) as i32)),
+                y.clamp(vs.y, vs.y.saturating_add(vs.height.saturating_sub(1) as i32)),
+            ),
+            None => (x, y),
+        };
+        points.push(point);
     }
     Travel { points, total_ms: travel_ms(distance) }
 }
@@ -503,6 +518,17 @@ fn cursor_position() -> Option<(i32, i32)> {
         use crate::platform::traits::{backend, Clicking};
         Clicking::cursor_position(backend())
     }
+}
+
+/// A mouse event that moves and presses nothing: it only marks Charlie as the last app to send input.
+#[cfg(windows)]
+pub(crate) fn send_empty_input() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT};
+    let event = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: OWN_INPUT_MARK } },
+    };
+    unsafe { SendInput(1, &event, std::mem::size_of::<INPUT>() as i32) };
 }
 
 /// One marked move of Charlie's own cursor travel.
@@ -543,7 +569,7 @@ pub(crate) fn travel_cursor_to(px: i32, py: i32, stop: &dyn Fn() -> bool) -> Res
         return Ok(());
     }
     let Some(vs) = virtual_screen() else { return Ok(()) };
-    let travel = travel_plan(from, (px, py));
+    let travel = travel_plan(from, (px, py), Some(vs));
     let started = std::time::Instant::now();
     // The first point is where the cursor already is; only the rest are real moves.
     for (index, point) in travel.points.iter().enumerate().skip(1) {
@@ -560,8 +586,9 @@ pub(crate) fn travel_cursor_to(px: i32, py: i32, stop: &dyn Fn() -> bool) -> Res
         let (nx, ny) = normalized_absolute(point.0, point.1, vs);
         super::take_back::landing(point.0, point.1);
         send_travel_move(nx, ny)?;
-        super::take_back::placed(point.0, point.1);
-        crate::fast_lane::note_programmatic_pointer(point.0, point.1);
+        let actual = cursor_position().unwrap_or(*point);
+        super::take_back::settled(actual, *point);
+        crate::fast_lane::note_programmatic_pointer(actual.0, actual.1);
     }
     Ok(())
 }
@@ -770,6 +797,7 @@ static HELD_GLOBAL: std::sync::Mutex<HeldInputs> = std::sync::Mutex::new(HeldInp
 
 /// Safety net for stop paths: releases only the modifiers and mouse buttons Charlie's input batches left down.
 pub(crate) fn release_held_inputs() {
+    MOUSE_HELD.store(false, std::sync::atomic::Ordering::Release);
     let controls = crate::lock_recovering(&HELD_GLOBAL).release();
     if controls.is_empty() {
         return;
@@ -820,24 +848,19 @@ pub(crate) fn send_control_releases_windows(controls: &[HeldControl]) {
     }
 }
 
-/// Drag with the real cursor between two virtual-desktop fractions, checking `stop` in short slices and releasing held keys and buttons immediately.
-pub(crate) fn mouse_drag_screen_checked(
-    from: (f64, f64),
-    to: (f64, f64),
+/// Drag with the real cursor between two physical desktop pixels, checking `stop` in short slices and releasing held keys and buttons immediately.
+pub(crate) fn mouse_drag_pixels_checked(
+    start: (i32, i32),
+    end: (i32, i32),
     button: MouseButton,
     hold: &[String],
     stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    if !mouse_fraction_valid(from.0, from.1) || !mouse_fraction_valid(to.0, to.1) {
-        return Err("mouse fractions must be finite numbers from 0 to 1".to_string());
-    }
     if button == MouseButton::Middle {
         return Err("drag uses the left or right button".to_string());
     }
     drag_modifier_vks(hold).ok_or("hold accepts distinct ctrl, alt or shift")?;
     let vs = virtual_screen().ok_or_else(|| "virtual screen metrics unavailable".to_string())?;
-    let start = screen_fraction_to_pixel(from.0, from.1, vs);
-    let end = screen_fraction_to_pixel(to.0, to.1, vs);
     let path: Vec<(u32, u32)> = (0..=DRAG_STEPS)
         .map(|i| {
             let t = f64::from(i) / f64::from(DRAG_STEPS);
@@ -898,6 +921,7 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
     };
     let moving = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     let release_controls = |controls: &[HeldControl]| -> bool {
+        MOUSE_HELD.store(false, std::sync::atomic::Ordering::Release);
         let _ = crate::lock_recovering(&HELD_GLOBAL).release();
         let mut ups = Vec::with_capacity(controls.len());
         for control in controls {
@@ -914,7 +938,17 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
         }
         !ups.is_empty() && send(&ups)
     };
+    let vs = virtual_screen();
+    let to_px = |(nx, ny): (u32, u32)| -> Option<(i32, i32)> {
+        vs.map(|vs| (
+            vs.x + ((u64::from(nx) * u64::from(vs.width)) / 65536) as i32,
+            vs.y + ((u64::from(ny) * u64::from(vs.height)) / 65536) as i32,
+        ))
+    };
     let (first, rest) = path.split_first().ok_or("drag path is empty")?;
+    if let Some((px, py)) = to_px(*first) {
+        super::take_back::landing(px, py);
+    }
     let mut press: Vec<INPUT> = vec![mouse(moving, *first)];
     press.extend(modifiers.iter().map(|vk| key(*vk, false)));
     press.push(mouse(down, (0, 0)));
@@ -928,6 +962,11 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
         release_controls(&released);
         return Err("drag could not start".to_string());
     }
+    if let Some(intended) = to_px(*first) {
+        let actual = cursor_position().unwrap_or(intended);
+        super::take_back::settled(actual, intended);
+        crate::fast_lane::note_programmatic_pointer(actual.0, actual.1);
+    }
     let mut held = HeldInputs::default();
     held.press_mouse(button);
     for vk in modifiers {
@@ -940,6 +979,7 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
             global.press_key(*vk);
         }
     }
+    MOUSE_HELD.store(true, std::sync::atomic::Ordering::Release);
     let release_held = |held: &mut HeldInputs| {
         let released = held.release();
         if !released.is_empty() {
@@ -963,9 +1003,17 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
             release_held(&mut held);
             return Err("stopped".to_string());
         }
+        if let Some((px, py)) = to_px(*point) {
+            super::take_back::landing(px, py);
+        }
         if !send(&[mouse(moving, *point)]) {
             release_held(&mut held);
             return Err("drag movement was not fully sent".to_string());
+        }
+        if let Some(intended) = to_px(*point) {
+            let actual = cursor_position().unwrap_or(intended);
+            super::take_back::settled(actual, intended);
+            crate::fast_lane::note_programmatic_pointer(actual.0, actual.1);
         }
         if hold_with_stop(
             &mut held,
@@ -1008,6 +1056,7 @@ pub(crate) fn send_drag_native_windows(path: &[(u32, u32)], button: MouseButton,
     finish.extend(modifiers.iter().rev().map(|vk| key(*vk, true)));
     let _ = held.release();
     let sent_finish = send(&finish);
+    MOUSE_HELD.store(false, std::sync::atomic::Ordering::Release);
     let _ = crate::lock_recovering(&HELD_GLOBAL).release();
     if !sent_finish {
         let mut all = HeldInputs::default();
@@ -1035,7 +1084,7 @@ mod tests {
 
     #[test]
     fn travel_rides_the_comet_curve_within_the_flight_budget() {
-        let travel = super::travel_plan((0, 100), (400, 100));
+        let travel = super::travel_plan((0, 100), (400, 100), None);
         assert_eq!(travel.points.len(), super::TRAVEL_POINTS, "a few moves, not a hundred");
         assert_eq!(travel.points.first(), Some(&(0, 100)), "starts where the cursor is");
         assert_eq!(travel.points.last(), Some(&(400, 100)), "ends exactly on the target");
@@ -1052,8 +1101,23 @@ mod tests {
         assert_eq!(super::travel_ms(400.0), 66);
         assert_eq!(super::travel_ms(10_000.0), super::TRAVEL_MAX_MS);
         // A target under the cursor plans a still flight on one spot.
-        let still = super::travel_plan((7, 9), (7, 9));
+        let still = super::travel_plan((7, 9), (7, 9), None);
         assert!(still.points.iter().all(|point| *point == (7, 9)), "{still:?}");
+    }
+
+    #[test]
+    fn travel_plan_clamps_lifted_arc_inside_virtual_screen() {
+        let vs = super::VirtualScreen { x: 0, y: 0, width: 1920, height: 1080 };
+        let unclamped = super::travel_plan((1400, 120), (500, 20), None);
+        assert!(unclamped.points.iter().any(|p| p.1 < 0), "without bounds the lift passes above y=0: {:?}", unclamped.points);
+        let clamped = super::travel_plan((1400, 120), (500, 20), Some(vs));
+        assert!(
+            clamped.points.iter().all(|&(x, y)| (0..1920).contains(&x) && (0..1080).contains(&y)),
+            "every point stays on screen: {:?}",
+            clamped.points
+        );
+        assert_eq!(clamped.points.first(), Some(&(1400, 120)));
+        assert_eq!(clamped.points.last(), Some(&(500, 20)));
     }
 
     #[test]

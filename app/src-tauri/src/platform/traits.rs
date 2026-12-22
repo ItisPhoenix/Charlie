@@ -174,6 +174,10 @@ pub(crate) enum OverlayExcludePolicy {
 pub(crate) trait OverlayExclude: Send + Sync {
     fn policy(&self) -> OverlayExcludePolicy;
     fn exclude_window(&self, window: &tauri::WebviewWindow) -> bool;
+    /// Makes a window visible to screen capture (`WDA_NONE` on Windows). Returns true on success.
+    fn include_window(&self, _window: &tauri::WebviewWindow) -> bool {
+        false
+    }
     fn set_capture_state(&self, wanted: bool, native_excluded: bool);
     fn capture_wanted(&self) -> bool;
     fn capture_excluded(&self) -> bool;

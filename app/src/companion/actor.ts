@@ -1,5 +1,5 @@
 import { cursorFill, roundedCursor } from "./comet";
-import { AURORA } from "./palette";
+import { actionColors, drawSoftBloom, PRESS_BLOOM_MS } from "./control";
 
 /** A target rectangle in the overlay's CSS pixels. */
 type ActorRect = { x: number; y: number; width: number; height: number };
@@ -13,10 +13,7 @@ export type ActorEvent =
 export const ACTOR_MOVE_MS = 280;
 const ACTOR_FADE_MS = 180;
 const ACTOR_TRAIL_MS = 260;
-const CLICK_RING_MS = 560;
 const ACTOR_IDLE_CLEAR_MS = 4500;
-const COLOR_A = "#c4b5fd";
-const COLOR_B = "#8a877f";
 const POINTER_OUTLINE = "#1a1a1a";
 
 /** Smooth ease for Charlie's independent cursor glide. */
@@ -41,7 +38,6 @@ export class CharlieCursor {
   private clickAt = Number.NEGATIVE_INFINITY;
   private pulses = 0;
   private action = "click";
-  private rect: ActorRect | null = null;
   private moveStart = 0;
   private moving = false;
   private active = false;
@@ -73,7 +69,6 @@ export class CharlieCursor {
     const target = { x: event.x, y: event.y };
     if (event.kind === "move") {
       this.action = event.action ?? "click";
-      this.rect = event.rect ?? null;
       this.lastEventAt = now;
       if (!this.active && this.opacity <= 0.01) {
         this.pos = { x: viewport.width / 2, y: 0 };
@@ -90,7 +85,6 @@ export class CharlieCursor {
     }
     // Click: the move usually arrived first; snap to the target if something skipped or interrupted the glide.
     this.action = event.action ?? this.action;
-    this.rect = event.rect ?? this.rect;
     this.lastEventAt = now;
     if (!this.active && this.opacity <= 0.01) {
       this.pos = { ...target };
@@ -137,22 +131,22 @@ export class CharlieCursor {
     if (this.opacity <= 0.001 && !this.active) return false;
     if (this.moving || this.trail.length > 0) return true;
     if (this.active ? this.opacity < 0.999 : this.opacity > 0.001) return true;
-    return now - this.clickAt < CLICK_RING_MS + 140;
+    return now - this.clickAt < PRESS_BLOOM_MS + (this.pulses > 1 ? 130 : 0);
   }
 
   draw(g: CanvasRenderingContext2D, now: number): void {
     if (this.opacity <= 0.01) return;
+    const [colorA, colorB] = actionColors(this.action);
     g.save();
     g.globalAlpha = this.opacity;
-    if (this.rect) this.drawTarget(g, now);
-    this.drawPulses(g, now);
-    this.drawTrail(g, now);
+    this.drawPulses(g, now, colorA, colorB);
+    this.drawTrail(g, now, colorA, colorB);
     const pressed = now - this.clickAt;
     const press = pressed >= 0 && pressed < 170 ? 1 - 0.12 * Math.sin(Math.PI * (pressed / 170)) : 1;
     g.save();
     g.translate(this.pos.x, this.pos.y);
     g.scale(1.35 * press, 1.35 * press);
-    g.fillStyle = cursorFill(g, AURORA[0], AURORA[1]);
+    g.fillStyle = cursorFill(g, colorA, colorB);
     roundedCursor(g);
     g.fill();
     g.strokeStyle = POINTER_OUTLINE;
@@ -163,47 +157,14 @@ export class CharlieCursor {
     g.restore();
   }
 
-  private drawTarget(g: CanvasRenderingContext2D, now: number): void {
-    const rect = this.rect;
-    if (!rect || rect.width < 2 || rect.height < 2) return;
-    const elapsed = now - this.clickAt;
-    const pulse = elapsed >= 0 && elapsed < CLICK_RING_MS ? 1 - elapsed / CLICK_RING_MS : 0;
-    g.save();
-    g.globalAlpha = this.opacity * (0.32 + pulse * 0.55);
-    g.strokeStyle = COLOR_B;
-    g.lineWidth = 1.6 + pulse * 1.2;
-    roundedRect(g, rect.x, rect.y, rect.width, rect.height, Math.min(10, Math.min(rect.width, rect.height) / 2));
-    g.stroke();
-    g.restore();
-  }
-
-  private drawPulses(g: CanvasRenderingContext2D, now: number): void {
+  private drawPulses(g: CanvasRenderingContext2D, now: number, colorA: string, colorB: string): void {
     for (let i = 0; i < this.pulses; i += 1) {
-      const start = this.clickAt + i * 130;
-      const t = (now - start) / CLICK_RING_MS;
-      if (t < 0 || t > 1) continue;
-      const e = easeOutCubic(t);
-      g.save();
-      g.globalAlpha = this.opacity * (1 - t) * 0.85;
-      g.strokeStyle = COLOR_B;
-      g.lineWidth = 2.4 * (1 - t * 0.6);
-      g.beginPath();
-      g.arc(this.to.x, this.to.y, 7 + 24 * e, 0, Math.PI * 2);
-      g.stroke();
-      g.restore();
-      if (i === 0 && t < 0.45) {
-        g.save();
-        g.globalAlpha = this.opacity * (1 - t / 0.45) * 0.55;
-        g.fillStyle = COLOR_B;
-        g.beginPath();
-        g.arc(this.to.x, this.to.y, 4.5 * (1 - t / 0.45), 0, Math.PI * 2);
-        g.fill();
-        g.restore();
-      }
+      const elapsed = now - (this.clickAt + i * 130);
+      drawSoftBloom(g, this.to.x, this.to.y, elapsed, colorA, colorB, this.opacity);
     }
   }
 
-  private drawTrail(g: CanvasRenderingContext2D, now: number): void {
+  private drawTrail(g: CanvasRenderingContext2D, now: number, colorA: string, colorB: string): void {
     if (this.trail.length < 2) return;
     g.save();
     g.lineCap = "round";
@@ -212,7 +173,7 @@ export class CharlieCursor {
       const b = this.trail[i];
       const life = 1 - (now - b.t) / ACTOR_TRAIL_MS;
       if (life <= 0) continue;
-      g.strokeStyle = i % 2 ? COLOR_A : COLOR_B;
+      g.strokeStyle = i % 2 ? colorA : colorB;
       g.globalAlpha = this.opacity * life * 0.55;
       g.lineWidth = 5 * life;
       g.beginPath();
@@ -222,15 +183,4 @@ export class CharlieCursor {
     }
     g.restore();
   }
-}
-
-function roundedRect(g: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number): void {
-  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
-  g.beginPath();
-  g.moveTo(x + r, y);
-  g.arcTo(x + width, y, x + width, y + height, r);
-  g.arcTo(x + width, y + height, x, y + height, r);
-  g.arcTo(x, y + height, x, y, r);
-  g.arcTo(x, y, x + width, y, r);
-  g.closePath();
 }

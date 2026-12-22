@@ -119,18 +119,60 @@ pub(crate) enum VoiceCommand {
 }
 
 pub(crate) fn parse_voice_command(text: &str) -> Option<VoiceCommand> {
-    let normalized = text
-        .to_lowercase()
-        .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
-        .collect::<String>();
-    let phrase = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    if phrase == "go on" {
+    let normalize = |raw: &str| {
+        raw.to_lowercase()
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if normalize(text) == "go on" {
         return Some(VoiceCommand::GoOn);
     }
-    match phrase.split_whitespace().last()? {
-        "stop" | "wait" | "cancel" => Some(VoiceCommand::Stop),
-        _ => None,
+    let last_clause = text
+        .split(['.', ',', '!', '?', ';', ':', '\n'])
+        .map(normalize)
+        .filter(|clause| !clause.is_empty())
+        .last()?;
+    let is_stop_word = |word: &str| matches!(word, "stop" | "wait" | "cancel");
+    let is_filler = |word: &str| {
+        matches!(
+            word,
+            "please"
+                | "charlie"
+                | "hey"
+                | "ok"
+                | "okay"
+                | "now"
+                | "and"
+                | "then"
+                | "can"
+                | "could"
+                | "you"
+                | "just"
+                | "no"
+                | "i"
+                | "said"
+                | "it"
+                | "that"
+                | "this"
+                | "right"
+                | "there"
+                | "everything"
+                | "all"
+                | "of"
+                | "talking"
+                | "speaking"
+                | "working"
+        )
+    };
+    let words: Vec<&str> = last_clause.split_whitespace().collect();
+    if words.iter().any(|word| is_stop_word(word)) && words.iter().all(|word| is_stop_word(word) || is_filler(word)) {
+        Some(VoiceCommand::Stop)
+    } else {
+        None
     }
 }
 
@@ -206,6 +248,24 @@ mod tests {
         assert_eq!(parse_voice_command("wait a moment please"), None);
         assert_eq!(parse_voice_command("please go on"), None);
         assert_eq!(parse_voice_command(""), None);
+        assert_eq!(parse_voice_command("don't click that, stop!"), Some(VoiceCommand::Stop));
+        assert_eq!(parse_voice_command("Don't click that stop"), None);
+        assert_eq!(parse_voice_command("no no wait"), Some(VoiceCommand::Stop));
+        assert_eq!(parse_voice_command("I said stop"), Some(VoiceCommand::Stop));
+        assert_eq!(parse_voice_command("can you stop"), Some(VoiceCommand::Stop));
+        assert_eq!(parse_voice_command("press cancel"), None);
+        assert_eq!(parse_voice_command("click on cancel"), None);
+        assert_eq!(parse_voice_command("please hit stop"), None);
+        assert_eq!(parse_voice_command("don't stop"), None);
+        assert_eq!(parse_voice_command("keep playing until I say stop"), None);
+        assert_eq!(parse_voice_command("open notepad then wait"), None);
+
+        for phrase in ["stop", "Stop.", "no no stop", "Charlie, stop", "can you stop", "please stop talking", "stop it", "don't click that, stop!", "I said stop"] {
+            assert_eq!(parse_voice_command(phrase), Some(VoiceCommand::Stop), "{phrase}");
+        }
+        for phrase in ["why did you stop?", "what happened, why did you stop", "did you stop", "don't stop", "keep playing until I say stop", "press cancel", "play Don't Stop", "when will it stop", "stop the timer", ""] {
+            assert_eq!(parse_voice_command(phrase), None, "{phrase}");
+        }
     }
 
 }

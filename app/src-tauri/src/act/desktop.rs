@@ -17,7 +17,7 @@ mod desktop_focus;
 use desktop_focus::*;
 #[path = "desktop_windows.rs"]
 mod desktop_windows;
-pub(crate) use desktop_windows::desktop_map;
+pub(crate) use desktop_windows::{desktop_map, unique_folded_match, window_matches, EDGES};
 #[path = "primitives.rs"]
 mod primitives;
 use primitives::*;
@@ -30,6 +30,9 @@ use primitives::*;
     pub name: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    /// What an x,y click is aimed at, in a few words; the pointer model refines the point with it.
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
@@ -41,9 +44,25 @@ use primitives::*;
     #[serde(default)]
     pub to_id: Option<usize>,
     #[serde(default)]
+    pub to_name: Option<String>,
+    #[serde(default)]
     pub to_x: Option<f64>,
     #[serde(default)]
     pub to_y: Option<f64>,
+    /// For drag: relative end offset on the 0..1000 desktop scale.
+    #[serde(default)]
+    pub dx: Option<f64>,
+    #[serde(default)]
+    pub dy: Option<f64>,
+    /// For drag: which part of a named/id start item to grab (edge/corner name or center).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// For resize: edge or corner to drag (`left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`).
+    #[serde(default)]
+    pub edge: Option<String>,
+    /// For resize: new size as a percentage of the current size (20 to 400).
+    #[serde(default)]
+    pub percent: Option<f64>,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
@@ -314,6 +333,10 @@ fn point_element_matches(
 
 const POINTER_CROP_SIZE_PX: u32 = 600;
 const POINTER_TIMEOUT_MS: u64 = 1500;
+/// Finding an unlisted target has no point to fall back on, so it may wait for a busy model.
+const POINTER_FIND_TIMEOUT_MS: u64 = 8000;
+/// How close the two looks must land. Measured: 2 to 3 px apart for things that were there, 24 px and more for things that were not.
+const POINTER_AGREE_PX: i32 = 12;
 
 thread_local! {
     static IN_REPEAT_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -569,7 +592,7 @@ fn validate_repeat_until(until: &Until) -> Result<(), String> {
 /// Pure: whether a step's action ignores x/y/w/h geometry completely.
 fn action_ignores_geometry(step: &Step) -> bool {
     match step.action.as_str() {
-        "look" | "photo" | "focus" | "snap" | "open" | "key" | "press" | "repeat" | "assist" | "system" => true,
+        "look" | "photo" | "focus" | "snap" | "resize" | "move" | "open" | "key" | "press" | "repeat" | "assist" | "system" => true,
         "wait" => match step.state.as_deref() {
             Some("change" | "color") => false,
             None => step.color.is_none() && step.tolerance.is_none(),
@@ -689,7 +712,28 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
             Some("left" | "right" | "maximize" | "minimize" | "restore") => Ok(()),
             _ => Err("snap needs state: left, right, maximize, minimize or restore".into()),
         },
+        "resize" => {
+            if let Some(edge) = step.edge.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !desktop_windows::is_edge(edge) {
+                    return Err("resize edge must be left, right, top, bottom, top_left, top_right, bottom_left or bottom_right".into());
+                }
+            }
+            match step.percent {
+                Some(p) if p.is_finite() && (20.0..=400.0).contains(&p) => Ok(()),
+                _ => Err("resize needs percent: a number from 20 to 400 (e.g. 120 = a little bigger)".into()),
+            }
+        }
+        "move" => {
+            let has_center = step.to_x.is_some() && step.to_y.is_some();
+            let has_corner = step.state.as_deref().is_some_and(desktop_windows::is_corner);
+            if has_center || has_corner {
+                Ok(())
+            } else {
+                Err("move needs to_x,to_y (0..1000 centre) or state (top_left, top_right, bottom_left, bottom_right)".into())
+            }
+        }
         "open" => match step.app.as_deref().map(str::trim) {
+            Some(app) if open_text_url(Some(app)).is_some() => Ok(()),
             Some(app) if is_command_line_app(app) => Err("open cannot start a terminal or the Run box: run commands with system op command".into()),
             Some(app) if !app.is_empty() && app.chars().count() <= 120 && !app.contains(['\\', '/', ':']) => Ok(()),
             _ => Err("open needs app: the app's name as the owner said it".into()),
@@ -737,8 +781,31 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
             Some("up" | "down" | "left" | "right") => Ok(()),
             _ => Err("scroll needs direction up, down, left or right".into()),
         },
-        "drag" if target && (step.to_id.is_some() || (step.to_x.is_some() && step.to_y.is_some())) => Ok(()),
-        "drag" => Err("drag needs a start (id or x,y) and an end (to_id or to_x,to_y)".into()),
+        "drag" => {
+            if !target {
+                return Err("drag needs a start (id, name, or x,y) and an end (to_id, to_name, to_x,to_y, or dx,dy)".into());
+            }
+            if step.dx.is_some() != step.dy.is_some() {
+                return Err("dx and dy must be given together".into());
+            }
+            if let (Some(dx), Some(dy)) = (step.dx, step.dy) {
+                if !dx.is_finite() || !dy.is_finite() || !(-1000.0..=1000.0).contains(&dx) || !(-1000.0..=1000.0).contains(&dy) {
+                    return Err("dx and dy must be finite numbers from -1000 to 1000".into());
+                }
+            }
+            if let Some(from) = step.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches!(from, "center" | "centre") && !desktop_windows::is_edge(from) {
+                    return Err("drag from must be center or an edge/corner name (left, right, top, bottom, top_left, top_right, bottom_left, bottom_right)".into());
+                }
+            }
+            let has_to_name = step.to_name.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_end = step.to_id.is_some() || has_to_name || (step.to_x.is_some() && step.to_y.is_some()) || (step.dx.is_some() && step.dy.is_some());
+            if has_end {
+                Ok(())
+            } else {
+                Err("drag needs a start (id, name, or x,y) and an end (to_id, to_name, to_x,to_y, or dx,dy)".into())
+            }
+        }
         "wait" => match step.state.as_deref() {
             None if step.color.is_some() || step.tolerance.is_some() => {
                 validate_color_condition(step.color.as_deref(), step.tolerance, step.x, step.y)
@@ -1570,7 +1637,8 @@ fn observe_background_signals(step: &Step, target: Option<&super::background::Re
             signals.scroll_horizontal_percent = state.scroll_horizontal;
             signals.target_focused = state.focused;
         }
-        None => signals.target_lost = true,
+        // Missing before the press is a lost target; missing after it means the press took effect (a page moved on, a dialog closed).
+        None => signals.target_lost = !after_action,
     }
     signals
 }
@@ -1720,6 +1788,59 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
     Ok(target.point)
 }
 
+/// The pointer model's 0..=1000 point for `description` in one picture, asked from its own thread so callers stay synchronous.
+fn ask_pointer_model(description: &str, jpeg: Vec<u8>, timeout: Duration) -> Result<(f64, f64), String> {
+    let description = description.to_string();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("charlie-pointer".into())
+        .spawn(move || {
+            let _ = sender.send(tauri::async_runtime::block_on(crate::brain::refine_pointer_point(&description, &jpeg, timeout)));
+        })
+        .map_err(|error| error.to_string())?;
+    receiver.recv_timeout(timeout).map_err(|_| "the pointer model did not answer in time".to_string())?
+}
+
+/// Finds something without a name in the list by sight. A pointer model returns a point even for things that are not
+/// there, so it is asked twice, over the whole window and then close up, and a point counts only when both agree.
+fn ground_by_pointer(
+    frame: &GroundFrame,
+    window_rect: (i32, i32, i32, i32),
+    ask: &dyn Fn(Vec<u8>) -> Result<(f64, f64), String>,
+) -> Result<(i32, i32), String> {
+    let picture = |frame: &GroundFrame| {
+        let (width, height, bgra) = crate::platform::capture_dxgi::downscale_bgra_capped_bgra(frame.width, frame.height, &frame.bgra, GROUND_GRID_MAX_WIDTH, GROUND_GRID_MAX_HEIGHT);
+        crate::platform::capture_dxgi::jpeg_encode_bgra(&bgra, width, height)
+    };
+    let missing = || "it could not be found on the screen for certain".to_string();
+    let whole = (0, 0, frame.width as i32, frame.height as i32);
+    let (x, y) = ask(picture(frame)?)?;
+    let first = map_pointer_crop_point(whole, x, y, 0, 0).ok_or_else(missing)?;
+    let close = pointer_crop_bounds(first.0, first.1, frame.width, frame.height, POINTER_CROP_SIZE_PX).ok_or_else(missing)?;
+    let (x, y) = ask(picture(&crop_ground_frame(frame, close)?)?)?;
+    let second = map_pointer_crop_point(close, x, y, 0, 0).ok_or_else(missing)?;
+    if (first.0 - second.0).abs().max((first.1 - second.1).abs()) > POINTER_AGREE_PX {
+        return Err(missing());
+    }
+    Ok((window_rect.0 + second.0, window_rect.1 + second.1))
+}
+
+/// The spot a pointer model found for a described picture, added to the list like any other item.
+fn ground_described_picture(snapshot: &Snapshot, description: &str) -> Result<Element, String> {
+    let not_found = |reason: String| format!("target_not_in_list: \"{description}\" was not clicked: {reason}.");
+    let window_rect = window_screen_rect(snapshot.window).ok_or_else(|| not_found("there is no window in front".into()))?;
+    let frame = capture_window_ground_frame(snapshot.window, window_rect).map_err(not_found)?;
+    let ask = |jpeg| ask_pointer_model(description, jpeg, Duration::from_millis(POINTER_FIND_TIMEOUT_MS));
+    let (x, y) = super::stages::timed(super::stages::Stage::Pointer, || ground_by_pointer(&frame, window_rect, &ask)).map_err(not_found)?;
+    let mut last = crate::lock_recovering(&LAST);
+    let current = last.as_mut().filter(|current| current.generation == snapshot.generation && current.window == snapshot.window);
+    let current = current.ok_or_else(|| not_found("the window changed while looking".into()))?;
+    let half = POINTER_AGREE_PX / 2;
+    let element = append_ground_element(current, (x - half, y - half, x + half, y + half), description);
+    record_last_target(element.rect);
+    Ok(element)
+}
+
 #[cfg(windows)]
 fn try_refine_plain_click_with_pointer(point: (i32, i32), description: &str) -> (i32, i32) {
     if !should_refine_plain_click(description, in_repeat_batch()) || !crate::brain::pointer_model_configured() {
@@ -1750,19 +1871,7 @@ fn try_refine_plain_click_with_pointer(point: (i32, i32), description: &str) -> 
         let Ok(jpeg) = crate::platform::capture_dxgi::jpeg_encode_bgra(&crop_bgra, crop_w, crop_h) else {
             return point;
         };
-        let desc = description.to_string();
-        let timeout = Duration::from_millis(POINTER_TIMEOUT_MS);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("charlie-pointer-refine".into())
-            .spawn(move || {
-                let result = tauri::async_runtime::block_on(crate::brain::refine_pointer_point(&desc, &jpeg, timeout));
-                let _ = sender.send(result);
-            });
-        if spawned.is_err() {
-            return point;
-        }
-        let Ok(Ok((norm_x, norm_y))) = receiver.recv_timeout(timeout) else {
+        let Ok((norm_x, norm_y)) = ask_pointer_model(description, jpeg, Duration::from_millis(POINTER_TIMEOUT_MS)) else {
             return point;
         };
         map_pointer_crop_point(crop, norm_x, norm_y, monitor.0, monitor.1).unwrap_or(point)
@@ -1789,7 +1898,9 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
         "photo" => Ok("Photo requested.".into()),
         "open" => {
             let app = step.app.as_deref().unwrap_or_default().trim();
-            if let Some(url) = open_text_url(step.text.as_deref()) {
+            // The address sometimes arrives where the app's name belongs.
+            let (app, address) = if open_text_url(Some(app)).is_some() { ("", Some(app)) } else { (app, step.text.as_deref()) };
+            if let Some(url) = open_text_url(address) {
                 let browser = url_browser(app, &window_process_name(LAST_USER_WINDOW.load(Ordering::Relaxed)));
                 open_url_in(&browser, url)?;
                 let front = bring_browser_forward(&browser);
@@ -1812,12 +1923,9 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
             Ok(line)
         }
-        "snap" => {
-            let state = step.state.as_deref().unwrap_or_default();
-            let line = desktop_windows::snap_matching(step.window.as_deref(), state)?;
-            *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
-            Ok(line)
-        }
+        "snap" => perform_snap(step),
+        "resize" => perform_resize(step, false, stop),
+        "move" => perform_move(step, false, stop),
         "click" | "double_click" | "right_click" => {
             let target = take_cached_target()
                 .map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?
@@ -1935,22 +2043,46 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             let start = take_cached_target()
                 .map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?
                 .ok_or("drag needs a start")?;
-            let from = start.point;
-            let to = if let Some(id) = step.to_id {
-                id_point(id)?
+            let from = if (step.id.is_some() || step.name.is_some()) && step.from.is_some() {
+                start
+                    .uia
+                    .as_ref()
+                    .map(|u| u.rect)
+                    .or_else(|| listed_target_for(step).map(|item| item.rect))
+                    .and_then(|rect| desktop_windows::grab_point(rect, step.from.as_deref()))
+                    .unwrap_or(start.point)
             } else {
-                free_point(step.to_x, step.to_y)?
+                start.point
             };
-            let coordinate = step.id.is_none() && step.name.is_none() && step.to_id.is_none();
+            let (to, to_desc) = if let Some(id) = step.to_id {
+                (id_point(id)?, describe(step.to_id))
+            } else if let Some(to_name) = step.to_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let end_step = Step { action: "click".into(), name: Some(to_name.to_string()), ..Default::default() };
+                let end_target = resolve_target(&end_step)?.ok_or_else(|| format!("drag end \"{to_name}\" was not found"))?;
+                (end_target.point, end_target.describe())
+            } else if let (Some(dx), Some(dy)) = (step.dx, step.dy) {
+                let vs = super::input::virtual_screen().ok_or("virtual screen metrics unavailable")?;
+                (desktop_windows::drag_end_from_delta(from, dx, dy, vs), format!("offset ({dx},{dy})"))
+            } else {
+                (free_point(step.to_x, step.to_y)?, describe(None))
+            };
+            let coordinate = step.id.is_none() && step.name.is_none() && step.to_id.is_none() && step.to_name.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(from.0, from.1) } else { None };
-            super::input::mouse_drag_screen_checked(fraction(from)?, fraction(to)?, super::input::MouseButton::Left, &[], &|| stop())?;
+            super::input::travel_cursor_to(from.0, from.1, stop)?;
+            super::input::mouse_drag_pixels_checked(
+                from,
+                to,
+                super::input::MouseButton::Left,
+                &[],
+                &|| stop() || super::take_back::check().is_err(),
+            )?;
             if coordinate {
                 sync_snapshot_to_foreground(before, root);
-            } else if step.id.is_some() {
+            } else if step.id.is_some() || step.to_id.is_some() {
                 sync_after_item_action();
             }
-            Ok(format!("Dragged {} to {}.", start.describe(), describe(step.to_id)))
+            Ok(format!("Dragged {} to {to_desc}.", start.describe()))
         }
         "wait" => perform_wait_step(step, stop),
         "track" => perform_track(step, stop),
@@ -1965,6 +2097,36 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
         }
         other => Err(format!("unknown action {other}")),
     }
+}
+
+/// Runs a window snap step and invalidates cached element coordinates.
+pub(crate) fn perform_snap(step: &Step) -> Result<String, String> {
+    let state = step.state.as_deref().unwrap_or_default();
+    let line = desktop_windows::snap_matching(step.window.as_deref(), state)?;
+    *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
+    Ok(line)
+}
+
+/// Runs a window resize step (`background_only` uses SetWindowPos directly without dragging).
+pub(crate) fn perform_resize(step: &Step, background_only: bool, stop: &dyn Fn() -> bool) -> Result<String, String> {
+    let percent = step.percent.ok_or("resize needs percent: 20 to 400")?;
+    let line = desktop_windows::resize_matching(step.window.as_deref(), step.edge.as_deref(), percent, background_only, stop)?;
+    *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
+    Ok(line)
+}
+
+/// Runs a window move step (`background_only` uses SetWindowPos directly without dragging).
+pub(crate) fn perform_move(step: &Step, background_only: bool, stop: &dyn Fn() -> bool) -> Result<String, String> {
+    let target = if let Some(corner) = step.state.as_deref().filter(|s| desktop_windows::is_corner(s)) {
+        desktop_windows::MoveTarget::Corner(corner)
+    } else if let (Some(tx), Some(ty)) = (step.to_x, step.to_y) {
+        desktop_windows::MoveTarget::Center(tx, ty)
+    } else {
+        return Err("move needs to_x,to_y or state (top_left, top_right, bottom_left, bottom_right)".into());
+    };
+    let line = desktop_windows::move_matching(step.window.as_deref(), target, background_only, stop)?;
+    *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), foreground(), 1, Vec::new()));
+    Ok(line)
 }
 
 /// After a coordinate click, drag or type-click, follow the foreground window so a following key or type step
@@ -2927,6 +3089,10 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
             [index] => (*index + 1, elements[*index].clone()),
             _ => match phrase_matching_indices(elements, name, role).as_slice() {
                 [index] => (*index + 1, elements[*index].clone()),
+                _ if role.is_some_and(|role| role.eq_ignore_ascii_case("image")) && crate::brain::pointer_model_configured() => {
+                    let element = ground_described_picture(&snapshot, name)?;
+                    (element.id, element)
+                }
                 _ => match ground_named_canvas(&snapshot, name) {
                     Some(element) => (element.id, element),
                     None => match ground_named_absent(elements, name, role, 0, thresholds, judge_pick) {
@@ -3368,7 +3534,7 @@ pub(crate) fn resolve_target(step: &Step) -> Result<Option<ResolvedTarget>, Stri
             });
         return Ok(Some(ResolvedTarget {
             role: "point".to_string(),
-            name: hit.unwrap_or_default(),
+            name: hit.or_else(|| step.target.as_deref().map(|target| clip(target.trim(), 120))).unwrap_or_default(),
             point,
             source: None,
             uia: None,
@@ -5998,9 +6164,11 @@ mod uia_events {
         Box::into_raw(Box::new(Handler { vtable, refs: AtomicU32::new(1), state })) as *mut c_void
     }
 
+    /// Adding or removing these handlers takes Windows about a quarter of a second, so a thread of its own does both and
+    /// no action waits for it. Until the handlers are in place, settling goes by new desktop frames alone.
     pub(super) struct Watch {
         state: Arc<State>,
-        registration: Option<Registration>,
+        _open: std::sync::mpsc::Sender<()>,
     }
 
     struct Registration {
@@ -6012,8 +6180,17 @@ mod uia_events {
     impl Watch {
         pub(super) fn start() -> Self {
             let state = Arc::new(State::default());
-            let registration = register(state.clone());
-            Self { state, registration }
+            let (open, closed) = std::sync::mpsc::channel::<()>();
+            let (events, front) = (state.clone(), front_window().map(|window| window as isize));
+            let _ = std::thread::Builder::new().name("charlie-uia-watch".into()).spawn(move || {
+                crate::platform::com::on_com_thread(move || {
+                    let registration = register(events, front);
+                    // Ends when the watch is dropped.
+                    let _ = closed.recv();
+                    drop(registration);
+                });
+            });
+            Self { state, _open: open }
         }
 
         pub(super) fn clear(&self) {
@@ -6037,24 +6214,23 @@ mod uia_events {
         }
     }
 
-    impl Drop for Watch {
+    impl Drop for Registration {
         fn drop(&mut self) {
-            let Some(registration) = self.registration.take() else { return };
             unsafe {
-                if let Some(focus) = &registration.focus {
-                    let _ = registration.automation.RemoveFocusChangedEventHandler(focus);
+                if let Some(focus) = &self.focus {
+                    let _ = self.automation.RemoveFocusChangedEventHandler(focus);
                 }
-                if let Some((root, structure)) = &registration.structure {
-                    let _ = registration.automation.RemoveStructureChangedEventHandler(root, structure);
+                if let Some((root, structure)) = &self.structure {
+                    let _ = self.automation.RemoveStructureChangedEventHandler(root, structure);
                 }
             }
         }
     }
 
-    fn register(state: Arc<State>) -> Option<Registration> {
+    fn register(state: Arc<State>, front: Option<isize>) -> Option<Registration> {
         let automation = automation().ok()?;
         let root = unsafe {
-            front_window()
+            front
                 .and_then(|window| automation.ElementFromHandle(HWND(window as _)).ok())
                 .or_else(|| automation.GetRootElement().ok())
         };

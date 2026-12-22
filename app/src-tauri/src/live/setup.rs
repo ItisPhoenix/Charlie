@@ -5,6 +5,18 @@ use crate::behavior::ControlMode;
 use crate::brain::BrainSettings;
 use serde_json::{json, Value};
 
+pub(super) const PROMPT_TALKER: &str = include_str!("prompt_talker.md");
+pub(super) const PROMPT_WORKER: &str = include_str!("prompt_worker.md");
+
+/// Which prompt and toolset a Gemini Live socket receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Role {
+    #[default]
+    Solo,
+    Talker,
+    Worker,
+}
+
 pub(super) const DEFAULT_LIVE_SILENCE_MS: u32 = 700;
 pub(super) const DEFAULT_LIVE_SENSITIVITY: &str = "low";
 /// Explicit default prebuilt voice so reconnects and resumptions keep one voice even when live_voice is unset.
@@ -74,6 +86,8 @@ pub(super) struct SetupOptions<'a> {
     pub(super) proactive: bool,
     /// The exact capability block sent in the system instruction, reused to dedupe live status updates.
     pub(super) status_block: Option<String>,
+    /// Prompt and toolset role for this socket.
+    pub(super) role: Role,
 }
 
 impl Default for SetupOptions<'_> {
@@ -89,6 +103,7 @@ impl Default for SetupOptions<'_> {
             non_blocking: true,
             proactive: true,
             status_block: None,
+            role: Role::Solo,
         }
     }
 }
@@ -106,6 +121,7 @@ impl<'a> SetupOptions<'a> {
             non_blocking: true,
             proactive: options.proactive,
             status_block: None,
+            role: Role::Solo,
         }
     }
 }
@@ -179,11 +195,14 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         "properties": {
             "action": { "type": "STRING", "enum": actions },
             "id": { "type": "INTEGER" }, "to_id": { "type": "INTEGER" }, "amount": { "type": "INTEGER" },
-            "name": text, "role": text, "text": text, "app": text, "window": text,
+            "name": text, "to_name": text, "role": text, "target": text, "text": text, "app": text, "window": text,
             "state": { "type": "STRING", "enum": states },
+            "edge": { "type": "STRING", "enum": crate::act::desktop_windows_edges() },
+            "from": { "type": "STRING", "enum": crate::act::desktop_windows_edges() },
+            "percent": number,
             "direction": { "type": "STRING", "enum": ["up", "down", "left", "right"] },
             "keys": { "type": "ARRAY", "items": text },
-            "x": number, "y": number, "to_x": number, "to_y": number,
+            "x": number, "y": number, "to_x": number, "to_y": number, "dx": number, "dy": number,
         },
         "required": ["action"],
     });
@@ -223,98 +242,132 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     } else {
         json!({ "automaticActivityDetection": { "disabled": true }, "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" })
     };
-    let mut tools = vec![
-        json!({
-            "name": "act",
-            "description": act_description(options.control_mode),
-            "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
-        }),
-        json!({
-            "name": "task",
-            "description": "Runs a long, slow, many-screen UI job (long forms, multi-page tasks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick actions stay on act.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "goal": { "type": "STRING", "description": "The outcome to achieve, in the user's words." },
-                    "checklist": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional ordered sub-goals." },
-                    "data_needed": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional form field names the task needs; filled from memory, missing ones asked once." },
-                },
-                "required": ["goal"],
+    let act_tool = json!({
+        "name": "act",
+        "description": act_description(options.control_mode),
+        "parameters": { "type": "OBJECT", "properties": { "steps": { "type": "ARRAY", "items": step } }, "required": ["steps"] },
+    });
+    let task_tool = json!({
+        "name": "task",
+        "description": "Runs a long, slow, many-screen UI job (long forms, multi-page tasks) as one local job on this PC: Charlie plans once, acts one verified step at a time, checks the screen after each step and shows progress n/m on the floating pill. Cancel from the pill, Esc or moving the mouse. Quick actions stay on act.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "goal": { "type": "STRING", "description": "The outcome to achieve, in the user's words." },
+                "checklist": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional ordered sub-goals." },
+                "data_needed": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional form field names the task needs; filled from memory, missing ones asked once." },
             },
-        }),
-        json!({
-            "name": "goal",
-            "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal (optional ordered items for a multi-part request), step ticks an item done or moves the current one, met or stop clears it. Quick 1-4 action requests need no goal.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "state": { "type": "STRING", "enum": ["open", "step", "met", "stop"] },
-                    "text": { "type": "STRING", "description": "The open-ended goal to keep going on, or a short label when closing it." },
-                    "items": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "For open: the request's parts in order, at most 20." },
-                    "done": { "type": "INTEGER", "description": "For step: 1-based item number that is now done." },
-                    "current": { "type": "INTEGER", "description": "For step: 1-based item number to work on now." },
-                },
-                "required": ["state"],
+            "required": ["goal"],
+        },
+    });
+    let goal_tool = json!({
+        "name": "goal",
+        "description": "Tracks one open-ended goal so Charlie keeps going turn after turn without the user re-prompting: state open records/replaces the goal (optional ordered items for a multi-part request), step ticks an item done or moves the current one, met or stop clears it. Quick 1-4 action requests need no goal.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "state": { "type": "STRING", "enum": ["open", "step", "met", "stop"] },
+                "text": { "type": "STRING", "description": "The open-ended goal to keep going on, or a short label when closing it." },
+                "items": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "For open: the request's parts in order, at most 20." },
+                "done": { "type": "INTEGER", "description": "For step: 1-based item number that is now done." },
+                "current": { "type": "INTEGER", "description": "For step: 1-based item number to work on now." },
             },
-        }),
-        json!({
-            "name": "assist",
-            "description": "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, learn (save a lesson from the user's correction), web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "action": { "type": "STRING", "enum": crate::assist::ACTIONS },
-                    "seconds": number,
-                    "at": { "type": "STRING", "description": "HH:MM" },
-                    "label": text,
-                    "text": { "type": "STRING", "description": "Query for recall/search/reflect/timeline, fact to remember/edit, lesson to learn, URL to fetch, goal to explore, reminder text or note text." },
-                    "state": text,
-                    "id": text,
-                    "list": text,
-                    "tags": { "type": "STRING", "description": "Optional comma-separated tags for remember or list_documents." },
-                    "offset": number,
-                    "limit": number,
-                },
-                "required": ["action"],
+            "required": ["state"],
+        },
+    });
+    let work_tool = json!({
+        "name": "work",
+        "description": "Gives your hands screen work, or changes, steers, stops or resumes it. Returns at once. add: new work (with goal, parts, ongoing). change: the user replaced what is running; parts = what is still to do. hint: something the user said that helps or steers the running work without replacing it.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "do": { "type": "STRING", "enum": ["add", "change", "hint", "stop", "resume"] },
+                "goal": { "type": "STRING", "description": "The whole outcome the user wants, in their own words, including how far to go and any rules." },
+                "parts": { "type": "ARRAY", "items": { "type": "STRING" } },
+                "ongoing": { "type": "BOOLEAN", "description": "True when the work has no fixed number of steps: it goes on in rounds until something ends it." },
+                "when_ongoing_ends": { "type": "BOOLEAN", "description": "Leave out unless the user says this must wait until the ongoing work is over (\"when you are done with that\"). \"Also\" and \"and\" do not say that: such a request runs right away." },
+                "hint": { "type": "STRING", "description": "Something the user said that helps or steers the running work without replacing it." },
             },
-        }),
-        json!({
-            "name": "system",
-            "description": crate::system_tool::description(),
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "op": { "type": "STRING", "enum": crate::system_tool::OPS },
-                    "action": text,
-                    "state": text,
-                    "percent": number,
-                    "app": text,
-                    "target": text,
-                    "ssid": text,
-                    "path": text,
-                    "content": text,
-                    "mode": text,
-                    "text": text,
-                },
-                "required": ["op"],
+            "required": ["do"],
+        },
+    });
+    let report_tool = json!({
+        "name": "report",
+        "description": "Reports progress on the current JOB back to Charlie.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "state": { "type": "STRING", "enum": ["part_done", "finished", "failed"] },
+                "part": { "type": "INTEGER" },
+                "parts": { "type": "ARRAY", "items": { "type": "INTEGER" }, "description": "Every part the last results show is done, not only one." },
+                "seen": { "type": "STRING", "description": "For finished: what on the screen shows the goal is met." },
+                "answer": { "type": "STRING" },
+                "reason": { "type": "STRING" },
             },
-        }),
-    ];
-    if options.delegate {
-        tools.push(json!({
-            "name": "delegate",
-            "description": "Hands a long or multi-step goal (play a game until won, fill a whole form, research then act) to a background job: the backup brain on this PC when it must see or use this PC's screen, mouse or keyboard, otherwise Hermes when connected and enabled, else the backup brain. Returns a job id at once and reports progress and the result when it finishes. Quick single commands use act.",
-            "parameters": {
-                "type": "OBJECT",
-                "properties": {
-                    "task": { "type": "STRING", "description": "The task to finish, in the user's words." },
-                    "needs_screen": { "type": "BOOLEAN", "description": "True when the task needs this PC's screen, mouse or keyboard." },
-                },
-                "required": ["task", "needs_screen"],
+            "required": ["state"],
+        },
+    });
+    let assist_tool = json!({
+        "name": "assist",
+        "description": "Local assistant on this PC: current time/date/UTC offset, timers, alarms, reminders, stopwatch, note lists, shared-bank memory recall/remember/edit/forget/undo/reflect/list documents, learn (save a lesson from the user's correction), web search/fetch, learned skills, timeline, and safe parallel exploration of unknown apps/sites. Instant, no clicking.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": { "type": "STRING", "enum": crate::assist::ACTIONS },
+                "seconds": number,
+                "at": { "type": "STRING", "description": "HH:MM" },
+                "label": text,
+                "text": { "type": "STRING", "description": "Query for recall/search/reflect/timeline, fact to remember/edit, lesson to learn, URL to fetch, goal to explore, reminder text or note text." },
+                "state": text,
+                "id": text,
+                "list": text,
+                "tags": { "type": "STRING", "description": "Optional comma-separated tags for remember or list_documents." },
+                "offset": number,
+                "limit": number,
             },
-        }));
-    }
-    tools.push(json!({
+            "required": ["action"],
+        },
+    });
+    let system_ops = if options.role == Role::Talker { crate::system_tool::TALKER_OPS } else { crate::system_tool::OPS };
+    let system_tool = json!({
+        "name": "system",
+        "description": crate::system_tool::description(system_ops),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "op": { "type": "STRING", "enum": system_ops },
+                "action": text,
+                "state": text,
+                "percent": number,
+                "app": text,
+                "target": text,
+                "ssid": text,
+                "path": text,
+                "content": text,
+                "mode": text,
+                "text": text,
+            },
+            "required": ["op"],
+        },
+    });
+    let delegate_desc = if options.role == Role::Talker {
+        "Hands work that needs no screen on this PC (research, server or cloud jobs) to a background job: Hermes when connected and enabled, else the backup brain. Returns a job id at once and reports progress and the result when it finishes."
+    } else {
+        "Hands a long or multi-step goal (play a game until won, fill a whole form, research then act) to a background job: the backup brain on this PC when it must see or use this PC's screen, mouse or keyboard, otherwise Hermes when connected and enabled, else the backup brain. Returns a job id at once and reports progress and the result when it finishes. Quick single commands use act."
+    };
+    let delegate_tool = json!({
+        "name": "delegate",
+        "description": delegate_desc,
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "task": { "type": "STRING", "description": "The task to finish, in the user's words." },
+                "needs_screen": { "type": "BOOLEAN", "description": "True when the task needs this PC's screen, mouse or keyboard." },
+            },
+            "required": ["task", "needs_screen"],
+        },
+    });
+    let delegate_reply_tool = json!({
         "name": "delegate_reply",
         "description": "Answers a pending question for a local task or delegated job using what the user said; ask the user only if you cannot answer.",
         "parameters": {
@@ -325,10 +378,29 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             },
             "required": ["job_id", "answer"],
         },
-    }));
+    });
+    let mut tools = match options.role {
+        Role::Solo => {
+            let mut list = vec![act_tool, task_tool, goal_tool, assist_tool, system_tool];
+            if options.delegate {
+                list.push(delegate_tool);
+            }
+            list.push(delegate_reply_tool);
+            list
+        }
+        Role::Talker => {
+            let mut list = vec![work_tool, assist_tool, system_tool];
+            if options.delegate {
+                list.push(delegate_tool);
+            }
+            list.push(delegate_reply_tool);
+            list
+        }
+        Role::Worker => vec![act_tool, report_tool, assist_tool, system_tool],
+    };
     if options.non_blocking {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("delegate" | "task" | "goal")) {
+            if matches!(tool["name"].as_str(), Some("delegate" | "task" | "goal" | "work" | "report")) {
                 tool["behavior"] = json!("NON_BLOCKING");
             }
         }
@@ -338,7 +410,12 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         "speechConfig": speech_config(options.voice, options.language),
     });
     let capabilities = options.status_block.clone().unwrap_or_else(status_block);
-    let system = format!("{PROMPT}\n\n{capabilities}");
+    let prompt = match options.role {
+        Role::Solo => PROMPT,
+        Role::Talker => PROMPT_TALKER,
+        Role::Worker => PROMPT_WORKER,
+    };
+    let system = format!("{prompt}\n\n{capabilities}");
     let mut body = json!({ "setup": {
         "model": format!("models/{model}"),
         "generationConfig": generation,
@@ -347,7 +424,8 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         "tools": [{ "functionDeclarations": tools }],
         "outputAudioTranscription": {},
         "realtimeInputConfig": activity,
-        "contextWindowCompression": { "slidingWindow": {} },
+        // Every turn counts the whole session again, so old turns are dropped early; the board, not the session, keeps the work.
+        "contextWindowCompression": { "triggerTokens": 24_000, "slidingWindow": { "targetTokens": 14_000 } },
         "sessionResumption": session_resumption,
     } });
     if continuous {
@@ -358,4 +436,60 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
         }
     }
     body
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    fn tool_names(body: &Value) -> Vec<String> {
+        body["setup"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn solo_keeps_prompt_and_tools() {
+        let body = setup_with("gemini-2.5-flash-native-audio-preview", None, false, &SetupOptions::default());
+        let names = tool_names(&body);
+        assert_eq!(names, vec!["act", "task", "goal", "assist", "system", "delegate", "delegate_reply"]);
+        let system = body["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with(PROMPT));
+    }
+
+    #[test]
+    fn talker_uses_talker_prompt_and_tools() {
+        let opts = SetupOptions { role: Role::Talker, delegate: true, ..SetupOptions::default() };
+        let body = setup_with("gemini-2.5-flash-native-audio-preview", None, true, &opts);
+        let names = tool_names(&body);
+        assert_eq!(names, vec!["work", "assist", "system", "delegate", "delegate_reply"]);
+        let decls = body["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let work = decls.iter().find(|t| t["name"] == "work").unwrap();
+        assert_eq!(work["behavior"], json!("NON_BLOCKING"));
+        let delegate = decls.iter().find(|t| t["name"] == "delegate").unwrap();
+        assert!(delegate["description"].as_str().unwrap().contains("no screen"));
+        let system = body["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with(PROMPT_TALKER));
+
+        let no_del = SetupOptions { role: Role::Talker, delegate: false, ..SetupOptions::default() };
+        let body2 = setup_with("gemini-2.5-flash-native-audio-preview", None, true, &no_del);
+        assert_eq!(tool_names(&body2), vec!["work", "assist", "system", "delegate_reply"]);
+    }
+
+    #[test]
+    fn worker_uses_worker_prompt_tools_and_no_input_transcription() {
+        let opts = SetupOptions { role: Role::Worker, ..SetupOptions::default() };
+        let body = setup_with("gemini-2.5-flash-native-audio-preview", None, false, &opts);
+        let names = tool_names(&body);
+        assert_eq!(names, vec!["act", "report", "assist", "system"]);
+        let decls = body["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let report = decls.iter().find(|t| t["name"] == "report").unwrap();
+        assert_eq!(report["behavior"], json!("NON_BLOCKING"));
+        let system = body["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with(PROMPT_WORKER));
+        assert!(body["setup"].get("inputAudioTranscription").is_none());
+    }
 }

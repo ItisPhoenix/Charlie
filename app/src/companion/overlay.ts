@@ -2,11 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { CharlieCursor, type ActorEvent } from "./actor";
-import { Comet } from "./comet";
+import { Comet, restBeside, restSide, type RestSide } from "./comet";
+import { ControlLight, type ControlEvent } from "./control";
 import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
 import type { DrawPayload } from "../annotate/types";
-import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
+import { DEFAULT_PREFS, effectiveCaptions, type NotchState, type UiPrefs } from "../notch/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
 import { plainError } from "../ui/plainError";
 import "../ui/theme.css";
@@ -33,6 +34,21 @@ const CHAT_MARK = `<svg class="mark" viewBox="0 0 24 24" width="18" height="18" 
 export const OVERLAY_STYLE = `
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px/1.4 var(--ink-font); }
 canvas { position: fixed; inset: 0; }
+.edge-light {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+  --edge-a: rgba(129, 140, 248, 0.35);
+  --edge-b: rgba(240, 171, 252, 0.35);
+  background:
+    linear-gradient(to bottom, var(--edge-a), transparent 26px),
+    linear-gradient(to top, var(--edge-b), transparent 26px),
+    linear-gradient(to right, var(--edge-a), transparent 26px),
+    linear-gradient(to left, var(--edge-b), transparent 26px);
+}
+.edge-light.on { opacity: 1; transition: opacity 220ms ease-in; }
 button, input { font: inherit; }
 button { transition: transform .18s ease, filter .18s ease; }
 button:not(:disabled):hover { filter: brightness(1.07); }
@@ -89,6 +105,8 @@ export function startOverlay(): void {
   const style = document.createElement("style");
   style.textContent = OVERLAY_STYLE;
   const canvas = document.createElement("canvas");
+  const edgeLight = Object.assign(document.createElement("div"), { className: "edge-light" });
+  edgeLight.setAttribute("aria-hidden", "true");
   const bubble = Object.assign(document.createElement("div"), { className: "bubble" });
   const card = Object.assign(document.createElement("div"), { className: "chat" });
   card.innerHTML = `<div class="msgs"></div><div class="ask"><input type="text" placeholder="Ask about your screen" aria-label="Ask Charlie" autocomplete="off" /><button type="button" class="send cbtn" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div><span class="chat-hint">Ctrl+Alt+Space opens this. Esc closes it.</span>`;
@@ -98,12 +116,16 @@ export function startOverlay(): void {
   const send = card.querySelector<HTMLButtonElement>(".send");
   if (!msgs || !input || !send) return;
   document.head.append(style);
-  document.body.append(canvas, bubble, card, nextBar);
+  document.body.append(edgeLight, canvas, bubble, card, nextBar);
   const g = canvas.getContext("2d");
   if (!g) return;
 
   const comet = new Comet();
+  const control = new ControlLight();
   const actor = new CharlieCursor();
+  let lastSide: RestSide = { left: false, up: false };
+  let lastEdgeKey = "";
+  let overlayPrivate = false;
   let debugItems: DebugItem[] = [];
   let turn = 0;
   let speaking: Promise<void>[] = [];
@@ -130,6 +152,7 @@ export function startOverlay(): void {
   const motionQuery = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   const applyReducedMotion = (reduced: boolean): void => {
     comet.setReducedMotion(reduced);
+    control.setReducedMotion(reduced);
   };
   applyReducedMotion(motionQuery?.matches ?? false);
   motionQuery?.addEventListener("change", (event) => applyReducedMotion(event.matches));
@@ -156,6 +179,7 @@ export function startOverlay(): void {
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
     comet.showTrail = next.trail;
+    control.setShowInRecordings(next.showInRecordings);
     applyTheme(next.theme);
     applyGlass(next.glassNotch);
     if (!debugBoxesEnabled(next)) debugItems = [];
@@ -300,11 +324,19 @@ export function startOverlay(): void {
     placeNext();
   };
 
+  const setPrivate = (active: boolean): void => {
+    if (overlayPrivate === active) return;
+    overlayPrivate = active;
+    void invoke("overlay_private", { active }).catch(() => undefined);
+  };
+
   /** Opens the chat card where it belongs and holds it there; Rewind reopens one with an earlier answer in it. */
   const openChat = (start: Exchange[]): void => {
     chat = start;
     renderChat();
     card.classList.add("show");
+    // Always, so turning on recording while the chat is open cannot show it.
+    setPrivate(true);
     holdPointer(true);
     const at = chatPosition(prefs.chat, comet, { width: innerWidth, height: innerHeight }, card.offsetHeight);
     card.style.left = `${at.left}px`;
@@ -355,6 +387,7 @@ export function startOverlay(): void {
 
   const closeText = (): void => {
     card.classList.remove("show");
+    setPrivate(false);
     input.value = "";
     chat = [];
     holdPointer(nextBar.classList.contains("show"));
@@ -368,10 +401,38 @@ export function startOverlay(): void {
     dirty = true;
   };
 
+  const updateEdgeLight = (now: number): void => {
+    const show = control.active && inside;
+    edgeLight.classList.toggle("on", show);
+    if (!show) return;
+    const [a, b] = control.colors(now);
+    const key = `${a}|${b}`;
+    if (key === lastEdgeKey) return;
+    lastEdgeKey = key;
+    edgeLight.style.setProperty("--edge-a", a.replace(/^rgb\((.+)\)$/, "rgba($1,0.35)"));
+    edgeLight.style.setProperty("--edge-b", b.replace(/^rgb\((.+)\)$/, "rgba($1,0.35)"));
+  };
+
   void self.listen<Cursor>("companion://cursor", ({ payload }) => {
     if (!payload.inside && !inside) return;
     inside = payload.inside;
-    comet.follow(payload.x, payload.y, payload.inside);
+    const view = { width: innerWidth, height: innerHeight };
+    lastSide = restSide(payload, view, lastSide);
+    const rest = restBeside(payload, view, lastSide);
+    comet.follow(rest.x, rest.y, payload.inside);
+    control.setPointer(payload.x, payload.y, performance.now());
+    control.setRest(rest.x, rest.y);
+    updateEdgeLight(performance.now());
+    dirty = true;
+  });
+
+  void self.listen<ControlEvent>("companion://control", ({ payload }) => {
+    const now = performance.now();
+    control.handle(payload, now);
+    if (payload.kind === "start") comet.setState("act", now);
+    else if (payload.kind === "hand") comet.setState("hand", now);
+    else if (payload.kind === "end") comet.setState(handsFree ? "listen" : "idle", now);
+    updateEdgeLight(now);
     dirty = true;
   });
 
@@ -383,7 +444,7 @@ export function startOverlay(): void {
 
   // The user's own words, live, on the monitor where the pointer is; Charlie's reply replaces them.
   void self.listen<string>("companion://heard", ({ payload }) => {
-    if (inside && prefs.captions === "cursor" && !chatOpen()) {
+    if (inside && effectiveCaptions(prefs) === "cursor" && !chatOpen()) {
       say(payload, CAPTION_MS, true);
       dirty = true;
     }
@@ -403,7 +464,7 @@ export function startOverlay(): void {
       if (chatOpen() && last) {
         last.reply = last.reply ? `${last.reply} ${payload.say}` : payload.say;
         renderChat();
-      } else if (prefs.captions === "cursor") say(payload.say);
+      } else if (effectiveCaptions(prefs) === "cursor") say(payload.say);
     };
     if (showsImmediately(payload)) show();
     else speaking.push(speak(payload.say, show));
@@ -470,6 +531,7 @@ export function startOverlay(): void {
       drawingLasso = false;
       lasso = [];
       card.classList.remove("show");
+      setPrivate(false);
       input.value = "";
       chat = [];
       holdPointer(false);
@@ -540,15 +602,21 @@ export function startOverlay(): void {
   let raf = 0;
   const frame = (now: number): void => {
     raf = requestAnimationFrame(frame);
-    if (!dirty && !comet.animating(now) && !actor.animating(now)) return;
+    if (!dirty && !comet.animating(now) && !control.animating(now) && !actor.animating(now)) return;
     const start = performance.now();
     dirty = false;
+    if (control.update(now)) {
+      comet.setState(handsFree ? "listen" : "idle", now);
+    }
+    updateEdgeLight(now);
+    comet.opacity = control.cometOpacity(now);
     comet.update(now);
     actor.update(now);
     placeNext();
     g.clearRect(0, 0, innerWidth, innerHeight);
     if (debugBoxesEnabled(prefs) && debugItems.length > 0) drawDebugBoxes(g, debugItems, innerWidth, innerHeight);
     drawLasso(g, lasso);
+    control.draw(g, now);
     comet.draw(g, now);
     actor.draw(g, now);
     if (bubble.classList.contains("show")) {

@@ -97,6 +97,7 @@ export function installMock(params: URLSearchParams): void {
     glassNotch: params.get("glass") === "true",
     livePillPos: null as [number, number] | null,
     listeningStopped: false,
+    showInRecordings: false,
   };
   let autostart = true;
   let voice = {

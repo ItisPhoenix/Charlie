@@ -317,14 +317,11 @@ describe("island views", () => {
     expect(paused).toContain("Zune Music");
   });
 
-  it("tints the island body and both shoulders with the cover, with a cover glow inside the player card", () => {
+  it("tints the whole island with one cover layer, with a cover glow inside the player card", () => {
     const cover = "data:image/png;base64,QQ==";
     const layers = ambienceLayers(cover);
-    expect(layers).toContain("isl-amb-body");
-    expect(layers.match(/class="isl-amb-sh isl-amb-l"/g)).toHaveLength(1);
-    expect(layers.match(/class="isl-amb-sh isl-amb-r"/g)).toHaveLength(1);
-    expect(layers.match(/class="isl-amb-scrim"/g)).toHaveLength(3);
-    expect(layers.match(/class="isl-amb-art on"/g)).toHaveLength(3);
+    expect(layers.match(/class="isl-amb-scrim"/g)).toHaveLength(1);
+    expect(layers.match(/class="isl-amb-art on"/g)).toHaveLength(1);
     expect(layers).toContain(cover);
     const playing = { ...noMedia, available: true, title: "Song", artist: "Band", playing: true, positionMs: 1000, durationMs: 60_000 };
     const html = openView({ ...base, media: playing, cover });
@@ -788,7 +785,7 @@ describe("Island", () => {
     const amb = el.querySelector<HTMLElement>(".isl-amb")!;
     expect(amb.classList.contains("on")).toBe(true);
     const art = (slot: string) => Array.from(el.querySelectorAll<HTMLElement>(`.isl-amb-art[data-art="${slot}"]`));
-    expect(art("0")).toHaveLength(3);
+    expect(art("0")).toHaveLength(1);
     expect(art("0").every((item) => item.classList.contains("on"))).toBe(true);
     expect(art("0")[0]?.style.backgroundImage).toContain("QQ==");
     island.click(960, 10);

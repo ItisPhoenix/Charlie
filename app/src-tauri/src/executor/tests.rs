@@ -363,7 +363,7 @@ fn matching_skill_replays_step_by_step_without_calling_the_planner() {
         id: 7,
         scope: "forms.example.test".into(),
         goal: "submit the form".into(),
-        steps: vec![json!({"action":"click","id":4,"name":"Submit"})],
+        steps: vec![json!({"action":"click","name":"Submit"})],
         notes: String::new(),
         successes: 1,
         failures: 0,

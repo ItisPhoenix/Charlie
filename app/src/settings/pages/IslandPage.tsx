@@ -123,6 +123,7 @@ export function IslandPage() {
       </Group>
       <Group title="Extras">
         <Toggle label="Comet trail" hint="The soft tail behind Charlie's cursor" checked={prefs.trail} onChange={(trail) => changePrefs({ trail })} />
+        <Toggle label="Show Charlie in recordings" checked={prefs.showInRecordings} onChange={(showInRecordings) => changePrefs({ showInRecordings })} />
         <Toggle label="Keep answers for Rewind" hint="The last 50, on this PC" checked={prefs.rewind} onChange={(rewind) => changePrefs({ rewind })} />
       </Group>
       <Group title="Dock">

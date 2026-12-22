@@ -1722,6 +1722,23 @@ fn open_url_resolver_uses_named_exe_or_default_browser_plan() {
 }
 
 #[test]
+fn a_button_that_vanishes_after_its_pattern_press_worked() {
+    // Window 0 has no elements, so the target reads as missing the way a pressed button does once its page moved on.
+    let target = crate::act::background::ResolvedTarget {
+        root: 0,
+        runtime_id: "7,42".into(),
+        role: "button".into(),
+        name: "Next".into(),
+        rect: (10, 10, 90, 40),
+        password: false,
+    };
+    let step = click_step();
+    let after = observe_background_signals(&step, Some(&target), true);
+    assert_eq!(verify_step(&step, Some("Next"), &click_signals(), &after, None, None, |_, _, _, _, _| false), VerifyOutcome::Changed);
+    assert!(observe_background_signals(&step, Some(&target), false).target_lost, "missing before the press is still a lost target");
+}
+
+#[test]
 fn verification_accepts_text_field_clicks_but_never_target_lost() {
     assert!(verification_passed(&click_step(), VerifyOutcome::Changed, None));
     let mut typed = click_step();
@@ -2486,3 +2503,26 @@ fn pointer_crop_and_skip_rules_work_purely() {
     assert_eq!(map_pointer_crop_point(crop, f64::NAN, 500.0, 0, 0), None);
 }
 
+#[test]
+fn a_described_picture_is_clicked_only_when_both_looks_agree() {
+    let frame = GroundFrame { width: 1200, height: 800, bgra: vec![90; 1200 * 800 * 4] };
+    let window = (100, 50, 1300, 850);
+    let look = |answers: [(f64, f64); 2]| {
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        ground_by_pointer(&frame, window, &|_| Ok(answers.borrow_mut().next().unwrap()))
+    };
+    // The whole window puts it at 600,400; the close-up's middle is the same spot.
+    assert_eq!(look([(500.0, 500.0), (500.0, 500.0)]), Ok((700, 450)));
+    assert!(look([(500.0, 500.0), (600.0, 500.0)]).is_err(), "60 px apart means the model is guessing");
+    assert!(ground_by_pointer(&frame, window, &|_| Err("no answer".into())).is_err());
+}
+
+#[test]
+fn a_described_point_and_an_address_in_the_app_field_are_accepted() {
+    let point: Step = serde_json::from_value(serde_json::json!({ "action": "click", "x": 500, "y": 500, "target": "tile grid" })).unwrap();
+    assert!(validate(&point).is_ok());
+    let open: Step = serde_json::from_value(serde_json::json!({ "action": "open", "app": "https://example.com/a" })).unwrap();
+    assert!(validate(&open).is_ok());
+    let path: Step = serde_json::from_value(serde_json::json!({ "action": "open", "app": "C:\\tool.exe" })).unwrap();
+    assert!(validate(&path).is_err());
+}

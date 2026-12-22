@@ -291,6 +291,7 @@ async fn send_jpeg(sink: &Sink, jpeg: &[u8]) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn finish_upload(
     sink: &Sink,
+    shared: &Arc<super::worker::Shared>,
     view: &Arc<StdMutex<SessionView>>,
     gate: &mut crate::frame_gate::FrameGate,
     activity: &Activity,
@@ -311,6 +312,9 @@ async fn finish_upload(
     };
     if !send_jpeg(sink, jpeg).await {
         return false;
+    }
+    if let Some(worker_sink) = shared.take_frame_sink() {
+        let _ = send_jpeg(&worker_sink, jpeg).await;
     }
     gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
     *last_upload = Instant::now();
@@ -349,6 +353,7 @@ async fn finish_upload(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn screen_loop(
     sink: Sink,
+    shared: Arc<super::worker::Shared>,
     stop: Arc<AtomicBool>,
     mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>,
     view: Arc<StdMutex<SessionView>>,
@@ -441,7 +446,7 @@ pub(super) async fn screen_loop(
                         let started = Instant::now();
                         let capture = tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await;
                         if let Ok(capture) = capture {
-                            if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
+                            if !finish_upload(&sink, &shared, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
                                 break;
                             }
                         }
@@ -461,7 +466,7 @@ pub(super) async fn screen_loop(
             Ok(capture) => capture,
             Err(_) => continue,
         };
-        if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
+        if !finish_upload(&sink, &shared, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
             break;
         }
     }

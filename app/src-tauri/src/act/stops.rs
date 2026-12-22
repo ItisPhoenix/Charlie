@@ -245,7 +245,7 @@ fn focused_password_rect() -> Option<Option<Rect>> {
 
 /// An elevated window ignores Charlie's input (Windows blocks it) unless Charlie is elevated too.
 #[cfg(windows)]
-fn elevated_above_us(hwnd: isize) -> bool {
+pub(crate) fn elevated_above_us(hwnd: isize) -> bool {
     let mut pid = 0u32;
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd as _, &mut pid) };
     pid != 0 && process_elevated(pid) == Some(true) && process_elevated(std::process::id()) == Some(false)
@@ -279,7 +279,7 @@ fn process_elevated(pid: u32) -> Option<bool> {
 }
 
 #[cfg(not(windows))]
-fn elevated_above_us(_hwnd: isize) -> bool {
+pub(crate) fn elevated_above_us(_hwnd: isize) -> bool {
     false
 }
 

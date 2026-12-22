@@ -1,20 +1,19 @@
-//! Tool-call handling for the hands-free Live session: act and delegate responses.
+//! Tool-call handling for the hands-free Talker session: work, assist, system and delegate responses.
 
-use base64::Engine;
-use super::continuous::{listen_state, send_out, SessionView, Sink, OWNER};
-use super::guards::{delegate_result, goal_continue_message, goal_stuck_message, log_live, steps_request_screen, ActInFlight, Activity, GoalDecision, GoalGuard, GoalInterrupt, GoalStep, NoActionGuard, DELEGATE_UNAVAILABLE};
-use super::screen::{request_screen, OwnerState};
-use super::playback::Queue;
+use super::continuous::{send_out, SessionView, Sink, OWNER};
+use super::early_lane::covers_all;
+use super::guards::{delegate_result, log_live, Activity, GoalStep, DELEGATE_UNAVAILABLE};
+use super::screen::OwnerState;
+use super::worker::Shared;
 use super::{LiveOptions, ToolLedger};
 use crate::brain::TurnInput;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 use tauri::AppHandle;
 
-const MAX_REPORT_CHARS: usize = 9000;
-/// How long an act result waits for Live to take its own next turn before the open list is pushed on.
-const DEFERRED_GOAL_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+pub(super) const MAX_REPORT_CHARS: usize = 9000;
 
 /// True when an `act` report stopped on a failure, a blocked action, a hard stop or a timeout.
 pub(super) fn report_failed(report: &str) -> bool {
@@ -29,46 +28,28 @@ pub(super) fn report_failed(report: &str) -> bool {
     })
 }
 
-/// Normalized step comparison so casing differences (e.g. "Notepad" vs "notepad") do not double-run.
-pub(super) fn same_step(a: &Value, b: &Value) -> bool {
-    let field = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
-    let num = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64);
-    let keys = |value: &Value| {
-        value
-            .get("keys")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(|k| k.as_str().map(|s| s.trim().to_ascii_lowercase())).collect::<Vec<_>>())
-    };
-    let action_a = field(a, "action");
-    if action_a.is_none() || action_a != field(b, "action") {
-        return false;
+/// Extracts the reason text from Charlie's own stop status lines (`Stopped before ...: <reason>`
+/// or `Not done...`), ignoring screen control listings later in the report.
+pub(super) fn stop_status_reason(report: &str) -> Option<&str> {
+    for line in report.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Stopped before") || trimmed.starts_with("Not done") {
+            let reason = trimmed.split_once(": ").map_or(trimmed, |(_, rest)| rest);
+            if is_stop_reason(reason) {
+                return Some(reason);
+            }
+        }
     }
-    if a == b {
-        return true;
-    }
-    field(a, "app") == field(b, "app")
-        && field(a, "name") == field(b, "name")
-        && field(a, "role") == field(b, "role")
-        && field(a, "text") == field(b, "text")
-        && field(a, "window") == field(b, "window")
-        && field(a, "state") == field(b, "state")
-        && field(a, "direction") == field(b, "direction")
-        && keys(a) == keys(b)
-        && (num(a, "id") == num(b, "id") || field(a, "name").is_some())
-        && num(a, "amount") == num(b, "amount")
-        && num(a, "x") == num(b, "x")
-        && num(a, "y") == num(b, "y")
-        && ["w", "h", "color", "tolerance", "duration", "until", "steps", "then", "at", "on"]
-            .iter()
-            .all(|key| a.get(*key) == b.get(*key))
+    None
 }
 
-/// True when an `act` report stopped for a user stop or hard stop (mouse take-back, Esc/cancel,
-/// "Your turn", password, CAPTCHA, card, UAC). Generic "Not done: stopped." or transient step
-/// failures (e.g. target_lost or a superseded call) do not clear an open goal.
-pub(super) fn report_stopped_goal(report: &str) -> bool {
-    let lower = report.to_ascii_lowercase();
+fn is_stop_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
     [
+        "password field",
+        "human check",
+        "that's a payment",
+        "runs as administrator",
         "your turn",
         "hard stop",
         "took over",
@@ -87,7 +68,14 @@ pub(super) fn report_stopped_goal(report: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Parsed command for the Live `goal` tool.
+/// True when an `act` report stopped for a user stop or hard stop (mouse take-back, Esc/cancel,
+/// "Your turn", password, CAPTCHA, card, UAC). Generic "Not done: stopped.", transient step
+/// failures, and page control labels do not stop an open job or goal.
+pub(super) fn report_stopped_goal(report: &str) -> bool {
+    stop_status_reason(report).is_some()
+}
+
+/// Parsed command for the Solo (push-to-talk) Live `goal` tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GoalCommand {
     Open { text: String, items: Vec<String> },
@@ -156,11 +144,31 @@ pub(super) fn delegate_args(args: &Value) -> Result<(String, bool), String> {
     Ok((task, needs_screen))
 }
 
-fn with_scheduling(mut response: Value, scheduling: Option<&str>) -> Value {
+pub(super) fn with_scheduling(mut response: Value, scheduling: Option<&str>) -> Value {
     if let Some(scheduling) = scheduling {
         response["scheduling"] = json!(scheduling);
     }
     response
+}
+
+/// Runs a local, non-screen tool (`assist` or `system`) shared by talker and worker sessions.
+pub(super) async fn run_local_tool(name: &str, args: Value) -> String {
+    if name == "assist" {
+        crate::assist::run(&args).await
+    } else {
+        let failure_name = name.to_string();
+        tauri::async_runtime::spawn_blocking(move || crate::system_tool::run(&args))
+            .await
+            .unwrap_or_else(|error| format!("{failure_name} failed: {error}"))
+    }
+}
+
+/// Early-lane progress passed from the talker into `work add`/`change`.
+pub(super) struct EarlyContext<'a> {
+    pub(super) user_text: &'a str,
+    pub(super) clauses: &'a mut Vec<String>,
+    pub(super) dispatched: &'a mut Vec<(String, Value)>,
+    pub(super) failed: &'a AtomicBool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,10 +177,10 @@ pub(super) async fn handle_tool_calls(
     sink: &Sink,
     calls: &[Value],
     ledger: &Arc<StdMutex<ToolLedger>>,
-    queue: &Arc<StdMutex<Queue>>,
     view: &Arc<StdMutex<SessionView>>,
     owner: &Arc<StdMutex<OwnerState>>,
     stop: &Arc<AtomicBool>,
+    interrupt: &Arc<AtomicBool>,
     cancel: &Arc<AtomicBool>,
     tool_epoch: &Arc<AtomicU64>,
     tasks: &Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -181,12 +189,8 @@ pub(super) async fn handle_tool_calls(
     non_blocking: bool,
     options: &LiveOptions,
     activity: &Arc<Activity>,
-    stream_done: &Arc<StdMutex<Vec<Value>>>,
-    force_speech: &Arc<AtomicBool>,
-    no_action: &Arc<StdMutex<NoActionGuard>>,
-    goal_guard: &Arc<StdMutex<GoalGuard>>,
-    act_lock: &Arc<tokio::sync::Mutex<()>>,
-    goal: &str,
+    shared: &Arc<Shared>,
+    early: &mut EarlyContext<'_>,
 ) {
     let mut responses = Vec::new();
     let mut start_after_send = Vec::new();
@@ -200,155 +204,105 @@ pub(super) async fn handle_tool_calls(
             continue;
         }
         match name.as_str() {
-            "act" => {
+            "work" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
                     continue;
                 }
-                let mut steps = args["steps"].clone();
-                let empty = {
-                    let done = crate::lock_recovering(stream_done);
-                    if let Some(array) = steps.as_array_mut() {
-                        array.retain(|step| !done.iter().any(|finished| same_step(step, finished)));
+                let action = args
+                    .get("do")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let parts_count = args.get("parts").and_then(Value::as_array).map_or(0, Vec::len);
+                let mut early_covered = action == "add"
+                    && !early.failed.load(Ordering::Acquire)
+                    && !early.dispatched.is_empty()
+                    && covers_all(early.user_text, early.dispatched);
+                if early_covered && shared.acts_running() {
+                    *crate::lock_recovering(&shared.swallowed) = Some(args.clone());
+                    // Re-check after storing so a failure racing right before the store is never lost.
+                    if early.failed.load(Ordering::Acquire) {
+                        let _ = crate::lock_recovering(&shared.swallowed).take();
+                        early_covered = false;
                     }
-                    steps.as_array().is_none_or(|array| array.is_empty())
-                };
-                if empty {
-                    let response = json!({ "id": id, "name": name, "response": { "result": "Those steps were already done while the user was speaking. Stay silent unless the user asked a question." } });
-                    crate::lock_recovering(ledger).remember(&id, response.clone());
-                    responses.push(response);
-                    continue;
                 }
-                if steps_request_screen(&steps) {
-                    request_screen();
-                }
-                let (overlay, monitor) = crate::lock_recovering(owner).target_for_tool(turn_active.load(Ordering::Acquire));
-                let status = crate::companion::status_reporter(app.clone(), OWNER, Some(overlay.clone()), Some(monitor));
-                let generation = crate::companion::current_generation();
-                let send_photo = matches!(options.screen.as_str(), "on_ask" | "off");
-                let hands = crate::act::Hands { monitor, generation, status, capture_photo: send_photo, priority: crate::act::ActingPriority::Interactive };
-                let task_stats = view.clone();
-                let task_sink = sink.clone();
-                let task_ledger = ledger.clone();
-                let task_stop = stop.clone();
-                let task_cancel = cancel.clone();
-                let task_epoch = tool_epoch.clone();
-                let task_queue = queue.clone();
-                let task_app = app.clone();
-                let task_id = id.clone();
-                let task_name = name.clone();
-                let task_activity = activity.clone();
-                let task_force_speech = force_speech.clone();
-                let task_no_action = no_action.clone();
-                let task_goal_guard = goal_guard.clone();
-                let in_flight = ActInFlight::start(goal_guard);
-                let task_act_lock = act_lock.clone();
-                let task_goal = goal.to_string();
-                let brain_ms = crate::lock_recovering(&task_stats)
-                    .timing
-                    .last_input_at
-                    .map(crate::turns::elapsed_ms);
-                let handle = tokio::spawn(async move {
-                    // Serialize overlapping act calls so two calls never fight over the single acting lock
-                    // and return a spurious "Not done: stopped." to the goal guard.
-                    let in_flight = in_flight;
-                    let _act_guard = task_act_lock.lock().await;
-                    let _acting = task_activity.start_acting();
-                    let flag = task_stop.clone();
-                    let cancel_flag = task_cancel.clone();
-                    let epoch_flag = task_epoch.clone();
-                    let live = move || {
-                        !flag.load(Ordering::Acquire)
-                            && !cancel_flag.load(Ordering::Acquire)
-                            && epoch_flag.load(Ordering::Acquire) == epoch
-                            && crate::companion::current_generation() == generation
-                    };
-                    if !live() {
-                        return;
-                    }
-                    let result = crate::act::call_with_goal(&steps, &task_goal, live, &hands).await;
-                    if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch || task_stop.load(Ordering::Acquire) {
-                        if crate::lock_recovering(&task_goal_guard).clear() {
-                            log_live("goal_stop", "interrupted");
+                let reply = if early_covered {
+                    early.clauses.clear();
+                    early.dispatched.clear();
+                    "Already done.".to_string()
+                } else {
+                    let already = if matches!(action.as_str(), "add" | "change") {
+                        early.dispatched.clear();
+                        if early.failed.load(Ordering::Acquire) {
+                            early.clauses.clear();
+                            Vec::new()
+                        } else {
+                            std::mem::take(early.clauses)
                         }
-                        return;
-                    }
-                    if result.first_action_at.is_some() {
-                        crate::lock_recovering(&task_no_action).action_ran();
-                        crate::lock_recovering(&task_goal_guard).record_act(&steps);
-                    }
-                    let crate::act::ActResult { report, photo, outcome, first_action_at, judge_ms, act_ms, verify_ms, step_ms, .. } = result;
-                    if report_stopped_goal(&report) {
-                        match crate::lock_recovering(&task_goal_guard).pause_or_clear() {
-                            GoalInterrupt::Paused => log_live("goal_pause", "act_stopped"),
-                            GoalInterrupt::Cleared => log_live("goal_stop", "act_stopped"),
-                            GoalInterrupt::None => {}
-                        }
-                        super::guards::publish_goal(&task_goal_guard);
-                    }
-                    super::guards::log_act(&steps, &report, act_ms, brain_ms, &step_ms);
-                    let report = format!("{report}\n{}", crate::act::desktop_map());
-                    {
-                        let mut state = crate::lock_recovering(&task_stats);
-                        let timing = &mut state.timing;
-                        timing.calls += 1;
-                        if let Some(at) = first_action_at {
-                            timing.first_action_at = Some(timing.first_action_at.map_or(at, |old| old.min(at)));
-                        }
-                        timing.judge_ms += judge_ms;
-                        timing.act_ms += act_ms;
-                        timing.verify_ms += verify_ms;
-                        if outcome.is_some() {
-                            timing.outcome = outcome;
-                        }
-                    }
-                    let failed = report_failed(&report);
-                    if failed {
-                        task_force_speech.store(true, Ordering::Release);
-                    }
-                    let directive = act_directive(failed);
-                    let bounded = if report.chars().count() > MAX_REPORT_CHARS {
-                        report.chars().take(MAX_REPORT_CHARS).collect::<String>()
                     } else {
-                        report.clone()
+                        Vec::new()
                     };
-                    let body = format!("{bounded}\n\n{directive}");
-                    let response = json!({ "id": task_id, "name": task_name, "response": { "result": body } });
-                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
-                    crate::lock_recovering(&task_stats).timing.last_input_at = Some(std::time::Instant::now());
-                    // With periodic screen frames on, the upcoming tick already carries the changed screen; do not duplicate it per action.
-                    if send_photo {
-                        if let Some(jpeg) = photo {
-                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
+                    let (reply, events, restarted) = {
+                        let mut board = crate::lock_recovering(&shared.board);
+                        let (reply, events) = board.work(&args, already, Instant::now());
+                        (reply, events, board.take_restarted())
+                    };
+                    match action.as_str() {
+                        "add" if restarted => {
+                            activity.supersede_acts();
+                            shared.epoch.fetch_add(1, Ordering::AcqRel);
+                            log_live("job_add", &format!("parts={parts_count}"));
+                            log_live("job_start", &format!("parts={parts_count}"));
                         }
-                    }
-                    crate::lock_recovering(&task_ledger).remember(&task_id, response);
-                    if crate::lock_recovering(&task_queue).len() == 0 && !task_stop.load(Ordering::Acquire) {
-                        crate::notch::emit_state(&task_app, listen_state());
-                    }
-                    drop(_act_guard);
-                    drop(in_flight);
-                    // Live usually answers the act result with a new turn; if it stays quiet, the open list is pushed on from here.
-                    tokio::time::sleep(DEFERRED_GOAL_WAIT).await;
-                    if task_stop.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    let decision = crate::lock_recovering(&task_goal_guard).judge_deferred(std::time::Instant::now());
-                    match decision {
-                        GoalDecision::None => return,
-                        GoalDecision::Continue { text, count } => {
-                            let _ = send_out(&task_sink, goal_continue_message(&text)).await;
-                            log_live("goal_continue", &format!("round={count} after_act"));
+                        "add" if !events.is_empty() || reply.starts_with("Queued.") => {
+                            log_live("job_add", &format!("parts={parts_count}"));
+                            if events.iter().any(|e| matches!(e, super::worker::Event::Send(_))) {
+                                log_live("job_start", &format!("parts={parts_count}"));
+                            }
                         }
-                        GoalDecision::Cleared { reason } => log_live("goal_stop", reason),
-                        GoalDecision::Stuck { text, reason } => {
-                            let _ = send_out(&task_sink, goal_stuck_message(&text)).await;
-                            log_live("goal_stuck", reason);
+                        "change" if !events.is_empty() => {
+                            // The running act ends at its next step, and the new epoch gives the worker a clean session.
+                            activity.supersede_acts();
+                            shared.epoch.fetch_add(1, Ordering::AcqRel);
+                            log_live("job_change", &format!("parts={parts_count}"));
+                            log_live("job_start", &format!("parts={parts_count}"));
                         }
+                        "hint" if reply == "Passed on." => {
+                            // End a long running act at its next step so the hint is delivered without restarting the worker session.
+                            activity.supersede_acts();
+                            let len = args.get("hint").and_then(Value::as_str).map_or(0, |s| s.trim().chars().count());
+                            log_live("job_hint", &format!("len={len}"));
+                        }
+                        "stop" => {
+                            if !events.is_empty() {
+                                log_live("job_hold", "the user asked");
+                            }
+                            interrupt.store(true, Ordering::Release);
+                        }
+                        "resume" if !events.is_empty() => {
+                            if restarted {
+                                activity.supersede_acts();
+                                shared.epoch.fetch_add(1, Ordering::AcqRel);
+                            }
+                            log_live("job_resume", "work_tool");
+                        }
+                        _ => {}
                     }
-                    super::guards::publish_goal(&task_goal_guard);
-                });
-                super::continuous::push_task(tasks, handle);
+                    shared.apply(app, events);
+                    reply
+                };
+                let response = with_scheduling(
+                    json!({ "id": id, "name": name, "response": { "result": reply } }),
+                    non_blocking.then_some("SILENT"),
+                );
+                crate::lock_recovering(ledger).remember(&id, response.clone());
+                responses.push(response);
+            }
+            "system" if crate::system_tool::talker_refusal(&args).is_some() => {
+                let response = json!({ "id": id, "name": name, "response": { "result": crate::system_tool::talker_refusal(&args) } });
+                crate::lock_recovering(ledger).remember(&id, response.clone());
+                responses.push(response);
             }
             "assist" | "system" => {
                 if !crate::lock_recovering(ledger).reserve(&id) {
@@ -357,123 +311,24 @@ pub(super) async fn handle_tool_calls(
                 let epoch = tool_epoch.load(Ordering::Acquire);
                 let task_args = args.clone();
                 let task_name = name.clone();
-                let task_name_key = name.clone();
-                let failure_name = name.clone();
                 let task_id = id.clone();
                 let task_sink = sink.clone();
                 let task_ledger = ledger.clone();
                 let task_cancel = cancel.clone();
                 let task_epoch = tool_epoch.clone();
                 let handle = tokio::spawn(async move {
-                    let result = if task_name_key == "assist" {
-                        crate::assist::run(&task_args).await
-                    } else {
-                        tauri::async_runtime::spawn_blocking(move || crate::system_tool::run(&task_args))
-                        .await
-                        .unwrap_or_else(|error| format!("{failure_name} failed: {error}"))
-                    };
+                    let result = run_local_tool(&task_name, task_args).await;
                     if task_cancel.load(Ordering::Acquire) || task_epoch.load(Ordering::Acquire) != epoch {
                         return;
                     }
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": result } });
                     crate::lock_recovering(&task_ledger).remember(&task_id, response.clone());
-                    let _ = super::continuous::send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
+                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response] } })).await;
                 });
                 super::continuous::push_task(tasks, handle);
             }
             "delegate" if !options.delegate => {
                 let response = json!({ "id": id, "name": name, "response": { "result": DELEGATE_UNAVAILABLE } });
-                crate::lock_recovering(ledger).remember(&id, response.clone());
-                responses.push(response);
-            }
-            "goal" => {
-                if !crate::lock_recovering(ledger).reserve(&id) {
-                    continue;
-                }
-                let response = match goal_args(&args) {
-                    Err(error) => with_scheduling(
-                        json!({ "id": id, "name": name, "response": { "result": error } }),
-                        non_blocking.then_some("WHEN_IDLE"),
-                    ),
-                    Ok(GoalCommand::Open { text, items }) => {
-                        let count = items.len();
-                        crate::lock_recovering(goal_guard).open_with_items(&text, items, std::time::Instant::now());
-                        super::guards::publish_goal(goal_guard);
-                        log_live("goal_open", &format!("items={count}"));
-                        with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": if count == 0 { "Goal open.".to_string() } else { format!("Goal open with {count} items.") } } }),
-                            non_blocking.then_some("SILENT"),
-                        )
-                    }
-                    Ok(GoalCommand::Step(step)) => {
-                        let result = crate::lock_recovering(goal_guard).step(step);
-                        super::guards::publish_goal(goal_guard);
-                        match &result {
-                            Ok(summary) => log_live("goal_step", summary),
-                            Err(error) => log_live("goal_step", error),
-                        }
-                        // With every item crossed off, the pill shows the finished list for a moment, then hides it.
-                        let guard = Arc::clone(goal_guard);
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                            if crate::lock_recovering(&guard).clear_if_finished() {
-                                log_live("goal_met", "all_items_done");
-                                super::guards::publish_goal(&guard);
-                            }
-                        });
-                        with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": result.unwrap_or_else(|error| error) } }),
-                            non_blocking.then_some("SILENT"),
-                        )
-                    }
-                    Ok(GoalCommand::Met) => {
-                        if crate::lock_recovering(goal_guard).clear() {
-                            log_live("goal_met", "met");
-                        }
-                        super::guards::publish_goal(goal_guard);
-                        with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": "Goal met." } }),
-                            non_blocking.then_some("SILENT"),
-                        )
-                    }
-                    Ok(GoalCommand::Stop) => {
-                        if crate::lock_recovering(goal_guard).clear() {
-                            log_live("goal_stop", "stop");
-                        }
-                        super::guards::publish_goal(goal_guard);
-                        with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": "Goal stopped." } }),
-                            non_blocking.then_some("SILENT"),
-                        )
-                    }
-                };
-                crate::lock_recovering(ledger).remember(&id, response.clone());
-                responses.push(response);
-                crate::notch::emit_state(app, listen_state());
-            }
-            "task" => {
-                if !crate::lock_recovering(ledger).reserve(&id) {
-                    continue;
-                }
-                let response = match crate::executor::TaskSpec::parse(&args) {
-                    Err(error) => with_scheduling(
-                        json!({ "id": id, "name": name, "response": { "result": error } }),
-                        non_blocking.then_some("WHEN_IDLE"),
-                    ),
-                    Ok(spec) => match crate::jobs::enqueue_local_task(app, spec, Some(session), &id, &name) {
-                        Ok(job) => {
-                            start_after_send.push(job.id.clone());
-                            with_scheduling(
-                                json!({ "id": id, "name": name, "response": { "started": job.id } }),
-                                non_blocking.then_some("SILENT"),
-                            )
-                        }
-                        Err(error) => with_scheduling(
-                            json!({ "id": id, "name": name, "response": { "result": error } }),
-                            non_blocking.then_some("WHEN_IDLE"),
-                        ),
-                    },
-                };
                 crate::lock_recovering(ledger).remember(&id, response.clone());
                 responses.push(response);
             }
@@ -624,7 +479,7 @@ pub(super) async fn handle_tool_calls(
     }
     if !responses.is_empty() {
         let _ = send_out(sink, json!({ "toolResponse": { "functionResponses": responses } })).await;
-        crate::lock_recovering(view).timing.last_input_at = Some(std::time::Instant::now());
+        crate::lock_recovering(view).timing.last_input_at = Some(Instant::now());
     }
     for id in start_after_send {
         crate::jobs::start_delegate_job(app, &id);
@@ -665,61 +520,22 @@ mod tests {
         assert!(goal_args(&json!({ "state": "open", "text": "Long", "items": [long] })).is_err());
 
         assert!(report_stopped_goal("Stopped before step 2: your turn."));
-        assert!(report_stopped_goal("Hard stop — password field."));
-        assert!(report_stopped_goal("Stopped because user took over."));
-        assert!(report_stopped_goal("Stopped: you moved the mouse, so Charlie stopped."));
-        assert!(report_stopped_goal("Stopped: user cancelled."));
+        assert!(report_stopped_goal("Stopped before step 2 (type): That's a password field, so it's your turn to type it."));
+        assert!(report_stopped_goal("Stopped before step 1 (click): That's a human check, so it's your turn."));
+        assert!(report_stopped_goal("Stopped before step 3 (type): That's a payment, so it's your turn to finish it."));
+        assert!(report_stopped_goal("Stopped before step 1 (click): That window runs as administrator, so it's your turn."));
+        assert!(report_stopped_goal("Stopped before step 2 (type): you moved the mouse, so Charlie stopped."));
+        assert!(report_stopped_goal("Not done: user cancelled."));
+        assert!(
+            !report_stopped_goal("Step 1 ok\nScreen controls:\n#1 Gift card\n#2 Password\n#3 Payment methods"),
+            "control labels later in the report must not stop a job"
+        );
+        assert!(
+            !report_stopped_goal("Stopped before step 1 (click Gift card): target_lost"),
+            "only the reason after ': ' is judged"
+        );
         assert!(!report_stopped_goal("Not done: stopped."), "superseded or generic stop must not clear an open goal");
         assert!(!report_stopped_goal("Step 1 failed: target_lost"), "transient step failure must not clear an open goal");
         assert!(!report_stopped_goal("Step 1 pressed left [12 ms]."));
-    }
-
-    #[test]
-    fn act_lock_serializes_overlapping_calls_without_dropping_either() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            let active = Arc::new(AtomicU64::new(0));
-            let max_active = Arc::new(AtomicU64::new(0));
-            let mut handles = Vec::new();
-            for _ in 0..4 {
-                let lock = lock.clone();
-                let active = active.clone();
-                let max_active = max_active.clone();
-                handles.push(tokio::spawn(async move {
-                    let _guard = lock.lock().await;
-                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    max_active.fetch_max(now, Ordering::AcqRel);
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    active.fetch_sub(1, Ordering::AcqRel);
-                }));
-            }
-            for handle in handles {
-                handle.await.unwrap();
-            }
-            assert_eq!(max_active.load(Ordering::Acquire), 1, "overlapping act calls must run one at a time");
-        });
-    }
-}
-
-/// What the model is told after an act result: a finished plan ends the request, except a goal the user set
-/// (win, finish, complete), which goes on round by round without waiting for "continue".
-fn act_directive(failed: bool) -> &'static str {
-    if failed {
-        "The plan stopped on a failure. Fix it with one new act call if you can, or tell the user briefly."
-    } else {
-        "Plan finished. If it was a step toward what the user asked (a question to answer from the new screen, or more parts of the request), carry on now: answer them, or send the next plan, without waiting for them to ask again. A goal the user set (win, finish, complete) keeps going the same way, without waiting for them to say continue. Once the request is fully done, do not call act again and stay silent unless there is an answer to give."
-    }
-}
-
-#[cfg(test)]
-mod act_directive_tests {
-    #[test]
-    fn a_finished_plan_ends_the_request_unless_the_user_set_a_goal() {
-        let done = super::act_directive(false);
-        assert!(done.contains("Once the request is fully done, do not call act again"), "a plain command ends after one plan");
-        assert!(done.contains("a question to answer from the new screen"), "an act that was a step toward a question goes on to answer it");
-        assert!(done.contains("without waiting for them to say continue"), "a goal the user set keeps going");
-        assert!(super::act_directive(true).contains("failure"));
     }
 }

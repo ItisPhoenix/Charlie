@@ -2,8 +2,9 @@
 
 use crate::platform::audio_output::{self, OutputKind};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -471,6 +472,8 @@ struct OpenGoal {
     paused_text: String,
     /// The utterance the list was opened from; more words of that same utterance neither pause nor discard it.
     origin: String,
+    /// The user spoke a question or addition without acting; the next quiet turn pushes the open goal on.
+    user_asked: bool,
 }
 
 /// What user speech did to an open goal.
@@ -544,19 +547,6 @@ pub(super) fn goal_continue_message(text: &str) -> Value {
     })
 }
 
-/// Client user turn sent when the user says continue/resume on a paused goal: the remaining items come back.
-pub(super) fn goal_resume_message(prompt: &str) -> Value {
-    json!({
-        "clientContent": {
-            "turns": [{
-                "role": "user",
-                "parts": [{ "text": prompt }]
-            }],
-            "turnComplete": true
-        }
-    })
-}
-
 /// Words that mean "keep the open goal going" rather than a new request.
 const CONTINUE_PHRASES: [&str; 8] = ["continue", "resume", "keep going", "go on", "carry on", "keep on", "proceed", "next"];
 
@@ -581,6 +571,43 @@ const REQUEST_STARTS: [&str; 32] = [
 fn starts_like_request(text: &str) -> bool {
     let first = text.split_whitespace().next().unwrap_or("");
     REQUEST_STARTS.contains(&first)
+}
+
+fn starts_with_words(normalized: &str, prefix: &str) -> bool {
+    normalized == prefix || normalized.starts_with(prefix) && normalized.as_bytes().get(prefix.len()) == Some(&b' ')
+}
+
+const CORRECTION_STARTS: [&str; 5] = ["never mind", "nevermind", "forget it", "forget that", "scratch that"];
+const CORRECTION_PHRASES: [&str; 3] = ["instead", "i meant", "not that one"];
+const CORRECTION_LEAD_WORDS: [&str; 11] = ["no", "nope", "wait", "actually", "sorry", "oh", "hey", "charlie", "ok", "okay", "please"];
+const CORRECTION_TRIGGERS: [&str; 5] = ["no", "nope", "wait", "actually", "sorry"];
+const PAUSE_STARTS: [&str; 9] = ["wait", "hold on", "hang on", "pause", "stop", "one second", "one sec", "one moment", "just a second"];
+
+/// Pure: whether the user is replacing what is currently being done.
+pub(super) fn is_correction(text: &str) -> bool {
+    if crate::tts_text::asked_question(text) {
+        return false;
+    }
+    let normalized = normalize_words(text);
+    if CORRECTION_STARTS.iter().any(|prefix| starts_with_words(&normalized, prefix)) {
+        return true;
+    }
+    if CORRECTION_PHRASES.iter().any(|phrase| has_phrase(&normalized, phrase)) {
+        return true;
+    }
+    let mut skipped_trigger = false;
+    let mut skipped_any = false;
+    for word in normalized.split_whitespace() {
+        if CORRECTION_LEAD_WORDS.contains(&word) {
+            skipped_any = true;
+            if CORRECTION_TRIGGERS.contains(&word) {
+                skipped_trigger = true;
+            }
+            continue;
+        }
+        return skipped_any && skipped_trigger && REQUEST_STARTS.contains(&word);
+    }
+    false
 }
 
 /// Pure: whether the utterance is only a continue/resume phrase (politeness words ignored).
@@ -697,6 +724,7 @@ impl GoalGuard {
             paused: false,
             paused_text: String::new(),
             origin: String::new(),
+            user_asked: false,
             items,
         });
     }
@@ -774,9 +802,17 @@ impl GoalGuard {
             }
             return GoalSpeech::None;
         }
-        if goal.items.is_empty() {
+        if is_correction(text) {
             self.goal = None;
             return GoalSpeech::Discarded;
+        }
+        if goal.items.is_empty() {
+            if starts_like_request(&normalized) {
+                self.goal = None;
+                return GoalSpeech::Discarded;
+            }
+            goal.user_asked = true;
+            return GoalSpeech::None;
         }
         if goal.paused {
             // A cumulative transcript that keeps growing from the same utterance is still that pause.
@@ -791,9 +827,13 @@ impl GoalGuard {
             goal.paused_text = normalized;
             return GoalSpeech::None;
         }
-        goal.paused = true;
-        goal.paused_text = normalized;
-        GoalSpeech::Paused
+        if PAUSE_STARTS.iter().any(|prefix| starts_with_words(&normalized, prefix)) {
+            goal.paused = true;
+            goal.paused_text = normalized;
+            return GoalSpeech::Paused;
+        }
+        goal.user_asked = true;
+        GoalSpeech::None
     }
 
     /// Esc, Stop or a mouse take-back: an unfinished item list pauses; anything else clears.
@@ -918,6 +958,12 @@ impl GoalGuard {
         if goal.paused {
             return GoalDecision::None;
         }
+        let user_asked = std::mem::take(&mut goal.user_asked);
+        if !goal.turn_acted && user_asked {
+            goal.no_act_turns = 0;
+            goal.continuations = goal.continuations.saturating_add(1);
+            return GoalDecision::Continue { text: goal_continue_text(goal), count: goal.continuations };
+        }
         if !goal.turn_acted {
             goal.no_act_turns = goal.no_act_turns.saturating_add(1);
             goal.turn_steps.clear();
@@ -976,9 +1022,8 @@ pub(super) fn goal_pill() -> Option<Value> {
     crate::lock_recovering(goal_pill_slot()).clone()
 }
 
-/// Mirrors the goal guard's item list onto the pill after every change.
-pub(super) fn publish_goal(guard: &Arc<StdMutex<GoalGuard>>) {
-    let pill = crate::lock_recovering(guard).pill();
+/// Replaces the floating pill's to-do list snapshot.
+pub(super) fn set_goal_pill(pill: Option<Value>) {
     *crate::lock_recovering(goal_pill_slot()) = pill;
 }
 
@@ -1130,11 +1175,157 @@ impl BargeInDetector {
     }
 }
 
+/// 500 ms at 16 kHz of audio held back by the echo gate so a speaker barge-in keeps the user's first words.
+const PRE_ROLL_SAMPLES: usize = 8_000;
+
+/// Rolling buffer of gated microphone chunks released when a local barge-in fires.
+#[derive(Debug, Default)]
+pub(super) struct PreRoll {
+    chunks: VecDeque<Vec<i16>>,
+}
+
+impl PreRoll {
+    pub(super) fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    pub(super) fn upload(&mut self, chunk: Vec<i16>, open: bool, barged: bool) -> Option<Vec<i16>> {
+        if barged {
+            self.chunks.push_back(chunk);
+            let total: usize = self.chunks.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            while let Some(part) = self.chunks.pop_front() {
+                out.extend(part);
+            }
+            return Some(out);
+        }
+        if open {
+            self.clear();
+            return Some(chunk);
+        }
+        self.chunks.push_back(chunk);
+        let mut total: usize = self.chunks.iter().map(Vec::len).sum();
+        while total > PRE_ROLL_SAMPLES {
+            let Some(dropped) = self.chunks.pop_front() else { break };
+            total = total.saturating_sub(dropped.len());
+        }
+        None
+    }
+}
+
+const STOP_EAR_PRE_ROLL: usize = 3_200; // 200 ms at 16 kHz
+const STOP_EAR_START_PROB: f32 = 0.5;
+const STOP_EAR_END_PROB: f32 = 0.35;
+const STOP_EAR_END_SILENCE: usize = 3_840; // 240 ms at 16 kHz
+const STOP_EAR_MIN_SAMPLES: usize = 2_400; // 150 ms at 16 kHz
+const STOP_EAR_MAX_SAMPLES: usize = 40_000; // 2.5 s at 16 kHz
+
+/// Collects short spoken utterances from Silero VAD frames for local stop-command detection.
+#[derive(Debug, Default)]
+pub(super) struct StopEar {
+    pre_roll: VecDeque<f32>,
+    buf: Vec<f32>,
+    in_speech: bool,
+    quiet_samples: usize,
+}
+
+impl StopEar {
+    pub(super) fn reset(&mut self) {
+        self.pre_roll.clear();
+        self.buf.clear();
+        self.in_speech = false;
+        self.quiet_samples = 0;
+    }
+
+    /// Feeds one 16 kHz VAD frame and its speech probability; returns a finished utterance when
+    /// it ends cleanly within [150 ms, 2.5 s].
+    pub(super) fn feed(&mut self, frame: &[f32], probability: f32) -> Option<Vec<f32>> {
+        if !self.in_speech {
+            for &sample in frame {
+                self.pre_roll.push_back(sample);
+            }
+            while self.pre_roll.len() > STOP_EAR_PRE_ROLL {
+                self.pre_roll.pop_front();
+            }
+            if probability >= STOP_EAR_START_PROB {
+                self.in_speech = true;
+                self.buf = self.pre_roll.drain(..).collect();
+                self.quiet_samples = 0;
+            }
+            return None;
+        }
+        self.buf.extend_from_slice(frame);
+        if self.buf.len() > STOP_EAR_MAX_SAMPLES {
+            self.reset();
+            return None;
+        }
+        if probability < STOP_EAR_END_PROB {
+            self.quiet_samples = self.quiet_samples.saturating_add(frame.len());
+            if self.quiet_samples >= STOP_EAR_END_SILENCE {
+                let utterance = std::mem::take(&mut self.buf);
+                self.in_speech = false;
+                self.quiet_samples = 0;
+                return (utterance.len() >= STOP_EAR_MIN_SAMPLES && utterance.len() <= STOP_EAR_MAX_SAMPLES)
+                    .then_some(utterance);
+            }
+        } else {
+            self.quiet_samples = 0;
+        }
+        None
+    }
+}
+
+pub(super) const LOCAL_STOP_ECHO_WINDOW: Duration = Duration::from_secs(4);
+
+/// Keeps Charlie silent after any stop until non-stop user speech arrives, and suppresses a
+/// late server transcript of the same local stop command inside the echo window.
+#[derive(Debug, Default)]
+pub(super) struct StopMute {
+    muted: bool,
+    local_stop_at: Option<Instant>,
+}
+
+impl StopMute {
+    pub(super) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub(super) fn stop(&mut self, local: bool, now: Instant) {
+        self.muted = true;
+        if local {
+            self.local_stop_at = Some(now);
+        }
+    }
+
+    /// Returns `true` when this transcript is a fresh Stop command that should halt work.
+    /// A late echo of a recent local stop keeps `muted` on and returns `false`.
+    /// Any non-stop user words unmute and return `false`.
+    pub(super) fn on_transcript(&mut self, partial: &str, now: Instant) -> bool {
+        let trimmed = partial.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if matches!(crate::listen::parse_voice_command(trimmed), Some(crate::listen::VoiceCommand::Stop)) {
+            let late_local_echo = self
+                .local_stop_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= LOCAL_STOP_ECHO_WINDOW);
+            self.muted = true;
+            return !late_local_echo;
+        }
+        self.muted = false;
+        self.local_stop_at = None;
+        false
+    }
+}
+
 /// Shared speaking/acting state that pauses screen capture while Charlie is busy.
 #[derive(Default)]
 pub(super) struct Activity {
     speaking: AtomicBool,
     acting: AtomicU32,
+    /// Superseding makes running and queued acts stop at their next step boundary.
+    act_epoch: AtomicU64,
+    heard: AtomicU64,
 }
 
 impl Activity {
@@ -1148,6 +1339,23 @@ impl Activity {
 
     pub(super) fn acting(&self) -> bool {
         self.acting.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) fn act_epoch(&self) -> u64 {
+        self.act_epoch.load(Ordering::Acquire)
+    }
+
+    /// Superseding makes running and queued acts stop at their next step boundary.
+    pub(super) fn supersede_acts(&self) {
+        self.act_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn heard(&self) -> u64 {
+        self.heard.load(Ordering::Acquire)
+    }
+
+    pub(super) fn user_heard(&self) {
+        self.heard.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn start_acting(self: &Arc<Self>) -> ActingGuard {
@@ -1176,32 +1384,42 @@ pub(super) fn log_live_to(path: &Path, kind: &str, reason: &str) -> Result<(), S
 }
 
 /// Replaces typed text, file content and obvious credentials anywhere in a logged value.
-fn redact_log_value(value: &Value) -> Value {
+fn redact_log_value(value: &Value, secrets: &mut Vec<String>) -> Value {
     match value {
-        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), redact_log_field(key, item))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(redact_log_value).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), redact_log_field(key, item, secrets))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(|item| redact_log_value(item, secrets)).collect()),
         other => other.clone(),
     }
 }
 
-fn redact_log_field(key: &str, value: &Value) -> Value {
+fn redact_log_field(key: &str, value: &Value, secrets: &mut Vec<String>) -> Value {
     match value {
         Value::String(text) if matches!(key, "text" | "content" | "answer" | "value" | "query" | "password" | "secret" | "token") => {
+            if text.chars().count() >= 2 {
+                secrets.push(text.clone());
+            }
             json!(format!("<{} chars>", text.chars().count()))
         }
         Value::String(text) if crate::memory::looks_sensitive(text) => json!("<sensitive>"),
-        Value::Object(_) | Value::Array(_) => redact_log_value(value),
+        Value::Object(_) | Value::Array(_) => redact_log_value(value, secrets),
         other => other.clone(),
     }
 }
 
 /// Pure: an `act` call as it goes to the local log. Typed text and content are kept only as their lengths, never their words.
 pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) -> Value {
-    let steps = redact_log_value(steps);
+    let mut secrets = Vec::new();
+    let steps = redact_log_value(steps, &mut secrets);
     let report = if crate::memory::looks_sensitive(report) {
         "<sensitive report>".to_string()
     } else {
-        report.chars().take(1500).collect::<String>()
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let mut scrubbed = report.to_string();
+        for secret in &secrets {
+            let token = format!("<{} chars>", secret.chars().count());
+            scrubbed = scrubbed.replace(secret.as_str(), &token);
+        }
+        scrubbed.chars().take(1500).collect::<String>()
     };
     json!({ "steps": steps, "report": report, "act_ms": act_ms, "brain_ms": brain_ms, "step_ms": step_ms, "at_ms": now_ms() })
 }
@@ -1210,6 +1428,30 @@ pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64, brain_ms: 
 pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) {
     let path = crate::downloads::app_data_dir().join("act.jsonl");
     let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms, brain_ms, step_ms).to_string());
+}
+
+/// Tokens Google counted since the minute began, per session: talker, worker.
+static TOKENS: std::sync::Mutex<Option<(Instant, u64, u64)>> = std::sync::Mutex::new(None);
+
+/// Google limits a key's tokens per minute and every turn counts its whole context again, so the log keeps the per-minute
+/// numbers; without them a quota refusal cannot be explained. Numbers only.
+pub(super) fn count_tokens(role: super::setup::Role, frame: &Value) {
+    let Some(tokens) = frame["usageMetadata"]["totalTokenCount"].as_u64() else { return };
+    let full = {
+        let mut counted = crate::lock_recovering(&TOKENS);
+        let (since, talker, worker) = counted.get_or_insert_with(|| (Instant::now(), 0, 0));
+        *(if role == super::setup::Role::Worker { worker } else { talker }) += tokens;
+        since.elapsed() >= Duration::from_secs(60)
+    };
+    if full {
+        log_tokens();
+    }
+}
+
+pub(super) fn log_tokens() {
+    if let Some((since, talker, worker)) = crate::lock_recovering(&TOKENS).take() {
+        log_live("tokens", &format!("seconds={} talker={talker} worker={worker}", since.elapsed().as_secs()));
+    }
 }
 
 pub(super) fn log_live(kind: &str, reason: &str) {
@@ -1315,6 +1557,63 @@ pub(super) fn reconnecting_status(remaining: Duration, output: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_ear_captures_valid_utterance_with_preroll_and_discards_long() {
+        let mut ear = StopEar::default();
+        let frame = vec![0.1f32; 512]; // 32 ms at 16 kHz
+        for _ in 0..8 {
+            assert!(ear.feed(&frame, 0.1).is_none());
+        }
+        let loud = vec![0.5f32; 512];
+        for _ in 0..5 {
+            assert!(ear.feed(&loud, 0.8).is_none());
+        }
+        let mut got = None;
+        for _ in 0..10 {
+            if let Some(utt) = ear.feed(&frame, 0.1) {
+                got = Some(utt);
+                break;
+            }
+        }
+        let utt = got.expect("valid utterance should be emitted");
+        assert!(utt.len() >= STOP_EAR_MIN_SAMPLES && utt.len() <= STOP_EAR_MAX_SAMPLES);
+        assert!(utt.len() > 5 * 512 + 8 * 512 / 2, "pre-roll samples must be included");
+
+        ear.reset();
+        assert!(ear.feed(&loud, 0.9).is_none());
+        let mut emitted = false;
+        // 78 more 512-sample frames reach 40,448 samples (> 2.5 s), triggering discard.
+        for _ in 0..78 {
+            if ear.feed(&loud, 0.9).is_some() {
+                emitted = true;
+            }
+        }
+        assert!(!emitted, "utterance over 2.5 s must be discarded");
+        for _ in 0..10 {
+            assert!(ear.feed(&frame, 0.1).is_none(), "silence after discard must not emit");
+        }
+    }
+
+    #[test]
+    fn stop_mute_silences_late_stop_echo_and_unmutes_on_new_question() {
+        let mut mute = StopMute::default();
+        let t0 = Instant::now();
+        assert!(!mute.is_muted());
+
+        mute.stop(true, t0);
+        assert!(mute.is_muted());
+
+        assert!(!mute.on_transcript("Stop.", t0 + Duration::from_millis(1200)));
+        assert!(mute.is_muted(), "model audio after late Stop. echo must stay silent");
+
+        assert!(!mute.on_transcript("what time is it", t0 + Duration::from_millis(2000)));
+        assert!(!mute.is_muted());
+
+        mute.stop(true, t0);
+        assert!(mute.on_transcript("Stop.", t0 + Duration::from_secs(5)));
+        assert!(mute.is_muted());
+    }
 
     #[test]
     fn claims_done_matches_past_tense_completion_only() {
@@ -1535,6 +1834,16 @@ mod tests {
     }
 
     #[test]
+    fn on_speakers_an_interrupt_opens_the_microphone_until_new_model_audio() {
+        let now = Instant::now();
+        let mut gate = EchoGate::new(OutputKind::Speakers, 600, true);
+        gate.model_audio(now);
+        assert!(!gate.check(now, 4), "speakers keep the mic closed while Charlie talks");
+        gate.interrupt();
+        assert!(gate.check(now, 0), "after a barge-in the user's words must reach Live");
+    }
+
+    #[test]
     fn a_turn_that_ended_mid_act_is_judged_once_the_act_finishes() {
         let now = Instant::now();
         let shared = Arc::new(StdMutex::new(GoalGuard::new()));
@@ -1553,7 +1862,7 @@ mod tests {
         let now = Instant::now();
         let shared = Arc::new(StdMutex::new(GoalGuard::new()));
         crate::lock_recovering(&shared).open_with_items("three things", vec!["one".into(), "two".into(), "three".into()], now);
-        assert_eq!(crate::lock_recovering(&shared).user_spoke("what time is it"), GoalSpeech::Paused);
+        assert_eq!(crate::lock_recovering(&shared).user_spoke("hold on"), GoalSpeech::Paused);
         drop(ActInFlight::start(&shared));
         crate::lock_recovering(&shared).record_act(&json!([{ "action": "key", "keys": ["enter"] }]));
         assert!(matches!(crate::lock_recovering(&shared).turn_complete(now, Some(3)), GoalDecision::Continue { .. }));
@@ -1630,11 +1939,85 @@ mod tests {
         assert!(prompt.contains("2. play the video") && prompt.contains("3. pause it"), "{prompt}");
         assert_eq!(guard.pill().unwrap()["paused"], false);
 
-        assert_eq!(guard.user_spoke("open something else"), GoalSpeech::Paused);
-        assert_eq!(guard.user_spoke("hold on a second"), GoalSpeech::None, "another interjection keeps the list paused");
+        assert_eq!(guard.user_spoke("what time is it"), GoalSpeech::None);
+        assert_eq!(guard.pill().unwrap()["paused"], false);
+        assert_eq!(guard.user_spoke("open something else"), GoalSpeech::None);
+        assert_eq!(guard.user_spoke("hold on a second"), GoalSpeech::Paused);
+        assert_eq!(guard.user_spoke("one more moment"), GoalSpeech::None);
         assert_eq!(guard.user_spoke("open spotify"), GoalSpeech::Discarded, "a different new request discards the list");
         assert!(!guard.is_open());
         assert!(guard.pill().is_none());
+    }
+
+    #[test]
+    fn questions_keep_list_open_and_continue_after_answering() {
+        let now = Instant::now();
+        let mut guard = GoalGuard::new();
+        guard.open_with_items("open the site and play", vec!["open the site".into(), "play the video".into()], now);
+        for round in 1..=3 {
+            assert_eq!(guard.user_spoke("what time is it"), GoalSpeech::None);
+            let decision = guard.turn_complete(now + Duration::from_secs(round), Some(round));
+            assert!(
+                matches!(decision, GoalDecision::Continue { .. }),
+                "round {round} expected Continue, got {decision:?}"
+            );
+            assert!(guard.is_open());
+        }
+    }
+
+    #[test]
+    fn pre_roll_handles_closed_open_barged_and_limit() {
+        let mut pre = PreRoll::default();
+        assert_eq!(pre.upload(vec![1, 2], false, false), None);
+        assert_eq!(pre.upload(vec![3, 4], false, false), None);
+        assert_eq!(pre.upload(vec![5, 6], false, true), Some(vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(pre.upload(vec![7], false, true), Some(vec![7]));
+
+        assert_eq!(pre.upload(vec![10, 11], false, false), None);
+        assert_eq!(pre.upload(vec![12], true, false), Some(vec![12]));
+        assert_eq!(pre.upload(vec![13], false, true), Some(vec![13]));
+
+        let big = vec![9i16; 3_000];
+        assert_eq!(pre.upload(big.clone(), false, false), None);
+        assert_eq!(pre.upload(vec![2i16; 3_000], false, false), None);
+        assert_eq!(pre.upload(vec![3i16; 3_000], false, false), None);
+        let flushed = pre.upload(vec![4i16; 1], false, true).unwrap();
+        assert_eq!(flushed.len(), 6_001, "oldest 3000-sample chunk dropped to stay within PRE_ROLL_SAMPLES");
+        assert_eq!(flushed[0], 2);
+        assert_eq!(*flushed.last().unwrap(), 4);
+    }
+
+    #[test]
+    fn activity_tracks_act_epoch_and_heard_counters() {
+        let activity = Activity::default();
+        assert_eq!(activity.act_epoch(), 0);
+        activity.supersede_acts();
+        assert_eq!(activity.act_epoch(), 1);
+        assert_eq!(activity.heard(), 0);
+        activity.user_heard();
+        activity.user_heard();
+        assert_eq!(activity.heard(), 2);
+    }
+
+    #[test]
+    fn is_correction_distinguishes_replacements_from_questions_and_ordinary_speech() {
+        for phrase in [
+            "No, open Spotify",
+            "actually play the second one",
+            "never mind",
+            "open the other one instead",
+            "wait, no, click Save",
+        ] {
+            assert!(is_correction(phrase), "{phrase}");
+        }
+        for phrase in [
+            "no that's fine",
+            "what can I use instead of this?",
+            "open Spotify",
+            "actually that looks good",
+        ] {
+            assert!(!is_correction(phrase), "{phrase}");
+        }
     }
 
     #[test]
@@ -1774,6 +2157,23 @@ mod tests {
         }
         assert_eq!(count_limited.keep_if_within_limits(now + Duration::from_secs(10)), Some("max_continuations"));
         assert!(!count_limited.is_open());
+    }
+
+    #[test]
+    fn act_log_entry_hides_typed_words_in_report_including_nested_steps() {
+        let steps = json!([
+            { "action": "type", "text": "private phrase" },
+            { "action": "repeat", "steps": [{ "action": "type", "text": "nested secret" }], "until": { "text": "done marker" } }
+        ]);
+        let report = "Step 1 failed while typing \"private phrase\" and \"nested secret\" before \"done marker\".";
+        let entry = act_log_entry(&steps, report, 50, None, &[]);
+        let logged_report = entry["report"].as_str().unwrap();
+        assert!(!logged_report.contains("private phrase"), "{logged_report}");
+        assert!(!logged_report.contains("nested secret"), "{logged_report}");
+        assert!(!logged_report.contains("done marker"), "{logged_report}");
+        assert!(logged_report.contains("<14 chars>"), "{logged_report}");
+        assert!(logged_report.contains("<13 chars>"), "{logged_report}");
+        assert!(logged_report.contains("<11 chars>"), "{logged_report}");
     }
 
     #[test]

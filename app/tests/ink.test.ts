@@ -90,9 +90,6 @@ function declarationsFor(rules: readonly CssRule[], selector: string, property: 
   return values;
 }
 
-function hasMatchingShoulders(rules: readonly CssRule[], expected: readonly [string, string], value: string): boolean {
-  return expected.every((selector) => declarationsFor(rules, selector, "background").some((background) => background === value));
-}
 interface TokensJson {
   tokens: Record<string, string | number | boolean>;
   colours: Record<string, string>;
@@ -169,7 +166,7 @@ describe("Ink foundation", () => {
     expect(sizeFor("idle", at)).toEqual({ width: 176, height: 36 });
     const css = read("src/notch/notch.css");
     expect(css).toMatch(/\.notch\s*\{[^}]*width:\s*176px;\s*height:\s*36px;/);
-    expect(css).toContain("border-radius: 0 0 var(--ink-nR) var(--ink-nR)");
+    expect(css).toContain("--hang-r: var(--ink-nR)");
     const islandCss = read("src/island/island.css");
     expect(islandCss).toMatch(/\.isl-idle\s*\{[^}]*padding:\s*0 14px;/);
   });
@@ -179,7 +176,7 @@ describe("Ink foundation", () => {
     expect(SETTINGS_SHADOW_PAD).toEqual({ x: 0, bottom: 0 });
     expect(SETTINGS_SIZE).toEqual(SETTINGS_PANEL);
     const notchCss = read("src/notch/notch.css");
-    expect(notchCss).toContain("border-radius: 0 0 var(--ink-pR) var(--ink-pR)");
+    expect(notchCss).toContain("--hang-r: var(--ink-pR)");
     expect(notchCss).toContain('.notch[data-kind="settings"] .notch-surface { box-shadow: none; }');
     expect(notchCss).toContain("animation: cdrop var(--ink-drop) var(--ink-ease) backwards");
     const notchSource = read("src/notch/notch.ts");
@@ -188,102 +185,54 @@ describe("Ink foundation", () => {
     expect(settingsCss).toMatch(/\.settings\s*\{[^}]*grid-template-columns:\s*206px/);
   });
 
-  it("island_and_notch_shoulders_share_the_body_fill_for_every_state", () => {
+  it("island_and_notch_are_one_shape_in_every_state", () => {
     const islandCss = read("src/island/island.css");
     const notchCss = read("src/notch/notch.css");
-    const islandRules = parseCssRules(islandCss);
-    const notchRules = parseCssRules(notchCss);
+    const tokensCss = read("src/ui/ink-tokens.css");
+    const shared = parseCssRules(tokensCss.slice(tokensCss.indexOf(".island, .notch {")));
 
-    const islandElement = (selector: string) => /^\.island(?:\[[^\]]+\]|\.[A-Za-z0-9_-]+)*$/.test(selector);
-    const notchElement = (selector: string) => /^\.notch(?:\[[^\]]+\]|\.[A-Za-z0-9_-]+)*$/.test(selector);
-    const notchBody = (selector: string) => {
-      const parts = selector.split(/\s+/).filter(Boolean);
-      return parts.at(-1) === ".notch-surface";
-    };
-    const shouldersFor = (selector: string, kind: "island" | "notch"): [string, string] => {
-      if (kind === "island") return [`${selector}::before`, `${selector}::after`];
-      if (selector === ".notch-surface") return [".notch::before", ".notch::after"];
-      const parts = selector.split(/\s+/).filter(Boolean);
-      const prefix = parts.slice(0, -1).join(" ");
-      return [`${prefix}::before`, `${prefix}::after`];
-    };
-    const bodyBackgrounds = (rules: readonly CssRule[], isBody: (selector: string) => boolean) => {
-      const entries: Array<{ selector: string; property: string; value: string }> = [];
+    // One layer spans the body and both shoulders, and the album tint is cut by the same outline.
+    for (const selector of [".island::before", ".notch::before", ".island > .isl-amb", ".notch .amb-tint"]) {
+      expect(declarationsFor(shared, selector, "clip-path"), selector).toEqual(["var(--hang-shape)"]);
+      expect(declarationsFor(shared, selector, "inset"), selector).toEqual(["0 calc(-1 * var(--hang-w))"]);
+    }
+
+    for (const [css, kind, body] of [[islandCss, "island", ".island"], [notchCss, "notch", ".notch-surface"]] as const) {
+      const rules = parseCssRules(css);
+      const fill = `var(--${kind}-fill)`;
+      expect(declarationsFor(rules, `.${kind}::before`, "background")).toEqual([fill]);
+      expect(css).not.toMatch(new RegExp(`^\\.${kind}[^{]*\\{[^}]*backdrop-filter`, "m"));
       for (const rule of rules) {
         for (const selector of rule.selectors) {
-          if (!isBody(selector)) continue;
-          for (const property of ["background", "background-color", "background-image"]) {
-            const value = rule.declarations[property];
-            if (value !== undefined) entries.push({ selector, property, value });
+          // No separate shoulder piece, and no second fill or blur on the body alone: either shows as a different shade.
+          expect(selector).not.toMatch(new RegExp(`^\\.${kind}[^ ]*::after$`));
+          if (!selector.split(/\s+/).at(-1)!.startsWith(body) || selector.includes("::")) continue;
+          for (const property of ["background", "background-color", "background-image", "backdrop-filter"]) {
+            expect(rule.declarations[property], `${property} on ${selector}`).toBeUndefined();
           }
         }
       }
-      return entries;
-    };
-
-    const islandBackgrounds = bodyBackgrounds(islandRules, islandElement);
-    expect(islandBackgrounds.length).toBeGreaterThan(0);
-    expect(declarationsFor(islandRules, ".island::before", "background")).toContain("var(--island-fill)");
-    expect(declarationsFor(islandRules, ".island::after", "background")).toContain("var(--island-fill)");
-    for (const entry of islandBackgrounds) {
-      if (entry.value.includes("var(--island-fill)")) {
-        expect(hasMatchingShoulders(islandRules, [".island::before", ".island::after"], "var(--island-fill)"), entry.selector).toBe(true);
-      } else {
-        expect(hasMatchingShoulders(islandRules, shouldersFor(entry.selector, "island"), entry.value), entry.selector).toBe(true);
-      }
-    }
-    for (const rule of islandRules) {
-      if (rule.declarations["--island-fill"] === undefined) continue;
-      for (const selector of rule.selectors) expect(islandElement(selector), `--island-fill on ${selector}`).toBe(true);
+      expect(declarationsFor(rules, `.${kind}`, "--sh")).toContain("20px");
+      expect(css).not.toMatch(/animation:\s*cdrop[^;]*\bboth\b/);
     }
 
-    const notchBackgrounds = bodyBackgrounds(notchRules, notchBody);
-    expect(notchBackgrounds.length).toBeGreaterThan(0);
-    expect(declarationsFor(notchRules, ".notch::before", "background")).toContain("var(--notch-fill)");
-    expect(declarationsFor(notchRules, ".notch::after", "background")).toContain("var(--notch-fill)");
-    for (const entry of notchBackgrounds) {
-      if (entry.value.includes("var(--notch-fill)")) {
-        expect(hasMatchingShoulders(notchRules, [".notch::before", ".notch::after"], "var(--notch-fill)"), entry.selector).toBe(true);
-      } else {
-        expect(hasMatchingShoulders(notchRules, shouldersFor(entry.selector, "notch"), entry.value), entry.selector).toBe(true);
-      }
-    }
-    for (const rule of notchRules) {
-      if (rule.declarations["--notch-fill"] === undefined) continue;
-      for (const selector of rule.selectors) expect(notchElement(selector), `--notch-fill on ${selector}`).toBe(true);
-    }
-
-    expect(declarationsFor(islandRules, ".island", "--sh")).toContain("20px");
-    expect(declarationsFor(notchRules, ".notch", "--sh")).toContain("20px");
-    for (const selector of ['.island[data-mode="idle"][data-idle="line"]']) {
-      expect(declarationsFor(islandRules, selector, "--sh")).toEqual(["10px"]);
-    }
-    for (const removed of ['data-idle="pill"', 'data-mode="mini"']) {
-      expect(islandCss).not.toContain(removed);
-    }
-    for (const [rules, selectors] of [
-      [islandRules, [".island::before", ".island::after"]],
-      [notchRules, [".notch::before", ".notch::after"]],
-    ] as const) {
-      for (const selector of selectors) {
-        expect(declarationsFor(rules, selector, "top")).toContain("0");
-        expect(declarationsFor(rules, selector, "width")).toContain("calc(var(--sh) * var(--ink-shW))");
-        expect(declarationsFor(rules, selector, "height")).toContain("calc(var(--sh) * var(--ink-shH))");
-      }
-    }
-
+    const islandRules = parseCssRules(islandCss);
+    const notchRules = parseCssRules(notchCss);
+    expect(declarationsFor(islandRules, '.island[data-mode="idle"][data-idle="line"]', "--sh")).toEqual(["10px"]);
+    for (const removed of ['data-idle="pill"', 'data-mode="mini"']) expect(islandCss).not.toContain(removed);
     expect(declarationsFor(islandRules, '.island[data-mode="hidden"]::before', "display")).toContain("none");
-    expect(declarationsFor(notchRules, ".notch[hidden]::before", "display")).toContain("none");
-    expect(declarationsFor(notchRules, '.notch[data-float="true"]::before', "display")).toContain("none");
+    expect(declarationsFor(notchRules, '.notch[data-float="true"]::before', "clip-path")).toContain("none");
     expect(declarationsFor(notchRules, ".notch-surface", "border")).toEqual(["0"]);
     expect(declarationsFor(notchRules, ".notch-surface", "box-shadow")).toEqual(["none"]);
     expect(declarationsFor(islandRules, ".island", "box-shadow")).toContain("none");
-
-    expect(declarationsFor(islandRules, '.island[data-mode="open"]', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
-    expect(declarationsFor(notchRules, '.notch[data-kind="rewind"] .notch-surface', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
-    expect(declarationsFor(notchRules, '.notch.open[data-kind="settings"] .notch-surface', "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
-    expect(islandCss).not.toMatch(/animation:\s*cdrop[^;]*\bboth\b/);
-    expect(notchCss).not.toMatch(/animation:\s*cdrop[^;]*\bboth\b/);
+    // The whole shape drops open together, shoulders included.
+    for (const [rules, selector] of [
+      [islandRules, '.island[data-mode="open"]'],
+      [notchRules, '.notch[data-kind="rewind"]'],
+      [notchRules, '.notch.open[data-kind="settings"]'],
+    ] as const) {
+      expect(declarationsFor(rules, selector, "animation")).toContain("cdrop var(--ink-drop) var(--ink-ease) backwards");
+    }
   });
 
   it("settings_stays_open_on_blur", () => {

@@ -33,15 +33,10 @@ const SCREEN = '<path d="M3 5h18v12H3zM8 21h8M10 9v4M14 9v4"></path>';
 const ambienceArt = (slot: 0 | 1, cover: string | null, on: boolean): string =>
   `<span class="isl-amb-art${on ? " on" : ""}" data-art="${slot}"${cover ? ` style="background-image:url('${attr(cover)}')"` : ""}></span>`;
 
-/** The ambient cover copies at island level: body plus both shoulders, sharing one full-frame coordinate space so the blurred art and scrim meet without a seam. */
+/** The ambient cover copies and their scrim, filling the one layer that spans the body and both shoulders. */
 export function ambienceLayers(cover: string | null, previous: string | null = null): string {
   const art = ambienceArt(0, cover, Boolean(cover)) + ambienceArt(1, previous, Boolean(previous));
-  const scrim = `<span class="isl-amb-scrim"></span>`;
-  return (
-    `<div class="isl-amb-body"><div class="isl-amb-frame">${art}${scrim}</div></div>` +
-    `<div class="isl-amb-sh isl-amb-l">${art}${scrim}</div>` +
-    `<div class="isl-amb-sh isl-amb-r">${art}${scrim}</div>`
-  );
+  return `${art}<span class="isl-amb-scrim"></span>`;
 }
 
 /** What the closed island carries beside the time: a running timer, the next meeting, and a mute button while the mic listens. */

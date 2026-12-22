@@ -6,8 +6,16 @@ const FLIGHT_LIFT = 0.2;
 const FLIGHT_GROW = 0.22;
 const FLIGHT_MIN_MS = 50;
 const FLIGHT_MAX_MS = 90;
-/** Base scale for the symmetric pointer silhouette (~1.5x the previous 1.4 scale). */
-export const COMET_BASE_SCALE = 2.1;
+/** Slightly smaller than the Windows pointer it rests beside, so the user's own pointer always leads. */
+export const COMET_BASE_SCALE = 1.35;
+/** Where the comet's tip rests from the Windows pointer's tip: clear of the arrow, so what is being clicked stays visible. */
+export const REST_OFFSET = { x: 22, y: 18 } as const;
+/** Room the resting comet needs on its right and below. */
+const REST_ROOM = 24;
+/** Hysteresis band (px) before the comet flips back from a screen edge, preventing flicker. */
+export const REST_HYSTERESIS = 12;
+
+export type RestSide = { left: boolean; up: boolean };
 
 type TrailPoint = { x: number; y: number; t: number };
 type FlightPoint = { x: number; y: number };
@@ -44,6 +52,38 @@ export function flightScale(t: number): number {
   return 1 + FLIGHT_GROW * Math.sin(Math.PI * x);
 }
 
+/** Determines which side of the pointer the comet should rest on, with hysteresis to avoid edge flicker. */
+export function restSide(
+  pointer: FlightPoint,
+  view: { width: number; height: number },
+  prev: RestSide = { left: false, up: false },
+): RestSide {
+  const right = pointer.x + REST_OFFSET.x + REST_ROOM;
+  const bottom = pointer.y + REST_OFFSET.y + REST_ROOM;
+  return {
+    left: prev.left ? right + REST_HYSTERESIS > view.width : right > view.width,
+    up: prev.up ? bottom + REST_HYSTERESIS > view.height : bottom > view.height,
+  };
+}
+
+/** The comet's resting tip beside the pointer, switching sides at the right and bottom edges so it is never cut off. */
+export function restBeside(
+  pointer: FlightPoint,
+  view: { width: number; height: number },
+  prev?: RestSide,
+): FlightPoint {
+  const { x, y } = pointer;
+  const side = restSide(pointer, view, prev);
+  const rawX = side.left ? x - REST_OFFSET.x - REST_ROOM / 2 : x + REST_OFFSET.x;
+  const rawY = side.up ? y - REST_OFFSET.y - REST_ROOM / 2 : y + REST_OFFSET.y;
+  const maxX = Math.max(0, view.width - REST_ROOM);
+  const maxY = Math.max(0, view.height - REST_ROOM);
+  return {
+    x: Math.min(maxX, Math.max(0, rawX)),
+    y: Math.min(maxY, Math.max(0, rawY)),
+  };
+}
+
 export class Comet {
   x = 0;
   y = 0;
@@ -53,6 +93,8 @@ export class Comet {
   private trail: TrailPoint[] = [];
   /** The Settings choice to draw the soft tail behind the comet. */
   showTrail = true;
+  /** Overall arrow opacity (0..1); fades out while Charlie's control light wraps the Windows pointer. */
+  opacity = 1;
   private state: CometState = "idle";
   private stateSince = 0;
   private reducedMotion = false;
@@ -69,7 +111,7 @@ export class Comet {
     }
   }
 
-  /** Snaps the comet tip directly onto the Windows pointer with no easing. */
+  /** Moves the comet to its resting spot with no easing, so it keeps up with the Windows pointer. */
   follow(x: number, y: number, inside: boolean): void {
     const wasVisible = this.visible;
     const prevX = this.x;
@@ -147,31 +189,37 @@ export class Comet {
   }
 
   draw(g: CanvasRenderingContext2D, now: number): void {
-    if (!this.visible) return;
+    if (!this.visible || this.opacity <= 0.001) return;
     const [c1, c2] = this.blend.colors(now);
     const el = (now - this.stateSince) / 1000;
-    this.drawTrail(g, now, c1, c2);
+    this.drawTrail(g, now, c1);
     g.save();
+    g.globalAlpha = this.opacity;
     g.translate(this.x, this.y);
     g.rotate(this.angle - REST_ANGLE);
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
     const size = COMET_BASE_SCALE * grow;
     g.scale(size, size);
-    g.fillStyle = cursorFill(g, c1, c2);
     roundedCursor(g);
-    g.fill();
-    g.strokeStyle = POINTER_OUTLINE;
-    g.lineWidth = 1.5 / size;
+    // A white edge with a soft shadow reads on both light and dark screens; a dark edge vanishes on a dark one.
+    g.shadowColor = "rgba(0, 0, 0, .3)";
+    g.shadowBlur = 5;
+    g.shadowOffsetY = 1.5;
+    g.strokeStyle = "#ffffff";
+    g.lineWidth = 2.6 / size;
     g.lineJoin = "round";
     g.stroke();
+    g.shadowColor = "transparent";
+    g.fillStyle = cursorFill(g, c1, c2);
+    g.fill();
     if (this.state === "think") {
       const k = (el * 1.6) % 1;
       g.fillStyle = POINTER_OUTLINE;
-      g.globalAlpha = Math.sin(k * Math.PI);
+      g.globalAlpha = this.opacity * Math.sin(k * Math.PI);
       g.beginPath();
       g.arc(1.5 + k * 5, 4 + k * 6, 1.4, 0, Math.PI * 2);
       g.fill();
-      g.globalAlpha = 1;
+      g.globalAlpha = this.opacity;
     }
     if (this.state === "done") {
       g.strokeStyle = POINTER_OUTLINE;
@@ -185,21 +233,23 @@ export class Comet {
     g.restore();
   }
 
-  private drawTrail(g: CanvasRenderingContext2D, now: number, c1: string, c2: string): void {
-    g.lineCap = "round";
+  private drawTrail(g: CanvasRenderingContext2D, now: number, color: string): void {
+    g.save();
+    g.lineCap = "butt";
+    g.strokeStyle = color;
     for (let i = 1; i < this.trail.length; i++) {
       const a = this.trail[i - 1];
       const b = this.trail[i];
       const life = 1 - (now - b.t) / TRAIL_MS;
-      g.strokeStyle = i % 2 ? c1 : c2;
-      g.globalAlpha = life * 0.55;
-      g.lineWidth = 6 * life;
+      if (life <= 0) continue;
+      g.globalAlpha = this.opacity * life * life * 0.4;
+      g.lineWidth = 3.5 * life;
       g.beginPath();
       g.moveTo(a.x, a.y);
       g.lineTo(b.x, b.y);
       g.stroke();
     }
-    g.globalAlpha = 1;
+    g.restore();
   }
 }
 

@@ -13,6 +13,7 @@ use crate::listen::{default_listen, ListenStyle};
 pub(crate) mod adapter;
 pub(crate) mod cli;
 pub(crate) mod judge;
+mod local_tools;
 pub mod providers;
 pub use cli::Provider;
 
@@ -438,11 +439,14 @@ pub(crate) fn reply_schema() -> Value {
         "properties": {
             "action": { "type": "string", "enum": actions },
             "id": { "type": "integer" }, "to_id": { "type": "integer" },
-            "name": text, "role": text, "text": text, "app": text, "window": text,
+            "name": text, "to_name": text, "role": text, "text": text, "app": text, "window": text,
             "state": { "type": "string", "enum": states },
+            "edge": { "type": "string", "enum": crate::act::desktop_windows_edges() },
+            "from": { "type": "string", "enum": crate::act::desktop_windows_edges() },
+            "percent": number,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
             "keys": { "type": "array", "items": text },
-            "x": number, "y": number, "to_x": number, "to_y": number,
+            "x": number, "y": number, "to_x": number, "to_y": number, "dx": number, "dy": number,
             "amount": { "type": "integer" },
             "args": {
                 "type": "object",
@@ -568,21 +572,38 @@ pub(crate) fn strip_images(messages: &mut [Value]) {
     }
 }
 
-/// Memories of a refused schema per endpoint+model for this process lifetime, so every turn does not retry it.
+/// Memories of a refused schema or tool list per endpoint+model for this process lifetime, so every turn does not retry it.
 static SCHEMA_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static TOOLS_REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn schema_key(base: &str, model: &str) -> String {
     format!("{base}\n{model}")
 }
 
 fn schema_refused_before(base: &str, model: &str) -> bool {
-    let key = schema_key(base, model);
-    crate::lock_recovering(&SCHEMA_REFUSED).iter().any(|known| *known == key)
+    refused_before(&SCHEMA_REFUSED, base, model)
 }
 
 fn remember_schema_refused(base: &str, model: &str) {
+    remember_refused(&SCHEMA_REFUSED, base, model);
+}
+
+fn tools_refused_before(base: &str, model: &str) -> bool {
+    refused_before(&TOOLS_REFUSED, base, model)
+}
+
+fn remember_tools_refused(base: &str, model: &str) {
+    remember_refused(&TOOLS_REFUSED, base, model);
+}
+
+fn refused_before(store: &std::sync::Mutex<Vec<String>>, base: &str, model: &str) -> bool {
     let key = schema_key(base, model);
-    let mut known = crate::lock_recovering(&SCHEMA_REFUSED);
+    crate::lock_recovering(store).iter().any(|known| *known == key)
+}
+
+fn remember_refused(store: &std::sync::Mutex<Vec<String>>, base: &str, model: &str) {
+    let key = schema_key(base, model);
+    let mut known = crate::lock_recovering(store);
     if !known.iter().any(|entry| *entry == key) {
         if known.len() >= 256 {
             known.remove(0);
@@ -607,6 +628,10 @@ fn language_instruction(code: &str) -> String {
 }
 
 fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &str, local: bool) -> Vec<Value> {
+    messages_with(if local { PROMPT_COMPACT } else { PROMPT }, input, memory, capabilities, skills, local)
+}
+
+fn messages_with(prompt: &str, input: &TurnInput, memory: &str, capabilities: &str, skills: &str, local: bool) -> Vec<Value> {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     // Classic voice is transcribed locally before this point; endpoints get text, screenshot and screen items only.
     let mut ask = input.text.clone().unwrap_or_else(|| "The user asked without words; describe what is on screen that matters.".to_string());
@@ -621,7 +646,7 @@ fn messages_for(input: &TurnInput, memory: &str, capabilities: &str, skills: &st
     if let Some(jpeg) = &input.jpeg {
         content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }));
     }
-    let mut system = (if local { PROMPT_COMPACT } else { PROMPT }).to_string();
+    let mut system = prompt.to_string();
     if local {
         system.push_str("\n\n");
         system.push_str(&language_instruction(&crate::dictation::configured_language()));
@@ -670,6 +695,11 @@ pub(crate) struct Sse {
 
 impl Sse {
     pub fn push(&mut self, chunk: &[u8]) -> String {
+        self.push_with(chunk, |_| {})
+    }
+
+    /// Same as `push`, also handing each decoded event to `on_event` (tool calls arrive beside the text).
+    fn push_with(&mut self, chunk: &[u8], mut on_event: impl FnMut(&Value)) -> String {
         self.pending.extend_from_slice(chunk);
         let mut text = String::new();
         while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
@@ -677,6 +707,7 @@ impl Sse {
             let line = String::from_utf8_lossy(&bytes);
             let Some(data) = line.trim().strip_prefix("data:") else { continue };
             if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
+                on_event(&value);
                 if let Some(delta) = value.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                     text.push_str(delta);
                 }
@@ -1365,6 +1396,33 @@ where
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages_for(&input, &memory, &capabilities, &skills, local_fast), 0, false);
     let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
     gate.seed(input.pixel_signature.as_ref(), input.screen.as_ref());
+    if local_fast && !tools_refused_before(&base, &settings.model) {
+        let session = local_tools::Session {
+            base: &base,
+            model: &settings.model,
+            key: key.clone(),
+            messages: messages_with(local_tools::PROMPT, &input, &memory, &lessons, &skills, true),
+            goal: &goal,
+            list: input.items.clone().unwrap_or_default(),
+            pointer: pointer_model_configured(),
+            read_only: input.read_only,
+        };
+        let act = |steps: Vec<Value>| {
+            let (reporter, live, hands, goal) = (progress.clone(), live.clone(), hands.clone(), goal.clone());
+            async move {
+                crate::act::call_uncached_with_progress(&Value::Array(steps), &goal, live, &hands, move |line| {
+                    if let Ok(mut report) = reporter.lock() {
+                        report(line);
+                    }
+                })
+                .await
+            }
+        };
+        match session.run(&mut gate, live.clone(), act, &mut on_line).await? {
+            local_tools::Ended::Answered => return Ok(()),
+            local_tools::Ended::Unsupported => remember_tools_refused(&base, &settings.model),
+        }
+    }
     let mut verified: Option<crate::act::VerifyOutcome> = None;
     for round in 1..=ACT_ROUNDS {
         let (mut lines, mut reply, mut steps) = (Lines::default(), String::new(), Vec::new());

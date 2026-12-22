@@ -48,8 +48,6 @@
   --ink-pR: 24px;
   --ink-nR: 14px;
   /* Notch and island shoulders: a small square curve from the screen edge into a straight side, like a real notch. */
-  --ink-shL: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 0Q10 0 10 10V0Z'/%3E%3C/svg%3E") 0 0 / 100% 100% no-repeat;
-  --ink-shR: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M10 0Q0 0 0 10V0Z'/%3E%3C/svg%3E") 0 0 / 100% 100% no-repeat;
   --ink-shW: .5;
   --ink-shH: .5;
   --ink-shN: 14px;
@@ -301,7 +299,33 @@ html[data-theme="light"][data-glass="true"] {
 /* Small labels (onboarding steps): the same full swipe, tighter. */
 .hl-low { padding: 1px 7px 2px; margin: -1px -4px; }
 
-@keyframes cdrop { from{clip-path:inset(0 calc(50% - 88px) calc(100% - 36px) calc(50% - 88px) round 0 0 18px 18px)}to{clip-path:inset(0 0 0 0 round 0)} }
+/* The notch and the island are one shape: body, both shoulders and rounded bottom share a single outline, and everything
+   that colours them (the fill, the album tint) is one layer cut by it. Separate shoulder pieces always end up a shade off.
+   No backdrop-filter: the window behind the shape is empty, so it blurs nothing, and it ignores this outline. */
+.island, .notch {
+  --hang-w: calc(var(--sh) * var(--ink-shW));
+  --hang-h: calc(var(--sh) * var(--ink-shH));
+  --hang-side: max(100% - var(--hang-r), var(--hang-h));
+  --hang-shape: shape(from 0 0,
+    curve to var(--hang-w) var(--hang-h) with var(--hang-w) 0,
+    vline to var(--hang-side),
+    arc to calc(var(--hang-w) + var(--hang-r)) 100% of var(--hang-r) ccw,
+    hline to calc(100% - var(--hang-w) - var(--hang-r)),
+    arc to calc(100% - var(--hang-w)) var(--hang-side) of var(--hang-r) ccw,
+    vline to var(--hang-h),
+    curve to 100% 0 with calc(100% - var(--hang-w)) 0,
+    close);
+}
+.island::before, .notch::before, .island > .isl-amb, .notch .amb-tint {
+  position: absolute;
+  inset: 0 calc(-1 * var(--hang-w));
+  border-radius: 0;
+  clip-path: var(--hang-shape);
+  pointer-events: none;
+}
+.island::before, .notch::before { content: ""; z-index: 0; }
+
+@keyframes cdrop { from{clip-path:inset(0 calc(50% - 88px) calc(100% - 36px) calc(50% - 88px) round 0 0 18px 18px)}to{clip-path:inset(0 -20px 0 -20px round 0)} }
 @keyframes cfade { from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none} }
 @keyframes cpop { from{opacity:0;transform:translateY(12px) scale(.97)}to{opacity:1;transform:none} }
 @keyframes cbar { 0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)} }

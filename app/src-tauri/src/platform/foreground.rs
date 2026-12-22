@@ -68,13 +68,21 @@ pub fn force_foreground(hwnd: isize) -> bool {
         unsafe { ShowWindow(hwnd, SW_SHOW) };
     }
 
-    // 1. Taskbar activation path. This is allowed without owning the foreground.
-    unsafe { SwitchToThisWindow(hwnd, 1) };
-    if wait_foreground(hwnd, 600) {
+    // 1. Windows lets the app that sent the last input take the foreground. A mouse event that moves nothing counts as
+    // input and touches nothing, so this usually works at once.
+    crate::act::input::send_empty_input();
+    unsafe { SetForegroundWindow(hwnd) };
+    if wait_foreground(hwnd, 150) {
         return true;
     }
 
-    // 2. Input-queue handshake with both the current foreground thread and the target thread, then the full activation sequence.
+    // 2. Taskbar activation path. This is allowed without owning the foreground.
+    unsafe { SwitchToThisWindow(hwnd, 1) };
+    if wait_foreground(hwnd, 250) {
+        return true;
+    }
+
+    // 3. Input-queue handshake with both the current foreground thread and the target thread, then the full activation sequence.
     for _ in 0..3 {
         let foreground = unsafe { GetForegroundWindow() };
         let foreground_thread = if foreground != std::ptr::null_mut() {
@@ -103,12 +111,12 @@ pub fn force_foreground(hwnd: isize) -> bool {
                 AttachThreadInput(current_thread, thread, 0);
             }
         }
-        if wait_foreground(hwnd, 400) {
+        if wait_foreground(hwnd, 150) {
             return true;
         }
     }
 
-    // 3. A synthetic ALT press marks Charlie as having received input, which releases the foreground lock for the next call.
+    // 4. A synthetic ALT press marks Charlie as having received input, which releases the foreground lock for the next call.
     unsafe {
         keybd_event(VK_MENU, 0, 0, 0);
         keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
@@ -118,7 +126,7 @@ pub fn force_foreground(hwnd: isize) -> bool {
         return true;
     }
 
-    // 4. Final taskbar activation after the input event.
+    // 5. Final taskbar activation after the input event.
     unsafe { SwitchToThisWindow(hwnd, 1) };
     wait_foreground(hwnd, 500)
 }

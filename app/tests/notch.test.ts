@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HAND_COLLAPSED_SIZE, HAND_MS, LIVE_PILL_WIDTH, PAUSED_MS, PILL_HEIGHT, acceptMessage, afterHandTimeout, cloudAudioTag, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState } from "../src/notch/model";
+import { DEFAULT_PREFS, HAND_COLLAPSED_SIZE, HAND_MS, LIVE_PILL_WIDTH, PAUSED_MS, PILL_HEIGHT, acceptMessage, afterHandTimeout, cloudAudioTag, effectiveCaptions, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState } from "../src/notch/model";
 import { pillView } from "../src/notch/pills";
 
 describe("notch pill", () => {
@@ -205,5 +205,15 @@ describe("hand-back", () => {
 
     expect(handLifetime({ kind: "idle" })).toBeNull();
     expect(afterHandTimeout({ kind: "idle" })).toBeNull();
+  });
+});
+
+describe("recordings privacy rule", () => {
+  it("defaults showInRecordings off and forces captions to the notch when on", () => {
+    expect(DEFAULT_PREFS.showInRecordings).toBe(false);
+    expect(effectiveCaptions({ captions: "cursor", showInRecordings: false })).toBe("cursor");
+    expect(effectiveCaptions({ captions: "notch", showInRecordings: false })).toBe("notch");
+    expect(effectiveCaptions({ captions: "cursor", showInRecordings: true })).toBe("notch");
+    expect(effectiveCaptions({ captions: "notch", showInRecordings: true })).toBe("notch");
   });
 });

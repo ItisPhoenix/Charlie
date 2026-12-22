@@ -116,7 +116,7 @@ pub(crate) fn refresh(app: &AppHandle) {
 fn quit(app: &AppHandle) {
     crate::companion::cancel_generation();
     crate::act::input::release_held_inputs();
-    crate::live::interrupt_continuous();
+    crate::live::interrupt_continuous("tray");
     crate::live::stop_listening(app);
     crate::live::stop_warm_session();
     crate::listen_loop::stop_listening(app);

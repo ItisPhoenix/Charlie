@@ -9,6 +9,7 @@ mod screen;
 mod setup;
 mod speech;
 mod tools;
+mod worker;
 #[cfg(test)]
 use setup::setup;
 use setup::{setup_with, SetupOptions};
@@ -64,7 +65,7 @@ const ITEMS_WAIT: Duration = Duration::from_millis(1500);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(crate) use continuous::{clear_pause, continuous_active, focus_continuous, interrupt_continuous, live_ready, note_continuous, note_silent, pause_continuous, stop_listening};
+pub(crate) use continuous::{clear_pause, continuous_active, focus_continuous, hush_continuous, interrupt_continuous, live_ready, note_continuous, note_silent, pause_continuous, stop_listening};
 
 /// Whether the hands-free Live microphone or screen sharing is paused for capability context.
 pub(crate) fn mic_paused() -> bool {
@@ -457,7 +458,7 @@ async fn send_reconnecting(guard: &mut MutexGuard<'static, Option<Warm>>, key: &
     send_json(&mut warm.ws, value).await
 }
 
-async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, non_blocking: bool, proactive: bool) -> Result<(Ws, String), String> {
+async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, role: setup::Role, non_blocking: bool, proactive: bool) -> Result<(Ws, String), String> {
     let mut request = URL.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert("x-goog-api-key", HeaderValue::from_str(key.trim()).map_err(|_| "The saved key is not valid.")?);
     let (mut ws, _) = tokio::time::timeout(CONNECT_LIMIT, tokio_tungstenite::connect_async(request))
@@ -466,6 +467,7 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
         .map_err(|e| format!("Could not reach Gemini Live: {e}"))?;
     let status_block = setup::status_block();
     let mut setup_options = SetupOptions::from_live(options);
+    setup_options.role = role;
     setup_options.non_blocking = non_blocking;
     setup_options.proactive = proactive;
     setup_options.status_block = Some(status_block.clone());
@@ -500,11 +502,11 @@ async fn open_socket(key: &str, model: &str, resumption: Option<&str>, continuou
 }
 
 /// Opens with NON_BLOCKING async tool declarations and native-audio proactivity, falling back cleanly when rejected.
-async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions) -> Result<(Ws, bool, String), String> {
+async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, continuous: bool, options: &LiveOptions, role: setup::Role) -> Result<(Ws, bool, String), String> {
     let mut non_blocking = !rejected_model(model);
     let mut proactive = options.proactive && setup::supports_proactivity(model) && !rejected_proactivity(model);
     loop {
-        match open_socket(key, model, resumption, continuous, options, non_blocking, proactive).await {
+        match open_socket(key, model, resumption, continuous, options, role, non_blocking, proactive).await {
             Ok((ws, status_block)) => return Ok((ws, non_blocking, status_block)),
             Err(error) if proactive && proactivity_rejected(&error) => {
                 remember_rejected_proactivity(model);
@@ -521,16 +523,16 @@ async fn open_socket_auto(key: &str, model: &str, resumption: Option<&str>, cont
     }
 }
 
-async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool, options: &LiveOptions) -> Result<Warm, String> {
+async fn open_warm(key: &str, model: &str, resumption: Option<String>, continuous: bool, options: &LiveOptions, role: setup::Role) -> Result<Warm, String> {
     let mut resumed = resumption.is_some();
-    let (ws, non_blocking, status_block) = match open_socket_auto(key, model, resumption.as_deref(), continuous, options).await {
+    let (ws, non_blocking, status_block) = match open_socket_auto(key, model, resumption.as_deref(), continuous, options, role).await {
         Ok(triple) => triple,
         Err(first) if resumption.is_some() => {
             if stale_resumption(&first) {
                 guards::log_live("resumption_dropped", "stale handle");
             }
             resumed = false;
-            open_socket_auto(key, model, None, continuous, options).await.map_err(|error| format!("{first}; {error}"))?
+            open_socket_auto(key, model, None, continuous, options, role).await.map_err(|error| format!("{first}; {error}"))?
         }
         Err(error) => return Err(error),
     };
@@ -579,7 +581,7 @@ async fn acquire_session(key: &str, model: &str, options: &LiveOptions) -> Resul
             }
             let _ = old.ws.close(None).await;
         }
-        let mut warm = open_warm(key, model, resumption, false, options).await?;
+        let mut warm = open_warm(key, model, resumption, false, options, setup::Role::Solo).await?;
         warm.answered = answered;
         let id = warm.id;
         *guard = Some(warm);
@@ -598,7 +600,7 @@ async fn reconnect_guard(guard: &mut MutexGuard<'static, Option<Warm>>, key: &st
         answered = std::mem::take(&mut old.answered);
         let _ = old.ws.close(None).await;
     }
-    let mut warm = open_warm(key, model, resumption, false, options).await?;
+    let mut warm = open_warm(key, model, resumption, false, options, setup::Role::Solo).await?;
     warm.answered = answered;
     let id = warm.id;
     **guard = Some(warm);
@@ -1300,7 +1302,7 @@ mod tests {
             assert_eq!(step["properties"]["until"]["type"], "OBJECT");
             assert_eq!(step["properties"]["steps"]["type"], "ARRAY");
             let system = tools.iter().find(|tool| tool["name"] == "system").unwrap();
-            let description = crate::system_tool::description();
+            let description = crate::system_tool::description(crate::system_tool::OPS);
             assert_eq!(system["description"], description);
             for op in crate::system_tool::OPS {
                 assert!(description.contains(op), "system tool description missing {op}: {description}");

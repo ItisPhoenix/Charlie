@@ -148,6 +148,7 @@ pub(crate) fn start(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else { return };
     crate::platform::screen_capture::exclude_window_from_capture(&window);
     crate::notch::set_no_activate(&window, true);
+    crate::companion::hide_from_taskbar(&window);
     let _ = window.set_always_on_top(true);
     let _ = window.hide();
 }

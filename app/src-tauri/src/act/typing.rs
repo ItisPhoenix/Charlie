@@ -156,7 +156,12 @@ pub(crate) fn type_verified(
         Err(0) => return Err("typing could not start".into()),
         Err(_) => return Ok(format!("Typing stopped partway through {count} characters; check the field before typing again.")),
     }
-    let after = read_after_typing(before.as_deref().unwrap_or(""), text, mode, stop, read);
+    let mut after = read_after_typing(before.as_deref().unwrap_or(""), text, mode, stop, read);
+    // An address bar completes what was typed to an old address and keeps the added part selected: Enter would go there.
+    if mode.is_replace() && after.as_deref().is_some_and(|now| normalized(now).strip_prefix(&normalized(text)).is_some_and(|added| !added.is_empty())) && !stop() {
+        send_keys(&["delete"])?;
+        after = read_after_typing(before.as_deref().unwrap_or(""), text, mode, stop, read);
+    }
     let (Some(before), Some(after)) = (before, after) else {
         return Ok(format!("Typed {count} characters (the field could not be read back, or is too long to check)."));
     };
@@ -291,6 +296,25 @@ mod tests {
             field.borrow().keys,
             vec!["ctrl+a", "delete", "ctrl+end", "ctrl+shift+home", "delete"]
         );
+    }
+
+    #[test]
+    fn an_address_completed_by_the_browser_goes_back_to_what_was_typed() {
+        let field = RefCell::new((String::new(), false));
+        let mut keys = |keys: &[&str]| {
+            if keys == ["delete"] && field.borrow().1 {
+                *field.borrow_mut() = ("https://site.test".into(), false);
+            }
+            Ok(())
+        };
+        let mut read = || Some(field.borrow().0.clone());
+        let mut send = |typed: &str, _slow: bool| {
+            *field.borrow_mut() = (format!("{typed}/results?old+search"), true);
+            Ok(typed.len())
+        };
+        let line = type_verified("https://site.test", TypeMode::Replace, false, true, &|| false, &mut keys, &mut read, &mut send).unwrap();
+        assert_eq!(field.borrow().0, "https://site.test");
+        assert!(line.contains("read back and correct"), "{line}");
     }
 
     #[test]

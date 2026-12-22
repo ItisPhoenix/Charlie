@@ -2,6 +2,7 @@
 /* The notch and island windows are sized to the shape exactly (no transparent margin that would take clicks), so they carry no outer drop shadow. */
 .island {
   --sh: 20px;
+  --hang-r: var(--ink-nR);
   --island-fill: var(--ink-islandBg);
   /* Ambience shows the playing art's colour clearly while the island stays readable in every look. */
   --isl-amb-opacity: var(--ink-amb-opacity);
@@ -14,8 +15,7 @@
   z-index: 2;
   box-sizing: border-box;
   overflow: visible;
-  border-radius: 0 0 var(--ink-nR) var(--ink-nR);
-  background: var(--island-fill);
+  border-radius: 0 0 var(--hang-r) var(--hang-r);
   color: var(--ink-pFg);
   font-family: var(--ink-font);
   font-size: 13px;
@@ -37,55 +37,20 @@ html[data-theme="light"] .island {
 /* Glass lets more of the playing art through. */
 .island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(0, 0, 0, .5); }
 html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; --isl-amb-scrim: rgba(255, 255, 255, .6); }
-/* Shoulders: concave curves joining the screen's top edge to the island's sides (the notch's S curve). Both inherit the body's
-   own fill through --island-fill and are cut by one mask, so light and dark always match. */
-.island::before,
-.island::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  width: calc(var(--sh) * var(--ink-shW));
-  height: calc(var(--sh) * var(--ink-shH));
-  pointer-events: none;
-  background: var(--island-fill);
-  z-index: 0;
-}
-.island::before {
-  left: calc(-1 * var(--sh) * var(--ink-shW));
-  -webkit-mask: var(--ink-shL);
-  mask: var(--ink-shL);
-}
-.island::after {
-  right: calc(-1 * var(--sh) * var(--ink-shW));
-  -webkit-mask: var(--ink-shR);
-  mask: var(--ink-shR);
-}
-.island[data-mode="hidden"]::before,
-.island[data-mode="hidden"]::after { display: none; }
-.island[data-mode="idle"][data-idle="line"] { --sh: 10px; }
+.island::before { background: var(--island-fill); }
+.island[data-mode="hidden"]::before { display: none; }
+.island[data-mode="idle"][data-idle="line"] { --sh: 10px; --hang-r: 6px; }
 
 .island[data-mode="open"] {
-  border-radius: 0 0 var(--ink-pR) var(--ink-pR);
+  --hang-r: var(--ink-pR);
   animation: cdrop var(--ink-drop) var(--ink-ease) backwards;
 }
 .island[data-mode="popup"] { animation: cpop .45s var(--ink-ease) both; }
-.island[data-mode="idle"][data-idle="clock"] { border-radius: 0 0 var(--ink-nR) var(--ink-nR); }
-.island[data-mode="idle"][data-idle="line"] { border-radius: 0 0 6px 6px; }
-.island[data-mode="live"] { border-radius: 0 0 var(--ink-nR) var(--ink-nR); }
 .island[data-mode="hidden"] { opacity: 0; transform: translateX(-50%) scale(0.94); pointer-events: none; }
 .island[data-surface="glass"] {
-  /* A fixed-height sheen shared with the shoulders through --island-fill, so body and shoulders meet without a step. */
   --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);
-  /* No hairline or drop shadow: either could only run along the straight body and would stop at the curved shoulders. */
-  backdrop-filter: var(--ink-glassBlur);
-  -webkit-backdrop-filter: var(--ink-glassBlur);
 }
 .island[data-surface="glass"][data-mode="idle"][data-idle="line"] { --island-fill: var(--ink-glassBg); }
-.island[data-surface="glass"]::before,
-.island[data-surface="glass"]::after {
-  backdrop-filter: var(--ink-glassBlur);
-  -webkit-backdrop-filter: var(--ink-glassBlur);
-}
 .isl-content, .isl-out { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; z-index: 3; }
 .isl-out { pointer-events: none; z-index: 4; }
 .isl-hl {
@@ -253,23 +218,13 @@ html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; 
 }
 .isl-audio-chip svg { flex: none; }
 .isl-audio-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-/* Full-surface ambience: a heavily blurred, scaled cover copy tints the island and both shoulders, with a scrim keeping text readable. */
+/* Full-surface ambience: a heavily blurred, scaled cover copy tints the whole shape, with a scrim keeping text readable. */
 .isl-amb {
-  position: absolute;
-  inset: 0;
   z-index: 1;
-  border-radius: inherit;
   opacity: 0;
-  pointer-events: none;
   transition: opacity 460ms ease;
 }
 .isl-amb.on { opacity: 1; }
-.isl-amb-body { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
-.isl-amb-frame { position: absolute; left: calc(-1 * var(--sh)); top: 0; width: calc(100% + 2 * var(--sh)); height: 100%; }
-/* The tint's shoulder copies use the shoulders' own shape and size, so no tinted crescent shows beside the curve. */
-.isl-amb-sh { position: absolute; left: calc(-1 * var(--sh) * var(--ink-shW)); top: 0; width: calc(100% + 2 * var(--sh) * var(--ink-shW)); height: 100%; }
-.isl-amb-l { -webkit-mask: var(--ink-shL); mask: var(--ink-shL); -webkit-mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); -webkit-mask-position: left top; mask-position: left top; }
-.isl-amb-r { -webkit-mask: var(--ink-shR); mask: var(--ink-shR); -webkit-mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); mask-size: calc(var(--sh) * var(--ink-shW)) calc(var(--sh) * var(--ink-shH)); -webkit-mask-position: right top; mask-position: right top; }
 .isl-amb-art {
   position: absolute;
   inset: -120px;

@@ -86,6 +86,8 @@ pub struct UiPrefs {
     pub real3d: bool,
     /// Settings → Island: show blurred cover art behind the island while media plays.
     pub ambient_art: bool,
+    /// Settings → Island: show the comet and control light in screen recordings (overlays only).
+    pub show_in_recordings: bool,
     /// Last dragged top-left of the floating Live controls pill, in physical pixels.
     pub live_pill_pos: Option<(i32, i32)>,
     /// Always listening was stopped by the user; stays stopped until started again.
@@ -109,6 +111,7 @@ struct StoredUiPrefs {
     glass_notch: bool,
     real3d: bool,
     ambient_art: bool,
+    show_in_recordings: bool,
     live_pill_pos: Option<(i32, i32)>,
     #[serde(alias = "listening_stopped")]
     listening_stopped: bool,
@@ -129,6 +132,7 @@ impl Default for StoredUiPrefs {
             glass_notch: false,
             real3d: true,
             ambient_art: true,
+            show_in_recordings: false,
             live_pill_pos: None,
             listening_stopped: false,
         }
@@ -154,6 +158,7 @@ impl From<StoredUiPrefs> for UiPrefs {
             glass_notch: stored.glass_notch,
             real3d: stored.real3d,
             ambient_art: stored.ambient_art,
+            show_in_recordings: stored.show_in_recordings,
             live_pill_pos: stored.live_pill_pos,
             listening_stopped: stored.listening_stopped,
         }
@@ -174,6 +179,7 @@ impl Default for UiPrefs {
             glass_notch: false,
             real3d: true,
             ambient_art: true,
+            show_in_recordings: false,
             live_pill_pos: None,
             listening_stopped: false,
         }
@@ -188,7 +194,7 @@ pub fn start(app: &AppHandle) {
     crate::platform::screen_capture::exclude_window_from_capture(&window);
     // A missing notch must not stop the rest of Charlie from starting. It never activates on a click; only Settings takes the keyboard.
     set_no_activate(&window, true);
-    let _ = window.set_skip_taskbar(true);
+    crate::companion::hide_from_taskbar(&window);
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         crate::platform::foreground::set_notch_window(hwnd.0 as isize);
@@ -342,13 +348,18 @@ pub(crate) fn debug_boxes_enabled() -> bool {
 
 /// Writes shared prefs and applies the side effects every save needs.
 pub(crate) fn save_prefs(app: &AppHandle, prefs: &UiPrefs) -> Result<(), String> {
-    let real3d_changed = load_prefs(app).real3d != prefs.real3d;
+    let previous = load_prefs(app);
+    let real3d_changed = previous.real3d != prefs.real3d;
+    let recordings_changed = previous.show_in_recordings != prefs.show_in_recordings;
     let path = crate::brain::data_dir(app)?.join(PREFS_FILE);
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     crate::platform::keystore::atomic_write(&path, &bytes).map_err(|e| format!("{e:?}"))?;
     DEBUG_BOXES.store(prefs.debug_boxes, Ordering::Release);
     if !prefs.rewind {
         crate::rewind::forget(app);
+    }
+    if recordings_changed {
+        crate::companion::apply_show_in_recordings(app, prefs.show_in_recordings);
     }
     // Every window reads the same choices, so a change applies at once in the overlays and the notch.
     app.emit("ui://prefs", prefs).map_err(|e| e.to_string())?;
@@ -416,6 +427,7 @@ mod tests {
                 glass_notch: false,
                 real3d: true,
                 ambient_art: true,
+                show_in_recordings: false,
                 live_pill_pos: None,
                 listening_stopped: false,
             }
@@ -495,6 +507,17 @@ mod tests {
         assert_eq!(saved["ambientArt"], serde_json::json!(false));
         let parsed: UiPrefs = serde_json::from_str(r#"{"ambientArt":false}"#).unwrap();
         assert!(!parsed.ambient_art);
+    }
+
+    #[test]
+    fn show_in_recordings_defaults_off_and_round_trips() {
+        assert!(!UiPrefs::default().show_in_recordings);
+        let missing: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!missing.show_in_recordings);
+        let saved = serde_json::to_value(UiPrefs { show_in_recordings: true, ..UiPrefs::default() }).unwrap();
+        assert_eq!(saved["showInRecordings"], serde_json::json!(true));
+        let parsed: UiPrefs = serde_json::from_str(r#"{"showInRecordings":true}"#).unwrap();
+        assert!(parsed.show_in_recordings);
     }
 
     #[test]

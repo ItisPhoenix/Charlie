@@ -359,6 +359,39 @@ fn stream_step_allowed(step: &Value) -> bool {
     true
 }
 
+/// Drops `open` clauses for unknown installed apps and `focus` clauses with no matching window or tab,
+/// caching each verdict per clause key for the current utterance.
+pub(super) fn filter_known_targets(
+    clauses: Vec<(String, Value)>,
+    items: &[StreamItem],
+    cache: &mut HashMap<String, bool>,
+    mut app_known: impl FnMut(&str) -> bool,
+    mut window_known: impl FnMut(&str) -> bool,
+) -> Vec<(String, Value)> {
+    clauses
+        .into_iter()
+        .filter(|(key, step)| {
+            if let Some(&allowed) = cache.get(key) {
+                return allowed;
+            }
+            let allowed = match step["action"].as_str() {
+                Some("open") => step["app"].as_str().is_some_and(&mut app_known),
+                Some("focus") => step["window"].as_str().is_some_and(|query| {
+                    let tab_hit = crate::act::unique_folded_match(
+                        items.iter().filter(|item| item.role == "tab").map(|item| item.name.as_str()),
+                        query,
+                    )
+                    .is_some();
+                    tab_hit || window_known(query)
+                }),
+                _ => true,
+            };
+            cache.insert(key.clone(), allowed);
+            allowed
+        })
+        .collect()
+}
+
 /// Steps already sent from the running transcript: one clause runs once, and a repeated clause
 /// later in the same request runs once more per occurrence.
 #[derive(Default)]
@@ -384,30 +417,21 @@ impl StreamDispatch {
     }
 }
 
-/// The parts of a request with three or more commands, in order, for the pill to-do list; empty otherwise.
-pub(super) fn request_parts(text: &str) -> Vec<String> {
-    let parts: Vec<String> = split_clauses(text, true)
+/// True when every non-empty clause of the settled utterance produced at least one early-lane step.
+pub(super) fn covers_all(text: &str, clauses: &[(String, Value)]) -> bool {
+    let raw_clauses: Vec<String> = split_clauses(text, true)
         .into_iter()
-        .map(|(clause, _)| strip_filler(clause.trim()).to_string())
-        .filter(|clause| starts_imperative(clause))
-        .map(|clause| as_progress(&clause))
+        .map(|(clause, _)| strip_filler(clause.trim()).to_ascii_lowercase())
+        .filter(|clause| !clause.is_empty())
         .collect();
-    if parts.len() >= 3 { parts } else { Vec::new() }
-}
-
-/// "open YouTube on Brave" → "Opening YouTube on Brave": a to-do item reads as what Charlie is doing.
-fn as_progress(clause: &str) -> String {
-    let (verb, rest) = clause.split_once(' ').unwrap_or((clause, ""));
-    let lower = verb.to_ascii_lowercase();
-    let gerund = match lower.as_str() {
-        "back" | "next" | "volume" => lower.clone(),
-        "stop" | "tap" | "snap" => format!("{lower}{}ing", &lower[lower.len() - 1..]),
-        word if word.ends_with('e') && !word.ends_with("ee") => format!("{}ing", &word[..word.len() - 1]),
-        word => format!("{word}ing"),
-    };
-    let mut chars = gerund.chars();
-    let capital = chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default();
-    if rest.is_empty() { capital } else { format!("{capital} {rest}") }
+    if raw_clauses.is_empty() {
+        return false;
+    }
+    raw_clauses.iter().all(|raw| {
+        clauses.iter().any(|(key, _)| {
+            key == raw || key.strip_prefix(raw.as_str()).is_some_and(|rest| rest.starts_with('#'))
+        })
+    })
 }
 
 /// Log reason for an early-lane dispatch: timing and count only, never the spoken text.
@@ -748,22 +772,24 @@ mod tests {
     }
 
     #[test]
-    fn multi_part_requests_become_ordered_to_do_items() {
-        assert_eq!(
-            request_parts("open Brave and open YouTube on Brave and search for my favorite artist and play the second video"),
-            vec![
-                "Opening Brave".to_string(),
-                "Opening YouTube on Brave".to_string(),
-                "Searching for my favorite artist".to_string(),
-                "Playing the second video".to_string()
-            ]
+    fn covers_all_requires_every_clause_to_produce_a_step() {
+        let one = fast_spoken_clauses("open Notepad", true, false, &[]);
+        assert!(covers_all("open Notepad", &one));
+        assert!(!covers_all("", &one));
+        assert!(!covers_all("open Notepad", &[]));
+
+        let only_first = vec![("open chrome".to_string(), json!({ "action": "open", "app": "Chrome" }))];
+        assert!(
+            !covers_all("open Chrome and search for cats", &only_first),
+            "only one of two clauses produced a step"
         );
-        assert_eq!(as_progress("close it"), "Closing it");
-        assert_eq!(as_progress("stop the music"), "Stopping the music");
-        assert_eq!(as_progress("go back"), "Going back");
-        assert_eq!(request_parts("open YouTube, play the video, then pause it").len(), 3);
-        assert!(request_parts("close this tab and switch to the first tab").is_empty(), "two quick commands need no list");
-        assert!(request_parts("what is playing and who sings it").is_empty(), "questions are not commands");
+
+        let both = vec![
+            ("open chrome".to_string(), json!({ "action": "open", "app": "Chrome" })),
+            ("search for cats#0".to_string(), json!({ "action": "type", "id": 1, "name": "Search", "text": "cats" })),
+            ("search for cats#1".to_string(), json!({ "action": "key", "keys": ["enter"] })),
+        ];
+        assert!(covers_all("open Chrome and search for cats", &both));
     }
 
     #[test]
@@ -778,6 +804,35 @@ mod tests {
         assert!(page_search_steps("search for Seedhe Maut", &only_address_bar).is_none(), "no page box: Live decides");
         let two_boxes = vec![item(1, "edit", "Search mail"), item(2, "edit", "Search contacts")];
         assert!(page_search_steps("search for Ravi", &two_boxes).is_none(), "ambiguous boxes: Live decides");
+    }
+
+    #[test]
+    fn filter_known_targets_drops_unknown_apps_and_windows_and_caches() {
+        let items = stream_items();
+        let mut cache = HashMap::new();
+        let mut app_checks = 0usize;
+        let clauses = vec![
+            ("open mystery".to_string(), json!({ "action": "open", "app": "Mystery" })),
+            ("open notepad".to_string(), json!({ "action": "open", "app": "Notepad" })),
+            ("focus inbox".to_string(), json!({ "action": "focus", "window": "Inbox settings" })),
+            ("focus missing".to_string(), json!({ "action": "focus", "window": "NoSuchWindow" })),
+            ("scroll down".to_string(), json!({ "action": "scroll", "direction": "down", "amount": 5 })),
+        ];
+        let kept = filter_known_targets(
+            clauses.clone(),
+            &items,
+            &mut cache,
+            |app| {
+                app_checks += 1;
+                app.eq_ignore_ascii_case("Notepad")
+            },
+            |_win| false,
+        );
+        let keys: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["open notepad", "focus inbox", "scroll down"]);
+        assert_eq!(app_checks, 2);
+
+        let _ = filter_known_targets(clauses, &items, &mut cache, |_| panic!("must use cache"), |_| panic!("must use cache"));
     }
 
     #[test]

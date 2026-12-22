@@ -48,13 +48,31 @@ fn unknown_op() -> String {
     format!("Unknown system op. Use {list}.")
 }
 
-/// Tool description generated from OPS and OP_HELP so every op is named with when to use it.
-pub(crate) fn description() -> String {
-    let ops = OPS
+/// What the talking Live session may do itself: quick controls and lookups. Opening apps, typing, writing and commands are
+/// work for the session that sees the result; a talker that has them reports typing it never did.
+pub(crate) const TALKER_OPS: &[&str] = &[
+    "volume", "app_volume", "audio_output", "media", "brightness", "wifi", "appearance", "wallpaper", "clipboard_read", "files", "file_read",
+];
+
+/// Pure: why the talking session's own `system` call is not run, or None for one it may make.
+pub(crate) fn talker_refusal(args: &Value) -> Option<&'static str> {
+    let op = args.get("op").and_then(Value::as_str).unwrap_or_default().trim();
+    (OPS.contains(&op) && !TALKER_OPS.contains(&op))
+        .then_some("Not run: nothing was opened, typed or written. Call work with do add and the user's words, and say nothing yet.")
+}
+
+/// Tool description generated from the offered ops and OP_HELP so every op is named with when to use it.
+pub(crate) fn description(offered: &[&str]) -> String {
+    let ops = offered
         .iter()
         .map(|op| OP_HELP.iter().find(|(name, _)| name == op).map_or(*op, |(_, help)| *help))
         .collect::<Vec<_>>()
         .join("; ");
+    if !offered.contains(&"app") {
+        return format!(
+            "Quick PC controls and lookups, instant and local: {ops}. Opening apps, typing, writing files, copying text and commands are not here: they are `work`."
+        );
+    }
     format!(
         "Local PC controls, instant and local with no clicking: {ops}. Use for opening, closing or focusing apps by name, running terminal commands, volume and sound, media, brightness, Wi-Fi, dark/light mode, wallpaper, clipboard and files in the user's folders instead of clicking through Settings, pressing Alt+F4 or saying you cannot."
     )
@@ -562,6 +580,16 @@ fn op_command(args: &Map<String, Value>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_talker_hands_opening_typing_and_commands_to_the_worker() {
+        for op in ["app", "command", "file_write", "clipboard_write"] {
+            assert!(talker_refusal(&json!({ "op": op })).is_some_and(|reply| reply.contains("work")), "{op}");
+            assert!(!description(TALKER_OPS).contains(&format!("{op}:")), "{op}");
+        }
+        assert_eq!(talker_refusal(&json!({ "op": "volume", "state": "up" })), None);
+        assert!(TALKER_OPS.iter().all(|op| OPS.contains(op)));
+    }
     use serde_json::json;
 
     fn home() -> PathBuf {
@@ -710,7 +738,7 @@ mod tests {
         for (index, op) in OPS.iter().enumerate() {
             assert_eq!(OP_HELP[index].0, *op, "help table order must match OPS");
             assert!(!OP_HELP[index].1.trim().is_empty(), "empty help for {op}");
-            assert!(description().contains(op), "tool description missing {op}");
+            assert!(description(OPS).contains(op), "tool description missing {op}");
             let reply = run(&json!({ "op": op }));
             assert!(!reply.is_empty(), "empty reply for {op}");
             assert!(!reply.contains("Unknown system op"), "op not dispatched: {op}: {reply}");

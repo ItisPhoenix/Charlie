@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "../ui/theme.css";
 import "../island/island.css";
@@ -12,6 +12,8 @@ import { rewindCardView, pillView, type PillRender } from "../notch/pills";
 import type { NotchState, RewindEntry } from "../notch/model";
 import { livePillHtml, type Job, type LiveListenState, type LivePillStatus } from "../livepill/model";
 import { Onboarding } from "../onboarding/Onboarding";
+import { Comet } from "../companion/comet";
+import { ControlLight } from "../companion/control";
 import { OVERLAY_STYLE } from "../companion/overlay";
 import { Settings } from "../settings/Settings";
 import type { PageId } from "../settings/settingsModel";
@@ -351,8 +353,8 @@ function PillsScene() {
           <figure className="pv-pill-figure" key={item.cap}>
             <div className="pv-pill-wrap" style={{ width: item.w }}>
               <div className="notch pv-pill-notch" data-kind={item.kind} data-surface={surface} data-ambient={ambientEnabled && item.kind !== "hand" ? "on" : "off"} style={{ width: item.w, height: item.h }}>
+                {ambientEnabled && <div style={{ display: "contents" }} dangerouslySetInnerHTML={{ __html: ambientTintHtml(true) }} />}
                 <div className="notch-surface">
-                  {ambientEnabled && item.kind !== "hand" && <div dangerouslySetInnerHTML={{ __html: ambientTintHtml(true) }} />}
                   <div className="notch-pill" dangerouslySetInnerHTML={{ __html: item.render.html }} />
                 </div>
               </div>
@@ -510,6 +512,157 @@ function OverlayScene() {
   );
 }
 
+const CONTROL_ACTIONS = ["click", "type", "scroll", "drag", "open", "wait", "hand", "end"] as const;
+type ControlAction = (typeof CONTROL_ACTIONS)[number];
+
+function ControlPane({ dark, action, frozen }: { dark: boolean; action: ControlAction; frozen: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const edgeRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const edge = edgeRef.current;
+    if (!canvas || !edge) return;
+    const g = canvas.getContext("2d");
+    if (!g) return;
+
+    const width = 520;
+    const height = 380;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const comet = new Comet();
+    const control = new ControlLight();
+    const pointer = { x: 260, y: 185 };
+    const rest = { x: pointer.x + 22, y: pointer.y + 18 };
+    comet.follow(rest.x, rest.y, true);
+    control.setPointer(pointer.x, pointer.y);
+    control.setRest(rest.x, rest.y);
+
+    const t0 = performance.now();
+    const applyAction = (now: number): void => {
+      if (action === "end") {
+        control.handle({ kind: "start", action: "click" }, now - 1000);
+        control.handle({ kind: "end" }, now - (frozen ? 500 : 0));
+        comet.setState("idle", now);
+      } else if (action === "hand") {
+        control.handle({ kind: "hand" }, now - 600);
+        comet.setState("hand", now);
+      } else if (action === "drag") {
+        control.handle({ kind: "start", action: "drag" }, now - 600);
+        control.setPointer(150, 140);
+        control.handle({ kind: "hold" }, now - 500);
+        control.setPointer(pointer.x, pointer.y, now);
+        comet.setState("act", now);
+      } else if (action === "click") {
+        control.handle({ kind: "start", action: "click" }, now - 600);
+        control.handle({ kind: "press" }, now - 140);
+        comet.setState("act", now);
+      } else {
+        control.handle({ kind: "start", action }, now - 600);
+        comet.setState("act", now);
+      }
+    };
+
+    applyAction(t0);
+
+    const renderFrame = (now: number): void => {
+      control.update(now);
+      comet.opacity = control.cometOpacity(now);
+      comet.update(now);
+      const showEdge = control.active;
+      edge.classList.toggle("on", showEdge);
+      if (showEdge) {
+        const [a, b] = control.colors(now);
+        edge.style.setProperty("--edge-a", a.replace(/^rgb\((.+)\)$/, "rgba($1,0.35)"));
+        edge.style.setProperty("--edge-b", b.replace(/^rgb\((.+)\)$/, "rgba($1,0.35)"));
+      }
+      g.clearRect(0, 0, width, height);
+      control.draw(g, now);
+      comet.draw(g, now);
+    };
+
+    if (frozen) {
+      renderFrame(t0 + 60);
+      return;
+    }
+
+    let raf = 0;
+    const loop = (now: number): void => {
+      raf = requestAnimationFrame(loop);
+      renderFrame(now);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [action, frozen]);
+
+  const bg = dark ? "#18181a" : "#f6f3ec";
+  const fg = dark ? "#f4f1ea" : "#1a1a1a";
+  const muted = dark ? "#8a877f" : "#67635b";
+  const cardBg = dark ? "#222226" : "#ece8de";
+
+  return (
+    <div style={{ position: "relative", width: 520, height: 380, borderRadius: 14, overflow: "hidden", background: bg, color: fg, border: `1px solid ${dark ? "#303036" : "#dad4c7"}` }}>
+      <div style={{ padding: 28, display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ fontSize: 18, fontWeight: 600 }}>{dark ? "Dark sample page" : "Light sample page"}</div>
+        <div style={{ fontSize: 13, color: muted, maxWidth: 340 }}>Charlie shows control state with colour and soft radial light instead of boxes or outlines.</div>
+        <div style={{ display: "flex", gap: 10, marginTop: 8 }}>
+          <span style={{ padding: "8px 14px", borderRadius: 8, background: cardBg, fontSize: 13 }}>Save changes</span>
+          <span style={{ padding: "8px 14px", borderRadius: 8, background: cardBg, fontSize: 13 }}>Cancel</span>
+        </div>
+        <div style={{ marginTop: 64, padding: 14, borderRadius: 10, background: cardBg, fontSize: 12.5, color: muted }}>
+          Pointer target stays legible through the transparent centre of the light.
+        </div>
+      </div>
+      <div ref={edgeRef} className="edge-light" style={{ position: "absolute", inset: 0 }} aria-hidden="true" />
+      <canvas ref={canvasRef} style={{ position: "absolute", inset: 0, pointerEvents: "none" }} />
+    </div>
+  );
+}
+
+function ControlScene() {
+  const auto = params.get("auto");
+  const validAuto = auto && CONTROL_ACTIONS.includes(auto as ControlAction) ? (auto as ControlAction) : null;
+  const [action, setAction] = useState<ControlAction>(validAuto ?? "click");
+  const frozen = validAuto !== null;
+
+  return (
+    <Stage minHeight={520}>
+      <style>{OVERLAY_STYLE}</style>
+      <div style={{ display: "flex", flexDirection: "column", gap: 18, padding: 24, alignItems: "center" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
+          {CONTROL_ACTIONS.map((item) => (
+            <button
+              key={item}
+              type="button"
+              onClick={() => setAction(item)}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 8,
+                border: "1px solid var(--ink-hair)",
+                background: action === item ? "var(--ink-bBg)" : "var(--ink-islandBg)",
+                color: action === item ? "var(--ink-bFg)" : "var(--ink-pFg)",
+                font: "500 12.5px/1.2 var(--ink-font)",
+                cursor: "pointer",
+              }}
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 20, justifyContent: "center" }}>
+          <ControlPane dark action={action} frozen={frozen} />
+          <ControlPane dark={false} action={action} frozen={frozen} />
+        </div>
+      </div>
+    </Stage>
+  );
+}
+
 function Scene() {
   if (scr === "settings") return <SettingsScene />;
   if (scr === "welcome") return <WelcomeScene />;
@@ -518,6 +671,7 @@ function Scene() {
   if (scr === "pill") return <PillsScene />;
   if (scr === "livepill") return <LivepillScene />;
   if (scr === "overlay") return <OverlayScene />;
+  if (scr === "control") return <ControlScene />;
   return <ChatScene />;
 }
 

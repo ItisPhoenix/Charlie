@@ -169,7 +169,7 @@ pub(crate) fn rank_skills(scope: &str, goal: Option<&str>, skills: Vec<SkillView
     let query = goal.map(normalize_goal).unwrap_or_default();
     let mut scored: Vec<(f32, SkillView)> = skills
         .into_iter()
-        .filter(|skill| normalize_scope(&skill.scope) == scope && !skill.stale && !skill.steps.is_empty() && !skill_is_sensitive(skill))
+        .filter(|skill| normalize_scope(&skill.scope) == scope && !skill.stale && skill.successes > 0 && !skill.steps.is_empty() && skill.steps.iter().all(|step| reusable_step(step).as_ref() == Some(step)) && !skill_is_sensitive(skill))
         .filter_map(|skill| {
             let steps = valid_skill_steps(&skill.steps)?;
             if steps.is_empty() {
@@ -231,12 +231,29 @@ pub(crate) fn skills_for_current(goal: Option<&str>) -> String {
     skills_context(&scope, goal)
 }
 
+/// Pure: a step as it can be done again another day. List numbers change with every reading of the screen, and a bare point
+/// means nothing on another page, so a step needs a name to stay.
+fn reusable_step(step: &Value) -> Option<Value> {
+    let mut step = step.clone();
+    let fields = step.as_object_mut()?;
+    let points = ["id", "x", "y", "at"].iter().any(|key| fields.contains_key(*key));
+    let named = fields.get("name").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty());
+    if points && !named {
+        return None;
+    }
+    for key in ["id", "x", "y", "at"] {
+        fields.remove(key);
+    }
+    Some(step)
+}
+
 fn effective_steps(steps: &[Value]) -> Result<Option<Vec<Value>>, String> {
     let kept: Vec<Value> = steps
         .iter()
         .filter(|step| !matches!(step.get("action").and_then(Value::as_str), Some("look" | "photo" | "learn" | "assist" | "system")))
-        .cloned()
-        .collect();
+        .map(reusable_step)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     if kept.is_empty() {
         return Ok(None);
     }
@@ -441,6 +458,16 @@ mod tests {
         let rendered = render_skills("board.test", &[skill(2, "board.test", "erase the whole whiteboard", 90)]);
         assert!(rendered.starts_with("Learned in board.test: erase the whole whiteboard -> "), "{rendered}");
         assert!(rendered.contains("\"action\":\"click\""), "{rendered}");
+    }
+
+    #[test]
+    fn a_how_to_keeps_names_and_drops_list_numbers_and_one_made_of_bare_points_is_not_kept() {
+        let kept = effective_steps(&[json!({ "action": "click", "id": 19, "name": "Search" }), json!({ "action": "key", "keys": ["enter"] })]).unwrap().unwrap();
+        assert_eq!((kept.len(), &kept[0]["name"], kept[0].get("id")), (2, &json!("Search"), None));
+        assert_eq!(effective_steps(&[json!({ "action": "key", "keys": ["enter"] }), json!({ "action": "click", "x": 250, "y": 300, "target": "thumbnail" })]).unwrap(), None);
+        let mut old = skill(1, "site.test", "click on the live stream", 10);
+        old.steps = vec![json!({ "action": "click", "id": 19, "name": "(656) YouTube" })];
+        assert!(rank_skills("site.test", Some("click on the live stream"), vec![old], 3).is_empty(), "one saved with a list number is not offered");
     }
 
     #[test]

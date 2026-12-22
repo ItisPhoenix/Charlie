@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { COMET_BASE_SCALE, CURSOR_VERTICES, Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
+import { COMET_BASE_SCALE, restBeside, restSide, REST_HYSTERESIS, CURSOR_VERTICES, Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
+import {
+  ControlLight,
+  LIGHT_FADE_IN_MS,
+  LIGHT_FADE_OUT_MS,
+  PRESS_BLOOM_MS,
+  PRESS_CONTRACT_MS,
+  RELEASE_MS,
+  WATCHDOG_MS,
+  WATCHDOG_WATCH_MS,
+  actionColors,
+  isWatchAction,
+} from "../src/companion/control";
 import { debugBoxesEnabled, debugSourceColor, drawDebugBoxes } from "../src/companion/debugBoxes";
 import { lassoRegion } from "../src/companion/lasso";
-import { AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
+import { ACTION_COLORS, AURORA, Blend, BLEND_MS, HAND, INK, PALETTE, POINTER_FILL, POINTER_OUTLINE, STATE_COLORS, SUPPORT, nextIndex } from "../src/companion/palette";
 import { DEFAULT_PREFS } from "../src/notch/model";
 
 describe("comet palette", () => {
@@ -212,8 +224,8 @@ describe("speech failure", () => {
   });
 });
 
-describe("comet on the pointer", () => {
-  it("snaps directly to the Windows pointer tip with no easing and keeps the trail setting", () => {
+describe("comet beside the pointer", () => {
+  it("moves with no easing and keeps the trail setting", () => {
     const comet = new Comet();
     comet.follow(100, 100, true);
     expect([comet.x, comet.y]).toEqual([100, 100]);
@@ -232,12 +244,181 @@ describe("comet on the pointer", () => {
     expect(noTrail.animating(performance.now())).toBe(false);
   });
 
-  it("uses a larger symmetric arrow silhouette with tip at the origin", () => {
-    expect(COMET_BASE_SCALE).toBeCloseTo(2.1, 2);
+  it("rests clear of the Windows pointer and inside the screen in all four corners with hysteresis", () => {
+    const view = { width: 1920, height: 1080 };
+    const corners = [
+      { x: 0, y: 0 },
+      { x: 1919, y: 0 },
+      { x: 0, y: 1079 },
+      { x: 1919, y: 1079 },
+      { x: 1920, y: 1080 },
+      { x: 900, y: 500 },
+      { x: 1919, y: 500 },
+      { x: 900, y: 1079 },
+    ];
+    for (const pointer of corners) {
+      const rest = restBeside(pointer, view);
+      const box = CURSOR_VERTICES.map(([x, y]) => [rest.x + x * COMET_BASE_SCALE, rest.y + y * COMET_BASE_SCALE]);
+      for (const [x, y] of box) {
+        expect(x >= 0 && x <= view.width && y >= 0 && y <= view.height, `${pointer.x},${pointer.y}`).toBe(true);
+        // The point being clicked is never covered.
+        expect(Math.hypot(x - pointer.x, y - pointer.y)).toBeGreaterThan(8);
+      }
+    }
+
+    // Hysteresis prevents flickering near the right/bottom flip threshold.
+    const edgeX = view.width - 22 - 24;
+    const flipped = restSide({ x: edgeX + 1, y: 200 }, view, { left: false, up: false });
+    expect(flipped.left).toBe(true);
+    const stayedFlipped = restSide({ x: edgeX - (REST_HYSTERESIS - 2), y: 200 }, view, flipped);
+    expect(stayedFlipped.left).toBe(true);
+    const flippedBack = restSide({ x: edgeX - REST_HYSTERESIS - 1, y: 200 }, view, flipped);
+    expect(flippedBack.left).toBe(false);
+  });
+
+  it("uses a small symmetric arrow silhouette with tip at the origin", () => {
+    expect(COMET_BASE_SCALE).toBeLessThan(1.5);
     const [tip, leftWing, _notch, rightWing] = CURSOR_VERTICES;
     expect(tip).toEqual([0, 0]);
     const leftLen = Math.hypot(leftWing[0] - tip[0], leftWing[1] - tip[1]);
     const rightLen = Math.hypot(rightWing[0] - tip[0], rightWing[1] - tip[1]);
     expect(leftLen).toBeCloseTo(rightLen, 1);
+  });
+});
+
+function mockCanvas(): { ctx: CanvasRenderingContext2D; gradients: number; strokes: number } {
+  const stats = { gradients: 0, strokes: 0 };
+  const grad = { addColorStop: () => undefined };
+  const target: Record<string, unknown> = {
+    createRadialGradient: () => {
+      stats.gradients += 1;
+      return grad;
+    },
+    createLinearGradient: () => {
+      stats.gradients += 1;
+      return grad;
+    },
+    stroke: () => {
+      stats.strokes += 1;
+    },
+  };
+  const ctx = new Proxy(target, {
+    get(object, prop) {
+      if (typeof prop === "string" && prop in object) return object[prop];
+      return () => undefined;
+    },
+    set(object, prop, value) {
+      if (typeof prop === "string") object[prop] = value;
+      return true;
+    },
+  }) as unknown as CanvasRenderingContext2D;
+  return { ctx, get gradients() { return stats.gradients; }, get strokes() { return stats.strokes; } };
+}
+
+describe("control light", () => {
+  it("maps actions to colour pairs and defaults unknown actions to pressing", () => {
+    expect(actionColors("click")).toEqual(ACTION_COLORS.press);
+    expect(actionColors("double_click")).toEqual(ACTION_COLORS.press);
+    expect(actionColors("right_click")).toEqual(ACTION_COLORS.press);
+    expect(actionColors("type")).toEqual(ACTION_COLORS.type);
+    expect(actionColors("key")).toEqual(ACTION_COLORS.type);
+    expect(actionColors("press")).toEqual(ACTION_COLORS.type);
+    for (const move of ["scroll", "drag", "resize", "move", "snap"]) {
+      expect(actionColors(move), move).toEqual(ACTION_COLORS.move);
+    }
+    for (const open of ["open", "focus", "switch"]) {
+      expect(actionColors(open), open).toEqual(ACTION_COLORS.open);
+    }
+    for (const look of ["look", "photo", "wait", "track", "repeat"]) {
+      expect(actionColors(look), look).toEqual(ACTION_COLORS.look);
+    }
+    expect(actionColors("hand")).toEqual(HAND);
+    expect(actionColors("unknown_action")).toEqual(ACTION_COLORS.press);
+    expect(isWatchAction("wait")).toBe(true);
+    expect(isWatchAction("track")).toBe(true);
+    expect(isWatchAction("repeat")).toBe(true);
+    expect(isWatchAction("click")).toBe(false);
+  });
+
+  it("handles start, press, hold, release and end timeline cleanly", () => {
+    const light = new ControlLight();
+    light.setPointer(200, 150, 0);
+    light.setRest(222, 168);
+    expect(light.active).toBe(false);
+    expect(light.animating(0)).toBe(false);
+    expect(light.cometOpacity(0)).toBe(1);
+
+    light.handle({ kind: "start", action: "drag" }, 100);
+    expect(light.active).toBe(true);
+    expect(light.cometOpacity(100)).toBeCloseTo(1, 3);
+    expect(light.cometOpacity(100 + LIGHT_FADE_IN_MS)).toBeCloseTo(0, 3);
+    light.update(100 + LIGHT_FADE_IN_MS);
+
+    light.handle({ kind: "press" }, 300);
+    expect(light.animating(300 + PRESS_CONTRACT_MS + 10)).toBe(true);
+    expect(light.animating(300 + PRESS_CONTRACT_MS + PRESS_BLOOM_MS - 10)).toBe(true);
+
+    light.handle({ kind: "hold" }, 400);
+    light.setPointer(320, 210, 450);
+    expect(light.animating(500)).toBe(true);
+
+    light.handle({ kind: "release" }, 600);
+    expect(light.animating(600 + RELEASE_MS - 10)).toBe(true);
+
+    light.handle({ kind: "end" }, 900);
+    expect(light.active).toBe(false);
+    expect(light.cometOpacity(900)).toBeCloseTo(0, 3);
+    expect(light.cometOpacity(900 + LIGHT_FADE_OUT_MS)).toBeCloseTo(1, 3);
+    light.update(900 + LIGHT_FADE_OUT_MS);
+    expect(light.animating(900 + LIGHT_FADE_OUT_MS + 10)).toBe(false);
+  });
+
+  it("ends automatically on watchdog timeout", () => {
+    const light = new ControlLight();
+    light.handle({ kind: "start", action: "click" }, 0);
+    light.update(LIGHT_FADE_IN_MS);
+    expect(light.update(WATCHDOG_MS - 1)).toBe(false);
+    expect(light.active).toBe(true);
+    expect(light.update(WATCHDOG_MS)).toBe(true);
+    expect(light.active).toBe(false);
+
+    const watch = new ControlLight();
+    watch.handle({ kind: "start", action: "wait" }, 0);
+    watch.update(LIGHT_FADE_IN_MS);
+    expect(watch.update(WATCHDOG_MS + 1000)).toBe(false);
+    expect(watch.active).toBe(true);
+    expect(watch.update(WATCHDOG_WATCH_MS)).toBe(true);
+    expect(watch.active).toBe(false);
+
+    const hand = new ControlLight();
+    hand.handle({ kind: "hand" }, 0);
+    hand.update(LIGHT_FADE_IN_MS);
+    expect(hand.update(WATCHDOG_WATCH_MS * 2)).toBe(false);
+    expect(hand.active).toBe(true);
+  });
+
+  it("stays still during wait/track/repeat and hides completely when visible in recordings", () => {
+    const light = new ControlLight();
+    light.handle({ kind: "start", action: "wait" }, 0);
+    light.update(1000);
+    expect(light.animating(1000)).toBe(false);
+
+    const visible = mockCanvas();
+    light.draw(visible.ctx, 1000);
+    expect(visible.gradients).toBeGreaterThan(0);
+    expect(visible.strokes).toBe(0);
+
+    light.setShowInRecordings(true);
+    const hidden = mockCanvas();
+    light.draw(hidden.ctx, 1000);
+    expect(hidden.gradients).toBe(0);
+  });
+
+  it("respects prefers-reduced-motion", () => {
+    const light = new ControlLight();
+    light.setReducedMotion(true);
+    light.handle({ kind: "start", action: "click" }, 0);
+    light.update(1000);
+    expect(light.animating(1000)).toBe(false);
   });
 });

@@ -79,7 +79,7 @@ fn owner_target_uses_the_fresh_push_to_talk_pin_first() {
 fn continuous_smoke() {
     use futures_util::{SinkExt, StreamExt};
     let dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app");
-    let sealed = std::fs::read(dir.join("brain.key")).unwrap();
+    let sealed = std::fs::read(dir.join("live.key")).unwrap();
     let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let model = std::env::var("CHARLIE_LIVE_MODEL").unwrap_or_else(|_| "gemini-4-live".into());
@@ -89,7 +89,7 @@ fn continuous_smoke() {
     let runs: usize = std::env::var("CHARLIE_LIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     runtime.block_on(async {
         for run in 1..=runs {
-            let warm = open_warm(&key, &model, None, true, &LiveOptions::default()).await.unwrap();
+            let warm = open_warm(&key, &model, None, true, &LiveOptions::default(), setup::Role::Talker).await.unwrap();
             let Warm { ws, speaker, .. } = warm;
             let queue = speaker.queue.clone();
             let (mut sink, mut stream) = ws.split();
@@ -142,6 +142,12 @@ fn continuous_smoke() {
                     panic!("continuous error frame: {error}");
                 }
                 let content = &frame["serverContent"];
+                // Shows whether the user's words arrive while they speak or in one lump after they stop.
+                for field in ["interimInputTranscription", "inputTranscription"] {
+                    if let Some(text) = content[field]["text"].as_str() {
+                        println!("{field} at {} ms, speech over {}: {text:?}", started.elapsed().as_millis(), crate::lock_recovering(&speech_end).is_some());
+                    }
+                }
                 if let Some(parts) = content["modelTurn"]["parts"].as_array() {
                     for part in parts {
                         if let Some(data) = part["inlineData"]["data"].as_str() {
@@ -190,6 +196,7 @@ fn live_task_panic_clears_handle() {
         session,
         stop: Arc::new(AtomicBool::new(false)),
         interrupt: Arc::new(AtomicBool::new(false)),
+        hush: Arc::new(AtomicBool::new(false)),
         ready: ready.clone(),
         paused: Arc::new(AtomicBool::new(false)),
         activity: Arc::new(Activity::default()),
@@ -227,6 +234,7 @@ fn stop_marks_the_live_handle_and_clears_it() {
         session,
         stop: stop.clone(),
         interrupt: Arc::new(AtomicBool::new(false)),
+        hush: Arc::new(AtomicBool::new(false)),
         ready: ready.clone(),
         paused: Arc::new(AtomicBool::new(false)),
         activity: Arc::new(Activity::default()),
@@ -238,6 +246,46 @@ fn stop_marks_the_live_handle_and_clears_it() {
     assert!(!crate::lock_recovering(handle_slot()).is_some(), "no stale handle remains");
     assert!(!continuous_active());
     let _ = crate::lock_recovering(handle_slot()).take();
+}
+
+#[test]
+fn heard_ready_for_say_unblocks_after_four_seconds_unanswered() {
+    let mut heard = Heard::new();
+    let now = Instant::now();
+    assert!(heard.ready_for_say(now));
+    heard.unanswered = true;
+    heard.last_user_words_at = Some(now);
+    assert!(!heard.ready_for_say(now + Duration::from_secs(3)));
+    assert!(heard.ready_for_say(now + Duration::from_secs(4)));
+}
+
+#[test]
+fn hush_continuous_sets_hush_without_interrupt() {
+    let _serial = crate::lock_recovering(&SLOT_TEST);
+    let session = SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let hush = Arc::new(AtomicBool::new(false));
+    let (focus, _) = tokio::sync::broadcast::channel(1);
+    let (note, _) = tokio::sync::broadcast::channel(1);
+    *crate::lock_recovering(handle_slot()) = Some(Handle {
+        key: String::new(),
+        model: String::new(),
+        options: LiveOptions::default(),
+        style: ListenStyle::Always,
+        session,
+        stop: Arc::new(AtomicBool::new(false)),
+        interrupt: interrupt.clone(),
+        hush: hush.clone(),
+        ready: Arc::new(AtomicBool::new(true)),
+        paused: Arc::new(AtomicBool::new(false)),
+        activity: Arc::new(Activity::default()),
+        focus,
+        note,
+    });
+    hush_continuous();
+    assert!(hush.load(Ordering::Acquire));
+    assert!(!interrupt.load(Ordering::Acquire));
+    *crate::lock_recovering(handle_slot()) = None;
 }
 
 #[test]
@@ -563,23 +611,21 @@ fn speech_allowed_keeps_warnings_and_conversational_turns_audible() {
 }
 
 #[test]
-fn live_tools_report_failed_and_same_step_match_correctly() {
+fn live_tools_report_failed_and_work_suppression_match_correctly() {
     assert!(tools::report_failed("Step 1 failed: target_lost"));
     assert!(tools::report_failed("Press Alt+F4 was not done: closing or quitting apps by keyboard is blocked."));
     assert!(tools::report_failed("Stopped for password — your turn."));
     assert!(!tools::report_failed("Opened Notepad."));
-    assert!(tools::same_step(
-        &json!({ "action": "open", "app": "Notepad" }),
-        &json!({ "action": "open", "app": "notepad" })
+    assert!(should_suppress_post_tool(
+        &[json!({ "name": "work", "args": { "do": "add", "parts": ["open Notepad"] } })],
+        "open notepad",
+        false
     ));
-    assert!(!tools::same_step(
-        &json!({ "action": "click", "name": "Save" }),
-        &json!({ "action": "click", "name": "Cancel" })
+    assert!(!should_suppress_post_tool(
+        &[json!({ "name": "work", "args": { "do": "add", "parts": ["check price"] } })],
+        "which one is cheaper?",
+        false
     ));
-    assert!(
-        tools::same_step(&json!({ "action": "click", "id": 3, "name": "Save" }), &json!({ "action": "click", "name": "Save" })),
-        "a name-only repeat of the early lane's id+name click is the same step"
-    );
     assert!(should_suppress_post_tool(
         &[json!({ "name": "act", "args": { "steps": [{ "action": "snap", "window": "Brave", "state": "right" }] } })],
         "snap brave to the right",
@@ -644,7 +690,7 @@ fn failure_backoff_clears_when_live_config_changes() {
     let mut state = FailureState::default();
     let base = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&base), None);
-    assert_eq!(state.record(base.clone(), false, "Gemini Live did not answer.".into()), 1);
+    assert_eq!(state.record(base.clone(), None, "Gemini Live did not answer.".into()), 1);
     assert!(state.backoff_remaining(&base).is_some(), "same config keeps backing off");
     let updated_revision = (2, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     assert_eq!(state.backoff_remaining(&updated_revision), None, "changed settings revision retries immediately");
@@ -681,15 +727,6 @@ fn status_update_is_silent_client_content_and_skips_unchanged_text() {
     let changed = changed_status(&mut last, "What Charlie can use right now:\n- Hermes: connected").expect("changed text sends");
     assert!(changed["clientContent"]["turns"][0]["parts"][0]["text"].as_str().unwrap().contains("Hermes: connected"));
     assert_eq!(STATUS_DEBOUNCE, Duration::from_secs(1));
-}
-
-#[test]
-fn failed_fast_steps_are_given_back_and_others_stay_taken() {
-    let open = json!({ "action": "open", "app": "Notepad" });
-    let save = json!({ "action": "key", "keys": ["ctrl", "s"] });
-    let mut done = vec![open.clone(), save.clone()];
-    forget_steps(&mut done, &[save]);
-    assert_eq!(done, vec![open]);
 }
 
 #[test]
@@ -747,7 +784,20 @@ fn typing_a_reference_is_left_to_gemini() {
 }
 
 #[test]
-fn quota_refusals_wait_ten_minutes() {
+fn a_quota_refusal_waits_a_minute_and_ten_only_when_refused_again_at_once() {
+    let config = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
+    let refused = "You exceeded your current quota".to_string();
+    let (at_once, minute, long) = (Duration::from_secs(1), Duration::from_secs(60), Duration::from_secs(600));
+    let mut state = super::FailureState::default();
+    assert_eq!(state.next_quota_wait(at_once), minute);
+    state.record(config.clone(), Some(minute), refused.clone());
+    assert!(state.backoff_remaining(&config).is_some_and(|left| left > Duration::from_secs(50) && left <= minute));
+    assert_eq!(state.next_quota_wait(Duration::from_secs(300)), minute, "a session that worked in between starts over");
+    assert_eq!(state.next_quota_wait(at_once), long);
+    state.record(config.clone(), Some(long), refused);
+    assert_eq!(state.next_quota_wait(at_once), long);
+    state.record(config, None, "Gemini Live did not answer.".into());
+    assert_eq!(state.next_quota_wait(at_once), minute);
     assert!(super::is_quota_error("Gemini Live refused (1011): You exceeded your current quota, please check your plan"));
     assert!(!super::is_quota_error("Gemini Live refused (1011): This model is currently experiencing high demand"));
 }
@@ -811,12 +861,384 @@ fn a_stale_close_after_a_resumed_socket_reconnects_fresh_without_failing() {
 fn failure_state_keeps_error_caption_after_three_consecutive_failures() {
     let mut state = super::FailureState::default();
     let cfg = (1, "gemini-live".into(), LiveOptions::default(), ListenStyle::Always);
-    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 1);
+    assert_eq!(state.record(cfg.clone(), None, "Gemini Live did not answer.".into()), 1);
     assert_eq!(state.sticky_error(), None);
-    assert_eq!(state.record(cfg.clone(), false, "Gemini Live did not answer.".into()), 2);
+    assert_eq!(state.record(cfg.clone(), None, "Gemini Live did not answer.".into()), 2);
     assert_eq!(state.sticky_error(), None);
-    assert_eq!(state.record(cfg, false, "Gemini Live did not answer.".into()), 3);
+    assert_eq!(state.record(cfg, None, "Gemini Live did not answer.".into()), 3);
     assert_eq!(state.sticky_error(), Some("Gemini Live did not answer."));
     state.reset();
     assert_eq!(state.sticky_error(), None);
+}
+
+#[test]
+fn heard_end_turn_skips_one_clear_when_words_are_unanswered() {
+    let mut heard = Heard::new();
+    heard.user_text = "open spotify".into();
+    heard.partial = "open spotify".into();
+    heard.unanswered = true;
+    assert!(!heard.end_turn(), "unanswered words must survive the interrupted reply's turnComplete");
+    assert_eq!(heard.user_text, "open spotify");
+    assert!(!heard.unanswered);
+    assert!(heard.end_turn(), "a second end_turn clears normally");
+    assert!(heard.user_text.is_empty());
+    assert!(heard.partial.is_empty());
+}
+
+#[test]
+fn act_abort_guard_formats_elapsed_and_step_count_without_text() {
+    let mut guard = super::ActAbortGuard::new(3);
+    let reason = guard.reason();
+    assert!(reason.starts_with("ms="), "{reason}");
+    assert!(reason.ends_with(" steps=3"), "{reason}");
+    guard.disarm();
+    assert!(!guard.armed);
+}
+
+fn replay_clip_file(name: &str) -> Vec<u8> {
+    let dir = std::path::PathBuf::from(std::env::var("CHARLIE_REPLAY_WAVS").expect("folder of spoken clips"));
+    std::fs::read(dir.join(name)).unwrap()
+}
+
+/// Adds up what each finished reply reports as used.
+fn replay_usage(who: &str, frame: &Value, total: &mut u64) {
+    let usage = &frame["usageMetadata"];
+    if let Some(count) = usage["totalTokenCount"].as_u64() {
+        *total += count;
+        println!("            usage {who}: prompt {} response {} total {count}", usage["promptTokenCount"], usage["responseTokenCount"]);
+    }
+}
+
+/// 16 kHz mono samples of a spoken clip in the `CHARLIE_REPLAY_WAVS` folder.
+fn replay_clip(name: &str) -> Vec<u8> {
+    let wav = replay_clip_file(name);
+    let at = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+    wav[at..].to_vec()
+}
+
+#[test]
+#[ignore = "needs the installed speech models and CHARLIE_REPLAY_WAVS"]
+fn local_stop_hears_only_the_stop_clip() {
+    crate::voice::transcribe_samples(&vec![0.0; 4_800]).unwrap();
+    for index in 0..7 {
+        let mut samples: Vec<f32> = replay_clip(&format!("{index}.wav")).chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect();
+        samples.extend(vec![0.0; 16_000]);
+        let mut vad = crate::voice::vad::Vad::load().unwrap();
+        let mut ear = StopEar::default();
+        let mut stopped = false;
+        for frame in samples.chunks_exact(crate::voice::vad::VAD_FRAME_SAMPLES) {
+            let probability = vad.probability(frame).unwrap();
+            if let Some(utterance) = ear.feed(frame, probability) {
+                let started = Instant::now();
+                let text = crate::voice::transcribe_samples(&utterance).unwrap();
+                println!("clip {index}: {text:?} from {} ms of speech in {} ms", utterance.len() / 16, started.elapsed().as_millis());
+                stopped |= crate::listen::parse_voice_command(&text) == Some(VoiceCommand::Stop);
+            }
+        }
+        assert_eq!(stopped, index == 5, "clip {index}");
+    }
+}
+
+async fn replay_open(key: &str, role: setup::Role) -> Ws {
+    let options = LiveOptions::default();
+    let (ws, _, _) = open_socket_auto(key, "gemini-4-live", None, role == setup::Role::Talker, &options, role).await.unwrap();
+    ws
+}
+
+/// What happened in one replay, each with its time from the start.
+#[derive(Default)]
+struct Replayed {
+    talker_said: String,
+    work: Vec<(Duration, Value)>,
+    /// Each act with the goal of the job it ran for.
+    acts: Vec<(Duration, String, Value)>,
+    held_at: Option<Duration>,
+    resumed: bool,
+}
+
+/// Replays spoken requests (second, clip number) against two real sessions with the real prompts, tools and board; only the
+/// acting is faked, by `result`, which gets the job's goal, the steps and how many acts ran before.
+fn replay(plan: Vec<(u64, usize)>, clips: usize, length: Duration, result: impl Fn(&str, &Value, usize) -> String) -> Replayed {
+    use super::worker::{Board, Event};
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    let clips: Vec<Vec<u8>> = (0..clips).map(|index| replay_clip(&format!("{index}.wav"))).collect();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        let (mut talk_out, mut talk_in) = replay_open(&key, setup::Role::Talker).await.split();
+        let (mut work_sink, mut work_in) = replay_open(&key, setup::Role::Worker).await.split();
+        let (talk_tx, mut talk_rx) = mpsc::unbounded_channel::<Value>();
+        // An optional still picture adds the token cost of screen frames; without it the worker judges by the results alone.
+        let picture = std::fs::read(std::path::PathBuf::from(std::env::var("CHARLIE_REPLAY_WAVS").unwrap()).join("frame.jpg")).map_or_else(
+            |_| context_note("No picture in this test."),
+            |jpeg| json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(jpeg) } } }),
+        );
+        let mut tokens = [0u64; 2];
+        tokio::spawn(async move { while let Some(v) = talk_rx.recv().await { talk_out.send(Message::Text(v.to_string().into())).await.unwrap(); } });
+        let t0 = Instant::now();
+        // The worst case for tokens: a playing video, so the talker gets a new frame every second.
+        let (camera, moving) = (talk_tx.clone(), picture.clone());
+        let filming = moving["realtimeInput"].is_object();
+        tokio::spawn(async move { while filming && camera.send(moving.clone()).is_ok() { tokio::time::sleep(Duration::from_secs(1)).await; } });
+        let mic = talk_tx.clone();
+        tokio::spawn(async move {
+            let (mut next, mut clip) = (0, Vec::new());
+            let mut tick = tokio::time::interval(Duration::from_millis(40));
+            loop {
+                tick.tick().await;
+                if next < plan.len() && t0.elapsed().as_secs() >= plan[next].0 {
+                    clip = clips[plan[next].1].clone();
+                    println!("[{:>5}] USER clip {} ({} ms)", t0.elapsed().as_millis(), plan[next].1, clip.len() / 32);
+                    next += 1;
+                }
+                let n = clip.len().min(1280);
+                let mut chunk: Vec<u8> = clip.drain(..n).collect();
+                chunk.resize(1280, 0);
+                let data = base64::engine::general_purpose::STANDARD.encode(chunk);
+                if mic.send(json!({ "realtimeInput": { "audio": { "mimeType": "audio/pcm;rate=16000", "data": data } } })).is_err() { return; }
+            }
+        });
+        let turn = |text: String| json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": true } });
+        let answer = |call: &Value, result: String, scheduling: Option<&str>| json!({ "toolResponse": { "functionResponses": [tools::with_scheduling(json!({ "id": call["id"], "name": call["name"], "response": { "result": result } }), scheduling)] } });
+        let mut board = Board::new();
+        let mut to_worker: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+        let route = |events: Vec<Event>, to_worker: &mut std::collections::VecDeque<Value>| for event in events {
+            println!("[{:>5}]     {event:?}", t0.elapsed().as_millis());
+            let _ = match event {
+                Event::Send(text) => { to_worker.push_back(picture.clone()); to_worker.push_back(turn(text)); Ok(()) }
+                Event::Note(text) => talk_tx.send(context_note(&text)),
+                Event::Say(text) => talk_tx.send(json!({ "realtimeInput": { "text": text } })),
+            };
+        };
+        let mut acts: Vec<(Instant, Value)> = Vec::new();
+        let mut log = Replayed::default();
+        let mut context = 0;
+        let mut seen = Vec::new();
+        let (mut quiet_since, mut turn_over, mut sent) = (Instant::now(), false, Instant::now());
+        while t0.elapsed() < length {
+            if !to_worker.is_empty() { (quiet_since, turn_over, sent) = (Instant::now(), false, Instant::now()); }
+            while let Some(value) = to_worker.pop_front() { work_sink.send(Message::Text(value.to_string().into())).await.unwrap(); }
+            while acts.first().is_some_and(|(due, _)| *due <= Instant::now()) {
+                let (_, call) = acts.remove(0);
+                let goal = board.goal_text();
+                let report = result(&goal, &call["args"]["steps"], log.acts.len());
+                log.acts.push((t0.elapsed(), goal, call["args"]["steps"].clone()));
+                route(board.act_result(false, &super::worker::summarize_act_did(&call["args"]["steps"], &report), Instant::now()), &mut to_worker);
+                to_worker.push_back(picture.clone());
+                if context >= super::worker::FULL_SESSION_TOKENS && board.ongoing() {
+                    // Like the app: a full session hands ongoing work over to a clean one.
+                    context = 0;
+                    seen.clear();
+                    let _ = super::worker::only_changes(&mut seen, &report);
+                    (work_sink, work_in) = replay_open(&key, setup::Role::Worker).await.split();
+                    println!("[{:>5}]     session full, fresh worker", t0.elapsed().as_millis());
+                    to_worker.push_back(turn(super::worker::handover_message(&board.job_text().unwrap(), &report)));
+                } else {
+                    to_worker.push_back(answer(&call, format!("{}{}", super::worker::only_changes(&mut seen, &report), board.after_act()), None));
+                }
+                (quiet_since, turn_over) = (Instant::now(), false);
+            }
+            if !acts.is_empty() { (quiet_since, turn_over) = (Instant::now(), false); }
+            if board.active() && acts.is_empty() && ((turn_over && quiet_since.elapsed() >= super::worker::QUIET_AFTER_TURN) || quiet_since.elapsed() >= super::worker::QUIET_NO_FRAME) {
+                println!("[{:>5}]     quiet", t0.elapsed().as_millis());
+                route(board.quiet(Instant::now()), &mut to_worker);
+                (quiet_since, turn_over) = (Instant::now(), false);
+            }
+            if let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(20), work_in.next()).await {
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                quiet_since = Instant::now();
+                replay_usage("worker", &frame, &mut tokens[1]);
+                context = frame["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(context);
+                for call in frame["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+                    println!("[{:>5}]   WORKER {} {}", t0.elapsed().as_millis(), call["name"], call["args"].to_string().chars().take(200).collect::<String>());
+                    turn_over = false;
+                    match call["name"].as_str() {
+                        Some("act") if board.active() => acts.push((Instant::now() + Duration::from_millis(2500), call.clone())),
+                        Some("report") => {
+                            let (reply, events) = board.report(&call["args"], !acts.is_empty(), Instant::now());
+                            println!("[{:>5}]     reply {reply:?}", t0.elapsed().as_millis());
+                            let over = matches!(reply.as_str(), "Finished.") || reply.starts_with("Failed");
+                            to_worker.push_back(answer(call, reply, Some(if over { "SILENT" } else { "WHEN_IDLE" })));
+                            route(events, &mut to_worker);
+                        }
+                        Some("act") => { to_worker.push_back(answer(call, "Wait for the next JOB message.".into(), None)); }
+                        _ => { board.mark_tried(); to_worker.push_back(answer(call, "Done.".into(), None)); }
+                    }
+                }
+                turn_over |= frame["serverContent"]["turnComplete"] == true && sent.elapsed() >= super::worker::STALE_TURN_END;
+            }
+            if let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(20), talk_in.next()).await {
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                replay_usage("talker", &frame, &mut tokens[0]);
+                for call in frame["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+                    println!("[{:>5}] TALKER {} {}", t0.elapsed().as_millis(), call["name"], call["args"]);
+                    if call["name"] == "work" {
+                        let (reply, events) = board.work(&call["args"], Vec::new(), Instant::now());
+                        let restarted = board.take_restarted();
+                        log.work.push((t0.elapsed(), call["args"].clone()));
+                        if call["args"]["do"] == "stop" { log.held_at = Some(t0.elapsed()); }
+                        if call["args"]["do"] == "hint" {
+                            // Like the app: a hint ends the running act early and rides back on its answer.
+                            for (_, call) in acts.drain(..) { to_worker.push_back(answer(&call, format!("Stopped early because the user spoke. Check the screen and go on.{}", board.after_act()), None)); }
+                        }
+                        log.resumed |= log.held_at.is_some() && call["args"]["do"] == "resume" && board.active();
+                        if restarted || call["args"]["do"] == "stop" || (call["args"]["do"] == "change" && !events.is_empty()) {
+                            // Like the app: a stop or a changed job gets the worker a clean session.
+                            acts.clear();
+                            to_worker.clear();
+                            seen.clear();
+                            let opening = Instant::now();
+                            (work_sink, work_in) = replay_open(&key, setup::Role::Worker).await.split();
+                            println!("[{:>5}]     fresh worker in {} ms", t0.elapsed().as_millis(), opening.elapsed().as_millis());
+                        }
+                        let _ = talk_tx.send(answer(call, reply, Some("SILENT")));
+                        route(events, &mut to_worker);
+                    } else {
+                        let refusal = (call["name"] == "system").then(|| crate::system_tool::talker_refusal(&call["args"])).flatten();
+                        let _ = talk_tx.send(answer(call, refusal.unwrap_or("It is 11:47 AM.").into(), None));
+                    }
+                }
+                if let Some(text) = frame["serverContent"]["inputTranscription"]["text"].as_str() { println!("[{:>5}] HEARD {text:?}", t0.elapsed().as_millis()); }
+                if let Some(text) = frame["serverContent"]["outputTranscription"]["text"].as_str() { println!("[{:>5}] TALKER says {text:?}", t0.elapsed().as_millis()); log.talker_said.push_str(text); }
+            }
+        }
+        println!("tokens over {} s: talker {}, worker {}", length.as_secs(), tokens[0], tokens[1]);
+        println!("pill at the end: {:?}", board.pill());
+        log
+    })
+}
+
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_REPLAY_WAVS"]
+fn questions_and_new_requests_never_break_the_work() {
+    let plan = vec![(1, 0), (12, 1), (20, 2), (28, 3), (36, 4), (46, 5), (54, 6)];
+    let log = replay(plan, 7, Duration::from_secs(76), |_, _, _| "Every step ran and was verified. The screen shows what the steps asked for.".into());
+    assert!(log.talker_said.contains("47"), "the time question is answered: {}", log.talker_said);
+    assert!(log.held_at.is_some_and(|at| at > Duration::from_secs(46)), "only the spoken stop stops the work");
+    assert!(log.resumed, "\"continue\" picks the work back up");
+}
+
+/// Clips: 0 an open-ended game, 1 advice, 2 a short extra request, 3 a question, 4 "Stop."
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_REPLAY_WAVS"]
+fn an_open_ended_goal_goes_on_by_itself_through_advice_and_extra_requests() {
+    let log = replay(vec![(1, 0), (26, 1), (40, 2), (58, 3), (70, 4)], 5, Duration::from_secs(78), |goal, steps, before| {
+        if goal.to_lowercase().contains("notepad") {
+            return format!("{} steps ran and were verified. Notepad is in front and shows what was typed.", steps.as_array().map_or(0, Vec::len));
+        }
+        // Every third act the round is lost, which is not the end of the goal.
+        let round = if before % 3 == 2 { "Game over. A \"New game\" button is shown." } else { "The game is running." };
+        format!("The keys were pressed and the board changed. Highest tile 64, score {}. {round}", 200 + before * 40)
+    });
+    let game: Vec<Duration> = log.acts.iter().filter(|(_, goal, _)| !goal.to_lowercase().contains("notepad")).map(|(at, ..)| *at).collect();
+    let first = &log.work[0].1;
+    assert!(first["ongoing"] == true && first["goal"].as_str().is_some_and(|goal| goal.contains("512") || goal.contains("five hundred")), "{first}");
+    assert!(game.iter().filter(|at| **at < Duration::from_secs(26)).count() >= 4, "the game goes on without another word: {game:?}");
+    assert!(log.work.iter().any(|(_, args)| args["do"] == "hint"), "advice reaches the running work: {:?}", log.work);
+    let notepad = log.acts.iter().filter(|(_, goal, _)| goal.to_lowercase().contains("notepad")).map(|(at, ..)| *at).collect::<Vec<_>>();
+    assert!(notepad.first().is_some_and(|at| *at < Duration::from_secs(52)), "a short request does not wait for the game: {notepad:?}");
+    assert!(game.iter().any(|at| *at > *notepad.last().unwrap()), "the game goes on after the short request");
+    assert!(game.iter().all(|at| *at < Duration::from_secs(75)), "stop ends it: {game:?}");
+}
+
+/// A full screen list like the real one, so a replay costs what real work costs.
+fn full_screen(front: &str, turn: usize) -> String {
+    let items: String = (1..=150).map(|id| format!("[{id}] link \"Item {id} of page {turn}: a title as long as they usually are\"\n")).collect();
+    format!("Front window: \"{front}\" (brave.exe). Items (point at or act on by id):\n{items}")
+}
+
+/// A job moves to a clean session once a part is ticked off; the new session must do what is left and nothing again.
+#[test]
+#[ignore = "needs the saved Gemini key and the network"]
+fn a_job_handed_to_a_clean_session_does_only_what_is_left() {
+    use super::worker::{handover_message, summarize_act_did, Board};
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    let work = json!({ "do": "add", "goal": "Open the inbox, search for invoices and archive the first one", "parts": ["Click Inbox", "Search for invoices", "Archive the first result"] });
+    let steps = json!([{ "action": "click", "id": 9, "name": "Inbox" }, { "action": "click", "id": 12, "name": "Search" }, { "action": "type", "text": "invoices" }]);
+    let screen = "Activated Inbox. [723 ms]\nActivated Search. [500 ms]\nTyped 8 characters; read back and correct.\nFront window: \"Search results - Mail\" (mail.exe). Items (point at or act on by id):\n[1] button \"Inbox\"\n[2] edit \"Search\" = \"invoices\"\n[3] listitem \"Invoice 114\"\n[4] button \"Archive Invoice 114\"\n[5] listitem \"Invoice 115\"\n[6] button \"Archive Invoice 115\"";
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        for _ in 0..8 {
+            let mut board = Board::new();
+            board.work(&work, Vec::new(), Instant::now());
+            board.act_result(false, &summarize_act_did(&steps, screen), Instant::now());
+            board.report(&json!({ "state": "part_done", "parts": [1, 2] }), false, Instant::now());
+            let text = handover_message(&board.job_text().unwrap(), screen);
+            let (mut out, mut input) = replay_open(&key, setup::Role::Worker).await.split();
+            out.send(Message::Text(json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": true } }).to_string().into())).await.unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut first = Value::Null;
+            while first.is_null() && Instant::now() < end {
+                let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(200), input.next()).await else { continue };
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                first = frame["toolCall"]["functionCalls"][0].clone();
+            }
+            println!("first call: {} {}", first["name"], first["args"]);
+            let args = first["args"].to_string();
+            assert!(first["name"] == "act" && args.contains("114") && !args.contains("Inbox"), "{first}");
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+    });
+}
+
+/// Notes fill the talker's session; prints the size of each turn, which must stop growing.
+#[test]
+#[ignore = "needs the saved Gemini key and the network"]
+fn the_talkers_session_drops_its_oldest_turns() {
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+        let mut sizes = Vec::new();
+        for turn in 0..9 {
+            out.send(Message::Text(context_note(&full_screen("Brave", turn)).to_string().into())).await.unwrap();
+            out.send(Message::Text(json!({ "realtimeInput": { "text": "Say just: okay." } }).to_string().into())).await.unwrap();
+            let end = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < end {
+                let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(200), input.next()).await else { continue };
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                if let Some(size) = frame["usageMetadata"]["promptTokenCount"].as_u64() { sizes.push(size); }
+                if frame["serverContent"]["turnComplete"] == true { break; }
+            }
+        }
+        println!("turn sizes: {sizes:?}");
+        assert!(sizes.iter().all(|size| *size < 45_000), "{sizes:?}");
+    });
+}
+
+/// Clips: 0 an open-ended game, 1 "Stop that, and open the reaction time test", 2 "Okay, now go back to the game and continue."
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_REPLAY_WAVS"]
+fn stopped_work_stays_away_until_the_user_goes_back_to_it() {
+    let test = |goal: &str| goal.to_lowercase().contains("reaction");
+    let log = replay(vec![(1, 0), (24, 1), (50, 2)], 3, Duration::from_secs(72), |goal, steps, before| {
+        let count = steps.as_array().map_or(0, Vec::len);
+        if test(goal) {
+            return format!("{count} steps ran and were verified.\n{}", full_screen("Human Benchmark - Reaction Time Test - Brave", 2));
+        }
+        format!("{count} steps ran. Highest tile 64, score {}. The game is running.\n{}", 200 + before * 40, full_screen("2048 - Brave", 1))
+    });
+    let at = |second: u64| Duration::from_secs(second);
+    assert!(log.acts.iter().any(|(when, goal, _)| test(goal) && *when < at(45)), "the new request runs: {:?}", log.work);
+    let back = log.acts.iter().filter(|(when, goal, _)| !test(goal) && *when > at(30)).map(|(when, ..)| *when).collect::<Vec<_>>();
+    assert!(back.first().is_some_and(|when| *when > at(50)), "the game comes back only when asked: {back:?} {:?}", log.work);
+    let restarted = log.acts.iter().any(|(when, goal, steps)| !test(goal) && *when > at(50) && steps.to_string().to_lowercase().contains("new game"));
+    assert!(!restarted, "a game that is running goes on instead of starting over");
+}
+
+/// Clips: 0 "Open YouTube in Brave", 1 "Click on the live stream", 2 "No, go to the YouTube home page instead", 3 "Open the video in
+/// picture in picture mode": requests that come faster than the work.
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_REPLAY_WAVS"]
+fn a_change_of_mind_drops_the_request_it_replaces() {
+    let log = replay(vec![(1, 0), (6, 1), (10, 2), (24, 3)], 4, Duration::from_secs(45), |goal, _, before| {
+        format!("The steps ran. Goal so far: {goal}.\n{}", full_screen("YouTube - Brave", before))
+    });
+    let home = log.work.iter().find(|(_, args)| args.to_string().to_lowercase().contains("home")).expect("the change of mind reaches the work");
+    assert_eq!(home.1["do"], "change", "{:?}", log.work);
+    let late = log.acts.iter().filter(|(when, goal, _)| *when > home.0 + Duration::from_secs(1) && goal.to_lowercase().contains("live stream")).count();
+    assert_eq!(late, 0, "the replaced request never runs: {:?}", log.acts);
+    assert!(log.acts.iter().any(|(_, goal, _)| goal.to_lowercase().contains("picture")), "the last request runs");
 }

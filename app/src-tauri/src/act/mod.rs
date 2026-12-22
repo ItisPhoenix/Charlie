@@ -14,16 +14,26 @@ pub(crate) mod typing;
 /// Every act step action shared by Gemini Live and Classic, including local `assist` and `system`.
 /// `open` takes an app and, optionally, `text: a URL to open in it`.
 pub(crate) const ACTIONS: &[&str] = &[
-    "look", "photo", "open", "focus", "snap", "click", "double_click", "right_click", "type", "key", "press", "scroll", "drag", "wait", "repeat", "track", "learn", "assist", "system",
+    "look", "photo", "open", "focus", "snap", "resize", "move", "click", "double_click", "right_click", "type", "key", "press", "scroll", "drag", "wait", "repeat", "track", "learn", "assist", "system",
 ];
 
 /// Every act step state value shared by both tool schemas.
-pub(crate) const STATES: &[&str] = &["appear", "disappear", "change", "color", "sound", "left", "right", "maximize", "minimize", "restore"];
+pub(crate) const STATES: &[&str] = &[
+    "appear", "disappear", "change", "color", "sound",
+    "left", "right", "maximize", "minimize", "restore",
+    "top_left", "top_right", "bottom_left", "bottom_right",
+];
+
+pub(crate) fn desktop_windows_edges() -> &'static [&'static str] {
+    desktop::EDGES
+}
 
 #[cfg(test)]
 pub(crate) use desktop::item_line;
+#[cfg(test)]
+pub(crate) use desktop::validate as validate_step;
 pub(crate) use desktop::screen_items;
-pub(crate) use desktop::desktop_map;
+pub(crate) use desktop::{desktop_map, unique_folded_match, window_matches};
 pub(crate) use desktop::{capture_debug_summary, clear_debug_summary, current_foreground_window, current_summary, debug_summary, front_elements_for_fast_lane, focus_window, open_app, start_items_read, use_items, Focus, ItemSnapshot, ScreenSummary, Step, MAX_STEPS};
 pub(crate) use refine::place_highlight_ops;
 #[cfg(test)]
@@ -49,16 +59,15 @@ pub(crate) struct HandBack {
 pub(crate) enum PointerHint {
     Move { at: Rect, action: String },
     Click { at: Rect, action: String },
-    /// Flies the comet pointer to a target rect before a Hands-on UIA pattern action.
-    FlyTo { at: Rect },
     Clear,
 }
 
 /// What Charlie shows in the notch while acting.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Status {
-    /// Doing one step, described in a few words.
-    Doing(String),
+    /// Doing one step, described in a few words. `light` names the action for the control light around the real pointer;
+    /// Background work has none, because the pointer there is the user's.
+    Doing { what: String, light: Option<String> },
     /// Charlie's own cursor gliding to or clicking a background target.
     Pointer(PointerHint),
     HandBack(HandBack),
@@ -92,6 +101,7 @@ pub(crate) mod take_back {
     }
 
     static POSITION: Mutex<Position> = Mutex::new(Position { placed: None, pending: None });
+    static LAST_DELTA: Mutex<(i32, i32)> = Mutex::new((0, 0));
     static STOPPED: AtomicBool = AtomicBool::new(false);
 
     /// Pure: whether the pointer has left where Charlie put it.
@@ -110,12 +120,20 @@ pub(crate) mod take_back {
 
     pub(crate) fn start() {
         STOPPED.store(false, Ordering::Release);
+        *crate::lock_recovering(&LAST_DELTA) = (0, 0);
         let at = cursor();
         *crate::lock_recovering(&POSITION) = Position { placed: at, pending: None };
     }
 
     pub(crate) fn placed(x: i32, y: i32) {
         *crate::lock_recovering(&POSITION) = Position { placed: Some((x, y)), pending: None };
+    }
+
+    /// Records the actual cursor position read back after Charlie's own move while keeping the
+    /// intended destination pending until the next move, so clamped or late-arriving moves are
+    /// never mistaken for the user taking the mouse back.
+    pub(crate) fn settled(actual: (i32, i32), intended: (i32, i32)) {
+        *crate::lock_recovering(&POSITION) = Position { placed: Some(actual), pending: Some(intended) };
     }
 
     /// Records where Charlie's own move will land, before it is sent: a check while it is in flight
@@ -128,11 +146,18 @@ pub(crate) mod take_back {
         let position = *crate::lock_recovering(&POSITION);
         match cursor() {
             Some(now) if taken(position.placed, position.pending, now) => {
+                if let Some(placed) = position.placed {
+                    *crate::lock_recovering(&LAST_DELTA) = (now.0 - placed.0, now.1 - placed.1);
+                }
                 STOPPED.store(true, Ordering::Release);
                 Err("you moved the mouse, so Charlie stopped".into())
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn last_delta() -> (i32, i32) {
+        *crate::lock_recovering(&LAST_DELTA)
     }
 
     pub(crate) fn stopped() -> bool {
@@ -194,6 +219,9 @@ fn map_step_in_space(step: &mut Step, monitor: (i32, i32, u32, u32), vs: input::
         let (x, y) = space_to_desktop((x, y), monitor, vs);
         (step.to_x, step.to_y) = (Some(x), Some(y));
     }
+    // An offset has no origin, only the monitor's share of the desktop.
+    step.dx = step.dx.map(|dx| dx * f64::from(monitor.2) / f64::from(vs.width.max(1)));
+    step.dy = step.dy.map(|dy| dy * f64::from(monitor.3) / f64::from(vs.height.max(1)));
     if let Some(until) = step.until.as_mut() {
         map_optional_region_in_space(&mut until.x, &mut until.y, &mut until.w, &mut until.h, monitor, vs);
         if let Some(region) = until.change.as_mut() {
@@ -295,7 +323,7 @@ pub(crate) struct ActResult {
 }
 
 impl ActResult {
-    fn report_only(report: String) -> Self {
+    pub(crate) fn report_only(report: String) -> Self {
         Self {
             report,
             photo: None,
@@ -552,7 +580,8 @@ fn finish_dedupe(id: u64, result: &ActResult, now: std::time::Instant) {
     let mut entries = crate::lock_recovering(&DEDUPE);
     if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
         entry.completed_at = Some(now);
-        let _ = entry.tx.send(Some(result.clone()));
+        // `send` drops the value when nobody is waiting yet, and the next identical call would then wait forever.
+        entry.tx.send_replace(Some(result.clone()));
     }
 }
 
@@ -617,11 +646,16 @@ fn plan_failed(report: &str, outcome: Option<VerifyOutcome>) -> bool {
         || lower.contains("your turn")
 }
 
+fn counts_as_repeat_failure(failed: bool, report: &str) -> bool {
+    failed && !report.contains("moved the mouse")
+}
+
 fn finish_plan_report(goal: &str, scope: &str, raw_steps: &[serde_json::Value], signature: Option<&str>, outcome: Option<VerifyOutcome>, failed: bool, mut report: String) -> String {
     static REPEAT_GUARD: std::sync::Mutex<Option<safety::RepeatGuard>> = std::sync::Mutex::new(None);
+    let repeat_failed = counts_as_repeat_failure(failed, &report);
     let nudge = crate::lock_recovering(&REPEAT_GUARD)
         .get_or_insert_with(safety::RepeatGuard::default)
-        .record(signature, failed);
+        .record(signature, repeat_failed);
     if nudge {
         report.push('\n');
         report.push_str(safety::SWITCH_STRATEGY_NOTE);
@@ -680,6 +714,11 @@ where
         })
     })
     .await;
+    if take_back::stopped() {
+        crate::companion::control_end_stopped();
+    } else {
+        crate::companion::control_act_finished();
+    }
     match ran {
         Ok((Ok(report), metrics, photo, pixel_signature, screen)) => {
             let failed = plan_failed(&report, metrics.outcome);
@@ -1020,7 +1059,7 @@ fn run_background_steps(
                 crate::turns::note_stop_halted();
                 return Err("stopped".into());
             }
-            status(Status::Doing(describe(step)));
+            status(Status::Doing { what: describe(step), light: None });
             match step.action.as_str() {
                 "look" => emit("Looked.".into()),
                 "photo" => emit("Photo requested.".into()),
@@ -1133,6 +1172,15 @@ fn run_background_steps(
                     let at = target.as_ref().map(|target| target.rect);
                     background_outcome(step, &name, at, outcome, status)?;
                     emit(line);
+                }
+                "snap" => {
+                    emit(desktop::perform_snap(step)?);
+                }
+                "resize" => {
+                    emit(desktop::perform_resize(step, true, stop)?);
+                }
+                "move" => {
+                    emit(desktop::perform_move(step, true, stop)?);
                 }
                 other => return Err(format!("Background mode cannot {}; switch to Hands on.", other.replace('_', " "))),
             }
@@ -1354,7 +1402,7 @@ fn run_with_behavior(
             }
             desktop::cache_resolved_target(target);
         }
-        status(Status::Doing(describe(step)));
+        status(Status::Doing { what: describe(step), light: Some(step.action.clone()) });
         Ok(())
     };
     let mut emit_step = |line: &str| {
@@ -1367,11 +1415,11 @@ fn run_with_behavior(
     // Where the comet flies in Hands on, the real cursor rides along: the same lifted Bezier at the
     // same 50-90 ms, so a pattern press lands with the pointer already on the target.
     let on_point = |rect: Rect| {
-        status(Status::Pointer(PointerHint::FlyTo { at: rect }));
         let centre = (((rect.0 as i64 + rect.2 as i64) / 2) as i32, ((rect.1 as i64 + rect.3 as i64) / 2) as i32);
         let _ = input::travel_cursor_to(centre.0, centre.1, &|| stop());
     };
     let (report, trace) = desktop::run_reporting_traced(steps, &|| stop(), &mut before, &on_point, &mut emit_step);
+    let report = if take_back::stopped() { report.map_err(name_the_take_back) } else { report };
     if handed_back.is_none() && take_back::stopped() {
         let index = attempted.unwrap_or(0);
         remember_resume(remaining_after(steps, index));
@@ -1395,6 +1443,11 @@ fn run_with_behavior(
     (report, metrics)
 }
 
+/// Pure: a bare "stopped" reads like a glitch, so the model tried again against the user's own hand on the mouse.
+fn name_the_take_back(error: String) -> String {
+    if error == "stopped" { "you moved the mouse, so Charlie stopped".into() } else { error }
+}
+
 /// Continues steps saved after a take-back; `None` when nothing was paused.
 pub(crate) fn resume(stop: &dyn Fn() -> bool, status: &dyn Fn(Status)) -> Option<Result<String, String>> {
     let steps = take_resume()?;
@@ -1406,6 +1459,30 @@ mod tests {
     use super::*;
 
     static RESUME_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_take_back_is_named_in_the_report() {
+        assert_eq!(name_the_take_back("stopped".into()), "you moved the mouse, so Charlie stopped");
+        assert_eq!(name_the_take_back("no window to scroll".into()), "no window to scroll");
+    }
+
+    #[test]
+    fn a_drag_offset_is_scaled_to_the_asking_monitor() {
+        let vs = input::VirtualScreen { x: -1920, y: 0, width: 3840, height: 2160 };
+        let mut step = Step { action: "drag".into(), dx: Some(100.0), dy: Some(-50.0), ..Default::default() };
+        map_step_in_space(&mut step, (-1920, 0, 1920, 1080), vs);
+        assert_eq!((step.dx, step.dy), (Some(50.0), Some(-25.0)), "an offset has no origin");
+    }
+
+    #[test]
+    fn repeat_guard_ignores_mouse_stops() {
+        assert!(!counts_as_repeat_failure(true, "Stopped before step 1: you moved the mouse, so Charlie stopped."));
+        assert!(counts_as_repeat_failure(true, "Step 1 failed: target_lost"));
+        assert!(!counts_as_repeat_failure(false, "Step 1 ok"));
+        let mut guard = safety::RepeatGuard::default();
+        assert!(!guard.record(Some("click A"), counts_as_repeat_failure(true, "you moved the mouse")));
+        assert!(!guard.record(Some("click A"), counts_as_repeat_failure(true, "you moved the mouse")));
+    }
 
     #[test]
     fn fair_gate_lets_a_waiting_quick_action_go_before_a_background_step() {
@@ -1542,6 +1619,14 @@ mod tests {
         assert!(!take_back::taken(Some((300, 160)), None, (300, 160)));
         assert!(take_back::taken(Some((300, 160)), None, (160, 120)), "real user movement still takes the mouse back");
         assert!(!take_back::taken(None, None, (500, 500)), "nothing placed yet is never a take-back");
+        // A clamped move records the actual read-back (e.g. y=0 instead of y=-27).
+        assert!(!take_back::taken(Some((500, 0)), Some((500, -27)), (500, 0)), "clamped move is not a take-back");
+        // A late-arriving move: placed is where the cursor was straight after send, pending is intended.
+        assert!(!take_back::taken(Some((1400, 120)), Some((500, 20)), (1400, 120)), "still at old spot");
+        assert!(!take_back::taken(Some((1400, 120)), Some((500, 20)), (500, 20)), "late arrival at intended spot");
+        assert!(take_back::taken(Some((1400, 120)), Some((500, 20)), (900, 400)), "real user move away from both ends");
+        assert!(take_back::taken(Some((500, 0)), None, (505, 0)), "user move > 4 px still stops Charlie");
+        assert!(!take_back::taken(Some((500, 0)), None, (504, 0)), "4 px slack is not a take-back");
     }
 
     #[test]
@@ -1567,12 +1652,12 @@ mod tests {
                 assert!(!hand.resume);
                 assert!(hand.why.contains("human check"), "{}", hand.why);
             }
-            Status::Doing(_) | Status::Pointer(_) => panic!("expected a hand-back"),
+            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
         }
         let password = stop_status(stops::Stop::Password, Some((1, 2, 3, 4)), false);
         match password {
             Status::HandBack(hand) => assert_eq!(hand.at, Some((1, 2, 3, 4))),
-            Status::Doing(_) | Status::Pointer(_) => panic!("expected a hand-back"),
+            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
         }
     }
 
@@ -1609,7 +1694,7 @@ mod tests {
                 assert!(hand.why.contains("moved the mouse"));
                 assert_eq!(hand.at, None);
             }
-            Status::Doing(_) | Status::Pointer(_) => panic!("expected a hand-back"),
+            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
         }
         let remaining = take_resume().expect("paused steps remembered");
         assert_eq!(remaining.len(), 2);
@@ -1799,6 +1884,15 @@ mod tests {
             DedupeClaim::Cached(result) => assert_eq!(result.report, "Clicked once.", "a just-finished result is reused instead of re-running"),
             _ => panic!("recent duplicate must hit the cache"),
         }
+        let alone = normalized_steps(&serde_json::json!([{ "action": "open", "app": format!("dedupe-alone-{}", uuid::Uuid::new_v4()) }])).expect("normalized");
+        let DedupeClaim::Run(id, _) = claim_dedupe(alone.clone(), now) else {
+            panic!("first submission owns the run");
+        };
+        finish_dedupe(id, &ActResult::report_only("Opened.".into()), now);
+        assert!(
+            matches!(claim_dedupe(alone, now), DedupeClaim::Cached(result) if result.report == "Opened."),
+            "a result nobody was waiting for is still kept, so a later duplicate never waits forever"
+        );
         assert!(dedupe_fresh(now, now + DEDUPE_WINDOW - std::time::Duration::from_millis(1)));
         assert!(!dedupe_fresh(now, now + DEDUPE_WINDOW));
     }

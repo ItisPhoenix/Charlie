@@ -10,7 +10,7 @@ import {
 import { plainError } from "../../ui/plainError";
 import type { BrainSettingsView } from "../brainApi";
 import { endpointUrlToSave, normalizedEndpointUrl, type BrainKind, type CliProviderId } from "../brainUrl";
-import { CLI_APP_OPTIONS, LIVE_PROVIDERS, LIVE_SCREEN_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SILENCE_OPTIONS, LOCAL_APP_URLS, brainEndpointKind, brainProvider, cliAppName, isCliProviderId, localAppFrom, originOf, savedKeyPlaceholder, withCurrent, LOCAL_APPS } from "../settingsModel";
+import { CLI_APP_OPTIONS, LIVE_PROVIDERS, LIVE_SCREEN_OPTIONS, LIVE_SENSITIVITY_OPTIONS, LIVE_SILENCE_OPTIONS, LOCAL_APP_URLS, brainEndpointKind, backupToSave, brainProvider, savedBackup, cliAppName, isCliProviderId, localAppFrom, originOf, savedKeyPlaceholder, withCurrent, LOCAL_APPS } from "../settingsModel";
 import { Button } from "./Buttons";
 import { Field } from "./Field";
 import { Group } from "./Group";
@@ -36,11 +36,15 @@ type CliModelOption = { value: string; label: string };
 
 const RECHECK_DEBOUNCE_MS = 800;
 
+/** The Source choice for running Live without a backup brain. */
+const NO_BACKUP = "none";
+
 interface BrainFields {
   baseUrl: string;
   model: string;
   liveOn: boolean;
   textKind: TextKind;
+  backupOn: boolean;
   liveModel: string;
   provider: "compatible" | CliProviderId;
   cliModel: string;
@@ -121,9 +125,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const initialLiveOn = cachedBrain?.brain_kind === "gemini_live";
   const initialBackup = cachedBrain?.backup_brain;
   const initialTextKind: TextKind = initialLiveOn
-    ? initialBackup === "cloud" || initialBackup === "cli" || initialBackup === "local"
-      ? initialBackup
-      : "local"
+    ? savedBackup(initialBackup) ?? "local"
     : cachedBrain?.brain_kind === "cloud" || cachedBrain?.brain_kind === "cli"
       ? cachedBrain.brain_kind
       : "local";
@@ -133,6 +135,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const [liveOn, setLiveOn] = useState(() => initialLiveOn);
   const [liveProvider, setLiveProvider] = useState<string>(LIVE_PROVIDERS[0].value);
   const [textKind, setTextKind] = useState<TextKind>(() => initialTextKind);
+  // Off means Live has no backup brain; a Classic brain becomes the backup when Live is switched on.
+  const [backupOn, setBackupOn] = useState(() => !initialLiveOn || savedBackup(initialBackup) !== null);
   const [app, setApp] = useState<"lmstudio" | "ollama" | "other">(() => localAppFrom(cachedBrain?.provider_id ?? "", initialUrl));
   const [providers, setProviders] = useState<ModelProvider[]>([]);
   const [providerId, setProviderId] = useState(() => cachedBrain?.provider_id || "lmstudio");
@@ -303,9 +307,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         const loadedLiveOn = view.brain_kind === "gemini_live";
         const loadedBackup = view.backup_brain;
         const loadedTextKind: TextKind = loadedLiveOn
-          ? loadedBackup === "cloud" || loadedBackup === "cli" || loadedBackup === "local"
-            ? loadedBackup
-            : "local"
+          ? savedBackup(loadedBackup) ?? "local"
           : view.brain_kind === "cloud" || view.brain_kind === "cli"
             ? view.brain_kind
             : "local";
@@ -321,10 +323,11 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           model: view.model,
           liveOn: loadedLiveOn,
           textKind: loadedTextKind,
+          backupOn: !loadedLiveOn || savedBackup(loadedBackup) !== null,
           liveModel: view.live_model,
           provider: brainProvider(
             loadedLiveOn ? "gemini_live" : loadedTextKind,
-            loadedLiveOn ? loadedTextKind : null,
+            loadedLiveOn ? savedBackup(loadedBackup) : null,
             loadedCli,
           ),
           cliModel: view.cli_model,
@@ -346,6 +349,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
         setProviders(list);
         setLiveOn(loadedLiveOn);
         setTextKind(loadedTextKind);
+        setBackupOn(fields.backupOn);
         setApp(loadedApp);
         setProviderId(loadedProviderId);
         setUrl(base);
@@ -412,13 +416,14 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   }, [checkBrain, checkLive, loadCliModels]);
 
   const effectiveKind: BrainKind = liveOn ? "gemini_live" : textKind;
-  const effectiveBackup: string | null = liveOn ? textKind : null;
+  const effectiveBackup = backupToSave(liveOn, backupOn, textKind);
 
   const fields = (): BrainFields => ({
     baseUrl: url,
     model,
     liveOn,
     textKind,
+    backupOn,
     liveModel,
     provider: brainProvider(effectiveKind, effectiveBackup, cliProvider),
     cliModel,
@@ -441,7 +446,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     const typedKey = next.key.trim();
     const typedLive = next.liveKey.trim();
     const nextKind: BrainKind = next.liveOn ? "gemini_live" : next.textKind;
-    const nextBackup: string | null = next.liveOn ? next.textKind : null;
+    const nextBackup = backupToSave(next.liveOn, next.backupOn, next.textKind);
     const endpointKind = brainEndpointKind(nextKind, nextBackup);
     const localAppUrl = endpointKind === "local" && (app === "lmstudio" || app === "ollama");
     const baseUrl = localAppUrl
@@ -509,7 +514,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               provider: next.provider,
               cli_model: next.cliModel,
               provider_id: next.providerId,
-              backup_brain: next.liveOn ? next.textKind : null,
+              backup_brain: next.liveOn ? savedBackup(backupToSave(true, next.backupOn, next.textKind)) : savedView.backup_brain,
               listen: next.listen,
               live_voice: next.liveVoice,
               live_echo_tail_ms: next.liveEchoTailMs,
@@ -566,7 +571,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
     return () => window.clearTimeout(timer);
     // Saves whenever any form field changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, model, liveOn, textKind, liveModel, key, liveKey, providerId, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
+  }, [url, model, liveOn, textKind, backupOn, liveModel, key, liveKey, providerId, listen, liveVoice, liveSilenceMs, liveSensitivity, liveScreen, cliModel, cliProvider]);
 
   const prevSavedRef = useRef<BrainFields | null>(null);
 
@@ -586,15 +591,18 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
   const liveOptions = withCurrent(asOptions(liveModels), liveModel);
   const cliOptions = withCurrent(cliModelOptions, cliModel);
 
+  const noBackup = liveOn && !backupOn;
   const sourceOptions = [
+    ...(liveOn ? [{ value: NO_BACKUP, label: "None" }] : []),
     ...LOCAL_APPS.map((localApp) => ({ value: `local:${localApp.value}`, label: localApp.label, group: "On this PC" })),
     ...cloudProviders.map((provider) => ({ value: `cloud:${provider.id}`, label: provider.name, group: "Online" })),
     { value: `cloud:${CUSTOM_PROVIDER}`, label: "Custom", group: "Online" },
     ...installedClis.map((id) => ({ value: `cli:${id}`, label: cliAppName(id), group: "Sign-in apps" })),
   ];
 
-  const currentSource =
-    textKind === "local"
+  const currentSource = noBackup
+    ? NO_BACKUP
+    : textKind === "local"
       ? `local:${app}`
       : textKind === "cli"
         ? `cli:${cliProvider}`
@@ -608,6 +616,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
 
   const pickSource = (next: string): void => {
     setError("");
+    setBackupOn(next !== NO_BACKUP);
     const [group, id] = next.split(":");
     if (!group || !id) return;
     if (group === "local") {
@@ -837,7 +846,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
           <Row label="Source">
             <Select bare label="Source" value={currentSource} options={sourceOptions} onChange={pickSource} width={220} />
           </Row>
-          <div className="ink-status-row">
+          {!noBackup && <div className="ink-status-row">
             <div className="ink-status-slot">
               <StatusChip state={brainStatus} />
             </div>
@@ -857,8 +866,8 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
             >
               Test
             </Button>
-          </div>
-          {textKind === "local" && (
+          </div>}
+          {!noBackup && textKind === "local" && (
             <>
               {app === "other" && <Field label="Address" value={url} onChange={(next) => { setUrl(next); setBrainStatus({ kind: "not_set" }); }} placeholder="http://localhost:8080/v1" mono />}
               <Row label="Model">
@@ -869,7 +878,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               </Row>
             </>
           )}
-          {textKind === "cloud" && (
+          {!noBackup && textKind === "cloud" && (
             <>
               {providerId === CUSTOM_PROVIDER && (
                 <Field label="Address" value={url} onChange={(next) => { setUrl(next); setBrainStatus({ kind: "not_set" }); }} placeholder="https://api.example.com/v1" mono />
@@ -893,7 +902,7 @@ export function BrainForm({ variant = "settings" }: { variant?: "settings" | "we
               </Row>
             </>
           )}
-          {textKind === "cli" && (
+          {!noBackup && textKind === "cli" && (
             <>
               <Row label={appName} hint={account?.connected ? account.who || "Signed in" : "Not signed in"}>
                 <Button primary disabled={signing} onClick={() => void connectCli()}>

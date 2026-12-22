@@ -39,6 +39,17 @@ export function brainProvider(kind: BrainKind, backupBrain: string | null | unde
   return kind === "cli" || (kind === "gemini_live" && backupBrain === "cli") ? cliProvider : "compatible";
 }
 
+/** The Classic brain a saved backup names, or null for no backup. */
+export function savedBackup(value: string | null | undefined): "local" | "cloud" | "cli" | null {
+  return value === "local" || value === "cloud" || value === "cli" ? value : null;
+}
+
+/** The backup value to save: "none" is said outright, because leaving it out keeps the earlier choice. */
+export function backupToSave(liveOn: boolean, backupOn: boolean, textKind: string): string | null {
+  if (!liveOn) return null;
+  return backupOn ? textKind : "none";
+}
+
 /** The Classic endpoint kind whose URL/model/key a brain saves; Gemini Live borrows them for a local or cloud backup. */
 export function brainEndpointKind(kind: BrainKind, backupBrain: string | null | undefined): BrainKind {
   if (kind !== "gemini_live") return kind;

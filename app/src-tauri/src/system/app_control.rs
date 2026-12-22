@@ -237,7 +237,69 @@ pub(crate) fn resolve_candidates(
 
 /// Resolve one label to exactly one distinct installed target.
 pub fn resolve(label: &str) -> Result<AppCandidate, ResolveError> {
-    resolve_candidates(label, discover())
+    resolve_from(&APPS, label, std::time::Instant::now(), discover)
+}
+
+/// Listing the installed apps takes about half a second, and one open command resolves its app several times.
+const APPS_FRESH: std::time::Duration = std::time::Duration::from_secs(300);
+type AppList = std::sync::Mutex<Option<(std::time::Instant, Vec<AppCandidate>)>>;
+static APPS: AppList = std::sync::Mutex::new(None);
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts at most one background refresh of the remembered installed-app list.
+pub fn refresh_in_background() {
+    use std::sync::atomic::Ordering;
+    if REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("charlie-apps-refresh".into()).spawn(|| {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFRESHING.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        let list = discover();
+        *crate::lock_recovering(&APPS) = Some((std::time::Instant::now(), list));
+    });
+    if spawned.is_err() {
+        REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+/// Non-blocking check against the remembered installed-app list.
+/// When the list is missing or stale, starts one background refresh and returns `false`.
+pub fn known(label: &str) -> bool {
+    known_from(&APPS, label, std::time::Instant::now(), refresh_in_background)
+}
+
+fn known_from(apps: &AppList, label: &str, now: std::time::Instant, trigger_refresh: impl FnOnce()) -> bool {
+    let remembered = crate::lock_recovering(apps)
+        .as_ref()
+        .filter(|(at, _)| now.saturating_duration_since(*at) < APPS_FRESH)
+        .map(|(_, list)| list.clone());
+    match remembered {
+        Some(list) => resolve_candidates(label, list).is_ok(),
+        None => {
+            trigger_refresh();
+            false
+        }
+    }
+}
+
+/// Resolves from the remembered list; a label it lacks is looked up afresh, so a new install is found at once.
+fn resolve_from(apps: &AppList, label: &str, now: std::time::Instant, discover: impl Fn() -> Vec<AppCandidate>) -> Result<AppCandidate, ResolveError> {
+    let remembered = crate::lock_recovering(apps).as_ref().filter(|(at, _)| now.saturating_duration_since(*at) < APPS_FRESH).map(|(_, list)| list.clone());
+    if let Some(list) = remembered {
+        let found = resolve_candidates(label, list);
+        if !matches!(found, Err(ResolveError::NotFound)) {
+            return found;
+        }
+    }
+    let list = discover();
+    *crate::lock_recovering(apps) = Some((now, list.clone()));
+    resolve_candidates(label, list)
 }
 
 pub fn discover() -> Vec<AppCandidate> {
@@ -1539,5 +1601,48 @@ mod title_match_tests {
         assert!(super::title_names_app("about:blank - Profile 1 - Microsoft\u{200b} Edge", "Microsoft Edge"));
         assert!(!super::title_names_app("Microsoft Edge notes.txt - Notepad", "Microsoft Edge"));
         assert!(!super::title_names_app("Anything", "  "));
+    }
+}
+
+#[cfg(test)]
+mod app_list_tests {
+    use super::*;
+
+    #[test]
+    fn the_app_list_is_read_once_and_again_only_for_an_unknown_label_or_after_a_while() {
+        let apps: AppList = std::sync::Mutex::new(None);
+        let reads = std::cell::Cell::new(0);
+        let discover = || {
+            reads.set(reads.get() + 1);
+            let labels: &[&str] = if reads.get() > 1 { &["Editor", "Fresh"] } else { &["Editor"] };
+            labels.iter().map(|label| AppCandidate { label: label.to_string(), target: format!("C:\\{label}.exe"), source: "start-menu" }).collect()
+        };
+        let now = std::time::Instant::now();
+        assert!(resolve_from(&apps, "Editor", now, discover).is_ok());
+        assert!(resolve_from(&apps, "Editor", now, discover).is_ok());
+        assert_eq!(reads.get(), 1);
+        assert_eq!(resolve_from(&apps, "Fresh", now, discover).unwrap().label, "Fresh", "an app installed since then is found");
+        assert_eq!(reads.get(), 2);
+        assert!(resolve_from(&apps, "Editor", now + APPS_FRESH, discover).is_ok());
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn known_never_blocks_when_missing_or_stale() {
+        let apps: AppList = std::sync::Mutex::new(None);
+        let now = std::time::Instant::now();
+        let refreshes = std::cell::Cell::new(0);
+        assert!(!known_from(&apps, "Editor", now, || refreshes.set(refreshes.get() + 1)));
+        assert_eq!(refreshes.get(), 1);
+
+        *crate::lock_recovering(&apps) = Some((
+            now,
+            vec![AppCandidate { label: "Editor".into(), target: "C:\\Editor.exe".into(), source: "start-menu" }],
+        ));
+        assert!(known_from(&apps, "Editor", now + std::time::Duration::from_secs(10), || panic!("fresh cache must not refresh")));
+        assert!(!known_from(&apps, "Unknown", now + std::time::Duration::from_secs(10), || panic!("fresh cache must not refresh")));
+
+        assert!(!known_from(&apps, "Editor", now + APPS_FRESH, || refreshes.set(refreshes.get() + 1)));
+        assert_eq!(refreshes.get(), 2);
     }
 }
