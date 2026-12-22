@@ -21,7 +21,7 @@ pnpm run build
 pnpm test
 pnpm run lint
 cd src-tauri
-cargo test --offline --locked --lib
+cargo test --locked --lib
 ```
 
 - `pnpm run tauri:dev` runs the app in development.

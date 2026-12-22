@@ -22,7 +22,7 @@ First release of Charlie, an open-source MIT cursor companion for Windows.
 
 - `Charlie_0.1.0_x64-setup.exe` — NSIS per-user installer for Windows x64.
 - `SHA256SUMS.txt` — SHA-256 checksums for the installer and release files.
-- `update-manifest.json` — Ed25519-signed update descriptor (when published with the release).
+- `latest.json` — Ed25519-signed update descriptor.
 
 ### Requirements
 

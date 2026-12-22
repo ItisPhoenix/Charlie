@@ -15,7 +15,11 @@
 </p>
 
 <p align="center">
-  <a href="https://itisphoenix.github.io/Charlie/"><strong>Website</strong></a> ·
+  <a href="https://github.com/ItisPhoenix/Charlie/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for_Windows-7F77DD?style=for-the-badge"></a>
+  <a href="https://itisphoenix.github.io/Charlie/"><img alt="Visit the website" src="https://img.shields.io/badge/Website-1D9E75?style=for-the-badge"></a>
+</p>
+
+<p align="center">
   <a href="#install">Install</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
@@ -37,11 +41,27 @@ Charlie is an open-source AI companion that lives on your mouse pointer. A comet
   <img src="docs/img/charlie-demo.webp" alt="Charlie opens the browser, searches for the artist and plays the second video, ticking off a to-do list on its pill" width="100%">
 </p>
 
-Charlie splits the request into a to-do list on its floating pill and crosses each step off as it goes. <sub>Animated from the launch video: simulated screen, shortened.</sub>
+Charlie splits the request into a to-do list on its floating pill and crosses each step off as it goes.
+
+<sub>Animated from the launch video: simulated screen, shortened.</sub>
+
+### Real runs
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><a href="https://itisphoenix.github.io/Charlie/#demo"><img src="https://itisphoenix.github.io/Charlie/media/reaction.webp" alt="Reaction test clip" width="100%"></a><br><b>Reaction test</b><br>37 ms average. Human median: 273 ms.</td>
+    <td width="33%" valign="top"><a href="https://itisphoenix.github.io/Charlie/#demo"><img src="https://itisphoenix.github.io/Charlie/media/2048.webp" alt="2048 clip" width="100%"></a><br><b>2048</b><br>4,912 points in 344 moves, up to the 512 tile.</td>
+    <td width="33%" valign="top"><a href="https://itisphoenix.github.io/Charlie/#demo"><img src="https://itisphoenix.github.io/Charlie/media/words.webp" alt="Word games clip" width="100%"></a><br><b>Word games</b><br>Krillion, then Chainle.</td>
+  </tr>
+</table>
+
+Watch them on the [website](https://itisphoenix.github.io/Charlie/#demo).
+
+<sub>Built from a real screen recording. Charlie hides from screen capture, so its cursor, pill and notch are redrawn on top.</sub>
 
 ## Highlights
 
-| | |
+| What you get | How it works |
 |---|---|
 | 🗣️ **Talk, don't type** | Always listening, wake word ("Hey Charlie") or hold `Ctrl+Alt`. Interrupt it any time with your voice or `Esc`. |
 | 👀 **Sees what you see** | UI Automation, OCR and screen frames, so it knows the window, the tabs and the button you mean. |
@@ -75,8 +95,8 @@ Updates arrive by themselves: Charlie checks a signed manifest, installs silentl
 <details open>
 <summary><b>Brains</b></summary>
 
-- **Realtime (Gemini Live)** — one warm session with Gemini's own hearing and voice, screen sharing (when it changes, only when asked, or never), and live tool calls for acting, checking, memory and delegation. A text brain can be the backup and long-task brain. On speakers an echo gate and WebRTC AEC3 keep Charlie from hearing itself; on earphones you can talk over it.
-- **Classic** — local speech-to-text and voice with a text brain:
+- **Realtime (Gemini Live):** one warm session with Gemini's own hearing and voice, screen sharing (when it changes, only when asked, or never), and live tool calls for acting, checking, memory and delegation. A text brain can be the backup and long-task brain. On speakers an echo gate and WebRTC AEC3 keep Charlie from hearing itself; on earphones you can talk over it.
+- **Classic:** local speech-to-text and voice with a text brain:
   - **On this PC:** LM Studio, Ollama or any local OpenAI-compatible server.
   - **Online:** a built-in 26-provider catalogue or your own endpoint.
   - **Codex / Claude Code:** uses the CLI's own sign-in, runs with its tools disabled, and stores no API key.
@@ -169,14 +189,14 @@ pnpm run build
 pnpm test
 pnpm run lint
 cd src-tauri
-cargo test --offline --locked --lib
+cargo test --locked --lib
 ```
 
 Run it with `pnpm run tauri:dev`, and build the installer with `pnpm run tauri:build --bundles nsis` (both from `app/`). CI builds, tests and lints on Windows, runs `cargo audit`, and runs the Rust unit tests on Windows, Ubuntu and macOS.
 
 ## Documentation
 
-| | |
+| Guide | What's in it |
 |---|---|
 | [How it works](docs/HOW-IT-WORKS.md) | Visual map of every part, with diagrams |
 | [Memory](docs/MEMORY.md) | Local memory, Hindsight and learned skills |
@@ -193,6 +213,10 @@ Charlie is at 0.1.0 and there is plenty to do. Good places to start:
 - **Test it on real hardware.** Mixed-DPI and rotated screens, wake word and echo cancellation all need real-world checks.
 
 Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first, and report security problems privately as [`SECURITY.md`](SECURITY.md) describes.
+
+## Support
+
+Charlie is free. If it helps you, star the repo or [chip in by UPI](https://itisphoenix.github.io/Charlie/#support) for the next idea.
 
 ## Known limitations
 
