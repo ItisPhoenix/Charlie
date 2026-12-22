@@ -70,6 +70,13 @@ model-config.*
 !/docs/MEMORY.md
 !/docs/HOW-IT-WORKS.md
 !/docs/img/
+!/docs/index.html
+!/docs/style.css
+!/docs/main.js
+!/docs/.nojekyll
+!/docs/assets/
+!/docs/media/
+!/docs/src/
 /design/comet-mockups.html
 /design/notch-mockups.html
 /PRODUCT.md

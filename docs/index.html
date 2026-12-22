@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Charlie: your cursor, awake</title>
+<meta name="description" content="Charlie is a free, open-source cursor companion for Windows. It sees your screen, talks with you and uses your PC.">
+<meta name="theme-color" content="#0e0e11">
+<link rel="canonical" href="https://itisphoenix.github.io/Charlie/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Charlie: your cursor, awake">
+<meta property="og:description" content="A free, open-source cursor companion for Windows. It sees your screen, talks with you and uses your PC.">
+<meta property="og:url" content="https://itisphoenix.github.io/Charlie/">
+<meta property="og:image" content="https://itisphoenix.github.io/Charlie/assets/social.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A glass mouse pointer behind the words: Your cursor, awake.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="preload" href="assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="notch">
+  <a class="brand" href="#top"><img src="assets/mark.svg" alt="" width="20" height="20">Charlie</a>
+  <nav aria-label="Page">
+    <a href="#demo">Demo</a>
+    <a href="#features">Features</a>
+    <a href="#install">Install</a>
+    <a href="#support">Support</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero" id="top" aria-labelledby="hero-title">
+    <div class="stage" aria-hidden="true"><canvas id="glass"></canvas></div>
+    <div class="hero-copy">
+      <h1 id="hero-title">Your cursor, awake.</h1>
+      <p class="lead">Charlie lives on your mouse pointer. It sees your screen, talks with you and uses your PC.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/ItisPhoenix/Charlie/releases/latest">Download for Windows</a>
+        <a class="btn" href="https://github.com/ItisPhoenix/Charlie">View on GitHub</a>
+      </div>
+      <p class="fine">Free and open source under MIT. Windows 10 and 11, 64-bit.</p>
+    </div>
+    <button class="motion" type="button" id="motion" hidden>Pause motion</button>
+  </section>
+
+  <section class="stats wrap" aria-labelledby="stats-title">
+    <h2 id="stats-title">Quick on the draw</h2>
+    <div class="race">
+      <div class="lane charlie"><i></i><p><strong>40 ms</strong> Charlie</p></div>
+      <div class="lane"><i></i><p><strong>273 ms</strong> Human median</p></div>
+    </div>
+    <div class="race-text">
+      <p class="what">Reaction time on the Human Benchmark test, drawn to scale.</p>
+      <p class="note">The AI plans first: watch this spot, click when it changes. Code on your PC then does the watching, with no trip to the cloud.</p>
+    </div>
+    <div class="game">
+      <div>
+        <h3>4,912 points in one go at 2048</h3>
+        <p class="what">344 moves in about a minute, up to the 512 tile.</p>
+        <p class="note">This is the board it finished on. Then it ran out of moves.</p>
+      </div>
+      <div class="board" role="img" aria-label="Charlie’s final 2048 board. The highest tile is 512."><b>2</b><b>8</b><b>2</b><b>8</b><b>4</b><b data-v="1">32</b><b>16</b><b data-v="1">64</b><b>8</b><b>16</b><b data-v="2">512</b><b>8</b><b data-v="1">64</b><b>2</b><b>4</b><b>2</b></div>
+    </div>
+  </section>
+
+  <section class="demo wrap" id="demo" aria-labelledby="demo-title">
+    <h2 id="demo-title">Watch it work</h2>
+    <figure class="film main-film">
+      <video controls playsinline preload="none" poster="media/launch.webp" width="1280" height="720" aria-label="Charlie launch video, one minute">
+        <source src="media/launch.mp4" type="video/mp4">
+        <track kind="captions" src="media/launch.vtt" srclang="en" label="English">
+      </video>
+      <figcaption><strong>The launch video</strong> One minute, with sound. The screens in it are simulated.</figcaption>
+    </figure>
+    <div class="clips">
+      <figure class="film">
+        <video controls playsinline preload="none" poster="media/reaction.webp" width="1280" height="720" aria-label="Charlie takes a reaction test, 24 seconds">
+          <source src="media/reaction.mp4" type="video/mp4">
+          <track kind="captions" src="media/reaction.vtt" srclang="en" label="English">
+        </video>
+        <figcaption><strong>Reaction test</strong> A 37 ms average, too fast for the recording to catch the green.</figcaption>
+      </figure>
+      <figure class="film">
+        <video controls playsinline preload="none" poster="media/2048.webp" width="1280" height="720" aria-label="Charlie plays 2048, 24 seconds">
+          <source src="media/2048.mp4" type="video/mp4">
+          <track kind="captions" src="media/2048.vtt" srclang="en" label="English">
+        </video>
+        <figcaption><strong>2048</strong> One full game, from the first tile to the last move.</figcaption>
+      </figure>
+      <figure class="film">
+        <video controls playsinline preload="none" poster="media/words.webp" width="1280" height="720" aria-label="Charlie plays word games, 26 seconds">
+          <source src="media/words.mp4" type="video/mp4">
+          <track kind="captions" src="media/words.vtt" srclang="en" label="English">
+        </video>
+        <figcaption><strong>Word games</strong> Rare answers in Krillion, then linked words in Chainle.</figcaption>
+      </figure>
+    </div>
+    <p class="note">The three clips are built from a real screen recording. Charlie hides from screen capture, so its cursor, pill and notch are redrawn on top.</p>
+  </section>
+
+  <section class="features" id="features" aria-labelledby="features-title">
+    <div class="wrap">
+      <h2 id="features-title">What you get today</h2>
+
+      <div class="feature">
+        <div class="text">
+          <h3>A notch that opens into an island</h3>
+          <p>It sits at the top of your screen and shows what Charlie is doing. Open it for your music, apps, files, clipboard and running tasks.</p>
+          <p class="hint">Choose a tab on the island to look around.</p>
+        </div>
+        <div class="screen island">
+          <div class="tabs" role="tablist" aria-label="Island tabs">
+            <button role="tab" id="t-now" aria-controls="island-panel" aria-selected="true" data-alt="listening status, music controls and an Ask Charlie button">Now</button>
+            <button role="tab" id="t-dock" aria-controls="island-panel" aria-selected="false" tabindex="-1" data-alt="app shortcuts for Chrome, Discord, File Explorer and Terminal">Dock</button>
+            <button role="tab" id="t-shelf" aria-controls="island-panel" aria-selected="false" tabindex="-1" data-alt="two saved files and an area to drop more">Shelf</button>
+            <button role="tab" id="t-clip" aria-controls="island-panel" aria-selected="false" tabindex="-1" data-alt="recently copied text with copy buttons">Clipboard</button>
+            <button role="tab" id="t-tasks" aria-controls="island-panel" aria-selected="false" tabindex="-1" data-alt="processor, graphics, memory, disk and network use">Tasks</button>
+          </div>
+          <div id="island-panel" role="tabpanel" aria-labelledby="t-now"><img id="island-img" src="assets/island-now.webp" width="1024" height="560" loading="lazy" alt="Now tab: listening status, music controls and an Ask Charlie button"></div>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>A to-do pill that keeps up</h3>
+          <p>Ask for several things at once. Charlie splits them into a list on its floating pill and crosses off each step as it goes.</p>
+          <p class="said">“Hey Charlie. Find my favourite artist, and play the second video.”</p>
+          <button class="btn small" type="button" id="replay">Play the list again</button>
+        </div>
+        <div class="screen desk">
+          <div class="pill" id="pill">
+            <div class="pill-top" aria-hidden="true">
+              <i class="dot"></i>
+              <span class="hl"><svg viewBox="0 0 144 45" preserveAspectRatio="none"><path fill="url(#aurora)" d="M4 12C18 5 34 10 52 6 72 2 92 10 111 6 124 3 134 6 137 9 140 16 138 25 134 31 124 39 106 33 86 38 64 43 42 35 24 39 13 41 5 35 3 28 1 22 2 16 4 12Z"/><defs><linearGradient id="aurora"><stop stop-color="#c4b5fd"/><stop offset="1" stop-color="#a5f3d0"/></linearGradient></defs></svg>Listening</span>
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0"/></svg>
+              <span class="ctl"><svg class="ico" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>Pause</span>
+              <span class="ctl stop"><svg class="ico" viewBox="0 0 24 24"><path d="M8 8h8v8H8zM4 20 20 4"/></svg>Stop</span>
+            </div>
+            <ol aria-label="Example to-do list">
+              <li>Open the browser</li>
+              <li>Find the artist</li>
+              <li>Play the second video</li>
+            </ol>
+          </div>
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>Memory your other agents can share</h3>
+          <p>Charlie always keeps memory on your PC. Connect Hindsight, and it shares one memory bank with Hermes and any other agent you add.</p>
+          <p>Hermes can also take long tasks that don’t need your screen. Both connections are optional.</p>
+        </div>
+        <div class="screen bank">
+          <svg viewBox="0 0 480 300" role="img" aria-label="Charlie, Hermes and your other agents all read from and write to one Hindsight memory bank">
+            <g fill="none" stroke="currentColor" class="wires"><path d="M110 62C190 62 170 150 240 150"/><path d="M110 150H240"/><path d="M110 238C190 238 170 150 240 150"/></g>
+            <g class="node"><rect x="14" y="40" width="112" height="44" rx="12"/><text x="70" y="67">Charlie</text><rect x="14" y="128" width="112" height="44" rx="12"/><text x="70" y="155">Hermes</text><rect x="14" y="216" width="112" height="44" rx="12"/><text x="70" y="243">Other agents</text></g>
+            <g class="core"><rect x="240" y="66" width="222" height="168" rx="20"/><text x="264" y="102">Hindsight bank</text><path d="M264 122H438M264 150H438M264 178H438M264 206H380"/></g>
+          </svg>
+        </div>
+      </div>
+
+      <dl class="more">
+        <div><dt>Talk, don’t type</dt><dd>Leave it listening, say “Hey Charlie”, or hold Ctrl+Alt. Interrupt it whenever you like.</dd></div>
+        <div><dt>It sees what you see</dt><dd>It reads the window, the tabs and the button you mean.</dd></div>
+        <div><dt>You stay in charge</dt><dd>Move the mouse to pause it, or press Esc to stop it. Passwords, cards and CAPTCHAs are always your turn.</dd></div>
+        <div><dt>Any brain</dt><dd>Gemini Live, a local model, 26 online providers, or the Codex and Claude Code CLIs.</dd></div>
+        <div><dt>It learns from you</dt><dd>Correct it once and it keeps the lesson.</dd></div>
+        <div><dt>Private by default</dt><dd>No telemetry. Your saved keys stay encrypted on your PC.</dd></div>
+      </dl>
+      <p class="next"><strong>Coming next:</strong> hologram lessons and hand tracking. Neither is built yet.</p>
+    </div>
+  </section>
+
+  <section class="install wrap" id="install" aria-labelledby="install-title">
+    <h2 id="install-title">Install Charlie</h2>
+    <div class="install-grid">
+      <div>
+        <ol class="steps">
+          <li><strong>Download and run the installer.</strong> Get the setup file from <a href="https://github.com/ItisPhoenix/Charlie/releases/latest">the latest release</a>. It doesn’t need admin rights.</li>
+          <li><strong>Get past SmartScreen.</strong> The installer isn’t code-signed yet, so Windows may warn you. Compare its hash with <code>SHA256SUMS.txt</code> on the release, then choose More info, then Run anyway.
+            <div class="cmd wrap-text"><code id="hash-cmd">Get-FileHash .\Charlie_0.1.0_x64-setup.exe <span>-Algorithm SHA256</span></code><button class="btn small" type="button" data-copy="hash-cmd">Copy</button></div></li>
+          <li><strong>Follow the welcome.</strong> Four steps pick a brain, check your microphone and screen, and try a first request.</li>
+        </ol>
+        <p class="note">Needs Windows 10 or 11 (64-bit), the WebView2 runtime and a microphone. Updates install by themselves.</p>
+        <a class="btn primary" href="https://github.com/ItisPhoenix/Charlie/releases/latest">Download for Windows</a>
+      </div>
+      <table>
+        <caption>Shortcuts</caption>
+        <thead class="vh"><tr><th scope="col">Keys</th><th scope="col">What it does</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Hold <kbd>Ctrl</kbd> <kbd>Alt</kbd></th><td>Talk to Charlie</td></tr>
+          <tr><th scope="row">Hold <kbd>Ctrl</kbd> <kbd>Alt</kbd> and drag</th><td>Circle an area and ask about it</td></tr>
+          <tr><th scope="row"><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Space</kbd></th><td>Open the chat bubble</td></tr>
+          <tr><th scope="row">Hold <kbd>Ctrl</kbd> <kbd>Win</kbd></th><td>Dictate into the focused field</td></tr>
+          <tr><th scope="row"><kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>Z</kbd></th><td>Go back through recent answers</td></tr>
+          <tr><th scope="row"><kbd>Esc</kbd></th><td>Stop speech and actions</td></tr>
+          <tr><th scope="row">Move the mouse</th><td>Pause what it’s doing</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="support wrap" id="support" aria-labelledby="support-title">
+    <div>
+      <h2 id="support-title">Help me build crazy things with AI that make life easier.</h2>
+      <p>I’m <a href="https://github.com/ItisPhoenix">Abhishek (ItisPhoenix)</a>, and I make Charlie. It’s free and open source. If it helps you, you can chip in for the next idea.</p>
+      <p>Not in India, or can’t chip in? <a href="https://github.com/ItisPhoenix/Charlie">Star Charlie on GitHub</a> or <a href="https://github.com/ItisPhoenix/Charlie/issues/new">tell me what broke</a>. Both help a lot.</p>
+    </div>
+    <div class="upi">
+      <img src="assets/upi-qr.png" alt="UPI QR code to pay uttamabhishek@axisbank" width="656" height="656" loading="lazy">
+      <div>
+        <h3>Pay by UPI from India</h3>
+        <p>Scan the code with any UPI app, or copy the ID.</p>
+        <a class="btn primary" id="upi-open" href="upi://pay?pa=uttamabhishek@axisbank&amp;pn=Abhishek&amp;cu=INR">Open my UPI app</a>
+        <div class="cmd"><code id="upi-id">uttamabhishek@axisbank</code><button class="btn small" type="button" data-copy="upi-id">Copy</button></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Made by <a href="https://github.com/ItisPhoenix">Abhishek (ItisPhoenix)</a></p>
+  <p><a href="https://github.com/ItisPhoenix/Charlie">Source code</a><a href="https://github.com/ItisPhoenix/Charlie/issues/new">Report a problem</a><a href="https://github.com/ItisPhoenix/Charlie/blob/main/LICENSE">MIT licence</a></p>
+</footer>
+<div class="vh" role="status" id="status"></div>
+</body>
+</html>
