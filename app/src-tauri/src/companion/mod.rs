@@ -559,6 +559,7 @@ fn input_loop(app: AppHandle) {
         }
         let cursor = cursor_position();
         if let Some((x, y)) = cursor.filter(|_| cursor != last_cursor) {
+            #[cfg(windows)]
             crate::platform::topmost::pointer_moved();
             let previous = last_cursor;
             last_cursor = cursor;

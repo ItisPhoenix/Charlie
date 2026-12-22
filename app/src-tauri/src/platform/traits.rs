@@ -291,16 +291,4 @@ mod tests {
         assert!(!overlay.capture_wanted());
         assert!(!overlay.capture_excluded());
     }
-
-    #[test]
-    fn ci_matrix_lists_three_os() {
-        let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.github/workflows/ci.yml");
-        let text = std::fs::read_to_string(&workflow)
-            .unwrap_or_else(|error| panic!("read {}: {error}", workflow.display()));
-        assert!(text.contains("matrix"), "CI workflow must use a matrix");
-        for runner in ["windows-latest", "ubuntu-latest", "macos-latest"] {
-            assert!(text.contains(runner), "CI workflow must run on {runner}");
-        }
-    }
 }

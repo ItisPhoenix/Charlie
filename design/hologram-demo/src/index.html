@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Raspberry Pi 4 — Aurora Hologram</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body data-bg="dark">
+  <main class="desktop" aria-label="Mock desktop">
+    <section class="window editor-win" aria-label="Code editor">
+      <div class="win-bar">
+        <span class="win-dots"><i></i><i></i><i></i></span>
+        <span class="win-title">gpio_blink.py — Charlie Editor</span>
+      </div>
+      <div class="editor-body">
+        <div class="editor-side">
+          <div class="side-item active">gpio_blink.py</div>
+          <div class="side-item">sensor_loop.py</div>
+          <div class="side-item">pins.md</div>
+          <div class="side-item">requirements.txt</div>
+        </div>
+        <pre class="code" tabindex="0"><code><span class="cm"># Raspberry Pi 4 GPIO blink example</span>
+<span class="kw">import</span> time
+<span class="kw">import</span> RPi.GPIO <span class="kw">as</span> GPIO
+
+LED_PIN = <span class="num">18</span>  <span class="cm"># BCM18, physical pin 12</span>
+BUTTON_PIN = <span class="num">23</span>
+
+<span class="kw">def</span> <span class="fn">setup</span>():
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(LED_PIN, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+<span class="kw">def</span> <span class="fn">pulse</span>(cycles=<span class="num">6</span>, delay=<span class="num">0.35</span>):
+    <span class="kw">for</span> i <span class="kw">in</span> <span class="fn">range</span>(cycles):
+        GPIO.output(LED_PIN, GPIO.HIGH)
+        time.sleep(delay)
+        GPIO.output(LED_PIN, GPIO.LOW)
+        time.sleep(delay)
+        <span class="kw">if</span> GPIO.input(BUTTON_PIN) == GPIO.LOW:
+            <span class="fn">print</span>(<span class="str">"Paused by button"</span>)
+            <span class="kw">break</span>
+
+<span class="kw">if</span> __name__ == <span class="str">"__main__"</span>:
+    <span class="fn">setup</span>()
+    <span class="kw">try</span>:
+        <span class="fn">pulse</span>()
+    <span class="kw">finally</span>:
+        GPIO.cleanup()</code></pre>
+      </div>
+    </section>
+
+    <section class="window doc-win" aria-label="Document window">
+      <div class="win-bar">
+        <span class="win-dots"><i></i><i></i><i></i></span>
+        <span class="win-title">lab-notes.md</span>
+      </div>
+      <article class="doc-body">
+        <h2>Bench setup notes</h2>
+        <p>Connect the resistor leg to physical pin 12 (GPIO 18) and the short LED leg to ground on pin 14. Check polarity before powering the USB-C rail.</p>
+        <ul>
+          <li>Power supply: 5 V, 3 A USB-C</li>
+          <li>Boot media: microSD card inserted on underside</li>
+          <li>Network: Gigabit Ethernet or dual-band Wi-Fi</li>
+        </ul>
+      </article>
+    </section>
+
+    <footer class="taskbar">
+      <div class="tb-left">
+        <span class="tb-pill">Charlie</span>
+        <span class="tb-chip">Editor</span>
+        <span class="tb-chip">Notes</span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-time" id="clock">01:02</span>
+      </div>
+    </footer>
+  </main>
+
+  <header class="page-controls">
+    <button type="button" class="page-btn" id="bg-switch" title="Cycle background">
+      Background: <strong id="bg-label">Dark</strong>
+    </button>
+    <label class="page-switch">
+      <input type="checkbox" id="act-switch" />
+      <span>While Charlie is acting</span>
+    </label>
+  </header>
+
+  <aside class="perf-hud" id="perf-hud" aria-label="Performance readout">
+    <div><span>fps</span><strong id="st-fps">--</strong></div>
+    <div><span>p95</span><strong id="st-ms">-- ms</strong></div>
+    <div><span>tris</span><strong id="st-tris">--</strong></div>
+    <div><span>calls</span><strong id="st-calls">--</strong></div>
+  </aside>
+
+  <div class="holo-stage" id="holo-stage">
+    <div class="holo-grip" id="holo-grip">
+      <span class="grip-title">Raspberry Pi 4</span>
+      <button type="button" class="grip-close" id="holo-close" aria-label="Hide Raspberry Pi">&times;</button>
+    </div>
+
+    <div class="holo-viewport">
+      <canvas id="holo-canvas"></canvas>
+      <svg class="holo-leaders" id="holo-leaders" aria-hidden="true"></svg>
+      <div class="holo-labels" id="holo-labels"></div>
+      <div class="holo-fallback" id="holo-fallback" hidden></div>
+    </div>
+
+    <div class="holo-caption" id="holo-caption" aria-live="polite"></div>
+
+    <nav class="holo-bar" aria-label="Hologram controls">
+      <button type="button" class="bar-btn" id="btn-tour">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path id="icon-tour" d="M4.5 3.2l8 4.8-8 4.8z" fill="currentColor"/></svg>
+        <span id="lbl-tour">Tour</span>
+      </button>
+      <button type="button" class="bar-btn icon-only" id="btn-voice" aria-label="Toggle voice" title="Voice on/off">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6h2.6l3.2-2.8v9.6L5.6 10H3z" fill="currentColor"/><path id="icon-wave" d="M11 5.3a3.6 3.6 0 010 5.4M12.8 3.6a6 6 0 010 8.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+      </button>
+      <button type="button" class="bar-btn" id="btn-explode">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l5 2.6-5 2.6-5-2.6zM3 8.4l5 2.6 5-2.6M3 11.4l5 2.6 5-2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+        <span id="lbl-explode">Pull apart</span>
+      </button>
+      <button type="button" class="bar-btn" id="btn-flip">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.8 6.5a5.5 5.5 0 0110-1.5M13.2 9.5a5.5 5.5 0 01-10 1.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M11 2.2l2.1 2.8-3.4.5M5 13.8L2.9 11l3.4-.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Flip</span>
+      </button>
+      <button type="button" class="bar-btn" id="btn-reset">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8a4.8 4.8 0 101.4-3.4L3 6.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M3 2.8v3.4h3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Reset</span>
+      </button>
+    </nav>
+  </div>
+
+  <button type="button" class="show-pill" id="show-pill" hidden>Show Raspberry Pi</button>
+
+  <script type="module" src="./main.mjs"></script>
+</body>
+</html>

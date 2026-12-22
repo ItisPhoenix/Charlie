@@ -192,7 +192,7 @@ cd src-tauri
 cargo test --locked --lib
 ```
 
-Run it with `pnpm run tauri:dev`, and build the installer with `pnpm run tauri:build --bundles nsis` (both from `app/`). CI builds, tests and lints on Windows, runs `cargo audit`, and runs the Rust unit tests on Windows, Ubuntu and macOS.
+Run it with `pnpm run tauri:dev`, and build the installer with `pnpm run tauri:build --bundles nsis` (both from `app/`). CI runs on Windows: build, tests, lint, `cargo audit` and the Rust unit tests.
 
 ## Documentation
 
@@ -209,7 +209,7 @@ Also: [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`SECURITY.md`](SECURITY.md), [`CO
 Charlie is at 0.1.1 and there is plenty to do. Good places to start:
 
 - **Try it and report what breaks.** [Open an issue](https://github.com/ItisPhoenix/Charlie/issues/new) with what you asked for, what happened and your Windows version.
-- **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux compiles but hasn't been run as an app; macOS has no backend yet.
+- **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux has backend code that isn't built or tested right now; macOS has none yet.
 - **Test it on real hardware.** Mixed-DPI and rotated screens, wake word and echo cancellation all need real-world checks.
 
 Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first, and report security problems privately as [`SECURITY.md`](SECURITY.md) describes.
@@ -220,7 +220,7 @@ Charlie is free. If it helps you, star the repo or [chip in by UPI](https://itis
 
 ## Known limitations
 
-- **Windows 10/11 x64 is the only tested platform.** Linux code compiles and passes unit tests but hasn't been run as an app; macOS has no backend yet.
+- **Windows 10/11 x64 is the only tested platform.** Linux has backend code that isn't built or tested right now; macOS has none yet.
 - Mixed-DPI and rotated screens are unit-tested, not verified on real hardware.
 - Wake word, voice detection and echo cancellation aren't measured in real rooms. The wake model isn't bundled and comes from a local folder.
 - Some Gemini Live, Hindsight and Hermes paths have unit tests but haven't all been run end to end.
