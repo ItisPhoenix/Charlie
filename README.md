@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="design/brand/banner.png" alt="Charlie" width="100%">
+  <img src="docs/img/charlie-hero.webp" alt="Thousands of cursors burst into the word Charlie, then form an eye, a voice wave and a pointer" width="100%">
 </p>
 
 <h3 align="center">A cursor companion for Windows that sees your screen, talks with you and uses your PC.</h3>
@@ -20,15 +20,23 @@
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="#privacy">Privacy</a> ·
   <a href="docs/HOW-IT-WORKS.md">How it works</a> ·
-  <a href="#build-from-source">Build</a>
+  <a href="#build-from-source">Build</a> ·
+  <a href="#contribute">Contribute</a>
 </p>
 
 ---
 
 Charlie is an open-source AI companion that lives on your mouse pointer. A comet rides on top of the Windows cursor, reads the screen through UI Automation and OCR, answers out loud, and clicks, types and scrolls for you while you stay in control. Talk to it hands-free with **Gemini Live**, or run a **Classic** brain on your own PC (LM Studio, Ollama), an online provider, or the Codex / Claude Code CLI.
 
-> "Open Brave, find my favourite artist on YouTube and play the second video."
-> Charlie splits that into a to-do list on its floating pill and crosses each step off as it goes.
+## See it work
+
+> "Hey Charlie. Find my favourite artist, and play the second video."
+
+<p align="center">
+  <img src="docs/img/charlie-demo.webp" alt="Charlie opens the browser, searches for the artist and plays the second video, ticking off a to-do list on its pill" width="100%">
+</p>
+
+Charlie splits the request into a to-do list on its floating pill and crosses each step off as it goes. <sub>Animated from the launch video: simulated screen, shortened.</sub>
 
 ## Highlights
 
@@ -43,14 +51,15 @@ Charlie is an open-source AI companion that lives on your mouse pointer. A comet
 
 ## Install
 
-1. Download `Charlie_0.1.0_x64-setup.exe` from **Releases** and run it. It installs for your user only, with no admin rights needed.
+1. Download `Charlie_0.1.0_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
 2. Optional: check the download.
    ```powershell
    Get-FileHash .\Charlie_0.1.0_x64-setup.exe -Algorithm SHA256
    ```
    Compare it with `SHA256SUMS.txt` on the release.
-3. Launch Charlie. A four-step welcome picks a brain, checks the microphone and screen, and tries a first request.
-4. Settings open from the notch gear or a left-click on the tray icon.
+3. If Windows SmartScreen says "Windows protected your PC", that is because the installer isn't code-signed yet. Check the hash above, then choose **More info → Run anyway**.
+4. Launch Charlie. A four-step welcome picks a brain, checks the microphone and screen, and tries a first request.
+5. Settings open from the notch gear or a left-click on the tray icon.
 
 Updates arrive by themselves: Charlie checks a signed manifest, installs silently and reopens.
 
@@ -74,6 +83,10 @@ Updates arrive by themselves: Charlie checks a signed manifest, installs silentl
 
 <details>
 <summary><b>Control and safety</b></summary>
+
+<p align="center">
+  <img src="docs/img/charlie-your-turn.webp" alt="Charlie stops at a password field and shows the amber Your turn pill" width="85%">
+</p>
 
 - **Hands on** (default) uses the real mouse and keyboard. Moving the mouse more than 4 px or pressing `Esc` pauses it, and held keys and buttons are always released.
 - **Background** works through UI Automation without moving your pointer, with its own overlay cursor.
@@ -169,6 +182,16 @@ Run it with `pnpm run tauri:dev`, and build the installer with `pnpm run tauri:b
 | [Connections](docs/CONNECTIONS.md) | TinyFish, Hermes and Hindsight |
 
 Also: [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
+## Contribute
+
+Charlie is at 0.1.0 and there is plenty to do. Good places to start:
+
+- **Try it and report what breaks.** [Open an issue](https://github.com/ItisPhoenix/Charlie/issues/new) with what you asked for, what happened and your Windows version.
+- **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux compiles but hasn't been run as an app; macOS has no backend yet.
+- **Test it on real hardware.** Mixed-DPI and rotated screens, wake word and echo cancellation all need real-world checks.
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first, and report security problems privately as [`SECURITY.md`](SECURITY.md) describes.
 
 ## Known limitations
 

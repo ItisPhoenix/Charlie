@@ -110,8 +110,13 @@ jobs:
             Remove-Item -Path $keyPath -Force -ErrorAction SilentlyContinue
             Remove-Item -Path $manifestPath -Force -ErrorAction SilentlyContinue
           }
+          # The README tells people to compare their download with this file.
+          $sumsPath = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+          $manifestSha256 = (Get-FileHash -Algorithm SHA256 -Path $signedPath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($sumsPath, "$sha256  $($installer.Name)`n$manifestSha256  latest.json`n")
           "EXE_PATH=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "LATEST_JSON=$signedPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SUMS_PATH=$sumsPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Publish GitHub Release
@@ -123,7 +128,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $arguments = @(
             "release", "create", $env:TAG_NAME,
-            $env:EXE_PATH, $env:LATEST_JSON,
+            $env:EXE_PATH, $env:LATEST_JSON, $env:SUMS_PATH,
             "--repo", "ItisPhoenix/Charlie",
             "--title", "Charlie $env:TAG_NAME",
             "--notes-file", $env:NOTES_PATH
