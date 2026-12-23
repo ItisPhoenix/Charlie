@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.1.3
+
+- **Clicks:** Charlie looks again at what is under the pointer just before it clicks, so a page or tab strip that moved in the meantime no longer takes the click.
+- **Stuck tasks:** a task that keeps failing now stops instead of going in circles.
+- **Pointing:** Charlie can rest the pointer on something to bring out hidden controls, such as those of a video player.
+- **Notch:** the volume and Caps Lock pop-ups are no longer cut off on the right.
+
 ## 0.1.2
 
 - **Start with Windows:** a developer build of Charlie no longer sets itself to start with Windows, which opened an error page at sign-in. An installed Charlie now repairs that entry by itself.

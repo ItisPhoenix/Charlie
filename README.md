@@ -5,7 +5,7 @@
 <h3 align="center">A cursor companion for Windows that sees your screen, talks with you and uses your PC.</h3>
 
 <p align="center">
-  <img alt="Version 0.1.2" src="https://img.shields.io/badge/version-0.1.2-7F77DD?style=flat-square">
+  <img alt="Version 0.1.3" src="https://img.shields.io/badge/version-0.1.3-7F77DD?style=flat-square">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.92+-000000?style=flat-square&logo=rust&logoColor=white">
@@ -72,10 +72,10 @@ Watch them on the [website](https://itisphoenix.github.io/Charlie/#demo).
 
 ## Install
 
-1. Download `Charlie_0.1.2_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
+1. Download `Charlie_0.1.3_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
 2. Optional: check the download.
    ```powershell
-   Get-FileHash .\Charlie_0.1.2_x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\Charlie_0.1.3_x64-setup.exe -Algorithm SHA256
    ```
    Compare it with `SHA256SUMS.txt` on the release.
 3. If Windows SmartScreen says "Windows protected your PC", that is because the installer isn't code-signed yet. Check the hash above, then choose **More info → Run anyway**.
@@ -206,7 +206,7 @@ Also: [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`SECURITY.md`](SECURITY.md), [`CO
 
 ## Contribute
 
-Charlie is at 0.1.2 and there is plenty to do. Good places to start:
+Charlie is at 0.1.3 and there is plenty to do. Good places to start:
 
 - **Try it and report what breaks.** [Open an issue](https://github.com/ItisPhoenix/Charlie/issues/new) with what you asked for, what happened and your Windows version.
 - **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux has backend code that isn't built or tested right now; macOS has none yet.
