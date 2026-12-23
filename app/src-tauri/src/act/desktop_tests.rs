@@ -207,6 +207,15 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     }
 }
 
+#[test] #[ignore = "live probe: runs the act calls in the JSON file PROBE_STEPS with the owner's real mouse and keyboard"] fn probe_steps() {
+    let calls: Vec<Vec<Step>> = serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_STEPS").expect("PROBE_STEPS")).unwrap()).unwrap();
+    for steps in calls {
+        let started = Instant::now();
+        let result = crate::act::run(&steps, &|| false, &|_| {});
+        println!("[{} ms] {}\n", started.elapsed().as_millis(), result.unwrap_or_else(|error| format!("ERROR {error}")));
+    }
+}
+
 #[test] fn typed_text_must_be_new_not_already_there() {
     assert!(typed_appeared("intro", "intro\r\nhello\r\nworld", "hello\nworld"));
     assert!(typed_appeared("", "Title\r\rFirst paragraph.\rSecond.", "Title\n\nFirst paragraph.\nSecond."));
@@ -1712,6 +1721,43 @@ fn open_url_resolver_uses_named_exe_or_default_browser_plan() {
             assert_eq!(verdict, None, "{bad:?}");
         }
     }
+}
+
+fn field_target(name: &str, id: &str, rect: (i32, i32, i32, i32)) -> crate::act::background::ResolvedTarget {
+    crate::act::background::ResolvedTarget { root: 1, runtime_id: id.into(), role: "edit".into(), name: name.into(), rect, password: false }
+}
+
+#[test]
+fn a_click_that_leaves_the_keyboard_in_another_field_is_noticed() {
+    let title = field_target("Title", "7,1", (10, 10, 200, 40));
+    let cursor = |id: &str, name: &str, rect| Cursor { id: id.into(), role: "edit".into(), name: name.into(), rect };
+    let page = cursor("7,2", "Page", (0, 100, 800, 900));
+    assert!(cursor_stayed(&page, &page, &title));
+    assert!(!cursor_stayed(&page, &cursor("7,1", "Title", title.rect), &title), "the clicked field has it");
+    assert!(!cursor_stayed(&page, &cursor("7,3", "Search", (0, 50, 800, 90)), &title), "the click opened another field");
+    let inner = cursor("7,4", "", (12, 12, 180, 38));
+    assert!(!cursor_stayed(&inner, &inner, &title), "a field inside the clicked one");
+    let twin = cursor("7,5", "Title", (0, 0, 0, 0));
+    assert!(!cursor_stayed(&twin, &twin, &title), "a hidden field that takes the keys for the clicked one");
+}
+
+#[test]
+fn a_target_is_found_again_by_what_it_is_not_by_its_old_number() {
+    let mut share = element("button", "Share", "", (900, 10, 990, 40));
+    share.runtime_id = Some("7,9".into());
+    let mut title = element("edit", "Title", "", (10, 10, 200, 40));
+    title.runtime_id = Some("7,1".into());
+    let target = field_target("Title", "7,1", (10, 10, 200, 40));
+    assert_eq!(listed_again(&[share.clone(), title], &target).unwrap().name, "Title");
+    assert!(listed_again(&[share], &target).is_none(), "another item with the old number is not the target");
+}
+
+#[test]
+fn text_with_a_field_over_it_means_the_field() {
+    let text = (10, 10, 200, 40);
+    assert!(field_over_text(text, "edit", (8, 8, 204, 42)));
+    assert!(!field_over_text(text, "button", (8, 8, 204, 42)), "another control covers the text");
+    assert!(!field_over_text(text, "edit", (0, 0, 900, 700)), "a page over the text is not its field");
 }
 
 #[test]

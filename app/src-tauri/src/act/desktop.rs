@@ -331,6 +331,58 @@ fn point_element_matches(
     target_area > 0 && point_area > 0 && point_area <= target_area.saturating_mul(2)
 }
 
+/// Pure: a text field drawn right over a piece of text, as a title that turns into a field when pressed. Pressing the text means the field.
+fn field_over_text(text: (i32, i32, i32, i32), role: &str, field: (i32, i32, i32, i32)) -> bool {
+    is_text_field_role(role) && rect_iou(text, field) >= 0.5
+}
+
+/// Pure: the control in a newer list, whatever number it has there.
+fn listed_again(elements: &[Element], target: &super::background::ResolvedTarget) -> Option<Element> {
+    elements.iter().find(|element| element.runtime_id.as_deref() == Some(target.runtime_id.as_str())).cloned()
+}
+
+/// The text field that has the keyboard.
+#[derive(Debug, Clone, PartialEq)]
+struct Cursor {
+    id: String,
+    role: String,
+    name: String,
+    rect: (i32, i32, i32, i32),
+}
+
+/// Pure: the keyboard is still in the field it was in before the click, and that is not the field that was clicked.
+fn cursor_stayed(held: &Cursor, now: &Cursor, target: &super::background::ResolvedTarget) -> bool {
+    now.id == held.id && now.id != target.runtime_id && now.name != target.name && !rects_overlap(now.rect, target.rect)
+}
+
+/// Before a click on a text field: the field that has the keyboard now, to tell afterwards whether the click moved it.
+fn cursor_before(target: Option<&ResolvedTarget>) -> Option<Cursor> {
+    target.and_then(|target| target.uia.as_ref()).filter(|uia| is_text_field_role(&uia.role)).and_then(|_| text_cursor())
+}
+
+/// A page that is still loading can keep or take back the keyboard, and the text would go into the wrong field.
+fn move_cursor_into(target: Option<&ResolvedTarget>, held: Option<&Cursor>) -> Result<(), String> {
+    let (Some(uia), Some(held)) = (target.and_then(|target| target.uia.as_ref()), held) else { return Ok(()) };
+    let stayed = || text_cursor().filter(|now| cursor_stayed(held, now, uia));
+    if stayed().is_none() {
+        return Ok(());
+    }
+    focus_element(uia);
+    let started = Instant::now();
+    while let Some(now) = stayed() {
+        if started.elapsed() >= CURSOR_WAIT {
+            return Err(format!(
+                "the click did not put the text cursor in {} \"{}\": it is still in {} \"{}\", so nothing was typed. Look again and try another way",
+                uia.role, uia.name, now.role, now.name
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+const CURSOR_WAIT: Duration = Duration::from_millis(200);
+
 const POINTER_CROP_SIZE_PX: u32 = 600;
 const POINTER_TIMEOUT_MS: u64 = 1500;
 /// Finding an unlisted target has no point to fall back on, so it may wait for a busy model.
@@ -1317,6 +1369,7 @@ fn perform_real_verified(
     watch.clear();
     let before = super::stages::timed(super::stages::Stage::Check, || observe_signals_for(step, cached, false));
     let frame_before = capture_frame_probe();
+    let held = if step.action == "click" { cursor_before(cached) } else { None };
     watch.clear();
     note_first_action(trace);
     let performed = super::stages::timed(super::stages::Stage::Act, || perform(step, stop));
@@ -1330,6 +1383,7 @@ fn perform_real_verified(
     if stop() {
         return Err("stopped".into());
     }
+    move_cursor_into(cached, held.as_ref())?;
     let mut after = super::stages::timed(super::stages::Stage::Check, || observe_signals_for(step, cached, true));
     let line = if is_already_selected_click(step, &before, &after) && !line.contains("already selected") {
         format!("{line} (already selected)")
@@ -1752,6 +1806,9 @@ fn check_uia_aim_once(uia: &super::background::ResolvedTarget) -> Result<(i32, i
         let found_name = point_element.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
         let found_type = point_element.CurrentControlType().ok().map(|t| t.0).unwrap_or(0);
         let found_role = role(found_type, !found_name.trim().is_empty()).unwrap_or("control");
+        if uia.role == "text" && field_over_text(current_rect, found_role, point_rect) {
+            return Ok(aim);
+        }
         Err(format!(
             "aim_missed: expected {} \"{}\" at that spot, but {found_role} \"{found_name}\" is there",
             uia.role, uia.name
@@ -1765,18 +1822,13 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
         if let Ok(aim) = check_uia_aim_once(uia) {
             return Ok(aim);
         }
-        // Re-resolve once via the existing reacquire path before giving up.
-        let reacquired = if let Some(id) = step.id {
-            let snapshot = crate::lock_recovering(&LAST).clone();
-            snapshot
-                .and_then(|snap| {
-                    let element = id.checked_sub(1).and_then(|i| snap.elements.get(i)).cloned()?;
-                    reacquire_element(&element, true, read_root_window_elements).ok()
-                })
-                .map(|element| ResolvedTarget::from_element(&element))
-        } else {
-            resolve_target(step).ok().flatten()
-        };
+        // Re-resolve once before giving up. The list may have been read again since the target was picked, so its number can now
+        // belong to another item: only the same control counts, or else the name the step gave.
+        let listed = crate::lock_recovering(&LAST).as_ref().and_then(|snap| listed_again(&snap.elements, uia));
+        let reacquired = listed
+            .and_then(|element| reacquire_element(&element, true, read_root_window_elements).ok())
+            .map(|element| ResolvedTarget::from_element(&element))
+            .or_else(|| step.name.as_ref().and_then(|_| resolve_target(step).ok().flatten()));
         if let Some(fresh_uia) = reacquired.as_ref().and_then(|t| t.uia.as_ref()) {
             return check_uia_aim_once(fresh_uia);
         }
@@ -2027,6 +2079,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                     }
                 }
                 let focus_before = focused_descriptor();
+                let held = cursor_before(Some(&target));
                 let (px, py) = travel_to_target(step, &target, stop)?;
                 let coordinate_click = step.id.is_none() && step.name.is_none();
                 let before = foreground();
@@ -2040,6 +2093,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                     sync_after_item_action();
                 }
                 settle_focus_after_click(&focus_before, Duration::from_millis(60));
+                move_cursor_into(Some(&target), held.as_ref())?;
                 let clicked_point = Some((px, py));
                 super::stops::password_guard()?;
                 if let Some(point) = clicked_point {
@@ -2074,6 +2128,10 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
         "key" => {
             refuse_command_line()?;
             super::input::send_global_hotkey(&step.keys)?;
+            // Text taken out on purpose may be typed again.
+            if step.keys.iter().any(|key| matches!(key.to_ascii_lowercase().as_str(), "backspace" | "delete" | "x" | "z")) {
+                super::typing::remember_unseen(None);
+            }
             Ok(format!("Pressed {}.", step.keys.join("+")))
         }
         "scroll" => {
@@ -3704,10 +3762,15 @@ fn type_verified_inner(
         }
     };
     let window = foreground();
+    let field = text_cursor();
     let mut unseen = super::typing::unseen(window);
     let typed = super::typing::type_verified(text, state, password_focused, window, &mut unseen, stop, &mut send_keys, &mut read, &mut send_text);
     super::typing::remember_unseen(unseen);
-    typed
+    // Naming the field shows the model at once when the text went somewhere it did not mean.
+    typed.map(|line| match field.filter(|field| !field.name.trim().is_empty()) {
+        Some(field) => format!("{line} Field: {} \"{}\".", field.role, clip(field.name.trim(), 80)),
+        None => line,
+    })
 }
 
 /// The app must have read the text before the user's own clipboard goes back.
@@ -5706,6 +5769,22 @@ fn focused_descriptor() -> String {
     Seeing::focused_descriptor(backend())
 }
 
+#[cfg(windows)] fn text_cursor() -> Option<Cursor> {
+    unsafe {
+        let element = automation().ok()?.GetFocusedElement().ok()?;
+        let role = role(element.CurrentControlType().ok()?.0, true).filter(|role| is_text_field_role(role))?;
+        let rect = element.CurrentBoundingRectangle().map(|r| (r.left, r.top, r.right, r.bottom)).unwrap_or_default();
+        let name = element.CurrentName().map(|name| name.to_string()).unwrap_or_default();
+        Some(Cursor { id: runtime_id_of(&element)?, role: role.to_string(), name, rect })
+    }
+}
+
+#[cfg(windows)] fn focus_element(target: &super::background::ResolvedTarget) {
+    if let Ok(element) = find_runtime_element(target.root, &target.runtime_id) {
+        let _ = unsafe { element.SetFocus() };
+    }
+}
+
 #[cfg(windows)] fn focused_text() -> Option<String> {
     use windows::Win32::UI::Accessibility::*;
     unsafe {
@@ -5776,6 +5855,12 @@ fn focused_descriptor() -> String {
 #[cfg(not(windows))] pub(crate) fn foreground_center() -> Option<(i32, i32)> {
     None
 }
+
+#[cfg(not(windows))] fn text_cursor() -> Option<Cursor> {
+    None
+}
+
+#[cfg(not(windows))] fn focus_element(_target: &super::background::ResolvedTarget) {}
 
 #[cfg(not(windows))] fn focused_text() -> Option<String> {
     None

@@ -44,10 +44,11 @@ pub(crate) fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Pure: text for read-back, without its blank lines: document editors leave them out when read, and a correct page must not look wrong.
+/// Pure: text for read-back, without what nobody sees: document editors drop lines that hold nothing or only spaces, and spaces at
+/// a line's end, and turn some spaces into fixed ones. A correct page must not look wrong. Indents and line breaks still count.
 fn comparable(text: &str) -> String {
-    let text = normalized(text);
-    let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+    let text = normalized(text).replace('\u{a0}', " ");
+    let lines: Vec<&str> = text.split('\n').map(str::trim_end).filter(|line| !line.is_empty()).collect();
     if lines.is_empty() { text } else { lines.join("\n") }
 }
 
@@ -150,8 +151,8 @@ fn read_after_typing(
     }
 }
 
-/// Shared Drive typing seam. Text goes in once and is never retyped over itself. An editor that draws its own page shows Charlie
-/// only a label or the text just typed, so without an explicit "replace" only short text clears a field, and only one it can read.
+/// Shared Drive typing seam. Text goes in once and is never retyped over itself. A field that cannot be read is never cleared, and
+/// without an explicit "replace" long text clears nothing: an editor that draws its own page shows only the text just typed.
 pub(crate) fn type_verified(
     text: &str,
     state: Option<&str>,
@@ -172,19 +173,23 @@ pub(crate) fn type_verified(
     let mode = TypeMode::from_state(state);
     let text = normalized(text);
     let count = text.chars().count();
+    // The model asked for a number of words cannot count them itself.
+    let typed = format!("{count} characters ({} words)", text.split_whitespace().count());
     let long = count >= LONG_TEXT || text.contains('\n');
     let mut before = read();
     let there = mode.is_replace() && before.as_deref().is_some_and(|now| normalized(now) == text);
-    if there || (state.is_none() && unseen.as_ref().is_some_and(|last| last.text == text)) {
+    if there || ((state.is_none() || before.is_none()) && unseen.as_ref().is_some_and(|last| last.text == text)) {
         return Ok(format!("The field already holds these {count} characters, so nothing was typed again."));
     }
     *unseen = None;
     let mut note = "";
-    if !mode.is_replace() || (state.is_none() && (long || before.is_none())) {
+    if !mode.is_replace() || before.is_none() || (state.is_none() && long) {
         // A click can leave the caret in the middle of the text.
         send_keys(&["ctrl", "end"])?;
         if before.as_deref().is_some_and(|now| !now.trim().is_empty()) {
             note = " The field already held text; the new text was added after it. Look, and remove the old text if it should be gone.";
+        } else if mode.is_replace() && before.is_none() {
+            note = " Nothing was cleared, because the field hides what it holds.";
         }
     } else if before.as_deref() != Some("") {
         clear_field(stop, send_keys, read)?;
@@ -203,13 +208,13 @@ pub(crate) fn type_verified(
         after = read_after_typing(&matches, stop, read);
     }
     if after.as_deref().is_some_and(matches) {
-        return Ok(format!("Typed {count} characters; read back and correct.{note}"));
+        return Ok(format!("Typed {typed}; read back and correct.{note}"));
     }
     *unseen = long.then(|| Unseen { text, window, at: Instant::now() });
     if after.is_none_or(|now| now.is_empty()) {
-        return Ok(format!("Typed {count} characters. This field does not show its text to Charlie: look at the screen to check it, and do not type it again.{note}"));
+        return Ok(format!("Typed {typed}. This field does not show its text to Charlie: look at the screen to check it, and do not type it again.{note}"));
     }
-    Ok(format!("Typed {count} characters, but the field reads differently (the app may have changed it). Look, and fix only what is wrong.{note}"))
+    Ok(format!("Typed {typed}. It went in once, but the field reads differently (the app may have changed it). Look, and change only the part that is wrong: do not clear it or type it all again.{note}"))
 }
 
 #[cfg(test)]
@@ -328,8 +333,9 @@ mod tests {
         let field = RefCell::new(FakeField::new("The user's document. "));
         run_with(&field, None, "Hi", false, &mut None, false).unwrap();
         assert_eq!(field.borrow().value, "The user's document. Hi");
-        run_with(&field, Some("replace"), "New", false, &mut None, false).unwrap();
-        assert_eq!(field.borrow().value, "New");
+        let line = run_with(&field, Some("replace"), "New", false, &mut None, false).unwrap();
+        assert_eq!(field.borrow().value, "The user's document. HiNew");
+        assert!(line.contains("Nothing was cleared"), "{line}");
     }
 
     #[test]
@@ -413,6 +419,9 @@ mod tests {
     fn readback_matches_is_exact_for_replace_and_keeps_old_text_for_append() {
         assert!(readback_matches("", "new\r\ntext", "new\ntext", TypeMode::Replace));
         assert!(readback_matches("", "Title\nFirst.\nSecond.", "Title\n\nFirst.\nSecond.\n", TypeMode::Replace), "blank lines are not read back");
+        assert!(readback_matches("Intro.", "Intro.\nMore.\nEnd.", " \n\nMore. \n \nEnd.\n", TypeMode::Append), "lines of only spaces are not read back");
+        assert!(readback_matches("", "a\u{a0}b", "a b", TypeMode::Replace), "a fixed space is still a space");
+        assert!(!readback_matches("", "if x:\ny", "if x:\n    y", TypeMode::Replace), "a lost indent is still a mistake");
         assert!(!readback_matches("", "Title First.", "Title\nFirst.", TypeMode::Replace), "a lost line break is still a mistake");
         assert!(!readback_matches("", "", "\n", TypeMode::Replace));
         assert!(!readback_matches("old", "oldnew", "new", TypeMode::Replace), "old text cannot pass for a replace");
