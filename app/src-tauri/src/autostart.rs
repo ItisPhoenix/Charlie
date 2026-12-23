@@ -32,12 +32,30 @@ pub(crate) fn enabled() -> bool {
     win::read().is_some()
 }
 
+fn own_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("Could not find Charlie's executable: {error}"))?;
+    Ok(run_command(&exe.to_string_lossy()))
+}
+
+/// A developer build loads its pages from the dev server, so starting it with Windows only shows a browser error page.
 pub(crate) fn set_enabled(on: bool) -> Result<(), String> {
-    if on {
-        let exe = std::env::current_exe().map_err(|error| format!("Could not find Charlie's executable: {error}"))?;
-        win::write(&run_command(&exe.to_string_lossy()))
-    } else {
-        win::remove()
+    if cfg!(debug_assertions) {
+        return Err("Only the installed Charlie can start with Windows.".into());
+    }
+    if on { win::write(&own_command()?) } else { win::remove() }
+}
+
+/// Pure: whether the startup entry starts some other copy of Charlie.
+fn starts_another_copy(saved: Option<&str>, own: &str) -> bool {
+    saved.is_some_and(|saved| !saved.trim().eq_ignore_ascii_case(own))
+}
+
+/// Points an existing startup entry at this copy, so an entry left by a developer build or an old folder mends itself.
+fn mend() {
+    if own_command().is_ok_and(|own| starts_another_copy(win::read().as_deref(), &own)) {
+        if let Err(error) = set_enabled(true) {
+            eprintln!("charlie autostart: {error}");
+        }
     }
 }
 
@@ -49,6 +67,10 @@ fn remember(app: &AppHandle) {
 
 /// Applies the first-run default and records it only once so a later off stays off.
 pub(crate) fn ensure_default(app: &AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    mend();
     let Ok(dir) = crate::brain::data_dir(app) else { return };
     let marker = dir.join(MARKER_FILE);
     if !should_apply_default(marker.exists()) {
@@ -181,6 +203,19 @@ mod tests {
         );
         assert_eq!(run_command(r"C:\Charlie\charlie.exe"), r#""C:\Charlie\charlie.exe" --background"#);
         assert_eq!(run_command(r#""C:\Program Files\Charlie\Charlie.exe""#), r#""C:\Program Files\Charlie\Charlie.exe" --background"#);
+    }
+
+    #[test]
+    fn an_entry_for_another_copy_is_mended_and_an_absent_one_stays_off() {
+        let own = run_command(r"C:\Apps\Charlie\charlie.exe");
+        assert!(starts_another_copy(Some(r#""D:\src\target\debug\charlie.exe" --background"#), &own));
+        assert!(!starts_another_copy(Some(r#""c:\apps\charlie\Charlie.exe" --background"#), &own));
+        assert!(!starts_another_copy(None, &own));
+    }
+
+    #[test]
+    fn a_developer_build_never_registers_itself() {
+        assert_eq!(set_enabled(true).is_err(), cfg!(debug_assertions));
     }
 
     #[test]
