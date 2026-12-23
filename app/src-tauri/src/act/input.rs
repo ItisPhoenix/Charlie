@@ -1,9 +1,9 @@
 //! Real mouse and keyboard input through SendInput, ported from Charlie Buddy's executor; every mouse click first checks that the user has not taken the mouse back.
 
-/// One character every 20 ms (about 600 words per minute): fast bursts make editors such as the WinUI Notepad drop and repeat characters.
-pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(20);
-/// Slower pace for retyping text that did not come out exactly.
-pub(crate) const SLOW_TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(45);
+/// Pause between typed characters.
+pub(crate) const TYPE_PACE: std::time::Duration = std::time::Duration::from_millis(8);
+/// Fast bursts make editors such as the WinUI Notepad drop and repeat characters.
+pub(crate) const NOTEPAD_PACE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Virtual key and Shift for one character from a `VkKeyScanExW` result (pure); None when the layout has no plain or Shift key for it (Ctrl/Alt chords, AltGr, dead keys), so the caller sends it as unicode.
 fn key_for_scan(scan: i16) -> Option<(u16, bool)> {
@@ -18,7 +18,7 @@ fn key_for_scan(scan: i16) -> Option<(u16, bool)> {
     Some((vk, state & 1 == 1))
 }
 
-/// Type one character at a time, pausing `pace` between them (caller verified the target is foreground: SendInput is global input; Err carries the units inserted before a failure, never retried as if unsent). Characters on the foreground window's keyboard layout go as real key presses (Shift held when needed): the WinUI Notepad drops unicode key packets even when paced. Anything else (emoji, accents off the layout) goes as unicode. Charlie's cursor follows the caret.
+/// Type one character at a time, pausing `pace` between them (caller verified the target is foreground: SendInput is global input; Err carries the characters inserted before a failure, never retried as if unsent). Characters on the foreground window's keyboard layout go as real key presses (Shift held when needed): the WinUI Notepad drops unicode key packets even when paced. Anything else (emoji, accents off the layout) goes as unicode. Charlie's cursor follows the caret.
 #[cfg(windows)]
 pub(crate) fn send_text_paced_windows(text: &str, pace: std::time::Duration, real_keys: bool, stop: &dyn Fn() -> bool) -> Result<usize, usize> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -83,7 +83,7 @@ pub(crate) fn send_text_paced_windows(text: &str, pace: std::time::Duration, rea
             }
             return Err(typed);
         }
-        typed += character.len_utf16();
+        typed += 1;
     }
     Ok(typed)
 }

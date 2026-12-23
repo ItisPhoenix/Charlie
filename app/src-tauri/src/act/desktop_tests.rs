@@ -1,5 +1,5 @@
 use super::*;
-use crate::act::typing::{inserted_keystrokes, typed_appeared};
+use crate::act::typing::typed_appeared;
 
 fn step(action: &str) -> Step {
     serde_json::from_value(json!({ "action": action })).unwrap()
@@ -191,20 +191,19 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     assert!(!same_view(&a, &loaded));
 }
 
-#[test] #[ignore = "live probe: types into a new Notepad tab on the owner desktop"] fn probe_typing_methods_in_notepad() {
-    let paragraph = "\nArtificial intelligence has evolved from rule-based programs in the 1950s to systems that learn from data. Early researchers, such as Turing and McCarthy, asked whether machines could think. Today, neural networks write, see and speak; however, they still make mistakes. The next decade will test whether we can build AI that is useful, safe and fair. ";
-    let text = paragraph.repeat(5);
-    assert!(crate::system::app_control::focus("Notepad").get("ok") == Some(&json!(true)), "open Notepad first");
-    for real_keys in [false, true] {
-        crate::act::input::send_global_hotkey(&["ctrl".into(), "n".into()]).unwrap();
-        std::thread::sleep(Duration::from_millis(800));
-        let started = std::time::Instant::now();
-        crate::act::input::send_text_paced(&text, crate::act::input::TYPE_PACE, real_keys, &|| false).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let field = focused_text().unwrap_or_default().replace('\r', "\n");
-        assert!(!real_keys || typed_appeared("", &focused_text().unwrap_or_default(), &text), "real keys keep every line break");
-        let wrong = field.chars().zip(text.chars()).filter(|(a, b)| a != b).count() + field.chars().count().abs_diff(text.chars().count());
-        eprintln!("real_keys={real_keys} exact={} typed={} chars={} wrong_positions={wrong} secs={:.1}", typed_appeared("", &field, &text), text.chars().count(), field.chars().count(), started.elapsed().as_secs_f32());
+#[test] #[ignore = "live probe: types into the window named by PROBE_TITLE on the owner desktop"] fn probe_long_typing() {
+    let text = std::fs::read_to_string(std::env::var("PROBE_TEXT").expect("PROBE_TEXT")).unwrap().replace("\r\n", "\n").trim_end().to_string();
+    let title = std::env::var("PROBE_TITLE").expect("PROBE_TITLE");
+    let mut focus = step("focus");
+    focus.window = Some(title);
+    println!("{}", perform(&focus, &|| false).unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    // The same text again, as a model unsure of the result sends it, must add nothing; another text must leave the first in place.
+    let other = "Second note. This text comes right after the first one and must not remove it. ".repeat(4).trim_end().to_string();
+    for text in [&text, &text, &other] {
+        let started = Instant::now();
+        println!("{}", type_verified_inner(text, None, false, &|| false, false).unwrap());
+        println!("{} characters in {:.1} s; Focused reader={:?}", text.chars().count(), started.elapsed().as_secs_f32(), focused_text().map(|now| now.chars().take(60).collect::<String>()));
     }
 }
 
@@ -336,15 +335,9 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
 }
 
 #[test] fn multiline_typing_avoids_real_enter_keys_except_in_notepad() {
-    assert!(typing_unicode_mode("line one\nline two", false));
-    assert!(!typing_unicode_mode("line one", false));
-    assert!(!typing_unicode_mode("line one\nline two", true));
-}
-
-#[test] fn retype_counts_keystrokes_not_stored_line_breaks() {
-    assert_eq!(inserted_keystrokes("intro", "intro hello\r\nworld"), 12);
-    assert_eq!(inserted_keystrokes("a\r\nb", "a\r\nb\rc"), 2);
-    assert_eq!(inserted_keystrokes("long text", "short"), 0);
+    assert!(!typing_pace("line one\nline two", false).1);
+    assert!(typing_pace("line one", false).1);
+    assert_eq!(typing_pace("line one\nline two", true), (crate::act::input::NOTEPAD_PACE, true));
 }
 
 #[test] fn terminals_and_the_run_box_count_as_command_lines() {

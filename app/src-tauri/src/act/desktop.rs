@@ -114,7 +114,7 @@ const REPEAT_MAX_MS: u32 = 120_000;
 const TRACK_MAX_MS: u32 = 30_000;
 const PRESS_BEAT_MAX_MS: u32 = 120_000;
 
-const TYPE_LIMIT: usize = 4000;
+const TYPE_LIMIT: usize = 20_000;
 const NOTES_PER_APP: usize = 3;
 const ROLES: [&str; 17] = [
     "button", "checkbox", "combobox", "edit", "link", "listitem", "menuitem", "radio", "slider", "tab",
@@ -2049,7 +2049,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                     }
                 }
             }
-            type_verified_inner(text, TypeMode::of(step), false, &|| stop() || super::take_back::check().is_err(), false)
+            type_verified_inner(text, step.state.as_deref(), false, &|| stop() || super::take_back::check().is_err(), false)
         }
         "press" => {
             refuse_command_line()?;
@@ -2538,7 +2538,13 @@ pub(crate) fn verify_step(
     if frame_overlap {
         evidence.push("frame_region_changed");
     }
-    let elsewhere = changed_box.is_some() && !frame_overlap;
+    // A field that does not show its text gives no other sign of typing than the screen changing.
+    let hides_text = step.action == "type"
+        && [&before.focused_value, &after.focused_value, &before.target_value, &after.target_value].iter().all(|value| value.trim().is_empty());
+    if hides_text && changed_box.is_some() {
+        evidence.push("screen_changed_while_typing");
+    }
+    let elsewhere = changed_box.is_some() && !frame_overlap && !hides_text;
     let evidence_text = if evidence.is_empty() {
         if elsewhere {
             "changed_elsewhere: pixels changed only outside the target".to_string()
@@ -3667,7 +3673,7 @@ fn refuse_command_line() -> Result<(), String> {
 
 fn type_verified_inner(
     text: &str,
-    mode: TypeMode,
+    state: Option<&str>,
     allow_command_line: bool,
     stop: &dyn Fn() -> bool,
     retarget_charlie: bool,
@@ -3684,28 +3690,52 @@ fn type_verified_inner(
         refuse_command_line()?;
     }
     let password_focused = super::stops::password_focused_guard();
-    let unicode_mode = typing_unicode_mode(text, foreground_is_notepad());
+    let (pace, real_keys) = typing_pace(text, foreground_is_notepad());
     let mut send_keys = |keys: &[&str]| -> Result<(), String> {
         let owned: Vec<String> = keys.iter().map(|key| (*key).to_string()).collect();
         super::input::send_global_hotkey(&owned)
     };
     let mut read = || focused_text().filter(|value| value.len() <= super::typing::READ_BACK_LIMIT);
-    let mut send_text = |text: &str, slow: bool| -> Result<usize, usize> {
-        let (pace, real_keys) = if slow {
-            (super::input::SLOW_TYPE_PACE, true)
-        } else {
-            (super::input::TYPE_PACE, !unicode_mode)
-        };
-        super::input::send_text_paced(text, pace, real_keys, stop)
+    let mut send_text = |text: &str| {
+        let clipboard = if super::typing::goes_in_whole(text) { crate::system::clipboard::Borrowed::take().ok() } else { None };
+        match clipboard {
+            Some(clipboard) => insert_whole(text, &clipboard),
+            None => super::input::send_text_paced(text, pace, real_keys, stop),
+        }
     };
-    super::typing::type_verified(text, mode, password_focused, !unicode_mode, stop, &mut send_keys, &mut read, &mut send_text)
+    let window = foreground();
+    let mut unseen = super::typing::unseen(window);
+    let typed = super::typing::type_verified(text, state, password_focused, window, &mut unseen, stop, &mut send_keys, &mut read, &mut send_text);
+    super::typing::remember_unseen(unseen);
+    typed
 }
 
-/// Multi-line text goes as unicode keystrokes unless the foreground window is WinUI Notepad, which drops unicode
-/// packets: real Enter key presses trigger web code editors' auto-indent and bracket handlers, while unicode inserts
-/// the text literally.
-fn typing_unicode_mode(text: &str, foreground_is_notepad: bool) -> bool {
-    text.contains('\n') && !foreground_is_notepad
+/// The app must have read the text before the user's own clipboard goes back.
+const TEXT_TAKEN: Duration = Duration::from_millis(800);
+
+/// Puts longer text in at once through the clipboard, which the user gets back.
+fn insert_whole(text: &str, clipboard: &crate::system::clipboard::Borrowed) -> Result<usize, usize> {
+    let before = focused_text();
+    clipboard.put(text).map_err(|_| 0usize)?;
+    super::input::send_global_hotkey(&["ctrl".into(), "v".into()]).map_err(|_| 0usize)?;
+    let started = Instant::now();
+    while started.elapsed() < TEXT_TAKEN {
+        std::thread::sleep(Duration::from_millis(15));
+        if focused_text() != before {
+            break;
+        }
+    }
+    Ok(text.chars().count())
+}
+
+/// Pure: the pace, and whether characters go as real key presses, which games and shortcuts listen for. The WinUI Notepad
+/// drops unicode key packets and fast keys; elsewhere line breaks go as unicode so that Enter does not send a message.
+fn typing_pace(text: &str, foreground_is_notepad: bool) -> (Duration, bool) {
+    if foreground_is_notepad {
+        (super::input::NOTEPAD_PACE, true)
+    } else {
+        (super::input::TYPE_PACE, !text.contains('\n'))
+    }
 }
 
 #[cfg(windows)]
@@ -5686,7 +5716,11 @@ fn focused_descriptor() -> String {
         }
         if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             if let Ok(text) = pattern.DocumentRange().and_then(|range| range.GetText(-1)) {
-                return Some(text.to_string());
+                let text = text.to_string();
+                // An editor that draws its own page gives its label here in place of the text it hides.
+                let value = || element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|pattern| pattern.CurrentValue()).map(|value| value.to_string());
+                let label = !text.is_empty() && element.CurrentName().is_ok_and(|name| name.to_string() == text) && value().is_ok_and(|value| value.is_empty());
+                return if label { None } else { Some(text) };
             }
         }
         let pattern = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;

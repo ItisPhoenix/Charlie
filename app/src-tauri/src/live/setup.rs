@@ -396,7 +396,11 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
             list.push(delegate_reply_tool);
             list
         }
-        Role::Worker => vec![act_tool, report_tool, assist_tool, system_tool],
+        Role::Worker => {
+            let mut act_tool = act_tool;
+            act_tool["parameters"]["properties"]["part"] = json!({ "type": "INTEGER", "description": "The number of the job part these steps work on. The parts before it are ticked on the user's list." });
+            vec![act_tool, report_tool, assist_tool, system_tool]
+        }
     };
     if options.non_blocking {
         for tool in &mut tools {

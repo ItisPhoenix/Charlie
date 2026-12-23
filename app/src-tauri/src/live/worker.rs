@@ -55,6 +55,11 @@ const ALL_DONE_SHOWN: Duration = Duration::from_secs(2);
 const MAX_FINISHED_SHOWN: usize = 8;
 /// Held by the pill's Pause: goes on when the user presses Resume, never by itself.
 pub(super) const PAUSED: &str = "paused by the user";
+/// Sent once when a job that wrote something is first reported finished. It names no app and no kind of work, so it holds for all of them.
+const REVIEW: &str = "Not finished yet. Call act with look and go over the result the way the person who asked would when they come back to it. Is everything they asked for there, once, complete and correct? Is anything that belongs to it still empty, or still as it was before you started, that a careful person would have filled in or set? Put that right now, using what the job is about; add nothing they would not expect, and do not send, publish or delete anything they did not ask for. Then report finished.";
+/// Text at least this long, or this many filled fields, is work worth going over; a search or an address is not.
+const LONG_WRITING: usize = 200;
+const MANY_FIELDS: u32 = 3;
 /// A session opened ahead is dropped when it waited longer than this: Google closes idle ones after two minutes.
 const SPARE_MAX_AGE: Duration = Duration::from_secs(60);
 const HEALTHY_CONNECTION: Duration = Duration::from_secs(10);
@@ -76,6 +81,10 @@ pub(super) struct Job {
     /// Whether each of the latest acts failed, and how often each thing was pressed, since the last part was done.
     recent: VecDeque<bool>,
     presses: HashMap<String, u32>,
+    /// How much this job wrote, and whether the model has gone over it: written work is looked over once before it counts as finished.
+    typed_steps: u32,
+    wrote: bool,
+    reviewed: bool,
     pub(super) nudges: u32,
     pub(super) nudged_at: Option<Instant>,
     pub(super) already: Vec<String>,
@@ -102,6 +111,9 @@ impl Job {
             last_failed: false,
             recent: VecDeque::new(),
             presses: HashMap::new(),
+            typed_steps: 0,
+            wrote: false,
+            reviewed: false,
             nudges: 0,
             nudged_at: None,
             already,
@@ -780,6 +792,10 @@ impl Board {
                         Vec::new(),
                     );
                 }
+                if job.wrote && !job.reviewed {
+                    job.reviewed = true;
+                    return (REVIEW.into(), Vec::new());
+                }
                 let mut done_job = self.jobs.pop_front().expect("checked active");
                 self.learned = (!done_job.ran.is_empty()).then(|| Learned {
                     scope: std::mem::take(&mut done_job.scope),
@@ -807,10 +823,19 @@ impl Board {
         }
     }
 
-    /// Counts what was pressed, so a job that goes round in circles can be told so.
+    /// Counts what was pressed, so a job that goes round in circles can be told so, and notes whether anything was written.
     pub(super) fn pressed(&mut self, steps: &Value) {
         let Some(job) = self.jobs.front_mut().filter(|job| !job.ongoing) else { return };
         for step in steps.as_array().into_iter().flatten() {
+            match step["action"].as_str() {
+                Some("type") => {
+                    job.typed_steps += 1;
+                    job.wrote |= job.typed_steps >= MANY_FIELDS
+                        || step["text"].as_str().is_some_and(|text| text.contains('\n') || text.chars().count() >= LONG_WRITING);
+                }
+                Some("key") => job.wrote |= step["keys"] == json!(["ctrl", "v"]),
+                _ => {}
+            }
             if let (Some("click" | "double_click"), Some(name)) = (step["action"].as_str(), step["name"].as_str()) {
                 *job.presses.entry(name.trim().to_lowercase()).or_default() += 1;
             }
@@ -874,7 +899,7 @@ impl Board {
                 .collect::<Vec<_>>()
                 .join("; ");
             out.push_str(&format!(
-                "\nNow: report in one go every part this result shows done (still open: {list}), or finished if that is all of them. If something is left, call act again at once."
+                "\nNow: if this result shows every part done, report finished. Otherwise call act again at once, with part set to the one you work on next (still open: {list}); the parts before it are ticked."
             ));
         } else if job.ongoing {
             out.push_str(&format!("\nNow: keep going with act until the screen shows the goal is met: {}.", job.goal));
@@ -925,6 +950,28 @@ impl Board {
         if self.active() {
             self.wait_for_change = Some(now + CORRECTION_WAIT);
         }
+    }
+
+    fn tried(&self) -> bool {
+        self.jobs.front().is_some_and(|job| job.tried)
+    }
+
+    /// Each act names the part it works on, so the list moves with the work instead of waiting for a report of its own.
+    fn working_on(&mut self, part: usize) -> Vec<Event> {
+        let Some(job) = self.jobs.front_mut().filter(|job| job.tried && !job.last_failed && part <= job.parts.len()) else {
+            return Vec::new();
+        };
+        let ticked: Vec<usize> = (0..part.saturating_sub(1)).filter(|idx| !job.done[*idx]).collect();
+        if ticked.is_empty() {
+            return Vec::new();
+        }
+        for idx in &ticked {
+            job.done[*idx] = true;
+        }
+        job.recent.clear();
+        job.presses.clear();
+        let labels: Vec<&str> = ticked.iter().map(|idx| job.parts[*idx].as_str()).collect();
+        vec![Event::Note(format!("Done: {}.", labels.join("; ")))]
     }
 
     pub(super) fn mark_tried(&mut self) {
@@ -1586,6 +1633,17 @@ async fn handle_worker_calls(
                     continue;
                 }
                 let steps = args["steps"].clone();
+                let moved_on = {
+                    let mut board = crate::lock_recovering(&shared.board);
+                    args["part"].as_u64().map(|part| board.working_on(part as usize)).unwrap_or_default()
+                };
+                if !moved_on.is_empty() {
+                    log_live("job_part", "on_act");
+                    shared.apply(app, moved_on);
+                }
+                // The same steps sent again after their result was seen are meant, such as the next move in a game;
+                // only a copy sent while the first is still running, or of what Charlie started before the job, is dropped.
+                let meant = !shared.acts_running() && crate::lock_recovering(&shared.board).tried();
                 if steps_request_screen(&steps) {
                     request_screen();
                 }
@@ -1645,7 +1703,11 @@ async fn handle_worker_calls(
                     let scope = crate::learning::current_scope();
                     let actions: Vec<&str> = steps.as_array().into_iter().flatten().filter_map(|step| step["action"].as_str()).collect();
                     log_live("act_start", &cap_chars(&actions.join(","), 120));
-                    let result = crate::act::call_with_goal(&steps, "", live, &hands).await;
+                    let result = if meant {
+                        crate::act::call_uncached_with_progress(&steps, "", live, &hands, |_| {}).await
+                    } else {
+                        crate::act::call_with_goal(&steps, "", live, &hands).await
+                    };
                     abort_guard.disarm();
                     super::guards::log_act(&steps, &result.report, result.act_ms, None, &result.step_ms);
                     if task_stop.load(Ordering::Acquire) || task_shared.epoch.load(Ordering::Acquire) != epoch {
@@ -1679,7 +1741,11 @@ async fn handle_worker_calls(
                     let full_report = format!("{report}\n{}", crate::act::desktop_map());
                     if report_stopped_goal(&report) {
                         let (reason, user_turn) = stop_reason_for_report(&report);
-                        let mut events = crate::lock_recovering(&task_shared.board).stop(reason);
+                        let mut events = {
+                            let mut board = crate::lock_recovering(&task_shared.board);
+                            board.pressed(&steps);
+                            board.stop(reason)
+                        };
                         if user_turn {
                             events.push(Event::Say(wrap_say(&format!("it is your turn: {reason}"))));
                         }
@@ -2063,6 +2129,45 @@ mod tests {
         assert_eq!(board.pill().unwrap()["paused"], true);
         board.stop("user moved the mouse");
         assert!(!board.auto_resume_due(idle), "a later mouse touch does not undo the pause");
+    }
+
+    #[test]
+    fn written_work_is_gone_over_once_before_it_is_finished() {
+        let now = Instant::now();
+        let done = json!({ "state": "finished" });
+        for (steps, looks) in [
+            (json!([{ "action": "type", "text": "word ".repeat(50) }]), true),
+            (json!([{ "action": "key", "keys": ["ctrl", "v"] }]), true),
+            (json!([{ "action": "type", "text": "a" }, { "action": "type", "text": "b" }, { "action": "type", "text": "c" }]), true),
+            (json!([{ "action": "type", "text": "weather today" }, { "action": "click", "name": "Search" }]), false),
+        ] {
+            let mut board = Board::default();
+            board.work(&add_args(&["do it"]), vec![], now);
+            board.pressed(&steps);
+            board.act_result(false, "", now);
+            if looks {
+                assert_eq!(board.report(&done, false, now).0, REVIEW, "{steps}");
+            }
+            assert_eq!(board.report(&done, false, now).0, "Finished.", "{steps}");
+        }
+    }
+
+    #[test]
+    fn the_list_moves_with_the_part_each_act_works_on() {
+        let now = Instant::now();
+        let mut board = Board::default();
+        board.work(&add_args(&["open it", "write it", "name it"]), vec![], now);
+        assert!(board.working_on(2).is_empty(), "nothing is ticked before anything was done");
+        board.act_result(false, "Opened it", now);
+        assert!(board.working_on(1).is_empty());
+        assert_eq!(board.working_on(2).len(), 1);
+        assert_eq!((&board.pill().unwrap()["done"], &board.pill().unwrap()["current"]), (&json!([0]), &json!(1)));
+        board.act_result(true, "", now);
+        assert!(board.working_on(3).is_empty(), "a part whose last act failed is not ticked");
+        board.act_result(false, "", now);
+        assert!(board.working_on(9).is_empty(), "an unknown part changes nothing");
+        assert_eq!(board.working_on(3).len(), 1);
+        assert_eq!(board.pill().unwrap()["current"], 2);
     }
 
     #[test]

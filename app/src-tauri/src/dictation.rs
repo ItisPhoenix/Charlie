@@ -593,15 +593,10 @@ fn set_focused_value(_value: &str) -> Result<(), String> {
 }
 
 fn paste_clipboard(text: &str) -> Result<(), String> {
-    use crate::system::clipboard::{ClipboardBackend, Win32Clipboard};
-    let backend = Win32Clipboard;
-    let original = backend.read_text().ok();
-    backend.write_text(text)?;
+    let clipboard = crate::system::clipboard::Borrowed::take()?;
+    clipboard.put(text)?;
     let sent = crate::act::input::send_global_hotkey(&["ctrl".to_string(), "v".to_string()]);
     std::thread::sleep(Duration::from_millis(220));
-    if let Some(original) = original {
-        let _ = backend.write_text(&original);
-    }
     sent
 }
 

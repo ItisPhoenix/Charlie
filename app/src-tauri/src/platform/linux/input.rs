@@ -393,7 +393,7 @@ pub(crate) fn send_text(
         if input.tap_key(keycode, shift).is_err() {
             return Err(typed);
         }
-        typed += character.len_utf16();
+        typed += 1;
     }
     Ok(typed)
 }

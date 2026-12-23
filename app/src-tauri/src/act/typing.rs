@@ -1,6 +1,7 @@
 //! Shared typing rules for every act path: typing replaces existing text by default, `state: "append"` keeps it,
 //! password fields are refused before any key, and read-back proves the field matches the typed text.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::stops::{self, Stop};
@@ -9,7 +10,9 @@ use super::Step;
 /// Fields longer than this (bytes) are not read back: a long document would make every typing call slow.
 pub(crate) const READ_BACK_LIMIT: usize = 200_000;
 const READ_BACK_POLL: Duration = Duration::from_millis(10);
+/// The field counts as settled when it has not changed for this long.
 const READ_BACK_WAIT: Duration = Duration::from_millis(140);
+const READ_BACK_CAP: Duration = Duration::from_secs(5);
 
 /// How a `type` step treats text already in the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,26 +40,27 @@ impl TypeMode {
 }
 
 /// Line-ending-insensitive text so browser textareas and Notepad read back like the typed string.
-fn normalized(text: &str) -> String {
+pub(crate) fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Pure: text for read-back, without its blank lines: document editors leave them out when read, and a correct page must not look wrong.
+fn comparable(text: &str) -> String {
+    let text = normalized(text);
+    let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() { text } else { lines.join("\n") }
 }
 
 /// Pure: the typed text shows up once more than before, so text already in the field cannot pass for it.
 pub(crate) fn typed_appeared(before: &str, after: &str, typed: &str) -> bool {
-    let (before, after, typed) = (normalized(before), normalized(after), normalized(typed));
+    let (before, after, typed) = (comparable(before), comparable(after), comparable(typed));
     !typed.is_empty() && after.matches(&typed).count() > before.matches(&typed).count()
-}
-
-/// Pure: caret positions the last pass added. A line break is one keystroke however the field stores it (\r\n, \n or a lone \r).
-pub(crate) fn inserted_keystrokes(before: &str, after: &str) -> usize {
-    let count = |s: &str| normalized(s).chars().count();
-    count(after).saturating_sub(count(before))
 }
 
 /// Pure: read-back proves the step's mode. Replace needs the field to equal the typed text; append needs the typed text to appear on top of what was there.
 pub(crate) fn readback_matches(before: &str, after: &str, typed: &str, mode: TypeMode) -> bool {
     match mode {
-        TypeMode::Replace => normalized(after) == normalized(typed),
+        TypeMode::Replace => comparable(after) == comparable(typed),
         TypeMode::Append => typed_appeared(before, after, typed),
     }
 }
@@ -69,24 +73,42 @@ pub(crate) fn target_value(mode: TypeMode, current: &str, typed: &str) -> String
     }
 }
 
-/// Shared clear step: a password field refuses before any key, append keeps the text, replace selects all and deletes,
-/// falling back to end/Shift+Home selection when select-all left text behind.
-pub(crate) fn clear_before_typing(
-    mode: TypeMode,
-    password_focused: bool,
+/// Long text that could not be read back. Nothing shows Charlie that it arrived, so it is remembered and not put in twice.
+#[derive(Debug, Clone)]
+pub(crate) struct Unseen {
+    text: String,
+    window: isize,
+    at: Instant,
+}
+
+static UNSEEN: Mutex<Option<Unseen>> = Mutex::new(None);
+const UNSEEN_FOR: Duration = Duration::from_secs(120);
+/// Shorter text is often typed twice on purpose, such as the same answer in a game.
+const LONG_TEXT: usize = 200;
+
+pub(crate) fn unseen(window: isize) -> Option<Unseen> {
+    crate::lock_recovering(&UNSEEN).clone().filter(|last| last.window == window && last.at.elapsed() < UNSEEN_FOR)
+}
+
+pub(crate) fn remember_unseen(last: Option<Unseen>) {
+    *crate::lock_recovering(&UNSEEN) = last;
+}
+
+/// Longest text typed key by key; games and search boxes that follow every key get short text.
+const KEYED_TEXT: usize = 60;
+
+/// Pure: longer or many-line text goes in whole. A browser falls seconds behind thousands of key presses and drops their line
+/// breaks, and an editor given the text in parts adds breaks of its own between them.
+pub(crate) fn goes_in_whole(text: &str) -> bool {
+    text.contains('\n') || text.chars().count() > KEYED_TEXT
+}
+
+/// Shared clear step: selects all and deletes, falling back to end/Shift+Home selection when select-all left text behind.
+fn clear_field(
     stop: &dyn Fn() -> bool,
     send_keys: &mut dyn FnMut(&[&str]) -> Result<(), String>,
     read: &mut dyn FnMut() -> Option<String>,
 ) -> Result<(), String> {
-    if password_focused {
-        return Err(stops::refusal(Stop::Password));
-    }
-    if !mode.is_replace() {
-        return Ok(());
-    }
-    if stop() {
-        return Err("stopped".into());
-    }
     send_keys(&["ctrl", "a"])?;
     if stop() {
         return Err("stopped".into());
@@ -103,100 +125,97 @@ pub(crate) fn clear_before_typing(
     Ok(())
 }
 
-/// Polls read-back in short slices and returns as soon as the field matches, instead of waiting out a fixed sleep.
-pub(crate) fn read_after_typing(
-    before: &str,
-    typed: &str,
-    mode: TypeMode,
+/// Reads the field until it matches, or until it has stopped changing: fast typing is still arriving when the last key is sent.
+fn read_after_typing(
+    matches: &dyn Fn(&str) -> bool,
     stop: &dyn Fn() -> bool,
     read: &mut dyn FnMut() -> Option<String>,
 ) -> Option<String> {
     let started = Instant::now();
-    let mut last = None;
+    let mut changed_at = started;
+    let mut last: Option<String> = None;
     loop {
-        if let Some(current) = read() {
-            let matched = readback_matches(before, &current, typed, mode);
-            last = Some(current);
-            if matched {
-                return last;
-            }
+        let now = read();
+        if now.as_deref().is_some_and(matches) {
+            return now;
         }
-        if stop() || started.elapsed() >= READ_BACK_WAIT {
+        if now != last {
+            changed_at = Instant::now();
+            last = now;
+        }
+        if stop() || changed_at.elapsed() >= READ_BACK_WAIT || started.elapsed() >= READ_BACK_CAP {
             return last;
         }
         std::thread::sleep(READ_BACK_POLL);
     }
 }
 
-fn append_note(mode: TypeMode, before: &str) -> &'static str {
-    if mode == TypeMode::Append && !before.trim().is_empty() {
-        " The field already held text; the new text was appended, so check the whole field."
-    } else {
-        ""
-    }
-}
-
-/// Shared Drive typing seam: clear for replace (or keep for append), type, poll read-back, verify the mode's exactness,
-/// and retry slowly once only when every keystroke landed but the text came out wrong.
+/// Shared Drive typing seam. Text goes in once and is never retyped over itself. An editor that draws its own page shows Charlie
+/// only a label or the text just typed, so without an explicit "replace" only short text clears a field, and only one it can read.
 pub(crate) fn type_verified(
     text: &str,
-    mode: TypeMode,
+    state: Option<&str>,
     password_focused: bool,
-    allow_slow_retype: bool,
+    window: isize,
+    unseen: &mut Option<Unseen>,
     stop: &dyn Fn() -> bool,
     send_keys: &mut dyn FnMut(&[&str]) -> Result<(), String>,
     read: &mut dyn FnMut() -> Option<String>,
-    send_text: &mut dyn FnMut(&str, bool) -> Result<usize, usize>,
+    send_text: &mut dyn FnMut(&str) -> Result<usize, usize>,
 ) -> Result<String, String> {
-    let count = text.chars().filter(|c| *c != '\r').count();
-    clear_before_typing(mode, password_focused, stop, send_keys, read)?;
-    let before = read().filter(|value| value.len() <= READ_BACK_LIMIT);
-    match send_text(text, false) {
+    if password_focused {
+        return Err(stops::refusal(Stop::Password));
+    }
+    if stop() {
+        return Err("stopped".into());
+    }
+    let mode = TypeMode::from_state(state);
+    let text = normalized(text);
+    let count = text.chars().count();
+    let long = count >= LONG_TEXT || text.contains('\n');
+    let mut before = read();
+    let there = mode.is_replace() && before.as_deref().is_some_and(|now| normalized(now) == text);
+    if there || (state.is_none() && unseen.as_ref().is_some_and(|last| last.text == text)) {
+        return Ok(format!("The field already holds these {count} characters, so nothing was typed again."));
+    }
+    *unseen = None;
+    let mut note = "";
+    if !mode.is_replace() || (state.is_none() && (long || before.is_none())) {
+        // A click can leave the caret in the middle of the text.
+        send_keys(&["ctrl", "end"])?;
+        if before.as_deref().is_some_and(|now| !now.trim().is_empty()) {
+            note = " The field already held text; the new text was added after it. Look, and remove the old text if it should be gone.";
+        }
+    } else if before.as_deref() != Some("") {
+        clear_field(stop, send_keys, read)?;
+        before = read();
+    }
+    match send_text(&text) {
         Ok(_) => {}
         Err(0) => return Err("typing could not start".into()),
-        Err(_) => return Ok(format!("Typing stopped partway through {count} characters; check the field before typing again.")),
+        Err(sent) => return Ok(format!("Typing stopped after {sent} of {count} characters; check the field before typing again.")),
     }
-    let mut after = read_after_typing(before.as_deref().unwrap_or(""), text, mode, stop, read);
+    let matches = |now: &str| readback_matches(before.as_deref().unwrap_or_default(), now, &text, mode);
+    let mut after = read_after_typing(&matches, stop, read);
     // An address bar completes what was typed to an old address and keeps the added part selected: Enter would go there.
-    if mode.is_replace() && after.as_deref().is_some_and(|now| normalized(now).strip_prefix(&normalized(text)).is_some_and(|added| !added.is_empty())) && !stop() {
+    if mode.is_replace() && !long && after.as_deref().is_some_and(|now| normalized(now).strip_prefix(&text).is_some_and(|added| !added.is_empty())) && !stop() {
         send_keys(&["delete"])?;
-        after = read_after_typing(before.as_deref().unwrap_or(""), text, mode, stop, read);
+        after = read_after_typing(&matches, stop, read);
     }
-    let (Some(before), Some(after)) = (before, after) else {
-        return Ok(format!("Typed {count} characters (the field could not be read back, or is too long to check)."));
-    };
-    let note = append_note(mode, &before);
-    if readback_matches(&before, &after, text, mode) {
+    if after.as_deref().is_some_and(matches) {
         return Ok(format!("Typed {count} characters; read back and correct.{note}"));
     }
-    if !allow_slow_retype {
-        return Ok(format!("Typed {count} characters, but the field did not read back with the exact text (the editor may have changed it); check it before typing again."));
+    *unseen = long.then(|| Unseen { text, window, at: Instant::now() });
+    if after.is_none_or(|now| now.is_empty()) {
+        return Ok(format!("Typed {count} characters. This field does not show its text to Charlie: look at the screen to check it, and do not type it again.{note}"));
     }
-    if inserted_keystrokes(&before, &after) != count {
-        return Ok(format!("Typed {count} characters, but the field changed in other ways (perhaps edited by hand), so nothing was retyped; check it before typing again."));
-    }
-    if count > 40 {
-        return Ok(format!("Typed {count} characters; read back and check before typing again."));
-    }
-    for _ in 0..count {
-        send_keys(&["shift", "arrowleft"])?;
-    }
-    if send_text(text, true).is_err() {
-        return Ok("The retype stopped partway; check the field before typing again.".into());
-    }
-    let retyped = read_after_typing(&before, text, mode, stop, read);
-    let note = append_note(mode, &before);
-    Ok(if retyped.as_deref().is_some_and(|now| readback_matches(&before, now, text, mode)) {
-        format!("Typed {count} characters; the first pass came out wrong, so it was retyped slowly and now reads back correct.{note}")
-    } else {
-        format!("Typed {count} characters and retyped once slowly, but the field still differs; check it.")
-    })
+    Ok(format!("Typed {count} characters, but the field reads differently (the app may have changed it). Look, and fix only what is wrong.{note}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     struct FakeField {
         value: String,
@@ -239,23 +258,12 @@ mod tests {
                     self.caret = self.value.chars().count();
                 }
                 ["ctrl", "shift", "home"] => self.selected = true,
-                ["shift", "arrowleft"] => {
-                    let mut chars: Vec<char> = self.value.chars().collect();
-                    if !chars.is_empty() {
-                        chars.pop();
-                        self.value = chars.into_iter().collect();
-                    }
-                }
                 _ => {}
             }
             Ok(())
         }
 
-        fn read(&self) -> Option<String> {
-            Some(self.value.clone())
-        }
-
-        fn type_text(&mut self, text: &str, _slow: bool) -> Result<usize, usize> {
+        fn type_text(&mut self, text: &str) -> Result<usize, usize> {
             self.typed_calls += 1;
             if self.selected {
                 self.value.clear();
@@ -268,11 +276,74 @@ mod tests {
     }
 
     fn run(field: &RefCell<FakeField>, state: Option<&str>, text: &str, password: bool) -> Result<String, String> {
-        let mode = TypeMode::from_state(state);
+        run_with(field, state, text, password, &mut None, true)
+    }
+
+    /// `readable: false` is a page that hides its text.
+    fn run_with(field: &RefCell<FakeField>, state: Option<&str>, text: &str, password: bool, unseen: &mut Option<Unseen>, readable: bool) -> Result<String, String> {
         let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
-        let mut read = || field.borrow().read();
-        let mut send_text = |typed: &str, slow: bool| field.borrow_mut().type_text(typed, slow);
-        type_verified(text, mode, password, true, &|| false, &mut send_keys, &mut read, &mut send_text)
+        let mut read = || readable.then(|| field.borrow().value.clone());
+        let mut send_text = |typed: &str| field.borrow_mut().type_text(typed);
+        type_verified(text, state, password, 1, unseen, &|| false, &mut send_keys, &mut read, &mut send_text)
+    }
+
+    #[test]
+    fn text_that_is_already_there_is_not_typed_again() {
+        let text = "One line.\n".repeat(40);
+        let field = RefCell::new(FakeField::new(""));
+        for _ in 0..2 {
+            run(&field, None, &text, false).unwrap();
+        }
+        assert_eq!((field.borrow().value.as_str(), field.borrow().typed_calls), (text.as_str(), 1));
+    }
+
+    #[test]
+    fn long_text_never_wipes_a_page_that_hides_its_text_and_is_typed_once() {
+        let text = "word ".repeat(60);
+        let field = RefCell::new(FakeField::new("The user's document. "));
+        let mut unseen = None;
+        for _ in 0..2 {
+            run_with(&field, None, &text, false, &mut unseen, false).unwrap();
+            assert_eq!(field.borrow().value, format!("The user's document. {text}"));
+        }
+        assert_eq!(field.borrow().typed_calls, 1);
+    }
+
+    #[test]
+    fn a_page_that_shows_only_its_current_line_is_not_wiped() {
+        let text = "One line.\n".repeat(40);
+        let field = RefCell::new(FakeField::new("The user's document.\nLast line. "));
+        let mut unseen = None;
+        for _ in 0..2 {
+            let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
+            let mut read = || field.borrow().value.lines().last().map(str::to_string);
+            let mut send_text = |typed: &str| field.borrow_mut().type_text(typed);
+            type_verified(&text, None, false, 1, &mut unseen, &|| false, &mut send_keys, &mut read, &mut send_text).unwrap();
+        }
+        assert_eq!(field.borrow().value, format!("The user's document.\nLast line. {text}"));
+    }
+
+    #[test]
+    fn short_text_does_not_clear_a_field_it_cannot_read() {
+        let field = RefCell::new(FakeField::new("The user's document. "));
+        run_with(&field, None, "Hi", false, &mut None, false).unwrap();
+        assert_eq!(field.borrow().value, "The user's document. Hi");
+        run_with(&field, Some("replace"), "New", false, &mut None, false).unwrap();
+        assert_eq!(field.borrow().value, "New");
+    }
+
+    #[test]
+    fn only_short_single_lines_are_typed_key_by_key() {
+        assert!(!goes_in_whole("weather in Paris"));
+        assert!(goes_in_whole("two\nlines"));
+        assert!(goes_in_whole(&"word ".repeat(20)));
+    }
+
+    #[test]
+    fn an_empty_field_is_typed_into_without_clearing_it() {
+        let field = RefCell::new(FakeField::new(""));
+        run(&field, None, "hello", false).unwrap();
+        assert_eq!((field.borrow().value.as_str(), field.borrow().keys.len()), ("hello", 0));
     }
 
     #[test]
@@ -308,11 +379,11 @@ mod tests {
             Ok(())
         };
         let mut read = || Some(field.borrow().0.clone());
-        let mut send = |typed: &str, _slow: bool| {
+        let mut send = |typed: &str| {
             *field.borrow_mut() = (format!("{typed}/results?old+search"), true);
             Ok(typed.len())
         };
-        let line = type_verified("https://site.test", TypeMode::Replace, false, true, &|| false, &mut keys, &mut read, &mut send).unwrap();
+        let line = type_verified("https://site.test", None, false, 1, &mut None, &|| false, &mut keys, &mut read, &mut send).unwrap();
         assert_eq!(field.borrow().0, "https://site.test");
         assert!(line.contains("read back and correct"), "{line}");
     }
@@ -322,8 +393,8 @@ mod tests {
         let field = RefCell::new(FakeField::new("old answer"));
         let line = run(&field, Some("append"), " and more", false).expect("typed");
         assert_eq!(field.borrow().value, "old answer and more");
-        assert!(field.borrow().keys.is_empty(), "append never clears: {:?}", field.borrow().keys);
-        assert!(line.contains("appended"), "{line}");
+        assert_eq!(field.borrow().keys, ["ctrl+end"], "append never clears");
+        assert!(line.contains("already held text"), "{line}");
     }
 
     #[test]
@@ -341,6 +412,9 @@ mod tests {
     #[test]
     fn readback_matches_is_exact_for_replace_and_keeps_old_text_for_append() {
         assert!(readback_matches("", "new\r\ntext", "new\ntext", TypeMode::Replace));
+        assert!(readback_matches("", "Title\nFirst.\nSecond.", "Title\n\nFirst.\nSecond.\n", TypeMode::Replace), "blank lines are not read back");
+        assert!(!readback_matches("", "Title First.", "Title\nFirst.", TypeMode::Replace), "a lost line break is still a mistake");
+        assert!(!readback_matches("", "", "\n", TypeMode::Replace));
         assert!(!readback_matches("old", "oldnew", "new", TypeMode::Replace), "old text cannot pass for a replace");
         assert!(readback_matches("old", "oldnew", "new", TypeMode::Append));
         assert!(!readback_matches("old", "old", "new", TypeMode::Append));
@@ -352,29 +426,10 @@ mod tests {
     fn read_after_typing_returns_as_soon_as_the_field_matches() {
         let started = Instant::now();
         let mut read = || Some("new".to_string());
-        let seen = read_after_typing("", "new", TypeMode::Replace, &|| false, &mut read);
+        let seen = read_after_typing(&|now| now == "new", &|| false, &mut read);
         assert_eq!(seen.as_deref(), Some("new"));
         let elapsed = started.elapsed();
         eprintln!("read_after_typing matched in {} ms (fixed sleep was 100 ms)", elapsed.as_millis());
         assert!(elapsed < Duration::from_millis(60), "matched read-back should not wait out a fixed sleep: {elapsed:?}");
-    }
-
-    #[test]
-    fn type_retries_once_slowly_when_every_keystroke_landed_but_text_was_wrong() {
-        let field = RefCell::new(FakeField::new("old"));
-        let calls = Cell::new(0);
-        let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
-        let mut read = || field.borrow().read();
-        let mut send_text = |typed: &str, slow: bool| {
-            let call = calls.get() + 1;
-            calls.set(call);
-            if call == 1 {
-                field.borrow_mut().type_text("nwe", slow)
-            } else {
-                field.borrow_mut().type_text(typed, slow)
-            }
-        };
-        let line = type_verified("new", TypeMode::Replace, false, true, &|| false, &mut send_keys, &mut read, &mut send_text).expect("typed");
-        assert!(line.contains("retyped slowly and now reads back correct"), "{line}");
     }
 }

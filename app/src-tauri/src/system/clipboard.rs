@@ -164,6 +164,117 @@ fn win32_write_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The user's clipboard, lent to Charlie while it puts text into an app. Everything on it (text, pictures, files) goes
+/// back when this is dropped, unless the user copied something new meanwhile.
+pub(crate) struct Borrowed {
+    #[cfg(windows)]
+    saved: Vec<(u32, Vec<u8>)>,
+    #[cfg(windows)]
+    ours: std::cell::Cell<u32>,
+}
+
+/// More than this is not worth holding: typing falls back to keys.
+#[cfg(windows)]
+const MAX_BORROWED_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(windows)]
+impl Borrowed {
+    pub(crate) fn take() -> Result<Self, String> {
+        use windows_sys::Win32::System::DataExchange::{EnumClipboardFormats, GetClipboardData};
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        let _guard = open_clipboard()?;
+        let mut saved = Vec::new();
+        let mut total = 0;
+        let mut format = 0;
+        loop {
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
+            }
+            // These hold drawing handles, not memory; Windows rebuilds the bitmap from the saved DIB.
+            if matches!(format, 2 | 3 | 9 | 14 | 0x80..=0x8E | 0x300..=0x3FF) {
+                continue;
+            }
+            let handle = unsafe { GetClipboardData(format) };
+            if handle.is_null() {
+                continue;
+            }
+            let size = unsafe { GlobalSize(handle) };
+            total += size;
+            if total > MAX_BORROWED_BYTES {
+                return Err("clipboard content too large".into());
+            }
+            let locked = unsafe { GlobalLock(handle) };
+            if size == 0 || locked.is_null() {
+                continue;
+            }
+            saved.push((format, unsafe { std::slice::from_raw_parts(locked as *const u8, size) }.to_vec()));
+            unsafe { GlobalUnlock(handle) };
+        }
+        Ok(Self { saved, ours: std::cell::Cell::new(Win32Clipboard.sequence()) })
+    }
+
+    /// Puts text up for the app, marked so that clipboard histories do not keep it.
+    pub(crate) fn put(&self, text: &str) -> Result<(), String> {
+        if Win32Clipboard.sequence() != self.ours.get() {
+            return Err("the user copied something".into());
+        }
+        let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing".encode_utf16().chain([0]).collect();
+        let private = unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(name.as_ptr()) };
+        let units = text.replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_ne_bytes).collect();
+        place(&[(CF_UNICODETEXT, units), (private, vec![0; 4])])?;
+        self.ours.set(Win32Clipboard.sequence());
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        if Win32Clipboard.sequence() == self.ours.get() {
+            let _ = place(&self.saved);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Borrowed {
+    pub(crate) fn take() -> Result<Self, String> {
+        Err("clipboard is available on Windows only".into())
+    }
+
+    pub(crate) fn put(&self, _text: &str) -> Result<(), String> {
+        Err("clipboard is available on Windows only".into())
+    }
+}
+
+/// Replaces the clipboard with these formats.
+#[cfg(windows)]
+fn place(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+    let _guard = open_clipboard()?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("clipboard could not be emptied".into());
+    }
+    for (format, bytes) in formats {
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            let locked = if handle.is_null() { handle } else { GlobalLock(handle) };
+            if locked.is_null() {
+                return Err("clipboard memory allocation failed".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
+            GlobalUnlock(handle);
+            if SetClipboardData(*format, handle).is_null() {
+                GlobalFree(handle);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read the clipboard text, short-circuiting when `since` already equals the
 /// current sequence number (the caller already has this content).
 pub(crate) fn read_clipboard<B: ClipboardBackend + ?Sized>(
