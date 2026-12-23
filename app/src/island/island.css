@@ -45,7 +45,9 @@ html[data-theme="light"] .island[data-surface="glass"] { --isl-amb-opacity: .5; 
   --hang-r: var(--ink-pR);
   animation: cdrop var(--ink-drop) var(--ink-ease) backwards;
 }
-.island[data-mode="popup"] { animation: cpop .45s var(--ink-ease) both; }
+.island[data-mode="popup"] { animation: isl-pop .45s var(--ink-ease) backwards; }
+/* The island is centred by its transform, so its pop-in keeps that shift: without it the right half falls outside the window. */
+@keyframes isl-pop { from { opacity: 0; transform: translateX(-50%) translateY(12px) scale(.97); } }
 .island[data-mode="hidden"] { opacity: 0; transform: translateX(-50%) scale(0.94); pointer-events: none; }
 .island[data-surface="glass"] {
   --island-fill: linear-gradient(180deg, var(--ink-glassHi), transparent 24px), var(--ink-glassBg);

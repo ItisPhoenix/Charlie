@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Island, type IslandInput } from "../src/island/island";
 import { addSample, addToShelf, clock, clockText, dropAnnouncement, emptyHistory, emptyPerfScale, enabledTabs, fileName, fitOpenHeight, graphPoints, nextPerfScale, pickMode, playbackPosition, popupFor, showStartListening, sizeFor, sourceName, type SizeInput } from "../src/island/model";
@@ -802,5 +804,15 @@ describe("Island", () => {
     island.update(input({ media: { ...next, playing: false, fetchedAtMs: 3 } }));
     expect(el.dataset.ambient).toBe("off");
     expect(amb.classList.contains("on")).toBe(false);
+  });
+});
+
+describe("island pop-in", () => {
+  it("keeps the shift that centres the island, so its right half stays in the window", () => {
+    const css = readFileSync(resolve(process.cwd(), "src/island/island.css"), "utf8");
+    const name = /\[data-mode="popup"\] \{ animation: (\S+)/.exec(css)?.[1];
+    const frames = css.slice(css.indexOf(`@keyframes ${name} `)).split("\n")[0];
+    expect(css).toContain(`@keyframes ${name} `);
+    for (const [, transform] of frames.matchAll(/transform: ([^;]+);/g)) expect(transform).toMatch(/^translateX\(-50%\)/);
   });
 });
