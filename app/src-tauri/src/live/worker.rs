@@ -9,7 +9,7 @@ use super::{frame_of, open_socket_auto, stale_resumption, LiveOptions, ToolLedge
 use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -45,6 +45,11 @@ const MOVED_ON: &str = "the user asked for something new";
 pub(super) const FULL_SESSION_TOKENS: u64 = 60_000;
 /// Below this many repeated lines a full list is as short as the note that replaces them.
 const MIN_SAME_ITEMS: usize = 10;
+/// A job gives up when this many of its latest acts failed, however the ones that worked are spread between them.
+const RECENT_ACTS: usize = 20;
+const MAX_RECENT_FAILURES: usize = 8;
+/// From this many presses of one thing in a part, each result says so.
+const SAME_PRESSES: u32 = 4;
 /// How long the pill shows a list with every item ticked before it goes.
 const ALL_DONE_SHOWN: Duration = Duration::from_secs(2);
 const MAX_FINISHED_SHOWN: usize = 8;
@@ -68,6 +73,9 @@ pub(super) struct Job {
     pub(super) tried: bool,
     pub(super) failures: u32,
     pub(super) last_failed: bool,
+    /// Whether each of the latest acts failed, and how often each thing was pressed, since the last part was done.
+    recent: VecDeque<bool>,
+    presses: HashMap<String, u32>,
     pub(super) nudges: u32,
     pub(super) nudged_at: Option<Instant>,
     pub(super) already: Vec<String>,
@@ -92,6 +100,8 @@ impl Job {
             tried: false,
             failures: 0,
             last_failed: false,
+            recent: VecDeque::new(),
+            presses: HashMap::new(),
             nudges: 0,
             nudged_at: None,
             already,
@@ -727,6 +737,8 @@ impl Board {
                 let mut labels = Vec::new();
                 for num in &part_nums {
                     job.done[*num - 1] = true;
+                    job.recent.clear();
+                    job.presses.clear();
                     labels.push(job.parts[*num - 1].clone());
                 }
                 let fresh = job.drain_fresh_hints();
@@ -795,12 +807,30 @@ impl Board {
         }
     }
 
+    /// Counts what was pressed, so a job that goes round in circles can be told so.
+    pub(super) fn pressed(&mut self, steps: &Value) {
+        let Some(job) = self.jobs.front_mut().filter(|job| !job.ongoing) else { return };
+        for step in steps.as_array().into_iter().flatten() {
+            if let (Some("click" | "double_click"), Some(name)) = (step["action"].as_str(), step["name"].as_str()) {
+                *job.presses.entry(name.trim().to_lowercase()).or_default() += 1;
+            }
+        }
+    }
+
     pub(super) fn act_result(&mut self, failed: bool, did: &str, now: Instant) -> Vec<Event> {
         let Some(job) = self.jobs.front_mut() else {
             return Vec::new();
         };
         job.tried = true;
         job.nudges = 0;
+        job.recent.push_back(failed);
+        if job.recent.len() > RECENT_ACTS {
+            job.recent.pop_front();
+        }
+        // A harmless step that works, such as bringing a window forward, ends a row of failures without getting any further.
+        if job.recent.iter().filter(|failed| **failed).count() >= MAX_RECENT_FAILURES {
+            return self.fail_front("too many of the last actions failed", now).1;
+        }
         if failed {
             job.failures += 1;
             job.last_failed = true;
@@ -830,6 +860,11 @@ impl Board {
         let fresh = job.drain_fresh_hints();
         if !fresh.is_empty() {
             out.push_str(&format!("\nThe user just said: {}. Follow it.", fresh.join("; ")));
+        }
+        if let Some((name, count)) = job.presses.iter().filter(|(_, count)| **count >= SAME_PRESSES).max_by_key(|(_, count)| **count) {
+            out.push_str(&format!(
+                "\nYou have pressed \"{name}\" {count} times. If the goal is already met, report it. If that was meant, go on. Otherwise this way does not work: try a different one, or report failed."
+            ));
         }
         let remaining = job.remaining_parts();
         if !remaining.is_empty() {
@@ -1662,6 +1697,7 @@ async fn handle_worker_calls(
                             if !failed {
                                 board.ran(&scope, &steps);
                             }
+                            board.pressed(&steps);
                             board.act_result(failed, &did, Instant::now())
                         };
                         if !events.is_empty() {
@@ -1912,6 +1948,34 @@ mod tests {
         let ev = board.quiet(at);
         assert!(matches!(&ev[0], Event::Say(s) if s.contains("could not finish stuck step")));
         assert!(!board.active());
+    }
+
+    #[test]
+    fn a_job_going_in_circles_is_told_so_and_gives_up() {
+        let now = Instant::now();
+        let mut board = Board::new();
+        board.work(&add_args(&["set the quality"]), vec![], now);
+        // Failures with a window brought forward between them never make six in a row.
+        let mut given_up = None;
+        for act in 0..20 {
+            board.pressed(&json!([{ "action": "focus", "window": "Brave" }, { "action": "click", "id": 120 + act, "name": "Settings" }]));
+            let failed = act % 2 == 0;
+            if !board.act_result(failed, "", now).is_empty() {
+                given_up = Some(act);
+                break;
+            }
+            assert_eq!(board.after_act().contains("You have pressed \"settings\""), act >= 3, "act {act}");
+        }
+        assert_eq!(given_up, Some(14), "the eighth failure of the last twenty acts ends the job");
+
+        let mut board = Board::new();
+        board.work(&add_args(&["first", "second"]), vec![], now);
+        for _ in 0..7 {
+            assert!(board.act_result(true, "", now).is_empty());
+            board.act_result(false, "", now);
+        }
+        board.report(&json!({ "state": "part_done", "part": 1 }), false, now);
+        assert!(board.act_result(true, "", now).is_empty(), "a part that got done starts the count again");
     }
 
     #[test]

@@ -589,8 +589,22 @@ fn validate_repeat_until(until: &Until) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure: a `move` that names a thing on the screen and no place for a window puts the pointer there without pressing,
+/// so controls that only show under the pointer appear.
+fn points_only(step: &Step) -> bool {
+    step.action == "move"
+        && step.window.is_none()
+        && step.state.is_none()
+        && step.to_x.is_none()
+        && step.to_y.is_none()
+        && (step.id.is_some() || step.name.is_some() || (step.x.is_some() && step.y.is_some()))
+}
+
 /// Pure: whether a step's action ignores x/y/w/h geometry completely.
 fn action_ignores_geometry(step: &Step) -> bool {
+    if points_only(step) {
+        return false;
+    }
     match step.action.as_str() {
         "look" | "photo" | "focus" | "snap" | "resize" | "move" | "open" | "key" | "press" | "repeat" | "assist" | "system" => true,
         "wait" => match step.state.as_deref() {
@@ -726,10 +740,10 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         "move" => {
             let has_center = step.to_x.is_some() && step.to_y.is_some();
             let has_corner = step.state.as_deref().is_some_and(desktop_windows::is_corner);
-            if has_center || has_corner {
+            if has_center || has_corner || points_only(step) {
                 Ok(())
             } else {
-                Err("move needs to_x,to_y (0..1000 centre) or state (top_left, top_right, bottom_left, bottom_right)".into())
+                Err("move needs to_x,to_y (0..1000 centre) or state (top_left, top_right, bottom_left, bottom_right) for a window, or only x,y or an item to put the pointer there".into())
             }
         }
         "open" => match step.app.as_deref().map(str::trim) {
@@ -1788,6 +1802,38 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
     Ok(target.point)
 }
 
+/// How long a page gets to show what it hides until the pointer is over it.
+const HOVER_REVEAL: Duration = Duration::from_millis(150);
+
+/// Moves the pointer onto the target and makes sure the target is still what lies under it. The page or window can
+/// change while the pointer is on its way (a side tab strip opens under it, controls hide), and a press would then land
+/// on whatever took the target's place.
+fn travel_to_target(step: &Step, target: &ResolvedTarget, stop: &dyn Fn() -> bool) -> Result<(i32, i32), String> {
+    let aim = verify_and_aim_before_press(step, target)?;
+    let named = target.source.is_some();
+    let under = if named { runtime_id_at(aim) } else { None };
+    super::input::travel_cursor_to(aim.0, aim.1, stop)?;
+    if !named || runtime_id_at(aim) == under {
+        return Ok(aim);
+    }
+    let aim = verify_and_aim_before_press(step, target)?;
+    super::input::travel_cursor_to(aim.0, aim.1, stop)?;
+    Ok(aim)
+}
+
+#[cfg(windows)]
+fn runtime_id_at(point: (i32, i32)) -> Option<String> {
+    use windows::Win32::Foundation::POINT;
+    let automation = automation().ok()?;
+    let element = unsafe { automation.ElementFromPoint(POINT { x: point.0, y: point.1 }) }.ok()?;
+    runtime_id_of(&element)
+}
+
+#[cfg(not(windows))]
+fn runtime_id_at(_point: (i32, i32)) -> Option<String> {
+    None
+}
+
 /// The pointer model's 0..=1000 point for `description` in one picture, asked from its own thread so callers stay synchronous.
 fn ask_pointer_model(description: &str, jpeg: Vec<u8>, timeout: Duration) -> Result<(f64, f64), String> {
     let description = description.to_string();
@@ -1925,12 +1971,20 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
         }
         "snap" => perform_snap(step),
         "resize" => perform_resize(step, false, stop),
+        "move" if points_only(step) => {
+            let target = take_cached_target()
+                .map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?
+                .ok_or_else(|| "move needs id, name, or x and y".to_string())?;
+            super::input::travel_cursor_to(target.point.0, target.point.1, stop)?;
+            std::thread::sleep(HOVER_REVEAL);
+            Ok(format!("Pointer on {}.", target.describe()))
+        }
         "move" => perform_move(step, false, stop),
         "click" | "double_click" | "right_click" => {
             let target = take_cached_target()
                 .map_or_else(|| resolve_target(step), |t| Ok(Some(t)))?
                 .ok_or_else(|| format!("{} needs id, name, or x and y", step.action))?;
-            let (px, py) = verify_and_aim_before_press(step, &target)?;
+            let (px, py) = travel_to_target(step, &target, stop)?;
             let coordinate = step.id.is_none() && step.name.is_none();
             let before = foreground();
             let root = if coordinate { root_window_at_point(px, py) } else { None };
@@ -1939,7 +1993,6 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             } else {
                 super::input::MouseButton::Left
             };
-            super::input::travel_cursor_to(px, py, stop)?;
             super::input::mouse_click_pixels_button(px, py, button, step.action == "double_click")?;
             if coordinate {
                 sync_snapshot_to_foreground(before, root);
@@ -1974,11 +2027,10 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                     }
                 }
                 let focus_before = focused_descriptor();
-                let (px, py) = verify_and_aim_before_press(step, &target)?;
+                let (px, py) = travel_to_target(step, &target, stop)?;
                 let coordinate_click = step.id.is_none() && step.name.is_none();
                 let before = foreground();
                 let root = if coordinate_click { root_window_at_point(px, py) } else { None };
-                super::input::travel_cursor_to(px, py, stop)?;
                 super::input::mouse_click_pixels_button(px, py, super::input::MouseButton::Left, false)?;
                 if coordinate_click {
                     sync_snapshot_to_foreground(before, root);

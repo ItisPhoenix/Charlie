@@ -2526,3 +2526,19 @@ fn a_described_point_and_an_address_in_the_app_field_are_accepted() {
     let path: Step = serde_json::from_value(serde_json::json!({ "action": "open", "app": "C:\\tool.exe" })).unwrap();
     assert!(validate(&path).is_err());
 }
+
+#[test]
+fn move_without_a_place_for_a_window_rests_the_pointer() {
+    let step = |value| serde_json::from_value::<Step>(value).unwrap();
+    for points in [json!({ "action": "move", "x": 350, "y": 300 }), json!({ "action": "move", "id": 20, "name": "Player" })] {
+        let points = step(points);
+        assert!(points_only(&points) && validate(&points).is_ok());
+        assert!(!action_ignores_geometry(&points), "its x,y must survive");
+    }
+    for moves_window in [json!({ "action": "move", "to_x": 350, "to_y": 300 }), json!({ "action": "move", "state": "top_left" })] {
+        let moves_window = step(moves_window);
+        assert!(!points_only(&moves_window) && validate(&moves_window).is_ok());
+    }
+    assert!(validate(&step(json!({ "action": "move" }))).is_err());
+    assert!(validate(&step(json!({ "action": "move", "window": "Notes", "x": 1, "y": 1 }))).is_err());
+}
