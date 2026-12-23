@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.1.4
+
+- **Sees the screen as it is now:** in Realtime mode Charlie could answer from an old picture of the screen. It now gets a new one each time you talk, and again when the screen changes while you talk.
+- **Checks its own work:** Charlie now sees a picture of what each action did, so it no longer guesses what is on the page.
+- **Typing:** long text goes in at once, is checked after it is written, and is only written into the field that was clicked. A field that cannot be read is never cleared.
+- **Scrolling:** Charlie notices when a page does not move any more instead of scrolling on.
+- **Does what it says:** when Charlie says it is doing something but has not started it, it now starts. Complaining about what it is doing stops the work.
+- **Browser:** web addresses open in your default browser, and the close button of a tab is no longer mistaken for the one of a dialog.
+- **Show Charlie in recordings:** the switch only makes Charlie visible in recordings. Open chats and Settings stay hidden.
+- **To-do list:** it keeps in step with the work.
+
 ## 0.1.3
 
 - **Clicks:** Charlie looks again at what is under the pointer just before it clicks, so a page or tab strip that moved in the meantime no longer takes the click.

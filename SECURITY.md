@@ -33,7 +33,7 @@ These are the properties the codebase aims to hold. They are guardrails and priv
 
 ## Honest limitations
 
-- Charlie 0.1.3 is early software, Windows 10/11 is the tested target, and it has not been independently security audited.
+- Charlie 0.1.4 is early software, Windows 10/11 is the tested target, and it has not been independently security audited.
 - **Cloud flows send data to providers you configure.** Realtime (Gemini Live) streams microphone audio and changed screen frames to Gemini while active; Classic sends prompts, screenshots and numbered screen items to your chosen endpoint or CLI provider; TinyFish receives search queries and requested URLs; Hermes receives delegated tasks; Hindsight receives retained or recalled memories when connected. For 3D models, an object name is queried against free-licence model sources when the feature is on and online. Charlie operates no servers of its own.
 - Plain HTTP is allowed only on this PC or the local network, but that traffic is not encrypted by TLS. Prefer HTTPS even locally where your setup supports it.
 - Acting safeguards (block list, hard stops, control modes, verification) reduce risk but are not a sandbox. Hands on moves the real mouse and keyboard, and you remain responsible for what Charlie is asked to do. Background mode uses UI Automation only; pointer-only steps need Hands on.
