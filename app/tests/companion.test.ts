@@ -397,7 +397,7 @@ describe("control light", () => {
     expect(hand.active).toBe(true);
   });
 
-  it("stays still during wait/track/repeat and hides completely when visible in recordings", () => {
+  it("stays still during wait/track/repeat", () => {
     const light = new ControlLight();
     light.handle({ kind: "start", action: "wait" }, 0);
     light.update(1000);
@@ -407,11 +407,6 @@ describe("control light", () => {
     light.draw(visible.ctx, 1000);
     expect(visible.gradients).toBeGreaterThan(0);
     expect(visible.strokes).toBe(0);
-
-    light.setShowInRecordings(true);
-    const hidden = mockCanvas();
-    light.draw(hidden.ctx, 1000);
-    expect(hidden.gradients).toBe(0);
   });
 
   it("respects prefers-reduced-motion", () => {

@@ -2,11 +2,10 @@
 
 use super::continuous::{send_out, ActAbortGuard, SessionView, Sink, OWNER};
 use super::guards::{log_live, steps_request_screen, Activity};
-use super::screen::{request_screen, OwnerState};
+use super::screen::{fresh_picture, request_screen, OwnerState};
 use super::setup::Role;
 use super::tools::{report_failed, report_stopped_goal, run_local_tool, stop_status_reason, with_scheduling, MAX_REPORT_CHARS};
 use super::{frame_of, open_socket_auto, stale_resumption, LiveOptions, ToolLedger, TICK};
-use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1000,8 +999,12 @@ impl RunningActGuard {
 impl Drop for RunningActGuard {
     fn drop(&mut self) {
         self.0.acts_running.fetch_sub(1, Ordering::AcqRel);
-        self.0.want_frame();
     }
+}
+
+/// Pure: whether this call can bring a new window to the front. It takes turns with `act`, or keys being typed could land there.
+fn opens_windows(tool: &str, args: &Value) -> bool {
+    tool == "system" && matches!(args["op"].as_str().map(str::trim), Some("app" | "command"))
 }
 
 /// Counts a running `assist`/`system` call; dropping it also covers a call aborted by a stop.
@@ -1035,8 +1038,6 @@ pub(super) struct Shared {
     /// The screen list the open worker session got last.
     seen_items: StdMutex<Vec<String>>,
     pub(super) acts_running: AtomicUsize,
-    /// The worker gets one frame per job start and per finished act; streaming every change would eat the per-minute token limit both sessions share.
-    frame_wanted: AtomicBool,
     pub(super) tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub(super) owner: Arc<StdMutex<OwnerState>>,
     pub(super) view: Arc<StdMutex<SessionView>>,
@@ -1055,7 +1056,6 @@ impl Shared {
             act_lock: Arc::new(tokio::sync::Mutex::new(())),
             epoch: AtomicU64::new(0),
             acts_running: AtomicUsize::new(0),
-            frame_wanted: AtomicBool::new(false),
             tasks: Arc::new(StdMutex::new(Vec::new())),
             owner,
             view,
@@ -1104,19 +1104,6 @@ impl Shared {
         ready
     }
 
-    fn want_frame(&self) {
-        self.frame_wanted.store(true, Ordering::Release);
-    }
-
-    /// Where the next screen frame should also go, when the worker is waiting for one.
-    pub(super) fn take_frame_sink(&self) -> Option<Sink> {
-        if !self.active() {
-            return None;
-        }
-        let sink = crate::lock_recovering(&self.sink).clone()?;
-        self.frame_wanted.swap(false, Ordering::AcqRel).then_some(sink)
-    }
-
     /// Routes board events to the worker channel, talker silent notes, and talker say queue, then updates the pill.
     pub(super) fn apply(&self, app: &AppHandle, events: Vec<Event>) {
         let mut started = false;
@@ -1137,7 +1124,6 @@ impl Shared {
             }
         }
         if started {
-            self.want_frame();
             request_screen();
             warm_stop_stt();
         }
@@ -1175,13 +1161,16 @@ fn warm_stop_stt() {
     });
 }
 
-fn job_client_content(text: &str) -> Value {
-    json!({
-        "clientContent": {
-            "turns": [{ "role": "user", "parts": [{ "text": text }] }],
-            "turnComplete": true
-        }
-    })
+fn job_client_content(text: &str, jpeg: Option<&[u8]>) -> Value {
+    let mut parts: Vec<Value> = jpeg.map(super::picture_part).into_iter().collect();
+    parts.push(json!({ "text": text }));
+    json!({ "clientContent": { "turns": [{ "role": "user", "parts": parts }], "turnComplete": true } })
+}
+
+/// The worker gets a picture with each job message and each finished act; one for every change would eat the
+/// per-minute token limit both sessions share.
+async fn work_picture(options: &LiveOptions, view: &StdMutex<SessionView>) -> Option<Vec<u8>> {
+    if options.screen == "off" { None } else { fresh_picture(view).await }
 }
 
 /// Why an act returned nothing useful while the job itself goes on.
@@ -1361,12 +1350,12 @@ pub(super) async fn run(
         *crate::lock_recovering(&shared.seen_items) = listed_items(handover.as_deref().unwrap_or_default()).into_iter().map(str::to_string).collect();
         if let Some(job_text) = initial_job {
             used = true;
-            shared.want_frame();
             let enriched = match handover {
                 Some(report) => handover_message(&job_text, &report),
                 None => enrich_job_for_session(&job_text, &shared.view),
             };
-            if send_out(&sink, job_client_content(&enriched)).await.is_ok() {
+            let picture = work_picture(&options, &shared.view).await;
+            if send_out(&sink, job_client_content(&enriched, picture.as_deref())).await.is_ok() {
                 let sent_at = Instant::now();
                 sent_since_quiet = true;
                 last_sent_at = Some(sent_at);
@@ -1408,7 +1397,8 @@ pub(super) async fn run(
             while let Ok(text) = send_rx.try_recv() {
                 used = true;
                 let outbound = enrich_job_for_session(&text, &shared.view);
-                if send_out(&sink, job_client_content(&outbound)).await.is_err() {
+                let picture = work_picture(&options, &shared.view).await;
+                if send_out(&sink, job_client_content(&outbound, picture.as_deref())).await.is_err() {
                     close_reason = Some("send_job_failed".into());
                     rotate = true;
                     break;
@@ -1664,6 +1654,7 @@ async fn handle_worker_calls(
                 let task_app = app.clone();
                 let task_sink = sink.clone();
                 let task_ledger = Arc::clone(ledger);
+                let task_options = options.clone();
                 let task_stop = Arc::clone(stop);
                 let task_activity = Arc::clone(activity);
                 let task_id = id.clone();
@@ -1779,13 +1770,12 @@ async fn handle_worker_calls(
                     let changes = only_changes(&mut crate::lock_recovering(&task_shared.seen_items), &cap_chars(&full_report, MAX_REPORT_CHARS));
                     let bounded = changes + &crate::lock_recovering(&task_shared.board).after_act();
                     let response = json!({ "id": task_id, "name": task_name, "response": { "result": bounded } });
-                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [response.clone()] } })).await;
-                    if send_photo {
-                        if let Some(jpeg) = photo {
-                            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            let _ = send_out(&task_sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await;
-                        }
-                    }
+                    let picture = match photo {
+                        Some(jpeg) => Some(jpeg),
+                        None => work_picture(&task_options, &task_shared.view).await,
+                    };
+                    let shown = super::with_picture(response.clone(), picture.as_deref());
+                    let _ = send_out(&task_sink, json!({ "toolResponse": { "functionResponses": [shown] } })).await;
                     crate::lock_recovering(&task_ledger).remember(&task_id, response);
                 });
                 super::continuous::push_task(&shared.tasks, handle);
@@ -1851,6 +1841,10 @@ async fn handle_worker_calls(
                 let task_id = id.clone();
                 let task_name = name.clone();
                 let handle = tokio::spawn(async move {
+                    let _act_guard = if opens_windows(&task_name, &args) { Some(task_shared.act_lock.lock().await) } else { None };
+                    if task_stop.load(Ordering::Acquire) || task_shared.epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
                     let result = run_local_tool(&task_name, args).await;
                     drop(running);
                     if task_stop.load(Ordering::Acquire) || task_shared.epoch.load(Ordering::Acquire) != epoch {
@@ -1885,6 +1879,15 @@ mod tests {
 
     fn change_args(parts: &[&str]) -> Value {
         json!({ "do": "change", "parts": parts })
+    }
+
+    #[test]
+    fn only_calls_that_can_open_a_window_take_turns_with_acting() {
+        for op in ["app", "command"] {
+            assert!(opens_windows("system", &json!({ "op": op })), "{op}");
+        }
+        assert!(!opens_windows("system", &json!({ "op": "volume", "state": "up" })));
+        assert!(!opens_windows("assist", &json!({ "op": "command" })));
     }
 
     #[test]

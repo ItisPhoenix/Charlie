@@ -411,6 +411,8 @@ pub(super) fn setup_with(model: &str, resumption: Option<&str>, continuous: bool
     }
     let generation = json!({
         "responseModalities": ["AUDIO"],
+        // Small text reads right from here up; low misreads digits, and the default costs four times as much a picture.
+        "mediaResolution": "MEDIA_RESOLUTION_MEDIUM",
         "speechConfig": speech_config(options.voice, options.language),
     });
     let capabilities = options.status_block.clone().unwrap_or_else(status_block);
@@ -453,6 +455,38 @@ mod role_tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// An app or site named in an instruction becomes the model's default choice: "Chrome" as the only example made it
+    /// open pages there for a user whose browser is another one.
+    #[test]
+    fn no_instruction_names_an_app_or_a_site() {
+        const NAMES: &[&str] = &[
+            "chrome", "brave", "firefox", "edge browser", "safari", "opera", "notepad", "calculator", "vs code", "excel", "powerpoint",
+            "outlook", "photoshop", "spotify", "netflix", "youtube", "google docs", "gmail", "whatsapp", "discord", "slack", "telegram",
+            "instagram", "twitter", "reddit", "amazon", "github", "2048", "wordle", "chess", "com",
+        ];
+        let mut told = vec![
+            ("live/prompt.md", PROMPT.to_string()),
+            ("live/prompt_talker.md", PROMPT_TALKER.to_string()),
+            ("live/prompt_worker.md", PROMPT_WORKER.to_string()),
+            ("brain/prompt_core.md", include_str!("../brain/prompt_core.md").to_string()),
+            ("brain/prompt.md", include_str!("../brain/prompt.md").to_string()),
+            ("brain/prompt_compact.md", include_str!("../brain/prompt_compact.md").to_string()),
+            ("brain/prompt_local.md", include_str!("../brain/prompt_local.md").to_string()),
+        ];
+        for role in [Role::Solo, Role::Talker, Role::Worker] {
+            let options = SetupOptions { role, delegate: true, ..SetupOptions::default() };
+            // Only the tools: the system text also carries the user's own open windows, which do have names.
+            let body = setup_with("gemini-2.5-flash-native-audio-preview", None, true, &options);
+            told.push(("a live tool", body["setup"]["tools"].to_string()));
+        }
+        for (place, text) in told {
+            // Whole words only: "operate" is not a browser.
+            let text = format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>().join(" "));
+            let named: Vec<_> = NAMES.iter().filter(|name| text.contains(&format!(" {name} "))).collect();
+            assert!(named.is_empty(), "{place} names {named:?}: describe it in general words");
+        }
     }
 
     #[test]

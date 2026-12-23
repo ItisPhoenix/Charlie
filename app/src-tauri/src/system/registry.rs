@@ -9,7 +9,7 @@
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 #[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    RegCloseKey, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
 };
 
@@ -75,6 +75,24 @@ pub(crate) fn hklm_open(path: &str, write: bool) -> Result<RegKey, String> {
 }
 
 impl RegKey {
+    /// Names of the direct subkeys.
+    pub(crate) fn subkeys(&self) -> Vec<String> {
+        #[allow(unused_mut)]
+        let mut names = Vec::new();
+        #[cfg(windows)]
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let (reserved, class, class_len, written) = (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            let code = unsafe { RegEnumKeyExW(self.0, names.len() as u32, buf.as_mut_ptr(), &mut len, reserved, class, class_len, written) };
+            if code != ERROR_SUCCESS {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        names
+    }
+
     pub(crate) fn get_string(&self, name: &str) -> Result<String, String> {
         #[cfg(windows)]
         {

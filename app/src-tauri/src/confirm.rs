@@ -37,7 +37,7 @@ pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, ke
     // Steps may hold one chord per entry ("alt+f4") or one chord split across entries (["alt", "f4"]).
     let chords = key_chords(keys);
     let is = |want: &[&str]| chord_is(&chords, want);
-    let browser = ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc"].iter().any(|name| process.to_lowercase().contains(name));
+    let browser = crate::system::default_browser::is_browser(process);
     if matches!(action, "key" | "hotkey" | "press") {
         if is(&["alt", "f4"]) || is(&["ctrl", "q"]) || (is(&["ctrl", "w"]) && !browser) {
             return Some("closing or quitting apps by keyboard is blocked");
@@ -52,9 +52,7 @@ pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, ke
     }
     // Only where text runs as a command: a terminal or the Run box. The same words typed into a document are fine.
     let title = window_title.trim().to_lowercase();
-    let process = process.to_lowercase();
-    let command_window = title == "run"
-        || ["powershell", "pwsh", "cmd", "windowsterminal", "conhost", "openconsole", "bash", "wsl"].iter().any(|name| process.trim_end_matches(".exe") == *name);
+    let command_window = title == "run" || crate::act::desktop::is_command_line_app(process);
     let risky = ["rm -rf", "rm -r", "del /", "del *", "format ", "shutdown", "logoff", "reg delete", "reg add", "remove-item", "stop-computer", "restart-computer", "| sh", "| bash", "iex", "invoke-expression", "-encodedcommand", "-enc ", "rmdir /s", "rd /s", "diskpart", "bcdedit", "cipher /w", "takeown", "icacls", "set-executionpolicy", "vssadmin", "wmic"];
     if command_window && action == "type" && text.is_some_and(|value| looks_like(value, &risky)) {
         return Some("destructive shell commands are blocked");

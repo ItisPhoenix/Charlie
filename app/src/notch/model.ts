@@ -11,11 +11,6 @@ export function normalizeClosedStyle(value: unknown): ClosedStyle {
 export type UiPrefs = { captions: Place; chat: Place; trail: boolean; rewind: boolean; theme: Theme; closedStyle: ClosedStyle; expandPlayer: boolean; ambientArt: boolean; debugBoxes: boolean; glassNotch: boolean; livePillPos: [number, number] | null; listeningStopped: boolean; showInRecordings: boolean };
 export const DEFAULT_PREFS: UiPrefs = { captions: "cursor", chat: "cursor", trail: true, rewind: true, theme: "dark", closedStyle: "clock", expandPlayer: false, ambientArt: true, debugBoxes: false, glassNotch: false, livePillPos: null, listeningStopped: false, showInRecordings: false };
 
-/** Effective caption placement: while visible in recordings, captions stay in the notch and never near the cursor. */
-export function effectiveCaptions(prefs: Pick<UiPrefs, "captions" | "showInRecordings">): Place {
-  return prefs.showInRecordings ? "notch" : prefs.captions;
-}
-
 /** What the notch shows; the overlay that owns the turn sends it as Charlie listens, looks, speaks and acts. "hand" is control handed back to the user. */
 export type ListenStyle = "hold" | "wake" | "always";
 export type NotchState =

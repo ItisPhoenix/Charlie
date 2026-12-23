@@ -660,14 +660,14 @@ pub(crate) fn mouse_click_pixels_button(
 /// Pure: canonical hotkey key names; Windows/Super/Meta/Cmd and Option/common short aliases map to canonical names.
 fn normalize_hotkey_keys(keys: &[String]) -> Vec<String> {
     keys.iter()
-        .map(|key| match key.trim().to_ascii_lowercase().as_str() {
+        .map(|key| match key.trim().to_ascii_lowercase().replace(['_', ' '], "").as_str() {
             "meta" | "windows" | "#" | "super" | "cmd" | "command" | "start" => "win".to_owned(),
             "option" | "opt" => "alt".to_owned(),
             "esc" => "escape".to_owned(),
             "del" => "delete".to_owned(),
             "ins" => "insert".to_owned(),
             "pgup" => "pageup".to_owned(),
-            "pgdn" => "pagedown".to_owned(),
+            "pgdn" | "pgdown" => "pagedown".to_owned(),
             "return" => "enter".to_owned(),
             other => other.to_owned(),
         })
@@ -1193,7 +1193,9 @@ mod tests {
         assert_eq!(global_hotkey_vks(&owned(&["del"])), Ok(vec![0x2E]));
         assert_eq!(global_hotkey_vks(&owned(&["ins"])), Ok(vec![0x2D]));
         assert_eq!(global_hotkey_vks(&owned(&["pgup"])), Ok(vec![0x21]));
-        assert_eq!(global_hotkey_vks(&owned(&["pgdn"])), Ok(vec![0x22]));
+        for name in ["pgdn", "pgdown", "page_down", "Page Down"] {
+            assert_eq!(global_hotkey_vks(&owned(&[name])), Ok(vec![0x22]), "{name}");
+        }
         assert_eq!(global_hotkey_vks(&owned(&["win"])), Ok(vec![0x5B]));
         assert_eq!(global_hotkey_vks(&owned(&["cmd"])), Ok(vec![0x5B]));
         assert_eq!(global_hotkey_vks(&owned(&["cmd", "c"])), Ok(vec![0x5B, 0x43]));

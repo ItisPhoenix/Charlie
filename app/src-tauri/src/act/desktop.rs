@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use super::typing::{readback_matches, TypeMode};
 use crate::act::conditions::{parse_hex_color, At, Until};
 use crate::frame_gate::ChangedBox;
+use crate::system::default_browser::is_browser;
 use crate::platform::traits::{Snapshot as PlatformSnapshot, SnapshotRequest};
 #[cfg(windows)]
 use crate::platform::traits::SnapshotElement as PlatformSnapshotElement;
@@ -800,9 +801,11 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         }
         "open" => match step.app.as_deref().map(str::trim) {
             Some(app) if open_text_url(Some(app)).is_some() => Ok(()),
+            // Which browser is the user's choice, so an address needs no app name.
+            None | Some("") if open_text_url(step.text.as_deref()).is_some() => Ok(()),
             Some(app) if is_command_line_app(app) => Err("open cannot start a terminal or the Run box: run commands with system op command".into()),
             Some(app) if !app.is_empty() && app.chars().count() <= 120 && !app.contains(['\\', '/', ':']) => Ok(()),
-            _ => Err("open needs app: the app's name as the owner said it".into()),
+            _ => Err("open needs app: the app's name as the owner said it, or text: a web address".into()),
         },
         // An id alone can point at a different item (often a browser tab) once the page changes; its name catches that.
         "click" | "double_click" | "right_click" | "type" if step.id.is_some() && step.name.as_deref().is_none_or(|name| name.trim().is_empty()) => {
@@ -1579,7 +1582,7 @@ fn perform_verified(
         Err(error) => return Err(error),
     };
     let listed_role = listed_target_for(step).map(|item| item.role);
-    if verification_passed(step, outcome, listed_role) {
+    if verification_passed(step, outcome, listed_role) || (outcome != VerifyOutcome::TargetLost && plain_click_can_type(step, cached.as_ref())) {
         return Ok(format!("{line}{undo_note}"));
     }
     let retry_bg = bg_target.filter(|bg| super::background::drive_click_eligible(step, bg, uia));
@@ -1774,6 +1777,11 @@ fn uia_point_info(point: (i32, i32)) -> Option<(String, String, (i32, i32, i32, 
         let rect = element.CurrentBoundingRectangle().ok().map(|r| (r.left, r.top, r.right, r.bottom)).unwrap_or((0, 0, 0, 0));
         Some((role_name, name, rect))
     }
+}
+
+#[cfg(not(windows))]
+fn uia_point_info(_point: (i32, i32)) -> Option<(String, String, (i32, i32, i32, i32))> {
+    None
 }
 
 #[cfg(windows)]
@@ -1999,7 +2007,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             // The address sometimes arrives where the app's name belongs.
             let (app, address) = if open_text_url(Some(app)).is_some() { ("", Some(app)) } else { (app, step.text.as_deref()) };
             if let Some(url) = open_text_url(address) {
-                let browser = url_browser(app, &window_process_name(LAST_USER_WINDOW.load(Ordering::Relaxed)));
+                let browser = url_browser(app, crate::system::default_browser::process_name().as_deref());
                 open_url_in(&browser, url)?;
                 let front = bring_browser_forward(&browser);
                 *crate::lock_recovering(&LAST) = Some(snapshot_with(String::new(), front, 1, Vec::new()));
@@ -2143,11 +2151,15 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                 foreground_center().ok_or("no window to scroll")?
             };
             let direction = step.direction.as_deref().unwrap_or("down");
-            scroll(px, py, direction, step.amount.unwrap_or(5).clamp(1, 30))?;
+            // An aimed scroll is checked with the other aimed steps.
+            let before = (!verifiable_action(step)).then(capture_frame_probe).flatten();
+            let asked = step.amount.unwrap_or(5);
+            scroll(px, py, direction, asked.clamp(1, MAX_NOTCHES))?;
             if step.id.is_some() {
                 sync_after_item_action();
             }
-            Ok(format!("Scrolled {direction}."))
+            let moved = before.is_none_or(|before| scroll_moved(&before, stop));
+            Ok(scroll_report(direction, asked, moved))
         }
         "drag" => {
             let start = take_cached_target()
@@ -2456,14 +2468,14 @@ fn signals_summary(signals: &StepSignals) -> String {
     )
 }
 
+/// What a step acts on; every message puts the action itself in front.
 fn step_label(step: &Step) -> String {
-    let what = step
-        .name
+    step.name
         .clone()
         .or_else(|| step.id.map(|id| format!("#{id}")))
         .or_else(|| step.text.clone().map(|text| text.chars().take(24).collect::<String>()))
-        .unwrap_or_else(|| step.action.replace('_', " "));
-    format!("{} {}", step.action.replace('_', " "), what).trim().to_string()
+        .or_else(|| step.target.clone())
+        .unwrap_or_else(|| "that spot".to_string())
 }
 
 /// Pure: clicking a selection-type item that was already selected before and after the click is a success.
@@ -3532,6 +3544,36 @@ fn skips_closing_look(steps: &[Step]) -> bool {
     })
 }
 
+/// The most wheel notches of one scroll step.
+const MAX_NOTCHES: u32 = 30;
+/// A page that has not moved by then is not going to.
+const SCROLL_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether the screen changed after a scroll; returns once it came to rest, so the next picture shows where it ended.
+fn scroll_moved(before: &FrameProbe, stop: &dyn Fn() -> bool) -> bool {
+    let started = Instant::now();
+    let mut last: Option<FrameProbe> = None;
+    loop {
+        // A screen that cannot be read says nothing about the page.
+        let Some(now) = capture_frame_probe() else { return true };
+        let moved = frame_changed_box(Some(before), Some(&now)).is_some();
+        let resting = last.is_some() && frame_changed_box(last.as_ref(), Some(&now)).is_none();
+        if moved && resting || started.elapsed() >= SCROLL_WAIT || stop() {
+            return moved || stop();
+        }
+        last = Some(now);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn scroll_report(direction: &str, asked: u32, moved: bool) -> String {
+    if !moved {
+        return format!("The page did not seem to move {direction}: it is at its end there, or this part does not scroll. Scrolling further that way does nothing; read the list, open a closed section, or point the scroll at the part that scrolls with x and y.");
+    }
+    let most = if asked > MAX_NOTCHES { format!(" {MAX_NOTCHES} is the most for one step.") } else { String::new() };
+    format!("Scrolled {direction}.{most}")
+}
+
 fn step_navigates(step: &Step) -> bool {
     match step.action.as_str() {
         "click" | "double_click" | "key" | "open" | "focus" => true,
@@ -3705,20 +3747,16 @@ fn command_line_window(process: &str, class: &str, title: &str) -> bool {
     is_command_line_app(process) || (class == "#32770" && process.eq_ignore_ascii_case("explorer.exe") && title.trim() == "Run")
 }
 
-fn is_editor_host(exe: &str) -> bool {
-    matches!(exe.to_ascii_lowercase().as_str(), "code.exe" | "code - insiders.exe" | "cursor.exe")
-}
-
-/// Pure: an editor host (VS Code, Cursor) whose focused element is its built-in terminal.
-fn editor_terminal_focused(exe: &str, class_name: &str, name: &str, automation_id: &str) -> bool {
-    is_editor_host(exe)
-        && (class_name.contains("xterm-helper-textarea")
-            || name.to_ascii_lowercase().starts_with("terminal")
-            || automation_id.to_ascii_lowercase().contains("terminal"))
+/// Pure: whether the focused element is a terminal built into another app, such as an editor's terminal panel: the
+/// web terminal's own input class, a numbered "Terminal 1" name, or a terminal id.
+fn terminal_panel_focused(class_name: &str, name: &str, automation_id: &str) -> bool {
+    class_name.contains("xterm-helper-textarea")
+        || name.to_ascii_lowercase().strip_prefix("terminal ").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        || automation_id.to_ascii_lowercase().contains("terminal")
 }
 
 const COMMAND_LINE_REFUSED: &str =
-    "a terminal or the Run box is in front, so nothing was typed: run commands with system op command";
+    "a terminal or the Run box is in front, so nothing was typed. Do not try again here: system op command runs a command out of sight and gives you its output, but cannot change this window";
 
 /// Keystrokes reach the foreground window; refuse when that window runs what is typed.
 fn refuse_command_line() -> Result<(), String> {
@@ -3765,12 +3803,22 @@ fn type_verified_inner(
     let field = text_cursor();
     let mut unseen = super::typing::unseen(window);
     let typed = super::typing::type_verified(text, state, password_focused, window, &mut unseen, stop, &mut send_keys, &mut read, &mut send_text);
+    if typed.is_ok() && may_be_lost(text, field.as_ref(), focused_text().as_deref()) {
+        super::typing::remember_unseen(None);
+        return Err("no text field had the text cursor, so this text may have gone nowhere. Look: if it is not there, click the place it belongs and type it again".into());
+    }
     super::typing::remember_unseen(unseen);
     // Naming the field shows the model at once when the text went somewhere it did not mean.
     typed.map(|line| match field.filter(|field| !field.name.trim().is_empty()) {
         Some(field) => format!("{line} Field: {} \"{}\".", field.role, clip(field.name.trim(), 80)),
         None => line,
     })
+}
+
+/// Pure: long text sent while no text field had the keyboard, and nothing that has it now shows any text. Short text is left alone:
+/// games and pages take single keys without a field.
+fn may_be_lost(text: &str, field: Option<&Cursor>, shown: Option<&str>) -> bool {
+    super::typing::goes_in_whole(text) && field.is_none() && shown.is_none()
 }
 
 /// The app must have read the text before the user's own clipboard goes back.
@@ -4772,6 +4820,17 @@ fn caption_button_name(role: &str, name: &str, rect: (i32, i32, i32, i32), windo
     (role == "button" && caption && top_right).then(|| format!("{name} whole app"))
 }
 
+/// A close button inside a tab says so: by its own name it looks like the one of a panel or dialog on the page.
+fn name_tab_close_buttons(elements: &mut [Element]) {
+    let tabs: Vec<_> = elements.iter().filter(|e| e.role == "tab").map(|e| (e.rect, clip(&e.name, 40))).collect();
+    for button in elements.iter_mut().filter(|e| e.role == "button" && e.name == "Close") {
+        let (x, y) = centre(button.rect);
+        if let Some((_, tab)) = tabs.iter().find(|(rect, _)| (rect.0..rect.2).contains(&x) && (rect.1..rect.3).contains(&y)) {
+            button.name = format!("Close the tab {tab}");
+        }
+    }
+}
+
 fn centre(rect: (i32, i32, i32, i32)) -> (i32, i32) {
     (((rect.0 as i64 + rect.2 as i64) / 2) as i32, ((rect.1 as i64 + rect.3 as i64) / 2) as i32)
 }
@@ -5108,19 +5167,15 @@ fn monitor_rect_for_window(_hwnd: isize) -> Option<(i32, i32, u32, u32)> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     let exe = crate::system::app_control::process_exe_name(pid);
-    command_line_window(&exe, &class, &title) || editor_terminal_in_focus(&exe)
+    command_line_window(&exe, &class, &title) || terminal_panel_in_focus()
 }
 
-/// The focused UI Automation element of an editor host, checked against its terminal panel.
-#[cfg(windows)] fn editor_terminal_in_focus(exe: &str) -> bool {
-    if !is_editor_host(exe) {
-        return false;
-    }
+/// Whether the element with the keyboard is a terminal panel inside another app.
+#[cfg(windows)] fn terminal_panel_in_focus() -> bool {
     unsafe {
         let Some(element) = automation().ok().and_then(|a| a.GetFocusedElement().ok()) else { return false };
         let text = |v: windows::core::Result<windows::core::BSTR>| v.map(|b| b.to_string()).unwrap_or_default();
-        editor_terminal_focused(
-            exe,
+        terminal_panel_focused(
             &text(element.CurrentClassName()),
             &text(element.CurrentName()),
             &text(element.CurrentAutomationId()),
@@ -5627,7 +5682,7 @@ fn windows_snapshot_on_com(request: SnapshotRequest) -> Result<PlatformSnapshot,
 #[cfg(windows)]
 fn focus_browser_tab(query: &str) -> Option<String> {
     let windows = crate::system::app_control::desktop_windows();
-    for window in windows.iter().filter(|window| !window.minimized && desktop_windows::is_browser(&window.process_name)) {
+    for window in windows.iter().filter(|window| !window.minimized && is_browser(&window.process_name)) {
         let Ok((_, _, elements)) = read_window(window.window_id as windows_sys::Win32::Foundation::HWND) else { continue };
         let tabs: Vec<(String, (i32, i32, i32, i32))> = elements.iter().filter(|element| element.role == "tab").map(|element| (element.name.clone(), element.rect)).collect();
         let Some((name, rect)) = desktop_windows::pick_tab(&tabs, query) else { continue };
@@ -5736,6 +5791,7 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
                 offscreen,
             });
         }
+        name_tab_close_buttons(&mut elements);
         // Reading order; the caller keeps the first page of items and says how many it left out.
         elements.sort_by_key(|e| (e.rect.1 / 8, e.rect.0));
         elements.dedup_by(|a, b| a.role == b.role && a.name == b.name && a.rect == b.rect);
@@ -5912,7 +5968,7 @@ fn with_lesson(file: &str, key: &str, text: &str) -> String {
 /// Pure: lessons key on the exe; in a browser also on the site in the address bar, so each site gets its own.
 fn lesson_key<'a>(process: &str, elements: impl IntoIterator<Item = &'a Element>) -> String {
     let process = process.to_lowercase();
-    if !is_browser_exe(&process) {
+    if !is_browser(&process) {
         return process;
     }
     let host = elements
@@ -6005,32 +6061,20 @@ fn url_launch_plan(exe: Option<&str>, url: &str) -> UrlLaunch {
     }
 }
 
-const BROWSER_EXES: [&str; 7] = ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"];
-
-fn is_browser_exe(process: &str) -> bool {
-    BROWSER_EXES.contains(&process.to_lowercase().as_str())
-}
-
-/// Pure: the browser a URL opens in: the one the user named, else the browser they last had in front,
-/// else "" for the default browser.
-pub(crate) fn url_browser(requested: &str, last_process: &str) -> String {
+/// Pure: the browser a URL opens in: the one the user named, else the default one ("" when Windows names none).
+pub(crate) fn url_browser(requested: &str, default: Option<&str>) -> String {
     let requested = requested.trim();
-    let generic = matches!(requested.to_lowercase().as_str(), "" | "browser" | "web browser" | "the browser" | "default" | "default browser");
-    if !generic {
+    if !matches!(requested.to_lowercase().as_str(), "" | "browser" | "web browser" | "the browser" | "default" | "default browser") {
         return requested.to_string();
     }
-    if is_browser_exe(last_process) {
-        last_process.to_lowercase().trim_end_matches(".exe").to_string()
-    } else {
-        String::new()
-    }
+    default.unwrap_or_default().trim_end_matches(".exe").to_string()
 }
 
 /// Pure: an honest report of which window is in front after opening `url`.
 pub(crate) fn opened_url_report(url: &str, browser: &str, front_title: &str, front_process: &str) -> String {
     let front = front_process.to_lowercase();
     let wanted = browser.to_lowercase();
-    let reached = if wanted.is_empty() { is_browser_exe(&front) } else { front.trim_end_matches(".exe").contains(wanted.trim_end_matches(".exe")) };
+    let reached = if wanted.is_empty() { is_browser(&front) } else { front.trim_end_matches(".exe").contains(wanted.trim_end_matches(".exe")) };
     let named = if browser.is_empty() { "the default browser" } else { browser };
     if reached {
         format!("Opened {url} in {named}; \"{front_title}\" ({front_process}) is in front.")
@@ -6047,7 +6091,7 @@ fn bring_browser_forward(browser: &str) -> isize {
             continue;
         }
         let front = foreground();
-        if is_browser_exe(&window_process_name(front)) {
+        if is_browser(&window_process_name(front)) {
             return front;
         }
     }
@@ -6458,6 +6502,20 @@ pub(crate) fn is_text_field_role(role: &str) -> bool {
 fn verification_passed(step: &Step, outcome: VerifyOutcome, listed_role: Option<&str>) -> bool {
     outcome.is_changed()
         || (step.action == "click" && outcome != VerifyOutcome::TargetLost && listed_role.is_some_and(is_text_field_role))
+}
+
+/// A click at a bare point changes nothing on screen when its field already has the keyboard. It still did its work: typing can go on.
+fn plain_click_can_type(step: &Step, target: Option<&ResolvedTarget>) -> bool {
+    let Some(target) = target.filter(|target| step.action == "click" && target.source.is_none()) else { return false };
+    let (Some(field), Some(screen)) = (text_cursor(), super::input::virtual_screen()) else { return false };
+    let under = uia_point_info(target.point).map(|(role, ..)| role).unwrap_or_default();
+    typing_field_at(target.point, &under, field.rect, (screen.x, screen.y, screen.x + screen.width as i32, screen.y + screen.height as i32))
+}
+
+/// Pure: the point lies in the field that has the keyboard, or that field is hidden off the screen, as in editors that draw their
+/// own page, and the point is not on a control. A field seen somewhere else means the click missed.
+fn typing_field_at(point: (i32, i32), under: &str, field: (i32, i32, i32, i32), screen: (i32, i32, i32, i32)) -> bool {
+    point_inside_rect(point, field) || (!rects_overlap(field, screen) && !CLICKABLE.contains(&under))
 }
 
 fn listed_target_for(step: &Step) -> Option<ItemSnapshot> {

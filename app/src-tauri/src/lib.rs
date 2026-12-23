@@ -105,6 +105,7 @@ pub fn run() {
             awareness::start(app.handle().clone());
             notch::start(app.handle());
             livepill::start(app.handle());
+            companion::apply_show_in_recordings(app.handle(), notch::load_prefs(app.handle()).show_in_recordings);
             #[cfg(windows)]
             companion::keep_on_top(app.handle());
             system::system_watch::spawn_watch(app.handle().clone());
@@ -220,6 +221,7 @@ pub fn run() {
             notch::ui_prefs,
             notch::ui_prefs_save,
             companion::overlay_private,
+            companion::overlay_words,
             system::media_thumbnail,
             system::media_state,
             system::media_control,

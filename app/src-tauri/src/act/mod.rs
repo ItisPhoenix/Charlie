@@ -12,7 +12,7 @@ pub(crate) mod track;
 pub(crate) mod typing;
 
 /// Every act step action shared by Gemini Live and Classic, including local `assist` and `system`.
-/// `open` takes an app and, optionally, `text: a URL to open in it`.
+/// `open` takes an app, or `text: a web address` and only then an optional browser.
 pub(crate) const ACTIONS: &[&str] = &[
     "look", "photo", "open", "focus", "snap", "resize", "move", "click", "double_click", "right_click", "type", "key", "press", "scroll", "drag", "wait", "repeat", "track", "learn", "assist", "system",
 ];

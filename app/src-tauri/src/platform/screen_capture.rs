@@ -71,6 +71,93 @@ pub(crate) fn exclude_window_from_capture(window: &tauri::WebviewWindow) -> bool
     excluded
 }
 
+/// Charlie's own windows that recordings show, and the boxes of its words on the overlays. Windows shows a window to every
+/// picture or to none, so Charlie's own pictures get these painted over: it must never read or react to itself.
+#[cfg(windows)]
+static SHOWN_WINDOWS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+static SHOWN_WORDS: std::sync::Mutex<Vec<(String, Vec<Box4>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Left, top, right and bottom in physical desktop pixels.
+type Box4 = (i32, i32, i32, i32);
+
+pub(crate) fn set_shown_windows(windows: &[tauri::WebviewWindow]) {
+    #[cfg(windows)]
+    {
+        let handles = windows.iter().filter_map(|window| window.hwnd().ok().map(|hwnd| hwnd.0 as isize)).collect();
+        *crate::lock_recovering(&SHOWN_WINDOWS) = handles;
+    }
+    #[cfg(not(windows))]
+    let _ = windows;
+}
+
+/// The boxes of the words one overlay shows now; none forgets the overlay.
+pub(crate) fn set_shown_words(label: &str, boxes: Vec<Box4>) {
+    let mut words = crate::lock_recovering(&SHOWN_WORDS);
+    words.retain(|(owner, _)| owner != label);
+    if !boxes.is_empty() {
+        words.push((label.to_string(), boxes));
+    }
+}
+
+pub(crate) fn forget_shown_words() {
+    crate::lock_recovering(&SHOWN_WORDS).clear();
+}
+
+#[cfg(windows)]
+fn shown_boxes() -> Vec<Box4> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+    let mut boxes: Vec<Box4> = crate::lock_recovering(&SHOWN_WORDS).iter().flat_map(|(_, boxes)| boxes.iter().copied()).collect();
+    for hwnd in crate::lock_recovering(&SHOWN_WINDOWS).iter() {
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { IsWindowVisible(*hwnd as _) != 0 && GetWindowRect(*hwnd as _, &mut rect) != 0 } {
+            boxes.push((rect.left, rect.top, rect.right, rect.bottom));
+        }
+    }
+    boxes
+}
+
+/// Paints Charlie's own shown windows and words out of a picture whose top left pixel is at `origin`.
+#[cfg(windows)]
+pub(crate) fn paint_out_charlie(bgra: &mut [u8], width: u32, height: u32, origin: (i32, i32)) {
+    for shown in shown_boxes() {
+        paint_box(bgra, width, height, (shown.0 - origin.0, shown.1 - origin.1, shown.2 - origin.0, shown.3 - origin.1));
+    }
+}
+
+/// Pure: fills a box with the average colour of the pixels right around it.
+fn paint_box(bgra: &mut [u8], width: u32, height: u32, area: Box4) {
+    let (w, h) = (width as i32, height as i32);
+    let (left, top, right, bottom) = (area.0.clamp(0, w), area.1.clamp(0, h), area.2.clamp(0, w), area.3.clamp(0, h));
+    if right <= left || bottom <= top || bgra.len() < width as usize * height as usize * 4 {
+        return;
+    }
+    let at = |x: i32, y: i32| (y as usize * width as usize + x as usize) * 4;
+    let (mut sum, mut count) = ([0u64; 3], 0u64);
+    let mut add = |x: i32, y: i32| {
+        if (0..w).contains(&x) && (0..h).contains(&y) {
+            for (channel, total) in sum.iter_mut().enumerate() {
+                *total += u64::from(bgra[at(x, y) + channel]);
+            }
+            count += 1;
+        }
+    };
+    for x in left..right {
+        add(x, top - 1);
+        add(x, bottom);
+    }
+    for y in top..bottom {
+        add(left - 1, y);
+        add(right, y);
+    }
+    let fill = sum.map(|total| (total / count.max(1)) as u8);
+    for y in top..bottom {
+        for pixel in bgra[at(left, y)..at(left, y) + (right - left) as usize * 4].chunks_exact_mut(4) {
+            pixel[..3].copy_from_slice(&fill);
+        }
+    }
+}
+
 #[cfg(windows)]
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -134,12 +221,17 @@ pub(crate) fn with_overlay_protected<T>(capture: impl FnOnce() -> T) -> T {
     }
     let _show = ShowGuard(hidden);
     let _hiding = OverlayHidingGuard::new();
+    wait_for_redraw();
+    capture()
+}
+
+/// Waits until the screen shows what was just hidden or shown.
+pub(crate) fn wait_for_redraw() {
     #[cfg(windows)]
     unsafe {
         let _ = DwmFlush();
     }
     std::thread::sleep(std::time::Duration::from_millis(16));
-    capture()
 }
 
 const MAX_WIDTH: i32 = 8192;
@@ -1107,6 +1199,7 @@ fn capture_screen_region_png_with(
             if lines != height {
                 return Err("screen capture failed".into());
             }
+            paint_out_charlie(&mut bgra, width as u32, height as u32, (region_x, region_y));
             // Same blank check as the PrintWindow path:
             // a solid-color region capture (occluded/unrestored window)
             // must fail honestly instead of being reported as a photo
@@ -1289,6 +1382,7 @@ fn capture_region_bgra_gdi(x: i32, y: i32, width: i32, height: i32) -> Result<Ve
             if lines != height {
                 return Err("screen capture failed".into());
             }
+            paint_out_charlie(&mut bgra, width as u32, height as u32, (x, y));
             Ok(bgra)
         }
     })();
@@ -2090,6 +2184,29 @@ mod tests {
     }
 
     #[test]
+    fn charlies_own_box_takes_the_colour_around_it_and_nothing_else_changes() {
+        let (width, height) = (8u32, 6u32);
+        let mut bgra = [10u8, 20, 30, 255].repeat((width * height) as usize);
+        let at = |x: usize, y: usize| (y * width as usize + x) * 4;
+        for y in 2..4 {
+            for x in 3..6 {
+                bgra[at(x, y)..at(x, y) + 3].copy_from_slice(&[250, 250, 250]);
+            }
+        }
+        let clean = [10u8, 20, 30, 255].repeat((width * height) as usize);
+        paint_box(&mut bgra, width, height, (3, 2, 6, 4));
+        assert_eq!(bgra, clean);
+        bgra[at(0, 0)] = 99;
+        let before = bgra.clone();
+        paint_box(&mut bgra, width, height, (20, 20, 30, 30));
+        assert_eq!(bgra, before, "a box on another monitor changes nothing");
+        paint_box(&mut bgra, width, height, (-5, -5, 2, 2));
+        assert_eq!(bgra, clean, "a box over the edge is cut to the picture");
+        paint_box(&mut bgra, width, height, (-5, -5, 50, 50));
+        assert!(bgra.chunks_exact(4).all(|pixel| pixel[..3] == [0, 0, 0]));
+    }
+
+    #[test]
     fn overlay_label_lookup_finds_overlay_n() {
         let labels = ["island", "overlay", "overlay-0", "overlay-1", "overlayed"].into_iter().map(str::to_string);
         assert_eq!(overlay_labels(labels), vec!["overlay-0".to_string(), "overlay-1".to_string()]);
@@ -2137,7 +2254,7 @@ pub(crate) fn capture_region_bgra(rect: (i32, i32, i32, i32)) -> Result<(u32, u3
 }
 
 /// Grabs the BGRA pixels of a small square centred on a physical point with plain GDI (about a millisecond).
-/// Charlie's own windows are excluded from capture, so the comet and its trail never count as a change.
+/// A watch hides Charlie's own windows from capture first, so the comet and its trail never count as a change.
 #[cfg(windows)]
 pub(crate) fn sample_square(center: (i32, i32)) -> Option<Vec<u8>> {
     use windows_sys::Win32::Graphics::Gdi::{

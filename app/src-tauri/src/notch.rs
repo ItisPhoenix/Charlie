@@ -286,6 +286,8 @@ pub(crate) fn should_give_back_focus(
 pub fn notch_focus(window: tauri::WebviewWindow, open: bool, give_back: bool) -> Result<bool, String> {
     crate::require_window(&window, &[LABEL])?;
     let _ = window.set_skip_taskbar(settings_skip_taskbar(open));
+    // Settings holds keys and accounts, so it stays out of recordings while it is open.
+    crate::companion::set_private(window.app_handle(), LABEL, open);
     if open {
         return Ok(take_focus(&window));
     }

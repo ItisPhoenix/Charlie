@@ -143,7 +143,6 @@ export class ControlLight {
   private pointer: Point = { x: 0, y: 0 };
   private rest: Point = { x: 0, y: 0 };
   private reducedMotion = false;
-  private showInRecordings = false;
   private readonly blend = new Blend();
   private trail: TrailPoint[] = [];
 
@@ -161,10 +160,6 @@ export class ControlLight {
 
   setReducedMotion(enabled: boolean): void {
     this.reducedMotion = enabled;
-  }
-
-  setShowInRecordings(enabled: boolean): void {
-    this.showInRecordings = enabled;
   }
 
   setRest(x: number, y: number): void {
@@ -334,7 +329,6 @@ export class ControlLight {
 
   draw(g: CanvasRenderingContext2D, now: number): void {
     if (this.phase === "idle") return;
-    if (this.showInRecordings && !this._hand && isWatchAction(this._action)) return;
     const alpha = this.alpha(now);
     if (alpha <= 0.002) return;
 

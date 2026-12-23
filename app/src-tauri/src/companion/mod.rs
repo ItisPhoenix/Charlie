@@ -6,7 +6,7 @@ pub(crate) mod mic;
 pub(crate) use mic::wav as mic_wav;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,8 +49,13 @@ pub(crate) fn acting(generation: u64) {
 const CONTROL_END_DEBOUNCE: Duration = Duration::from_millis(1200);
 static CONTROL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTROL_END_AT: Mutex<Option<Instant>> = Mutex::new(None);
-/// Per-overlay override set while a private UI (e.g. chat card) is open with `showInRecordings` on.
-static PRIVATE_OVERLAYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Windows that stay out of recordings for now even while `showInRecordings` is on: an overlay with a chat open, the notch
+/// with Settings open.
+static PRIVATE_WINDOWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The `showInRecordings` choice, kept here for the paths that cannot wait for a file.
+static SHOWN_IN_RECORDINGS: AtomicBool = AtomicBool::new(false);
+/// How many screen watches run now. Charlie leaves every picture during one, so it never reacts to itself.
+static SCREEN_WATCHES: AtomicUsize = AtomicUsize::new(0);
 
 fn emit_control(app: &AppHandle, payload: serde_json::Value) {
     for overlay in overlays() {
@@ -94,31 +99,77 @@ pub(crate) fn control_end_stopped() {
     }
 }
 
-fn overlay_is_private(label: &str) -> bool {
-    crate::lock_recovering(&PRIVATE_OVERLAYS).iter().any(|l| l == label)
+/// Whether a recording shows this window while `showInRecordings` is on.
+fn recordable(label: &str) -> bool {
+    label != "onboarding" && SCREEN_WATCHES.load(Ordering::Acquire) == 0 && !crate::lock_recovering(&PRIVATE_WINDOWS).iter().any(|l| l == label)
 }
 
-/// Applies the `showInRecordings` preference to overlay windows only.
-/// Other Charlie windows (notch, pill, onboarding) always stay excluded from capture.
+/// Keeps one window out of recordings, or lets it back in.
+pub(crate) fn set_private(app: &AppHandle, label: &str, private: bool) {
+    {
+        let mut windows = crate::lock_recovering(&PRIVATE_WINDOWS);
+        windows.retain(|item| item != label);
+        if private {
+            windows.push(label.to_string());
+        }
+    }
+    if SHOWN_IN_RECORDINGS.load(Ordering::Acquire) {
+        apply_show_in_recordings(app, true);
+    }
+}
+
+/// Applies the `showInRecordings` preference to every Charlie window. It changes only what recordings show, never what is on the screen.
 pub(crate) fn apply_show_in_recordings(app: &AppHandle, show: bool) {
     use crate::platform::traits::{backend, OverlayExclude};
+    SHOWN_IN_RECORDINGS.store(show, Ordering::Release);
     let overlay_backend = backend();
     let mut all_excluded = true;
-    for (label, window) in app.webview_windows() {
-        if !label.starts_with("overlay-") {
-            continue;
-        }
-        if show && !overlay_is_private(&label) {
-            let _ = OverlayExclude::include_window(overlay_backend, &window);
-        } else {
-            all_excluded &= OverlayExclude::exclude_window(overlay_backend, &window);
-        }
+    let windows = app.webview_windows();
+    let (shown, hidden): (Vec<_>, Vec<_>) = crate::platform::screen_capture::protected_capture_labels(windows.keys().cloned())
+        .into_iter()
+        .filter_map(|label| windows.get(&label).cloned())
+        .partition(|window| show && recordable(window.label()));
+    // An overlay covers its whole monitor and sends the boxes of its words instead.
+    let whole: Vec<_> = shown.iter().filter(|window| !window.label().starts_with("overlay-")).cloned().collect();
+    crate::platform::screen_capture::set_shown_windows(&whole);
+    if !show {
+        crate::platform::screen_capture::forget_shown_words();
+    }
+    for window in &shown {
+        let _ = OverlayExclude::include_window(overlay_backend, window);
+    }
+    for window in &hidden {
+        all_excluded &= OverlayExclude::exclude_window(overlay_backend, window);
     }
     if show {
         // Never hide overlays for Charlie's own screen frames while they are intentionally visible.
         crate::platform::screen_capture::set_overlay_capture_state(false, false);
     } else {
         crate::platform::screen_capture::set_overlay_capture_state(true, all_excluded);
+    }
+}
+
+/// Keeps Charlie out of every picture, recordings included, while it watches the screen for a change.
+pub(crate) struct ScreenWatch(AppHandle);
+
+impl ScreenWatch {
+    /// None when Charlie is not in any picture anyway.
+    pub(crate) fn begin() -> Option<Self> {
+        if !SHOWN_IN_RECORDINGS.load(Ordering::Acquire) {
+            return None;
+        }
+        let app = crate::app_handle()?.clone();
+        SCREEN_WATCHES.fetch_add(1, Ordering::AcqRel);
+        apply_show_in_recordings(&app, true);
+        crate::platform::screen_capture::wait_for_redraw();
+        Some(Self(app))
+    }
+}
+
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        SCREEN_WATCHES.fetch_sub(1, Ordering::AcqRel);
+        apply_show_in_recordings(&self.0, SHOWN_IN_RECORDINGS.load(Ordering::Acquire));
     }
 }
 
@@ -321,7 +372,7 @@ fn build_overlay_window(app: &AppHandle, label: &str, monitor: &tauri::Monitor) 
     window.set_size(overlay_size(monitor.size().width, monitor.size().height))?;
     use crate::platform::traits::{backend, OverlayExclude};
     let show = crate::notch::load_prefs(app).show_in_recordings;
-    if show && !overlay_is_private(label) {
+    if show && recordable(label) {
         let _ = OverlayExclude::include_window(backend(), &window);
         Ok(false)
     } else {
@@ -1393,21 +1444,27 @@ pub fn overlay_private(window: tauri::WebviewWindow, app: AppHandle, active: boo
     if !window.label().starts_with("overlay-") {
         return Err("Not available here.".to_owned());
     }
-    let label = window.label().to_string();
-    {
-        let mut private = crate::lock_recovering(&PRIVATE_OVERLAYS);
-        private.retain(|item| item != &label);
-        if active {
-            private.push(label);
-        }
+    set_private(&app, window.label(), active);
+    Ok(())
+}
+
+/// The boxes of the words this overlay shows, sent only while recordings show Charlie, so its own pictures leave them out.
+#[tauri::command]
+pub fn overlay_words(window: tauri::WebviewWindow, boxes: Vec<Region>) -> Result<(), String> {
+    if !window.label().starts_with("overlay-") {
+        return Err("Not available here.".to_owned());
     }
-    use crate::platform::traits::{backend, OverlayExclude};
-    let show = crate::notch::load_prefs(&app).show_in_recordings;
-    if active || !show {
-        let _ = OverlayExclude::exclude_window(backend(), &window);
-    } else {
-        let _ = OverlayExclude::include_window(backend(), &window);
-    }
+    let Some(overlay) = overlays().into_iter().find(|overlay| overlay.label == window.label()) else { return Ok(()) };
+    let boxes = boxes
+        .iter()
+        .filter(|r| [r.x, r.y, r.width, r.height].iter().all(|n| n.is_finite()) && r.width > 0.0 && r.height > 0.0)
+        .take(MAX_OVERLAY_REGIONS)
+        .map(|r| {
+            let (x, y, width, height) = overlay.to_global(r);
+            (x, y, x.saturating_add(width as i32), y.saturating_add(height as i32))
+        })
+        .collect();
+    crate::platform::screen_capture::set_shown_words(window.label(), boxes);
     Ok(())
 }
 
@@ -1922,6 +1979,18 @@ mod tests {
     fn circled_region_maps_back_to_global_physical_pixels() {
         let r = Region { x: 100.0, y: 40.0, width: 200.0, height: 0.1 };
         assert_eq!(overlay().to_global(&r), (2070, -140, 300, 1));
+    }
+
+    #[test]
+    fn recordings_show_every_charlie_window_but_setup_and_private_ones() {
+        for label in ["overlay-7", "island", "livepill", "some-panel"] {
+            assert!(recordable(label), "{label}");
+        }
+        assert!(!recordable("onboarding"));
+        crate::lock_recovering(&PRIVATE_WINDOWS).push("overlay-8".into());
+        assert!(!recordable("overlay-8") && recordable("overlay-7"));
+        crate::lock_recovering(&PRIVATE_WINDOWS).retain(|label| label != "overlay-8");
+        assert!(ScreenWatch::begin().is_none(), "nothing to hide while recordings do not show Charlie");
     }
 
     #[test]

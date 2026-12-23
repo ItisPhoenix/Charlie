@@ -3,7 +3,7 @@
 use super::*;
 use super::guards::{connecting_status, failure_status, is_correction, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, BargeInDetector, BargeInStats, EchoGate, LiveKeyCache, PendingBarge, PreRoll, ScreenShare, StopEar, StopMute, BARGE_IN_SERVER_WAIT};
 use super::early_lane::{fast_spoken_clauses, filter_known_targets, stream_dispatch_reason, strip_filler, StreamDispatch};
-use super::screen::{capture_live, request_screen, screen_loop, FocusRequest, OwnerState};
+use super::screen::{capture_live, fresh_picture, request_screen, screen_loop, user_asks, FocusRequest, OwnerState};
 use super::speech;
 use crate::brain::{BrainSettings, Line};
 use crate::draw::draw_ops::RawDrawOp;
@@ -211,7 +211,7 @@ pub(crate) fn live_ready() -> bool {
 pub(crate) fn focus_continuous(owner: &str, monitor: Monitor, focus: crate::act::Focus) {
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         let _ = handle.focus.send(FocusRequest { owner: owner.to_string(), monitor, focus });
-        request_screen();
+        user_asks();
     }
     // A receiver exists only while connected; a focus that arrives between reconnects is simply dropped.
 }
@@ -370,6 +370,10 @@ pub(super) fn quiet_paused() -> bool {
 pub(super) fn mic_paused() -> bool {
     USER_PAUSED.load(Ordering::Acquire)
 }
+
+/// A tenth of a second of clear voice starts a question; shorter sounds are clicks and coughs.
+const ASK_VOICE: f32 = 0.5;
+const ASK_FRAMES: u32 = 3;
 
 /// Most outbound Live frames waiting for a slow socket; further updates are dropped instead of queued forever.
 const MAX_LIVE_OUT_QUEUE: usize = 256;
@@ -738,6 +742,8 @@ pub(super) struct LiveTurnTiming {
 #[derive(Default)]
 pub(super) struct SessionView {
     pub(super) jpeg: Option<Vec<u8>>,
+    /// Whether the voice has seen `jpeg`.
+    pub(super) shown: bool,
     pub(super) items: Option<String>,
     pub(super) items_sig: Option<u64>,
     pub(super) monitor: Option<Monitor>,
@@ -841,16 +847,6 @@ fn note_response_started(view: &Arc<StdMutex<SessionView>>) {
     }
 }
 
-/// True when the foreground process is a known web browser (safe for ctrl+r / ctrl+t / alt+left shortcuts).
-fn is_browser_process(process: &str) -> bool {
-    let base = process.trim().to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
-    matches!(
-        stem,
-        "chrome" | "msedge" | "brave" | "firefox" | "opera" | "vivaldi" | "arc" | "zen" | "librewolf" | "waterfox" | "floorp"
-    )
-}
-
 #[derive(Debug, Default)]
 struct BrowserFrontCache {
     hwnd: isize,
@@ -883,7 +879,7 @@ fn window_process(_hwnd: isize) -> String {
 fn cached_browser_front(cache: &mut BrowserFrontCache, hwnd: isize, process: impl FnOnce() -> String) -> bool {
     if hwnd != cache.hwnd {
         cache.hwnd = hwnd;
-        cache.browser = hwnd != 0 && is_browser_process(&process());
+        cache.browser = hwnd != 0 && crate::system::default_browser::is_browser(&process());
     }
     cache.browser
 }
@@ -1124,8 +1120,7 @@ async fn run_session(
                 let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), true);
                 if step.send_image {
                     if let Some(jpeg) = &capture.jpeg {
-                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                        if send_out(&sink, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_ok() {
+                        if send_out(&sink, super::picture_note(jpeg)).await.is_ok() {
                             gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
                             if !activity.speaking() && !activity.acting() {
                                 if let Some(note) = capture.items_note {
@@ -1154,6 +1149,7 @@ async fn run_session(
             };
             let mut latest = crate::lock_recovering(&view);
             latest.jpeg = capture.jpeg;
+            latest.shown = true;
             if let Some(items) = item_text {
                 latest.items = Some(items);
             }
@@ -1206,6 +1202,7 @@ async fn run_session(
             let mut vad = crate::voice::vad::Vad::load().ok();
             let mut vad_frame: Vec<f32> = Vec::new();
             let mut barge = BargeInDetector::default();
+            let mut voiced_frames = 0u32;
             let mut stop_ear = StopEar::default();
             let mut stop_ear_until = Instant::now();
             let mut pre_roll = PreRoll::default();
@@ -1269,7 +1266,8 @@ async fn run_session(
                     let stop_allowed = now < stop_ear_until
                         && crate::voice::stt_installed()
                         && (crate::platform::audio_output::local_barge_in_allowed(kind, aec) || !charlie_speaking);
-                    if barge_allowed || stop_allowed {
+                    let ask_allowed = allowed && open;
+                    if barge_allowed || stop_allowed || ask_allowed {
                         for sample in &chunk {
                             vad_frame.push(f32::from(*sample) / 32768.0);
                             if vad_frame.len() < crate::voice::vad::VAD_FRAME_SAMPLES {
@@ -1277,6 +1275,10 @@ async fn run_session(
                             }
                             let frame = std::mem::take(&mut vad_frame);
                             let Ok(probability) = vad.probability(&frame) else { continue };
+                            voiced_frames = if ask_allowed && probability >= ASK_VOICE { voiced_frames + 1 } else { 0 };
+                            if voiced_frames >= ASK_FRAMES {
+                                user_asks();
+                            }
                             if barge_allowed {
                                 if let Some(local_vad_ms) = barge.feed(probability, now, kind, aec) {
                                     let cut = Instant::now();
@@ -1354,16 +1356,22 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), shared.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share, activity.clone(), initial_items_sig));
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share, activity.clone(), initial_items_sig));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();
+        let note_view = view.clone();
         let notes = tokio::spawn(async move {
             loop {
                 match note_rx.recv().await {
                     Ok(text) => {
                         if note_stop.load(Ordering::Acquire) {
                             break;
+                        }
+                        // Text is answered at once, so its picture goes first.
+                        let picture = if share.request_sends() { fresh_picture(&note_view).await } else { None };
+                        if let Some(jpeg) = picture {
+                            let _ = send_out(&note_sink, super::picture_note(&jpeg)).await;
                         }
                         if send_out(&note_sink, json!({ "realtimeInput": { "text": text } })).await.is_err() {
                             break;
@@ -1572,6 +1580,7 @@ async fn receive_loop(
     let mut held: Held = Held::new();
     let mut transcript = String::new();
     let mut heard = Heard::new();
+    let mut only_said = super::guards::OnlySaid::default();
     let mut sentence_at = 0u64;
     let mut response_open = false;
     let mut speaking = false;
@@ -1692,6 +1701,7 @@ async fn receive_loop(
                     }
                 }
                 let from_speech_ms = heard.stream_started_at.map_or(0, |at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                only_said.acted();
                 log_live("stream_dispatch", &stream_dispatch_reason(from_speech_ms, new_steps.len()));
                 let _ = crate::lock_recovering(&shared.swallowed).take();
                 let running_guard = worker::RunningActGuard::start(&shared);
@@ -1833,6 +1843,7 @@ async fn receive_loop(
         }
         if let Some(calls) = frame["toolCall"]["functionCalls"].as_array() {
             heard.unanswered = false;
+            only_said.acted();
             note_response_started(&view);
             if should_suppress_post_tool(calls, &heard.user_text, heard.force_speech.load(Ordering::Acquire)) {
                 suppress_post_tool_speech = true;
@@ -1854,6 +1865,7 @@ async fn receive_loop(
             if !text.trim().is_empty() {
                 heard.unanswered = true;
                 heard.last_user_words_at = Some(Instant::now());
+                only_said.user_spoke();
                 activity.user_heard();
                 append_partial(&mut heard.partial, text);
                 if !heard.corrected && is_correction(&heard.partial) {
@@ -1867,7 +1879,7 @@ async fn receive_loop(
                 if heard.stream_started_at.is_none() {
                     heard.stream_started_at = Some(Instant::now());
                     // Pre-warm the item read on the first words, so a name resolves as soon as its clause completes.
-                    request_screen();
+                    user_asks();
                 }
                 early::append_chunk(&mut heard.user_text, text);
                 match (response_open, turn.as_mut()) {
@@ -1921,6 +1933,7 @@ async fn receive_loop(
             }
         }
         let model_activity = content["modelTurn"].is_object() || content["outputTranscription"].is_object();
+        only_said.said(content["outputTranscription"]["text"].as_str().unwrap_or_default());
         if model_activity {
             if !local_barged && !stop_mute.is_muted() {
                 heard.unanswered = false;
@@ -1997,6 +2010,11 @@ async fn receive_loop(
                 crate::lock_recovering(&wake_gate).end_turn();
             }
             response_open = false;
+            let claim = only_said.turn_complete();
+            if let Some(claim) = claim.filter(|_| !over && !stop_mute.is_muted() && !shared.active() && !shared.acts_running()) {
+                log_live("said_not_done", &super::guards::nudge_log_reason(&claim));
+                send_out(sink, super::guards::only_said_message()).await?;
+            }
             let _answered = heard.end_turn();
             let rest = transcript.trim().to_string();
             transcript.clear();

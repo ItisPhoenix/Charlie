@@ -204,7 +204,7 @@ fn question(input: &TurnInput) -> Vec<Value> {
     let Some((samples, rate)) = input.wav.as_deref().and_then(pcm) else {
         let mut parts = Vec::new();
         if let Some(jpeg) = &input.jpeg {
-            parts.push(json!({ "inlineData": { "mimeType": "image/jpeg", "data": b64(jpeg) } }));
+            parts.push(picture_part(jpeg));
         }
         parts.extend(circled.map(|text| json!({ "text": text })));
         parts.extend(input.items.as_deref().map(|text| json!({ "text": text })));
@@ -213,12 +213,10 @@ fn question(input: &TurnInput) -> Vec<Value> {
         return vec![json!({ "clientContent": { "turns": turns, "turnComplete": true } })];
     };
     turns.extend(input.items.as_deref().map(|text| json!({ "role": "user", "parts": [{ "text": text }] })));
+    turns.extend(input.jpeg.as_deref().map(|jpeg| json!({ "role": "user", "parts": [picture_part(jpeg)] })));
     let mut out = Vec::new();
     if !turns.is_empty() {
         out.push(json!({ "clientContent": { "turns": turns, "turnComplete": false } }));
-    }
-    if let Some(jpeg) = &input.jpeg {
-        out.push(json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": b64(jpeg) } } }));
     }
     out.extend(circled.map(|text| json!({ "realtimeInput": { "text": text } })));
     out.push(json!({ "realtimeInput": { "activityStart": {} } }));
@@ -419,6 +417,24 @@ fn absorb_control(warm: &mut Warm, frame: &Value) {
     if go_away_frame(frame) {
         warm.rotate = true;
     }
+}
+
+/// A picture as quiet message content. Of pictures streamed as realtime video, Gemini Live keeps an early one and
+/// answers from it, so none are sent that way.
+fn picture_note(jpeg: &[u8]) -> Value {
+    json!({ "clientContent": { "turns": [{ "role": "user", "parts": [picture_part(jpeg)] }], "turnComplete": false } })
+}
+
+fn picture_part(jpeg: &[u8]) -> Value {
+    json!({ "inlineData": { "mimeType": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(jpeg) } })
+}
+
+/// A tool answer with the picture it is about. A picture sent beside the answer is not seen, and gets made up.
+fn with_picture(mut response: Value, jpeg: Option<&[u8]>) -> Value {
+    if let Some(jpeg) = jpeg {
+        response["parts"] = json!([picture_part(jpeg)]);
+    }
+    response
 }
 
 fn frame_of(message: Message) -> Result<Option<Value>, String> {
@@ -707,8 +723,7 @@ async fn run_hold(app: &AppHandle, monitor: (i32, i32, u32, u32), focus: crate::
         send_reconnecting(&mut guard, &key, &model, &options, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": text }] }], "turnComplete": false } })).await?;
     }
     if let Some(jpeg) = &jpeg {
-        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-        send_reconnecting(&mut guard, &key, &model, &options, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+        send_reconnecting(&mut guard, &key, &model, &options, picture_note(jpeg)).await?;
     }
     send_reconnecting(&mut guard, &key, &model, &options, json!({ "realtimeInput": { "activityStart": {} } })).await?;
     let warm = guard.as_mut().ok_or("Gemini Live session is unavailable.")?;
@@ -858,6 +873,7 @@ where
                         responses.push(cached);
                         continue;
                     }
+                    let mut act_picture = None;
                     let result = match (call["name"].as_str(), &hands) {
                         (Some("act"), Some(hands)) => {
                             let steps = call["args"]["steps"].clone();
@@ -882,8 +898,7 @@ where
                                 }
                             }
                             if let Some(jpeg) = photo {
-                                let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                                send_json(&mut warm.ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await?;
+                                act_picture = Some(jpeg);
                             }
                             if act_report.chars().count() > 9000 {
                                 act_report.chars().take(9000).collect::<String>()
@@ -992,7 +1007,7 @@ where
                         }
                     }
                     warm.answered.remember(id, response.clone());
-                    responses.push(response);
+                    responses.push(with_picture(response, act_picture.as_deref()));
                 }
                 send_json(&mut warm.ws, json!({ "toolResponse": { "functionResponses": responses } })).await?;
                 after_tool = true;
@@ -1194,8 +1209,7 @@ mod tests {
                     let mut guard = acquire_session(&key, &model, &LiveOptions::default()).await.unwrap();
                     send_json(&mut guard.as_mut().unwrap().ws, json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": items.as_str() }] }], "turnComplete": false } })).await.unwrap();
                     if let Some(jpeg) = &input.jpeg {
-                        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                        send_json(&mut guard.as_mut().unwrap().ws, json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.unwrap();
+                        send_json(&mut guard.as_mut().unwrap().ws, picture_note(jpeg)).await.unwrap();
                     }
                     send_json(&mut guard.as_mut().unwrap().ws, json!({ "realtimeInput": { "activityStart": {} } })).await.unwrap();
                     for chunk in pcm.chunks(1280) {
@@ -1264,7 +1278,8 @@ mod tests {
         let wav = crate::companion::mic_wav(&[0.1; 72_000], 48_000);
         let input = TurnInput { history: Vec::new(), text: None, wav: Some(wav), jpeg: Some(vec![1]), circled: None, items: None, pixel_signature: None, screen: None, streamed: false, read_only: false, notices: Vec::new() };
         let out = question(&input);
-        assert_eq!(out[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+        assert_eq!(out[0]["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
+        assert_eq!(out[0]["clientContent"]["turnComplete"], false);
         assert!(out[1]["realtimeInput"]["activityStart"].is_object());
         assert_eq!(out[2]["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=16000");
         assert_eq!(out.len(), 5, "screenshot, start, two chunks, end");

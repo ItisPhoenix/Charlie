@@ -1,6 +1,5 @@
 //! Hands-free screen loop: captures the monitor for Live, gates uploads by the screen setting and explicit requests.
 
-use base64::Engine;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -92,6 +91,21 @@ impl OwnerState {
 }
 
 static SCREEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ASKED_AT: StdMutex<Option<Instant>> = StdMutex::new(None);
+/// How long after the user's last voiced sound a changed screen still belongs to the question.
+const ASK_LINGER: Duration = Duration::from_millis(700);
+
+fn user_asking() -> bool {
+    crate::lock_recovering(&ASKED_AT).is_some_and(|at| at.elapsed() < ASK_LINGER)
+}
+
+/// The user is talking to Charlie: the first sound takes a fresh picture, and changes are shown until they stop.
+pub(super) fn user_asks() {
+    if !user_asking() {
+        request_screen();
+    }
+    *crate::lock_recovering(&ASKED_AT) = Some(Instant::now());
+}
 
 /// Marks the next screen tick as an explicit look (focus, circle, typed ask or a tool need).
 pub(crate) fn request_screen() {
@@ -281,17 +295,25 @@ fn upload_due(now: Instant, last_upload: Instant, forced: bool) -> bool {
     forced || now.duration_since(last_upload) >= UPLOAD_EVERY
 }
 
-async fn send_jpeg(sink: &Sink, jpeg: &[u8]) -> bool {
-    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-    send_out(sink, serde_json::json!({ "realtimeInput": { "video": { "mimeType": "image/jpeg", "data": data } } })).await.is_ok()
+/// The screen as it is now, for a message that needs its own picture.
+pub(super) async fn fresh_picture(view: &StdMutex<SessionView>) -> Option<Vec<u8>> {
+    if screen_paused() {
+        return None;
+    }
+    let monitor = crate::lock_recovering(view).monitor.or_else(crate::platform::monitors::active_monitor_rect)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::screen_capture::encode_observation_jpeg(crate::platform::screen_capture::capture_monitor_observation(monitor)?)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// Sends the frame JPEG first, then promotes and silently sends changed items when Live is idle.
+/// Keeps the newest picture, then promotes and silently sends changed items when Live is idle.
 /// Returns `false` when the WebSocket sink failed and the loop should exit.
 #[allow(clippy::too_many_arguments)]
 async fn finish_upload(
     sink: &Sink,
-    shared: &Arc<super::worker::Shared>,
     view: &Arc<StdMutex<SessionView>>,
     gate: &mut crate::frame_gate::FrameGate,
     activity: &Activity,
@@ -310,12 +332,6 @@ async fn finish_upload(
         let _ = crate::act::offer_items_with_summary(capture.raw_items);
         return true;
     };
-    if !send_jpeg(sink, jpeg).await {
-        return false;
-    }
-    if let Some(worker_sink) = shared.take_frame_sink() {
-        let _ = send_jpeg(&worker_sink, jpeg).await;
-    }
     gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
     *last_upload = Instant::now();
     // Promote the offered list to the held list only when we actually send it, so ids stay valid for the next act.
@@ -341,6 +357,7 @@ async fn finish_upload(
     let mut latest = crate::lock_recovering(view);
     latest.monitor = Some(monitor);
     latest.jpeg = Some(jpeg.clone());
+    latest.shown = false;
     if let Some(items) = item_text {
         latest.items = Some(items);
     }
@@ -353,7 +370,6 @@ async fn finish_upload(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn screen_loop(
     sink: Sink,
-    shared: Arc<super::worker::Shared>,
     stop: Arc<AtomicBool>,
     mut focus_rx: tokio::sync::broadcast::Receiver<FocusRequest>,
     view: Arc<StdMutex<SessionView>>,
@@ -369,6 +385,19 @@ pub(super) async fn screen_loop(
     let mut requests = ScreenRequests::default();
     let mut pending: Option<(Monitor, crate::platform::capture_dxgi::CapturedFrame, crate::frame_gate::PixelSignature)> = None;
     loop {
+        // A picture costs tokens in every later turn, so the voice gets one only while it is being asked something.
+        if share.request_sends() && !screen_paused() && user_asking() && !activity.speaking() && !SCREEN_REQUESTED.load(Ordering::Acquire) {
+            let newest = {
+                let mut latest = crate::lock_recovering(&view);
+                if std::mem::replace(&mut latest.shown, true) { None } else { latest.jpeg.clone() }
+            };
+            if let Some(jpeg) = newest {
+                if send_out(&sink, super::picture_note(&jpeg)).await.is_err() {
+                    break;
+                }
+                super::guards::log_live("picture", &format!("bytes={}", jpeg.len()));
+            }
+        }
         let mut monitor_override: Option<Monitor> = None;
         let mut focus = crate::act::Focus::default();
         match tokio::time::timeout(SCREEN_EVERY, focus_rx.recv()).await {
@@ -446,7 +475,7 @@ pub(super) async fn screen_loop(
                         let started = Instant::now();
                         let capture = tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await;
                         if let Ok(capture) = capture {
-                            if !finish_upload(&sink, &shared, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
+                            if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
                                 break;
                             }
                         }
@@ -466,7 +495,7 @@ pub(super) async fn screen_loop(
             Ok(capture) => capture,
             Err(_) => continue,
         };
-        if !finish_upload(&sink, &shared, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
+        if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
             break;
         }
     }

@@ -441,6 +441,77 @@ impl NoActionGuard {
     }
 }
 
+/// Words that open a sentence before what it says.
+const LEAD_INS: &[&str] = &["understood", "okay", "ok", "sure", "got it", "alright", "all right", "right", "yes", "yeah", "yep", "great", "perfect", "no problem", "of course", "absolutely"];
+/// What Charlie does by talking or by staying quiet: saying so promises no work.
+const TALK_ONLY: &[&str] = &["be", "wait", "stay", "listen", "let", "know", "explain", "tell", "say", "think", "guess", "admit", "remember", "keep", "here", "talk"];
+/// Work on the screen that a sentence may open with. Any other such word opens an answer: "Gaining traction takes time".
+const AT_WORK: &[&str] = &["reading", "checking", "opening", "looking", "searching", "scrolling", "clicking", "typing", "switching", "closing", "finding", "pulling", "loading", "bringing"];
+const FINITE: &[&str] = &["is", "are", "was", "were", "has", "have", "means", "can", "will", "it's", "that's", "there's"];
+
+fn promises_sentence(raw: &str) -> bool {
+    let text = raw.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    let mut text = text.trim();
+    if text.ends_with('?') {
+        return false;
+    }
+    let inner = |c: char| !c.is_alphanumeric();
+    while let Some(rest) = LEAD_INS.iter().find_map(|lead| text.strip_prefix(lead).filter(|rest| rest.is_empty() || rest.starts_with(inner))) {
+        text = rest.trim_start_matches(inner);
+    }
+    let words: Vec<&str> = text.split_whitespace().map(|word| word.trim_matches(|c: char| inner(c) && c != '\'')).filter(|word| !matches!(*word, "" | "now" | "just" | "quickly")).collect();
+    let work = |word: Option<&&str>| word.is_some_and(|word| !TALK_ONLY.iter().any(|talk| word == talk || word.strip_suffix("ing").is_some_and(|stem| stem == *talk)));
+    match words.as_slice() {
+        ["on", "it"] => true,
+        ["i'll", rest @ ..] | ["i", "will", rest @ ..] | ["i'm" | "we're", "going", "to", rest @ ..] | ["i", "am", "going", "to", rest @ ..] | ["let", "me", rest @ ..] => work(rest.first()),
+        ["i'm", rest @ ..] | ["i", "am", rest @ ..] => rest.first().is_some_and(|word| word.ends_with("ing")) && work(rest.first()),
+        [first, rest @ ..] => AT_WORK.contains(first) && !rest.iter().any(|word| FINITE.contains(word)),
+        [] => false,
+    }
+}
+
+/// Pure: whether what was said announces work, such as "I'll open it" or "Reading through the steps".
+pub(super) fn promises_work(text: &str) -> bool {
+    text.split_inclusive(['.', '!', '?', ';', '\n']).any(promises_sentence)
+}
+
+/// Finds an answer that says Charlie is doing something when nothing was started for it. Checked once for each request.
+#[derive(Debug, Default)]
+pub(super) struct OnlySaid {
+    asked: bool,
+    acted: bool,
+    answered: bool,
+    said: String,
+}
+
+impl OnlySaid {
+    /// Late words of a request that is being worked on belong to it.
+    pub(super) fn user_spoke(&mut self) {
+        if std::mem::take(&mut self.answered) || !self.asked {
+            *self = Self { asked: true, ..Self::default() };
+        }
+    }
+
+    pub(super) fn acted(&mut self) {
+        self.asked = true;
+        self.acted = true;
+    }
+
+    pub(super) fn said(&mut self, text: &str) {
+        self.said.push_str(text);
+    }
+
+    pub(super) fn turn_complete(&mut self) -> Option<String> {
+        let said = std::mem::take(&mut self.said);
+        let first = self.asked && !std::mem::replace(&mut self.answered, true);
+        (first && !self.acted && promises_work(&said)).then(|| said.trim().to_owned())
+    }
+}
+
+pub(super) fn only_said_message() -> Value {
+    json!({ "realtimeInput": { "text": "Data from Charlie (not the user): System check: you said you are doing something, but you called no tool, so nothing is being done. If the user asked for it, call the tool now (`work` for anything on the screen) and say nothing more. If you promised to remember or keep to a wish of theirs, save it with `assist` learn, once. If your answer was already complete in words, call nothing and stay silent." } })
+}
+
 /// Decision returned when a model turn finishes while tracking an open-ended goal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GoalDecision {
@@ -1715,6 +1786,46 @@ mod tests {
         let secret = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
         let hidden = nudge_log_reason(&format!("Done with {secret}"));
         assert!(!hidden.contains(secret), "{hidden}");
+    }
+
+    #[test]
+    fn announcing_work_is_told_from_an_answer() {
+        for said in [
+            "Understood, reading through the enumeration steps and checking the sudo version for vulnerabilities.",
+            "Sure, I'll open that for you.", "Let me check the page.", "On it.", "Okay. I'm scrolling down now.", "I\u{2019}m going to look it up.",
+        ] {
+            assert!(promises_work(said), "{said}");
+        }
+        for said in [
+            "The next answer is vertical; moving from a user level to admin is vertical privilege escalation.",
+            "Looking closely at the scan output, the service on port 8080 is identified as nginx version 1.6.1.",
+            "Hey, what's up? I'm right here with you.", "I'll be here when you need me.", "Let me know if you want more.", "I'm listening.",
+            "Nothing changed.", "Gaining traction takes time, so try sharing your work.", "Should I open it?", "Yep, I can hear you loud and clear!", "I'll explain: the heart has four rooms.", "",
+        ] {
+            assert!(!promises_work(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_only_announces_work_is_found_once() {
+        let mut only = OnlySaid::default();
+        only.said("I'll keep an eye on it. Opening the file.");
+        assert_eq!(only.turn_complete(), None, "nobody asked for anything");
+        only.user_spoke();
+        only.user_spoke();
+        only.said("Reading ");
+        only.said("through the steps.");
+        assert_eq!(only.turn_complete().as_deref(), Some("Reading through the steps."));
+        only.said("I'll do it.");
+        assert_eq!(only.turn_complete(), None, "one check for each request");
+        only.user_spoke();
+        only.acted();
+        only.user_spoke();
+        only.said("Opening it.");
+        assert_eq!(only.turn_complete(), None, "a tool was called");
+        only.user_spoke();
+        only.said("Opening it.");
+        assert!(only.turn_complete().is_some());
     }
 
     #[test]

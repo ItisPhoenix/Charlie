@@ -71,12 +71,6 @@ pub(super) fn fold(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Browser processes whose tabs Charlie can switch to by name.
-pub(super) fn is_browser(process: &str) -> bool {
-    let process = process.to_lowercase();
-    ["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc"].iter().any(|name| process.contains(name))
-}
-
 /// Pure: the one name whose folded text contains the query (folded); None when none or several match.
 pub(crate) fn unique_folded_match<'a>(names: impl IntoIterator<Item = &'a str>, query: &str) -> Option<&'a str> {
     let q = fold(query);
@@ -719,7 +713,6 @@ mod tests {
         assert_eq!(pick_tab(&tabs, "human-benchmark").map(|t| t.1), Some((10, 0, 20, 10)));
         assert!(pick_tab(&tabs, "e").is_none(), "several tabs match");
         assert!(pick_tab(&tabs, "youtube").is_none());
-        assert!(is_browser("brave.exe") && !is_browser("claude.exe"));
     }
 
     #[test]

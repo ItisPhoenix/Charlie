@@ -16,3 +16,10 @@ export function acceptsSay(payload: SayRouting, activeTurn: number): boolean {
 export function showsImmediately(payload: SayRouting): boolean {
   return payload.voiced || !payload.say;
 }
+
+/** A box around shown words with room for their shadow and one frame of movement, on a coarse grid so small moves do not send a new one. */
+export function wordBox(rect: { left: number; top: number; right: number; bottom: number }): { x: number; y: number; width: number; height: number }[] {
+  if (rect.right <= rect.left || rect.bottom <= rect.top) return [];
+  const [x, y] = [rect.left, rect.top].map((edge) => Math.floor((edge - 16) / 16) * 16);
+  return [{ x, y, width: Math.ceil((rect.right + 16) / 16) * 16 - x, height: Math.ceil((rect.bottom + 16) / 16) * 16 - y }];
+}

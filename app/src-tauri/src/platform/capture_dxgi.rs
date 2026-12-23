@@ -658,7 +658,14 @@ pub(crate) fn windows_capture_monitor_bgra(
     if OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed) {
         return windows_capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS);
     }
-    capture_inner(monitor, None)
+    capture_inner(monitor, None).map(without_charlie)
+}
+
+#[cfg(windows)]
+fn without_charlie(mut frame: CapturedFrame) -> CapturedFrame {
+    let origin = (frame.monitor.0, frame.monitor.1);
+    crate::platform::screen_capture::paint_out_charlie(&mut frame.bgra, frame.width, frame.height, origin);
+    frame
 }
 
 /// Returns `Ok(None)` when DXGI delivered no new desktop frame, so static-screen ticks skip capture work.
@@ -669,7 +676,7 @@ pub(crate) fn windows_capture_monitor_bgra_if_new(
     if OVERLAY_HIDING.load(std::sync::atomic::Ordering::Relaxed) {
         return windows_capture_monitor_bgra_fresh(monitor, FRESH_FRAME_TIMEOUT_MS).map(Some);
     }
-    capture_inner_if_new(monitor)
+    Ok(capture_inner_if_new(monitor)?.map(without_charlie))
 }
 
 /// Capture waiting up to `timeout_ms` for a genuinely new frame. Never
@@ -680,7 +687,7 @@ pub(crate) fn windows_capture_monitor_bgra_fresh(
     monitor: Option<(i32, i32, u32, u32)>,
     timeout_ms: u32,
 ) -> Result<CapturedFrame, String> {
-    capture_inner(monitor, Some(timeout_ms))
+    capture_inner(monitor, Some(timeout_ms)).map(without_charlie)
 }
 
 pub(crate) fn capture_monitor_bgra(

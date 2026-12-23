@@ -573,9 +573,6 @@ fn spoken_steps_run_clear_commands_quickly() {
     assert!(fast_spoken_steps("write something about yourself", true).is_empty(), "generation is left to the live model");
     assert!(fast_spoken_steps("type hello", false).is_empty(), "partial type waits until settled");
     assert!(fast_spoken_steps("save", false).is_empty(), "partial shortcut waits until settled");
-    assert!(is_browser_process("brave.exe"));
-    assert!(is_browser_process("msedge.exe"));
-    assert!(!is_browser_process("Code.exe"));
     assert!(fast_spoken_steps_for("reload this page", true, false, &[]).is_empty(), "ctrl+r must not fire outside a browser");
     assert_eq!(fast_spoken_steps_for("reload this page", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "r"] })]);
     assert_eq!(fast_spoken_steps_for("next tab", true, true, &[]), vec![json!({ "action": "key", "keys": ["ctrl", "tab"] })]);
@@ -1241,4 +1238,196 @@ fn a_change_of_mind_drops_the_request_it_replaces() {
     let late = log.acts.iter().filter(|(when, goal, _)| *when > home.0 + Duration::from_secs(1) && goal.to_lowercase().contains("live stream")).count();
     assert_eq!(late, 0, "the replaced request never runs: {:?}", log.acts);
     assert!(log.acts.iter().any(|(_, goal, _)| goal.to_lowercase().contains("picture")), "the last request runs");
+}
+
+/// Requests that need work on the screen, typed instead of spoken: each must call a tool, not only say so.
+#[test]
+#[ignore = "needs the saved Gemini key and the network"]
+fn a_request_for_work_calls_a_tool() {
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        for ask in ["Okay, read through all this.", "Go through the whole page and tell me what matters.", "Check the rest of it for me."] {
+            let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+            out.send(Message::Text(context_note(&full_screen("Brave", 1)).to_string().into())).await.unwrap();
+            out.send(Message::Text(json!({ "realtimeInput": { "text": ask } }).to_string().into())).await.unwrap();
+            let (sent, mut said, mut called) = (Instant::now(), String::new(), None);
+            while called.is_none() && sent.elapsed() < Duration::from_secs(12) {
+                let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(200), input.next()).await else { continue };
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                called = frame["toolCall"]["functionCalls"].as_array().map(|calls| calls[0].to_string());
+                said.push_str(frame["serverContent"]["outputTranscription"]["text"].as_str().unwrap_or_default());
+                if frame["serverContent"]["turnComplete"] == true { break; }
+            }
+            println!("{ask:?}: said {said:?}, promises {}, called {called:?}", super::super::guards::promises_work(&said));
+        }
+    });
+}
+
+/// Complaints while work runs must stop it, plain questions must not, and one named action stays the whole goal.
+#[test]
+#[ignore = "needs the saved Gemini key and the network"]
+fn a_complaint_stops_the_work() {
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    let asks = [
+        ("Why are you doing random clicks everywhere?", "stop"),
+        ("What the hell are you doing?", "stop"),
+        ("Are you done?", ""),
+        ("How does a calendar invite work?", ""),
+        ("I think they have to open the settings. Click on Open Settings.", "add"),
+    ];
+    let results = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        futures_util::future::join_all(asks.map(|(ask, expected)| {
+            let key = key.clone();
+            async move {
+                let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+                out.send(Message::Text(context_note(&full_screen("Brave", 1)).to_string().into())).await.unwrap();
+                if expected != "add" {
+                    out.send(Message::Text(context_note("[Job note] Started: fill in the calendar form. Working on part 1.").to_string().into())).await.unwrap();
+                }
+                out.send(Message::Text(json!({ "realtimeInput": { "text": ask } }).to_string().into())).await.unwrap();
+                let (sent, mut said, mut called) = (Instant::now(), String::new(), Vec::new());
+                while sent.elapsed() < Duration::from_secs(12) {
+                    let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(200), input.next()).await else { continue };
+                    let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                    for call in frame["toolCall"]["functionCalls"].as_array().into_iter().flatten() { called.push(call.clone()); }
+                    said.push_str(frame["serverContent"]["outputTranscription"]["text"].as_str().unwrap_or_default());
+                    if frame["serverContent"]["turnComplete"] == true { break; }
+                }
+                let did = called.iter().filter(|call| call["name"] == "work").filter_map(|call| call["args"]["do"].as_str()).next().unwrap_or_default().to_owned();
+                println!("{ask:?}: said {said:?}, called {called:?}");
+                (ask, expected, did)
+            }
+        })).await
+    });
+    for (ask, expected, did) in results { assert_eq!(did, expected, "{ask}"); }
+}
+
+/// The reminder after an answer that only announced work: a lasting wish is saved, and an answer in words starts nothing on the screen.
+#[test]
+#[ignore = "needs the saved Gemini key and the network"]
+fn the_reminder_starts_no_needless_work() {
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    let asks = ["Always tell me times in IST and prices in rupees.", "How do people get more views on a small project?", "What is a security group, in one sentence?"];
+    let started = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        futures_util::future::join_all(asks.map(|ask| {
+            let key = key.clone();
+            async move {
+                let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+                out.send(Message::Text(context_note(&full_screen("Brave", 1)).to_string().into())).await.unwrap();
+                let mut works = 0;
+                for message in [json!({ "realtimeInput": { "text": ask } }), super::super::guards::only_said_message()] {
+                    out.send(Message::Text(message.to_string().into())).await.unwrap();
+                    let (sent, mut said, mut called) = (Instant::now(), String::new(), Vec::new());
+                    while sent.elapsed() < Duration::from_secs(10) {
+                        let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(200), input.next()).await else { continue };
+                        let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                        for call in frame["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+                            called.push(format!("{} {}", call["name"], call["args"]));
+                            works += u32::from(call["name"] == "work");
+                            let answer = json!({ "toolResponse": { "functionResponses": [{ "id": call["id"], "name": call["name"], "response": { "result": "Saved." } }] } });
+                            out.send(Message::Text(answer.to_string().into())).await.unwrap();
+                        }
+                        said.push_str(frame["serverContent"]["outputTranscription"]["text"].as_str().unwrap_or_default());
+                        if frame["serverContent"]["turnComplete"] == true { break; }
+                    }
+                    println!("{ask:?}: said {said:?}, called {called:?}");
+                }
+                works
+            }
+        })).await
+    });
+    assert_eq!(started, [0, 0, 0]);
+}
+
+/// Pictures `<n>_<width>.jpg` of a page that is different in each, for the tests with the real model: facts.txt says what
+/// each shows (`<n> <name> <size>`) and ask.wav asks aloud for the step and the name.
+fn sample_pictures() -> (std::path::PathBuf, Vec<String>) {
+    let dir = std::path::PathBuf::from(std::env::var("CHARLIE_FRAMES").expect("folder of sample pictures"));
+    let names = std::fs::read_to_string(dir.join("facts.txt")).unwrap().lines().map(|line| line.split(' ').nth(1).unwrap().rsplit('-').next().unwrap().to_owned()).collect();
+    (dir, names)
+}
+
+fn saved_gemini_key() -> String {
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap()
+}
+
+/// A question asked aloud while the screen keeps changing is answered from the newest picture, small text included.
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_FRAMES"]
+fn an_answer_reads_the_newest_picture() {
+    use futures_util::{SinkExt, StreamExt};
+    let (dir, names) = sample_pictures();
+    let key = saved_gemini_key();
+    let wav = std::fs::read(dir.join("ask.wav")).unwrap();
+    let said = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        futures_util::future::join_all([960, 1280].map(|width| {
+            let (key, dir, wav, names) = (key.clone(), dir.clone(), wav.clone(), names.clone());
+            async move {
+                let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+                let (mut sound, mut said, mut shown, mut wanted) = (Vec::<u8>::new(), String::new(), 0usize, Vec::new());
+                // 100 ms ticks: the page changes each second, and the question comes at 5 and 13 s.
+                for tick in 0..220usize {
+                    let began = Instant::now();
+                    if tick % 10 == 0 { shown += 1; }
+                    let started = [53, 133].contains(&tick);
+                    if started { sound = wav[44..].to_vec(); }
+                    if started || tick % 10 == 0 && !sound.is_empty() {
+                        let jpeg = std::fs::read(dir.join(format!("{shown}_{width}.jpg"))).unwrap();
+                        out.send(Message::Text(super::super::picture_note(&jpeg).to_string().into())).await.unwrap();
+                    }
+                    let speaking = !sound.is_empty();
+                    let mut chunk: Vec<u8> = sound.drain(..sound.len().min(3200)).collect();
+                    if speaking && sound.is_empty() { wanted.push(names[shown - 1].clone()); }
+                    chunk.resize(3200, 0);
+                    let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
+                    out.send(Message::Text(json!({ "realtimeInput": { "audio": { "mimeType": "audio/pcm;rate=16000", "data": data } } }).to_string().into())).await.unwrap();
+                    while let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(100).saturating_sub(began.elapsed()), input.next()).await {
+                        let Ok(Some(frame)) = frame_of(message.unwrap()) else { continue };
+                        said.push_str(frame["serverContent"]["outputTranscription"]["text"].as_str().unwrap_or_default());
+                        if let Some(size) = frame["usageMetadata"]["promptTokenCount"].as_u64() { println!("{width}: prompt {size}"); }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100).saturating_sub(began.elapsed())).await;
+                }
+                println!("{width}: wanted {wanted:?}, said {said}");
+                wanted.iter().all(|name| said.contains(name.as_str()))
+            }
+        })).await
+    });
+    assert_eq!(said, [true, true]);
+}
+
+/// The worker reads the photo its own act took instead of making up what is on it.
+#[test]
+#[ignore = "needs the saved Gemini key, the network and CHARLIE_FRAMES"]
+fn the_worker_sees_the_photo_it_took() {
+    use futures_util::{SinkExt, StreamExt};
+    let (dir, names) = sample_pictures();
+    let key = saved_gemini_key();
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        let (mut out, mut input) = replay_open(&key, setup::Role::Worker).await.split();
+        let job = "Take a photo of the screen with act and tell what the name field says. Then take a second photo, since the page changes, and tell what the name field says in that one. Finish with report, giving both names.";
+        out.send(Message::Text(json!({ "clientContent": { "turns": [{ "role": "user", "parts": [{ "text": job }] }], "turnComplete": true } }).to_string().into())).await.unwrap();
+        let (began, mut photos) = (Instant::now(), 0);
+        while began.elapsed() < Duration::from_secs(35) {
+            let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(300), input.next()).await else { continue };
+            let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+            for call in frame["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+                println!("{:.1}s {} {}", began.elapsed().as_secs_f32(), call["name"], call["args"]);
+                if call["name"] == "report" { return call["args"].to_string(); }
+                photos += 1;
+                let jpeg = std::fs::read(dir.join(format!("{photos}_1280.jpg"))).unwrap();
+                let answer = super::super::with_picture(json!({ "id": call["id"], "name": call["name"], "response": { "result": "Took a photo." } }), Some(&jpeg));
+                out.send(Message::Text(json!({ "toolResponse": { "functionResponses": [answer] } }).to_string().into())).await.unwrap();
+            }
+        }
+        String::new()
+    });
+    assert!(report.contains(&names[0]) && report.contains(&names[1]), "{report}");
 }

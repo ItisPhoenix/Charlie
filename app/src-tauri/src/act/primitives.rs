@@ -25,6 +25,8 @@ fn stopped(stop: &dyn Fn() -> bool) -> bool {
 
 /// Runs one `wait` step: text appear/disappear, region change, colour match, sound onset, or a plain sleep.
 pub(super) fn perform_wait(step: &super::Step, stop: &dyn Fn() -> bool) -> Result<String, String> {
+    let pixels = matches!(step.state.as_deref(), Some("change" | "color")) || (step.state.is_none() && step.color.is_some());
+    let _watch = pixels.then(crate::companion::ScreenWatch::begin);
     match step.state.as_deref() {
         Some("change") => {
             let rect = step_watch_rect(step)?;
@@ -395,6 +397,7 @@ pub(super) fn perform_repeat(
     gate: &mut dyn FnMut(&super::Step) -> Result<(), String>,
 ) -> Result<String, String> {
     let until = step.until.as_ref().ok_or("repeat needs until: a local condition")?;
+    let _watch = (until.change.is_some() || until.color.is_some()).then(crate::companion::ScreenWatch::begin);
     let prepared = PreparedUntil::prepare(until)?;
     let max_rounds = step.amount.unwrap_or(super::REPEAT_MAX_ROUNDS).clamp(1, super::REPEAT_MAX_ROUNDS);
     let max_ms = step.duration.unwrap_or(REPEAT_DEFAULT_MS).min(super::REPEAT_MAX_MS);
@@ -722,6 +725,7 @@ pub(super) fn perform_track(step: &super::Step, stop: &dyn Fn() -> bool) -> Resu
     let vs = screen_metrics()?;
     let rect = region_pixels(vs, x, y, w, h);
     let duration_ms = f64::from(step.duration.unwrap_or(TRACK_DEFAULT_MS).min(30_000));
+    let _watch = crate::companion::ScreenWatch::begin();
     match step.then.as_deref() {
         Some("follow") => track_follow(rect, duration_ms, vs, stop),
         Some("report") => track_predict(rect, duration_ms, vs, stop, PredictMode::Report),

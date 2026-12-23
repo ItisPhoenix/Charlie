@@ -212,7 +212,7 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
     for steps in calls {
         let started = Instant::now();
         let result = crate::act::run(&steps, &|| false, &|_| {});
-        println!("[{} ms] {}\n", started.elapsed().as_millis(), result.unwrap_or_else(|error| format!("ERROR {error}")));
+        println!("[{} ms] {}\nKeyboard in: {:?}, field {:?}\n", started.elapsed().as_millis(), result.unwrap_or_else(|error| format!("ERROR {error}")), focused_descriptor(), text_cursor());
     }
 }
 
@@ -362,11 +362,11 @@ fn checked_click_snaps_near_or_unique_and_refuses_wrong_element() {
 }
 
 #[test] fn editor_terminal_panels_count_as_command_lines() {
-    assert!(editor_terminal_focused("code.exe", "xterm-helper-textarea", "Terminal 1", ""));
-    assert!(editor_terminal_focused("cursor.exe", "", "Terminal 2, PowerShell", ""));
-    assert!(editor_terminal_focused("code.exe", "", "", "workbench.panel.terminal"));
-    assert!(!editor_terminal_focused("code.exe", "monaco-editor", "main.rs", ""));
-    assert!(!editor_terminal_focused("notepad.exe", "xterm-helper-textarea", "", ""));
+    assert!(terminal_panel_focused("xterm-helper-textarea", "", ""));
+    assert!(terminal_panel_focused("", "Terminal 2, PowerShell", ""));
+    assert!(terminal_panel_focused("", "", "workbench.panel.terminal"));
+    assert!(!terminal_panel_focused("monaco-editor", "main.rs", ""));
+    assert!(!terminal_panel_focused("", "Terminal and gate", ""));
 }
 
 #[test] fn clip_flattens_and_bounds_text() {
@@ -1440,6 +1440,13 @@ fn assist_and_system_steps_require_bounded_object_args() {
 }
 
 #[test]
+fn a_scroll_says_whether_the_page_moved() {
+    assert_eq!(scroll_report("down", 5, true), "Scrolled down.");
+    assert_eq!(scroll_report("up", 5000, true), "Scrolled up. 30 is the most for one step.");
+    assert!(scroll_report("down", 5, false).starts_with("The page did not seem to move down"));
+}
+
+#[test]
 fn assist_and_system_steps_return_their_tool_report_without_screen_verification() {
     let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
     let now = perform(&step(json!({"action": "assist", "args": {"action": "now"}})), &|| false).unwrap();
@@ -1742,6 +1749,16 @@ fn a_click_that_leaves_the_keyboard_in_another_field_is_noticed() {
 }
 
 #[test]
+fn long_text_sent_with_no_field_is_never_reported_as_typed() {
+    let story = "Once upon a time. ".repeat(20);
+    let page = Cursor { id: "7,2".into(), role: "edit".into(), name: "Page".into(), rect: (0, 0, 9, 9) };
+    assert!(may_be_lost(&story, None, None));
+    assert!(!may_be_lost(&story, Some(&page), None), "a page that hides its text still has the keyboard");
+    assert!(!may_be_lost(&story, None, Some(&story)), "an editor that is no plain text field shows it");
+    assert!(!may_be_lost("crane", None, None), "a game takes keys without a field");
+}
+
+#[test]
 fn a_target_is_found_again_by_what_it_is_not_by_its_old_number() {
     let mut share = element("button", "Share", "", (900, 10, 990, 40));
     share.runtime_id = Some("7,9".into());
@@ -1775,6 +1792,27 @@ fn a_button_that_vanishes_after_its_pattern_press_worked() {
     let after = observe_background_signals(&step, Some(&target), true);
     assert_eq!(verify_step(&step, Some("Next"), &click_signals(), &after, None, None, |_, _, _, _, _| false), VerifyOutcome::Changed);
     assert!(observe_background_signals(&step, Some(&target), false).target_lost, "missing before the press is still a lost target");
+}
+
+#[test]
+fn a_click_where_typing_already_goes_is_done_even_when_nothing_changes() {
+    let screen = (0, 0, 1920, 1080);
+    let visible = (100, 200, 500, 240);
+    assert!(typing_field_at((300, 220), "edit", visible, screen));
+    assert!(!typing_field_at((300, 600), "document", visible, screen), "the keyboard is in another field on the screen");
+    let hidden = (41, -9936, 666, -9918);
+    assert!(typing_field_at((480, 270), "document", hidden, screen), "an editor that draws its own page hides its field");
+    assert!(typing_field_at((480, 270), "", hidden, screen));
+    assert!(!typing_field_at((480, 270), "button", hidden, screen), "a button that did nothing is still a failed click");
+    assert!(!plain_click_can_type(&click_step(), None));
+}
+
+#[test]
+fn a_step_message_names_the_action_once() {
+    let step: Step = serde_json::from_value(json!({"action": "click", "x": 250.0, "y": 250.0})).unwrap();
+    assert_eq!(step_label(&step), "that spot");
+    let step: Step = serde_json::from_value(json!({"action": "click", "x": 250.0, "y": 250.0, "target": "page body"})).unwrap();
+    assert_eq!(step_label(&step), "page body");
 }
 
 #[test]
@@ -1953,9 +1991,12 @@ fn a_repeated_ambiguous_name_takes_the_top_most_clickable_match() {
 
 #[test]
 fn url_opens_in_named_or_front_browser_and_report_is_honest() {
-    assert_eq!(url_browser("Chrome", "brave.exe"), "Chrome", "a named browser wins");
-    assert_eq!(url_browser("", "Brave.exe"), "brave", "no name uses the browser in front");
-    assert_eq!(url_browser("browser", "notepad.exe"), "", "no browser in front uses the default");
+    assert_eq!(url_browser("Chrome", Some("brave.exe")), "Chrome", "a named browser wins");
+    assert_eq!(url_browser("", Some("brave.exe")), "brave", "no name uses the default browser");
+    assert_eq!(url_browser("browser", None), "", "Windows decides when it names no default");
+    let open = |value: serde_json::Value| validate(&serde_json::from_value::<Step>(value).unwrap());
+    assert!(open(json!({ "action": "open", "text": "https://a.b" })).is_ok(), "an address needs no app name");
+    assert!(open(json!({ "action": "open", "text": "a.b" })).is_err());
     assert_eq!(
         opened_url_report("https://a.b", "brave", "A - Brave", "brave.exe"),
         "Opened https://a.b in brave; \"A - Brave\" (brave.exe) is in front."
@@ -1996,6 +2037,18 @@ fn a_background_frame_read_never_renumbers_the_list_the_model_holds() {
     let text = offer_into(&mut held, Some(listed("Ad")));
     assert_eq!(text.as_deref(), Some("[1] button \"Ad\""));
     assert_eq!(held.as_ref().unwrap().elements[0].name, "Play", "the model's ids keep pointing at the list it saw");
+}
+
+#[test]
+fn a_tabs_close_button_is_told_from_the_pages_own() {
+    let mut items = vec![
+        element("tab", "Inbox", "", (0, 100, 240, 140)),
+        element("button", "Close", "", (210, 108, 234, 132)),
+        element("button", "Close", "", (900, 500, 930, 530)),
+        element("button", "Mute", "", (180, 108, 204, 132)),
+    ];
+    name_tab_close_buttons(&mut items);
+    assert_eq!(items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Inbox", "Close the tab Inbox", "Close", "Mute"]);
 }
 
 #[test]

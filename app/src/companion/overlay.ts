@@ -7,13 +7,13 @@ import { ControlLight, type ControlEvent } from "./control";
 import { lassoRegion, type Point } from "./lasso";
 import { hush, speak } from "./speech";
 import type { DrawPayload } from "../annotate/types";
-import { DEFAULT_PREFS, effectiveCaptions, type NotchState, type UiPrefs } from "../notch/model";
+import { DEFAULT_PREFS, type NotchState, type UiPrefs } from "../notch/model";
 import { applyGlass, applyTheme } from "../ui/themeMode";
 import { plainError } from "../ui/plainError";
 import "../ui/theme.css";
 import { CHAT_WIDTH, chatHistory, chatPosition, type Exchange } from "./chat";
 import { debugBoxesEnabled, drawDebugBoxes, type DebugItem, type DebugItemsPayload } from "./debugBoxes";
-import { acceptsSay, showsImmediately } from "./sayDispatch";
+import { acceptsSay, showsImmediately, wordBox } from "./sayDispatch";
 
 type Gesture = "talk-start" | "talk-end" | "text-open" | "cancel";
 type Cursor = { x: number; y: number; inside: boolean };
@@ -179,7 +179,6 @@ export function startOverlay(): void {
   const applyPrefs = (next: UiPrefs): void => {
     prefs = next;
     comet.showTrail = next.trail;
-    control.setShowInRecordings(next.showInRecordings);
     applyTheme(next.theme);
     applyGlass(next.glassNotch);
     if (!debugBoxesEnabled(next)) debugItems = [];
@@ -222,7 +221,22 @@ export function startOverlay(): void {
     bubble.classList.toggle("show", Boolean(text));
     clearTimeout(messageTimer);
     if (text && ms) messageTimer = window.setTimeout(() => say(""), ms);
+    dirty = true;
   };
+
+  /** While recordings show Charlie, its own pictures leave out these boxes, so it never reads its own words. */
+  let sentWords = "[]";
+  const sendWords = (): void => {
+    const boxes = prefs.showInRecordings
+      ? [bubble, nextBar].flatMap((element) => (element.classList.contains("show") || getComputedStyle(element).opacity !== "0" ? wordBox(element.getBoundingClientRect()) : []))
+      : [];
+    const key = JSON.stringify(boxes);
+    if (key === sentWords) return;
+    sentWords = key;
+    void invoke("overlay_words", { boxes }).catch(() => undefined);
+  };
+  // Hidden words fade out after the last drawn frame.
+  bubble.addEventListener("transitionend", sendWords);
 
   /** Overlay click-through stays one owner: only its own open chat card and pills take the pointer. */
   const pointerRegions = (): { x: number; y: number; width: number; height: number }[] =>
@@ -258,6 +272,7 @@ export function startOverlay(): void {
     nextBar.classList.remove("show");
     nextBar.replaceChildren();
     holdPointer(chatOpen());
+    dirty = true;
   };
 
   /** Suggestion pills sit under the open chat when there is one, otherwise just below the comet. */
@@ -444,7 +459,7 @@ export function startOverlay(): void {
 
   // The user's own words, live, on the monitor where the pointer is; Charlie's reply replaces them.
   void self.listen<string>("companion://heard", ({ payload }) => {
-    if (inside && effectiveCaptions(prefs) === "cursor" && !chatOpen()) {
+    if (inside && prefs.captions === "cursor" && !chatOpen()) {
       say(payload, CAPTION_MS, true);
       dirty = true;
     }
@@ -464,7 +479,7 @@ export function startOverlay(): void {
       if (chatOpen() && last) {
         last.reply = last.reply ? `${last.reply} ${payload.say}` : payload.say;
         renderChat();
-      } else if (effectiveCaptions(prefs) === "cursor") say(payload.say);
+      } else if (prefs.captions === "cursor") say(payload.say);
     };
     if (showsImmediately(payload)) show();
     else speaking.push(speak(payload.say, show));
@@ -623,6 +638,7 @@ export function startOverlay(): void {
       bubble.style.left = `${Math.max(8, Math.min(comet.x + 14, innerWidth - bubble.offsetWidth - 8))}px`;
       bubble.style.top = `${Math.max(8, Math.min(comet.y + 22, innerHeight - bubble.offsetHeight - 8))}px`;
     }
+    sendWords();
     frameTimes.push(performance.now() - start);
     if (now - lastPerf >= PERF_EVERY_MS) {
       lastPerf = now;

@@ -34,7 +34,7 @@ system_ops!(
     ("file_read", "file_read: path of a home-folder text file to read"),
     ("file_write", "file_write: path, content and optional mode create, append or overwrite"),
     ("app", "app: action open, close or focus and app label for an installed app"),
-    ("command", "command: text of a PowerShell command; destructive commands are blocked"),
+    ("command", "command: text of a PowerShell command, run out of sight with its output given back to you; it never reaches a terminal that is open on the screen; destructive commands are blocked"),
 );
 
 fn unknown_op() -> String {

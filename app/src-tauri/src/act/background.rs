@@ -92,12 +92,16 @@ pub(crate) enum DriveTypeOutcome {
 }
 
 /// Pure/injectable: true when a Drive-mode left single click should try a UIA pattern before real input.
+/// An item that can be highlighted gets the real mouse: a pattern press may only highlight it and still look like it worked.
+/// For a tab or a radio button, being selected is the whole effect.
 pub(crate) fn drive_click_eligible(step: &Step, target: &ResolvedTarget, uia: &dyn Uia) -> bool {
     step.action == "click"
         && target.root != 0
         && !target.runtime_id.trim().is_empty()
         && !target.password
         && uia.invoke_supported(target.root, &target.runtime_id)
+        && (matches!(target.role.as_str(), "tab" | "radio")
+            || uia.state(target.root, &target.runtime_id).is_none_or(|state| state.selected.is_none()))
 }
 
 /// Pure/injectable: Drive-mode ValuePattern typing. Uses ValuePattern only when the field is writable, not a
@@ -396,6 +400,7 @@ mod tests {
         invoke_ok: bool,
         value_writable: bool,
         mismatch_readback: bool,
+        selected: Option<bool>,
     }
 
     impl FakeUia {
@@ -412,6 +417,7 @@ mod tests {
                 invoke_ok: true,
                 value_writable: true,
                 mismatch_readback: false,
+                selected: None,
             }
         }
     }
@@ -458,6 +464,7 @@ mod tests {
         fn state(&self, _root: isize, _runtime_id: &str) -> Option<TargetState> {
             Some(TargetState {
                 value: self.current_value.borrow().clone(),
+                selected: self.selected,
                 ..Default::default()
             })
         }
@@ -599,6 +606,12 @@ mod tests {
         let mut unsupported = FakeUia::new(vec![]);
         unsupported.invoke_ok = false;
         assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &target, &unsupported));
+
+        let mut selectable = FakeUia::new(vec![]);
+        selectable.selected = Some(false);
+        let as_role = |role: &str| ResolvedTarget { role: role.into(), ..target.clone() };
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &as_role("listitem"), &selectable), "a press may only highlight it");
+        assert!(drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &as_role("tab"), &selectable), "selecting a tab opens it");
     }
 
     #[test]
