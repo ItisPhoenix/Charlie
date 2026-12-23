@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.2
+
+- **Start with Windows:** a developer build of Charlie no longer sets itself to start with Windows, which opened an error page at sign-in. An installed Charlie now repairs that entry by itself.
+
 ## 0.1.1
 
 - **Talks and works at the same time:** in Realtime mode one Gemini Live session listens and answers while a second one does the screen work.
