@@ -63,6 +63,7 @@ fn is_stop_reason(reason: &str) -> bool {
         "payment",
         "administrator",
         "uac",
+        crate::act::NO_YES,
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -214,6 +215,13 @@ pub(super) async fn handle_tool_calls(
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase();
+                if matches!(action.as_str(), "yes" | "no") {
+                    let reply = if crate::act::ask::answer_spoken(action == "yes") { "Passed on. Say nothing." } else { "Nothing is waiting for an answer." };
+                    let response = json!({ "id": id, "name": name, "response": { "result": reply } });
+                    crate::lock_recovering(ledger).remember(&id, response.clone());
+                    responses.push(response);
+                    continue;
+                }
                 let parts_count = args.get("parts").and_then(Value::as_array).map_or(0, Vec::len);
                 let mut early_covered = action == "add"
                     && !early.failed.load(Ordering::Acquire)
@@ -422,7 +430,7 @@ pub(super) async fn handle_tool_calls(
                                 let cancel_stop = task_stop.clone();
                                 let cancel_flag = task_cancel.clone();
                                 let cancel_epoch = task_epoch.clone();
-                                match crate::hermes::run_task_with_cancel(&task, None, None, |_| {}, move || {
+                                match crate::hermes::run_task_with_cancel(&task, move || {
                                     cancel_stop.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) || cancel_epoch.load(Ordering::Acquire) != epoch
                                 })
                                 .await

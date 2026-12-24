@@ -1,9 +1,8 @@
-//! First-run onboarding helpers: open/finish the window, a short mic level probe and a screen check.
+//! First-run onboarding helpers: whether it is due, finishing it, a short mic level probe and a screen check.
 
 use base64::Engine;
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::Emitter;
 use std::time::Instant;
 
 const FILE: &str = "onboarding.json";
@@ -22,58 +21,25 @@ fn done() -> bool {
     std::fs::read(path()).ok().and_then(|bytes| serde_json::from_slice::<OnboardingState>(&bytes).ok()).is_some_and(|state| state.done)
 }
 
-fn should_show(is_done: bool) -> bool {
-    !is_done
+/// Pure: the welcome opens by itself until it is finished once, never on a start with Windows.
+fn due(is_done: bool, background: bool) -> bool {
+    !is_done && !background
 }
 
-#[cfg(windows)]
-fn show_window(window: &tauri::WebviewWindow) {
-    let _ = window.show();
-    if let Ok(hwnd) = window.hwnd() {
-        if !crate::platform::foreground::force_foreground(hwnd.0 as isize) {
-            let _ = window.set_focus();
-        }
-    } else {
-        let _ = window.set_focus();
-    }
-}
-
-#[cfg(not(windows))]
-fn show_window(window: &tauri::WebviewWindow) {
-    let _ = window.show();
-    let _ = window.set_focus();
-}
-
-/// Shows the onboarding window on first run.
-pub(crate) fn maybe_show(app: &tauri::AppHandle) {
-    if !should_show(done()) {
-        return;
-    }
-    if let Some(window) = tauri::Manager::get_webview_window(app, "onboarding") {
-        crate::platform::screen_capture::exclude_window_from_capture(&window);
-        show_window(&window);
-    }
-}
-
+/// Whether the notch should open the welcome now that its page is ready.
 #[tauri::command]
-pub fn onboarding_open(app: tauri::AppHandle) -> Result<(), String> {
-    let window = tauri::Manager::get_webview_window(&app, "onboarding").ok_or("The welcome window is unavailable.")?;
-    crate::platform::screen_capture::exclude_window_from_capture(&window);
-    show_window(&window);
-    let _ = window.emit("onboarding://reset", ());
-    Ok(())
+pub fn onboarding_due() -> bool {
+    due(done(), crate::autostart::background_launch())
 }
 
 #[tauri::command]
 pub fn onboarding_finish(window: tauri::WebviewWindow) -> Result<(), String> {
-    crate::require_window(&window, &["onboarding"])?;
+    crate::require_window(&window, &["island"])?;
     let dir = crate::downloads::app_data_dir();
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let temp = path().with_extension("json.tmp");
     std::fs::write(&temp, br#"{"done":true}"#).map_err(|error| error.to_string())?;
-    std::fs::rename(&temp, path()).map_err(|error| error.to_string())?;
-    let _ = window.hide();
-    Ok(())
+    std::fs::rename(&temp, path()).map_err(|error| error.to_string())
 }
 
 /// One short microphone level reading (peak 0..1) for the onboarding meter.
@@ -124,8 +90,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_run_shows_and_finished_hides() {
-        assert!(should_show(false));
-        assert!(!should_show(true));
+    fn the_welcome_opens_until_it_is_finished_and_never_with_windows() {
+        assert!(due(false, false));
+        assert!(!due(true, false));
+        assert!(!due(false, true));
     }
 }

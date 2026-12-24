@@ -39,6 +39,31 @@ impl TypeMode {
     }
 }
 
+/// What has the keyboard when text is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// A text field or a page of text: what it holds can be replaced.
+    Field,
+    /// A row in a list or a tree, such as a file. It reads like a field, but select-all takes every row and Delete deletes them.
+    Row,
+    /// Anything else, such as a cell of a table: text goes in, and nothing around it is touched.
+    Other,
+}
+
+impl Holder {
+    /// Pure: from the UI Automation control type of what has the keyboard. `shows_text`: it hands out its text as a page does.
+    pub(crate) fn of(control_type: i32, shows_text: bool) -> Self {
+        match control_type {
+            50003 | 50004 | 50030 => Self::Field,
+            // custom, group, pane: an editor drawn by its app
+            50025 | 50026 | 50033 if shows_text => Self::Field,
+            // list item, list, tree, tree item
+            50007 | 50008 | 50023 | 50024 => Self::Row,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Line-ending-insensitive text so browser textareas and Notepad read back like the typed string.
 pub(crate) fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
@@ -157,6 +182,7 @@ pub(crate) fn type_verified(
     text: &str,
     state: Option<&str>,
     password_focused: bool,
+    holder: Holder,
     window: isize,
     unseen: &mut Option<Unseen>,
     stop: &dyn Fn() -> bool,
@@ -169,6 +195,9 @@ pub(crate) fn type_verified(
     }
     if stop() {
         return Err("stopped".into());
+    }
+    if holder == Holder::Row {
+        return Err("a row in a list has the keyboard, not a text field, so nothing was typed. Look, and open or click the field the text belongs in first".into());
     }
     let mode = TypeMode::from_state(state);
     let text = normalized(text);
@@ -183,7 +212,9 @@ pub(crate) fn type_verified(
     }
     *unseen = None;
     let mut note = "";
-    if !mode.is_replace() || before.is_none() || (state.is_none() && long) {
+    if holder == Holder::Other {
+        note = " No text field had the keyboard, so nothing was cleared.";
+    } else if !mode.is_replace() || before.is_none() || (state.is_none() && long) {
         // A click can leave the caret in the middle of the text.
         send_keys(&["ctrl", "end"])?;
         if before.as_deref().is_some_and(|now| !now.trim().is_empty()) {
@@ -203,7 +234,7 @@ pub(crate) fn type_verified(
     let matches = |now: &str| readback_matches(before.as_deref().unwrap_or_default(), now, &text, mode);
     let mut after = read_after_typing(&matches, stop, read);
     // An address bar completes what was typed to an old address and keeps the added part selected: Enter would go there.
-    if mode.is_replace() && !long && after.as_deref().is_some_and(|now| normalized(now).strip_prefix(&text).is_some_and(|added| !added.is_empty())) && !stop() {
+    if holder == Holder::Field && mode.is_replace() && !long && after.as_deref().is_some_and(|now| normalized(now).strip_prefix(&text).is_some_and(|added| !added.is_empty())) && !stop() {
         send_keys(&["delete"])?;
         after = read_after_typing(&matches, stop, read);
     }
@@ -289,7 +320,7 @@ mod tests {
         let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
         let mut read = || readable.then(|| field.borrow().value.clone());
         let mut send_text = |typed: &str| field.borrow_mut().type_text(typed);
-        type_verified(text, state, password, 1, unseen, &|| false, &mut send_keys, &mut read, &mut send_text)
+        type_verified(text, state, password, Holder::Field, 1, unseen, &|| false, &mut send_keys, &mut read, &mut send_text)
     }
 
     #[test]
@@ -323,7 +354,7 @@ mod tests {
             let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
             let mut read = || field.borrow().value.lines().last().map(str::to_string);
             let mut send_text = |typed: &str| field.borrow_mut().type_text(typed);
-            type_verified(&text, None, false, 1, &mut unseen, &|| false, &mut send_keys, &mut read, &mut send_text).unwrap();
+            type_verified(&text, None, false, Holder::Field, 1, &mut unseen, &|| false, &mut send_keys, &mut read, &mut send_text).unwrap();
         }
         assert_eq!(field.borrow().value, format!("The user's document.\nLast line. {text}"));
     }
@@ -336,6 +367,44 @@ mod tests {
         let line = run_with(&field, Some("replace"), "New", false, &mut None, false).unwrap();
         assert_eq!(field.borrow().value, "The user's document. HiNew");
         assert!(line.contains("Nothing was cleared"), "{line}");
+    }
+
+    /// Types into something that is not a field but reads like one, and returns the result and every key pressed.
+    fn into(holder: Holder, state: Option<&str>) -> (Result<String, String>, Vec<String>, usize) {
+        let field = RefCell::new(FakeField::new("holiday.jpg"));
+        let mut send_keys = |keys: &[&str]| field.borrow_mut().key(keys);
+        let mut read = || Some(field.borrow().value.clone());
+        let mut send_text = |typed: &str| field.borrow_mut().type_text(typed);
+        let line = type_verified("Pictures", state, false, holder, 1, &mut None, &|| false, &mut send_keys, &mut read, &mut send_text);
+        let field = field.into_inner();
+        (line, field.keys, field.typed_calls)
+    }
+
+    #[test]
+    fn typing_never_selects_and_deletes_the_rows_of_a_list() {
+        for state in [None, Some("replace"), Some("append")] {
+            let (line, keys, typed) = into(Holder::Row, state);
+            assert!(line.unwrap_err().contains("nothing was typed"));
+            assert_eq!((keys, typed), (vec![], 0), "{state:?}: a file list must not get select-all and Delete");
+        }
+    }
+
+    #[test]
+    fn typing_into_a_cell_leaves_the_rest_of_the_table_alone() {
+        for state in [None, Some("replace"), Some("append")] {
+            let (line, keys, typed) = into(Holder::Other, state);
+            assert!(line.is_ok());
+            assert_eq!((keys, typed), (vec![], 1), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn only_text_fields_and_pages_count_as_fields() {
+        let kinds = [50003, 50004, 50030, 50007, 50008, 50023, 50024, 50029, 50000, 50026].map(|kind| Holder::of(kind, false));
+        assert_eq!(kinds[..3], [Holder::Field; 3]);
+        assert_eq!(kinds[3..7], [Holder::Row; 4]);
+        assert_eq!(kinds[7..], [Holder::Other; 3]);
+        assert_eq!([50026, 50007, 50029].map(|kind| Holder::of(kind, true)), [Holder::Field, Holder::Row, Holder::Other]);
     }
 
     #[test]
@@ -389,7 +458,7 @@ mod tests {
             *field.borrow_mut() = (format!("{typed}/results?old+search"), true);
             Ok(typed.len())
         };
-        let line = type_verified("https://site.test", None, false, 1, &mut None, &|| false, &mut keys, &mut read, &mut send).unwrap();
+        let line = type_verified("https://site.test", None, false, Holder::Field, 1, &mut None, &|| false, &mut keys, &mut read, &mut send).unwrap();
         assert_eq!(field.borrow().0, "https://site.test");
         assert!(line.contains("read back and correct"), "{line}");
     }

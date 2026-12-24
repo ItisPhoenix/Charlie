@@ -560,12 +560,15 @@ fn send_travel_move(nx: u32, ny: u32) -> Result<(), String> {
     Clicking::send_mouse(backend(), nx, ny, None, false)
 }
 
+/// Closer than this the cursor is already on the target.
+const AT_TARGET: i32 = 4;
+
 /// In Hands on mode, rides the real cursor along the comet's flight to a target pixel before the
 /// press. Every move is Charlie's own input: marked in `dwExtraInfo` and recorded as placed, so the
 /// mouse take-back ignores it and still stops on the user's own movement.
 pub(crate) fn travel_cursor_to(px: i32, py: i32, stop: &dyn Fn() -> bool) -> Result<(), String> {
     let Some(from) = cursor_position() else { return Ok(()) };
-    if !super::take_back::moved(from, (px, py)) {
+    if (from.0 - px).abs() <= AT_TARGET && (from.1 - py).abs() <= AT_TARGET {
         return Ok(());
     }
     let Some(vs) = virtual_screen() else { return Ok(()) };
@@ -811,6 +814,36 @@ pub(crate) fn release_held_inputs() {
         })
         .collect();
     Clicking::release_controls(backend(), &controls);
+}
+
+/// Runs `press` while ctrl, shift or alt is down, and lets go afterwards whatever happened.
+pub(crate) fn holding(keys: &[String], press: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    struct LetGo;
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            release_held_inputs();
+        }
+    }
+    let vks = drag_modifier_vks(keys).ok_or("hold accepts distinct ctrl, alt or shift")?;
+    if vks.is_empty() {
+        return press();
+    }
+    let _let_go = LetGo;
+    vks.iter().for_each(|vk| crate::lock_recovering(&HELD_GLOBAL).press_key(*vk));
+    use crate::platform::traits::{backend, Clicking};
+    Clicking::hold_keys(backend(), &vks)?;
+    press()
+}
+
+#[cfg(windows)]
+pub(crate) fn hold_keys_windows(vks: &[u16]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT};
+    let downs: Vec<INPUT> = vks
+        .iter()
+        .map(|vk| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: *vk, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 } } })
+        .collect();
+    let sent = unsafe { SendInput(downs.len() as u32, downs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == downs.len() { Ok(()) } else { Err("the key to hold was not sent".into()) }
 }
 
 #[cfg(windows)]

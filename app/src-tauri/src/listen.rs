@@ -1,5 +1,7 @@
 //! Pure listening state: listening style, wake gate, voice stop/go on and hands-on pause, plus the persisted Stop/Start lifecycle.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
@@ -83,24 +85,34 @@ pub fn listening_start(window: tauri::WebviewWindow, app: AppHandle) -> Result<(
 
 #[derive(Debug, Default)]
 pub(crate) struct WakeGate {
-    open: bool,
+    open_until: Option<Instant>,
 }
+
+/// How long the ears stay open after the name or the last word that followed it.
+const OPEN_FOR: Duration = Duration::from_secs(15);
 
 impl WakeGate {
     pub(crate) fn new() -> Self {
-        Self { open: false }
+        Self { open_until: None }
     }
 
-    pub(crate) fn on_wake(&mut self) {
-        self.open = true;
+    pub(crate) fn on_wake(&mut self, now: Instant) {
+        self.open_until = Some(now + OPEN_FOR);
+    }
+
+    /// The conversation goes on; it never opens a closed gate.
+    pub(crate) fn heard(&mut self, now: Instant) {
+        if self.allows_audio(now) {
+            self.on_wake(now);
+        }
     }
 
     pub(crate) fn end_turn(&mut self) {
-        self.open = false;
+        self.open_until = None;
     }
 
-    pub(crate) fn allows_audio(&self) -> bool {
-        self.open
+    pub(crate) fn allows_audio(&self, now: Instant) -> bool {
+        self.open_until.is_some_and(|until| now < until)
     }
 }
 
@@ -214,12 +226,27 @@ mod tests {
 
     #[test]
     fn wake_gates_live_audio_until_keyword() {
+        let now = Instant::now();
         let mut gate = WakeGate::new();
-        assert!(!gate.allows_audio());
-        gate.on_wake();
-        assert!(gate.allows_audio());
+        assert!(!gate.allows_audio(now));
+        gate.on_wake(now);
+        assert!(gate.allows_audio(now));
         gate.end_turn();
-        assert!(!gate.allows_audio());
+        assert!(!gate.allows_audio(now));
+    }
+
+    #[test]
+    fn a_name_nobody_followed_up_stops_listening() {
+        let start = Instant::now();
+        let mut gate = WakeGate::new();
+        gate.heard(start);
+        assert!(!gate.allows_audio(start), "other voices never open it");
+        gate.on_wake(start);
+        gate.heard(start + OPEN_FOR / 2);
+        assert!(gate.allows_audio(start + OPEN_FOR), "a long question keeps it open");
+        assert!(!gate.allows_audio(start + OPEN_FOR * 2), "silence closes it");
+        gate.heard(start + OPEN_FOR * 2);
+        assert!(!gate.allows_audio(start + OPEN_FOR * 2), "a later voice does not open it again");
     }
 
     #[test]

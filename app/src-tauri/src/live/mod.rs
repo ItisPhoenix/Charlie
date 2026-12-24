@@ -1,7 +1,9 @@
 //! Realtime mode: a warm Gemini Live session with streamed hold-to-talk audio, held captions and marks, barge-in and task delegation to the Brain.
 
 mod playback;
+mod repeats;
 mod continuous;
+mod cut_off;
 mod early;
 mod early_lane;
 mod guards;
@@ -45,7 +47,9 @@ pub(crate) fn settings_revision() -> u64 {
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
-pub(crate) const PROMPT: &str = include_str!("prompt.md");
+pub(crate) const PROMPT: &str = concat!(include_str!("../persona/soul.md"), "\n", include_str!("prompt.md"));
+#[cfg(test)]
+pub(crate) use setup::{PROMPT_TALKER, PROMPT_WORKER};
 /// Longest silence from Live before the question is given up.
 const QUIET_LIMIT: Duration = Duration::from_secs(30);
 /// Longest wait for the connection to open.
@@ -65,11 +69,15 @@ const ITEMS_WAIT: Duration = Duration::from_millis(1500);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(crate) use continuous::{clear_pause, continuous_active, focus_continuous, hush_continuous, interrupt_continuous, live_ready, note_continuous, note_silent, pause_continuous, stop_listening};
+pub(crate) use continuous::{at_work, clear_pause, continuous_active, focus_continuous, hush_continuous, interrupt_continuous, live_ready, note_continuous, note_silent, pause_continuous, stop_listening};
 
 /// Whether the hands-free Live microphone or screen sharing is paused for capability context.
 pub(crate) fn mic_paused() -> bool {
     continuous::mic_paused()
+}
+
+pub(crate) fn log_quiet(quiet: bool) {
+    guards::log_live("quiet", if quiet { "full_screen" } else { "over" });
 }
 
 pub(crate) fn screen_paused() -> bool {
@@ -321,9 +329,10 @@ struct Warm {
     resumed: bool,
 }
 
-/// Pure: Gemini's refusal of a session-resumption handle it no longer holds.
+/// Pure: Gemini's refusal of a session-resumption handle: it no longer holds the session, or still counts the broken connection as open.
 pub(super) fn stale_resumption(error: &str) -> bool {
-    error.contains("(1008)") && error.to_ascii_lowercase().contains("not found")
+    let lower = error.to_ascii_lowercase();
+    lower.contains("(1008)") && ["not found", "already connected"].iter().any(|refusal| lower.contains(refusal))
 }
 
 /// Pure: whether a setup failure names the NON_BLOCKING tool declarations or behavior field.
@@ -1452,10 +1461,7 @@ mod tests {
         assert!(!PROMPT.contains("draw3d"));
         assert!(!PROMPT.contains("Live UI kit"));
         assert!(PROMPT.contains("click that exact point"));
-        assert!(PROMPT.contains("Don't bring up being an AI"), "Charlie talks like an assistant, not about being a model");
-        assert!(PROMPT.contains("If they sincerely ask what you are"), "a sincere question still gets an honest answer");
         assert!(PROMPT.contains("save the takeaway with assist learn"), "corrections become lessons");
-        assert!(PROMPT.contains("never say you are \"just a language model\""), "refusals stay in Charlie's own voice");
         assert!(PROMPT.contains("use the page's own search box, filters, tabs and sort buttons"), "sites are searched and filtered on the page, not through the address bar");
         assert!(PROMPT.contains("then answer that same question from the new screen"), "an act toward a question ends in the answer");
         assert!(PROMPT.contains("innermost thing the user is looking at"), "close it means the picture or dialog, not the window");

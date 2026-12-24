@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use super::Line;
 use crate::act::ActResult;
 
-pub(super) const PROMPT: &str = include_str!("prompt_local.md");
+pub(super) const PROMPT: &str = concat!(include_str!("../persona/soul.md"), "\n", include_str!("prompt_local.md"));
 /// Local models send one step per round, so they get more rounds than a brain that sends up to ten steps at once.
 const ROUNDS: usize = 12;
 /// The same call sent this many times in a row is a loop, not progress.

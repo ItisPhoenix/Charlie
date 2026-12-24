@@ -202,6 +202,7 @@ fn live_task_panic_clears_handle() {
         activity: Arc::new(Activity::default()),
         focus,
         note,
+        wake_gate: Arc::new(StdMutex::new(WakeGate::new())),
     });
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _end = SessionEnd { session, ready: ready.clone(), app: None };
@@ -240,6 +241,7 @@ fn stop_marks_the_live_handle_and_clears_it() {
         activity: Arc::new(Activity::default()),
         focus,
         note,
+        wake_gate: Arc::new(StdMutex::new(WakeGate::new())),
     });
     assert!(stop_handle(), "the live session handle is removed");
     assert!(stop.load(Ordering::Acquire), "the live session receives the stop signal");
@@ -281,6 +283,7 @@ fn hush_continuous_sets_hush_without_interrupt() {
         activity: Arc::new(Activity::default()),
         focus,
         note,
+        wake_gate: Arc::new(StdMutex::new(WakeGate::new())),
     });
     hush_continuous();
     assert!(hush.load(Ordering::Acquire));
@@ -502,14 +505,15 @@ fn screen_on_ask_sends_no_periodic_frames() {
 
 #[test]
 fn wake_style_streams_only_after_wake_gate_opens() {
+    let now = Instant::now();
     let mut gate = WakeGate::new();
-    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
-    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Always, gate.allows_audio()));
-    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Hold, gate.allows_audio()));
-    gate.on_wake();
-    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio(now)));
+    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Always, gate.allows_audio(now)));
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Hold, gate.allows_audio(now)));
+    gate.on_wake(now);
+    assert!(crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio(now)));
     gate.end_turn();
-    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio()));
+    assert!(!crate::live::guards::mic_chunk_allowed(ListenStyle::Wake, gate.allows_audio(now)));
 }
 
 #[test]
@@ -605,6 +609,9 @@ fn speech_allowed_keeps_warnings_and_conversational_turns_audible() {
     assert!(speech_allowed("click Save, is it ready?", false));
     assert!(!speech_allowed("open notepad", false));
     assert!(!speech_allowed("click Save", false));
+    for go_on in ["Continue.", "Go on.", "Carry on with what you were saying.", "Keep going."] {
+        assert!(speech_allowed(go_on, false), "{go_on}");
+    }
 }
 
 #[test]
@@ -781,6 +788,25 @@ fn typing_a_reference_is_left_to_gemini() {
 }
 
 #[test]
+fn typing_that_names_a_place_or_describes_the_words_is_left_to_gemini() {
+    for spoken in [
+        "type in the chat to check the logs",
+        "type on the page that I am late",
+        "type to him that I am late",
+        "type there hello",
+        "type a short message about the meeting",
+        "type something nice",
+        "type hello in the chat",
+        "type good morning on that page",
+    ] {
+        assert!(fast_spoken_steps(spoken, true).is_empty(), "{spoken}");
+    }
+    for literal in ["hello world", "see you at nine", "intro notes", "on"] {
+        assert_eq!(fast_spoken_steps(&format!("type {literal}"), true), vec![json!({ "action": "type", "text": literal })]);
+    }
+}
+
+#[test]
 fn a_quota_refusal_waits_a_minute_and_ten_only_when_refused_again_at_once() {
     let config = (1, "gemini-4-live".to_string(), LiveOptions::default(), ListenStyle::Always);
     let refused = "You exceeded your current quota".to_string();
@@ -826,6 +852,7 @@ fn a_forgotten_resumption_handle_opens_fresh() {
     assert!(crate::live::stale_resumption("Gemini Live refused (1008): Requested entity was not found."));
     assert!(crate::live::stale_resumption("Gemini Live refused (1008): REQUESTED ENTITY WAS NOT FOUND"));
     assert!(crate::live::stale_resumption("setup error: (1008) session handle not found"));
+    assert!(crate::live::stale_resumption("Gemini Live refused (1008): The session is already connected to an existing client"), "a connection that broke may still count as open there");
     assert!(!crate::live::stale_resumption("Gemini Live refused (1011): You exceeded your current quota"));
     assert!(!crate::live::stale_resumption("Gemini Live refused (1008): policy violation"), "1008 without not-found is not stale");
     assert!(!crate::live::stale_resumption("Gemini Live refused (1007): entity was not found"), "another code is not stale");
@@ -1022,8 +1049,8 @@ fn replay(plan: Vec<(u64, usize)>, clips: usize, length: Duration, result: impl 
                 log.acts.push((t0.elapsed(), goal, call["args"]["steps"].clone()));
                 route(board.act_result(false, &super::worker::summarize_act_did(&call["args"]["steps"], &report), Instant::now()), &mut to_worker);
                 to_worker.push_back(picture.clone());
-                if context >= super::worker::FULL_SESSION_TOKENS && board.ongoing() {
-                    // Like the app: a full session hands ongoing work over to a clean one.
+                if context >= super::worker::FULL_SESSION_TOKENS {
+                    // Like the app: a full session hands the work over to a clean one.
                     context = 0;
                     seen.clear();
                     let _ = super::worker::only_changes(&mut seen, &report);
@@ -1238,6 +1265,78 @@ fn a_change_of_mind_drops_the_request_it_replaces() {
     let late = log.acts.iter().filter(|(when, goal, _)| *when > home.0 + Duration::from_secs(1) && goal.to_lowercase().contains("live stream")).count();
     assert_eq!(late, 0, "the replaced request never runs: {:?}", log.acts);
     assert!(log.acts.iter().any(|(_, goal, _)| goal.to_lowercase().contains("picture")), "the last request runs");
+}
+
+/// Cuts real replies in the middle, compares the place found with what this PC hears in the sound played, and asks to go on.
+#[test]
+#[ignore = "needs the saved Gemini key, the network and the speech model"]
+fn a_cut_reply_goes_on_from_the_same_word() {
+    use futures_util::{SinkExt, StreamExt};
+    let sealed = std::fs::read(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.charlie.app").join("live.key")).unwrap();
+    let key = String::from_utf8(crate::platform::keystore::dpapi_unprotect(&sealed).unwrap()).unwrap();
+    let cases = [
+        ("Explain in six sentences how a refrigerator keeps food cold.", 4_000, &["Continue."][..]),
+        ("Tell me a story about a lighthouse, eight sentences long.", 7_500, &["Go on."]),
+        ("Explain in six sentences why the sky is blue.", 6_000, &["Sorry, carry on with what you were saying."]),
+        ("Explain in six sentences how a sailing boat moves against the wind.", 5_000, &["What is two plus two?", "Okay, continue."]),
+    ];
+    crate::voice::transcribe_samples(&vec![0.0; 4_800]).unwrap();
+    let ran = |(ask, cut_ms, next): (&'static str, u64, &'static [&'static str])| {
+        let key = key.clone();
+        async move {
+            let (mut out, mut input) = replay_open(&key, setup::Role::Talker).await.split();
+            out.send(Message::Text(json!({ "realtimeInput": { "text": ask } }).to_string().into())).await.unwrap();
+            let (mut speech, mut sound, mut begun, mut rest) = (cut_off::Speech::default(), Vec::new(), None::<Instant>, None::<String>);
+            let mut lines = vec![format!("\n{ask}")];
+            let (sent, mut next) = (Instant::now(), next.iter());
+            while sent.elapsed() < Duration::from_secs(45) {
+                let played = begun.map_or(0, |at| at.elapsed().as_millis() as u64);
+                if rest.is_none() && played >= cut_ms {
+                    let samples = cut_ms * u64::from(playback::RATE) / 1000;
+                    let heard: Vec<u8> = sound.iter().copied().take(samples as usize * 2).collect();
+                    let floats: Vec<f32> = heard.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+                    let text = crate::voice::transcribe_samples(&(0..floats.len() * 2 / 3).map(|i| floats[i * 3 / 2]).collect::<Vec<_>>());
+                    let note = speech.cut(samples).unwrap_or_else(|| "nothing left".into());
+                    lines.push(format!("  sound there {} ms\n  heard by this PC: {text:?}\n  note: {note}", sound.len() / 48));
+                    out.send(Message::Text(context_note(&note).to_string().into())).await.unwrap();
+                    let ask = next.next().unwrap();
+                    lines.push(format!("  asked {ask:?}"));
+                    out.send(Message::Text(json!({ "realtimeInput": { "text": ask } }).to_string().into())).await.unwrap();
+                    rest = Some(String::new());
+                }
+                let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(50), input.next()).await else { continue };
+                let Some(frame) = frame_of(message.unwrap()).unwrap() else { continue };
+                if !frame["toolCall"].is_null() { lines.push(format!("  called {}", frame["toolCall"])); }
+                let content = &frame["serverContent"];
+                for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                    if let Some(data) = part["inlineData"]["data"].as_str() {
+                        begun.get_or_insert_with(Instant::now);
+                        if rest.is_none() { sound.extend(base64::engine::general_purpose::STANDARD.decode(data).unwrap()); }
+                    }
+                }
+                if let Some(text) = content["outputTranscription"]["text"].as_str() {
+                    match rest.as_mut() {
+                        Some(rest) => rest.push_str(text),
+                        None => {
+                            speech.said(text, sound.len() as u64 / 2);
+                        }
+                    }
+                }
+                if content["interrupted"] == true { lines.push("  interrupted".into()); if let Some(rest) = rest.as_mut() { rest.clear(); } }
+                if content["turnComplete"] == true && rest.as_ref().is_some_and(|said| !said.is_empty()) {
+                    lines.push(format!("  said {:?}", rest.take().unwrap()));
+                    let Some(ask) = next.next() else { break };
+                    lines.push(format!("  asked {ask:?}"));
+                    out.send(Message::Text(json!({ "realtimeInput": { "text": ask } }).to_string().into())).await.unwrap();
+                    rest = Some(String::new());
+                }
+            }
+            lines.join("\n")
+        }
+    };
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        for result in futures_util::future::join_all(cases.map(ran)).await { println!("{result}"); }
+    });
 }
 
 /// Requests that need work on the screen, typed instead of spoken: each must call a tool, not only say so.

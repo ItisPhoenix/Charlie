@@ -53,10 +53,10 @@ pub(crate) fn overlay_labels(labels: impl Iterator<Item = String>) -> Vec<String
     labels.filter(|label| label.starts_with("overlay-")).collect()
 }
 
-/// Every Charlie window that must stay out of screen captures: overlays, the notch/island, onboarding and the floating Live pill.
+/// Every Charlie window that must stay out of screen captures: overlays, the notch/island and the floating Live pill.
 pub(crate) fn protected_capture_labels(labels: impl Iterator<Item = String>) -> Vec<String> {
     labels
-        .filter(|label| label.starts_with("overlay-") || label == "island" || label == "onboarding" || label == "livepill")
+        .filter(|label| label.starts_with("overlay-") || label == "island" || label == "livepill")
         .collect()
 }
 
@@ -2211,8 +2211,8 @@ mod tests {
         let labels = ["island", "overlay", "overlay-0", "overlay-1", "overlayed"].into_iter().map(str::to_string);
         assert_eq!(overlay_labels(labels), vec!["overlay-0".to_string(), "overlay-1".to_string()]);
         assert!(overlay_labels(["overlay", "island"].into_iter().map(str::to_string)).is_empty());
-        let protected = ["island", "overlay-0", "onboarding", "charlie", "overlayed", "livepill"].into_iter().map(str::to_string);
-        assert_eq!(protected_capture_labels(protected), vec!["island".to_string(), "overlay-0".to_string(), "onboarding".to_string(), "livepill".to_string()]);
+        let protected = ["island", "overlay-0", "charlie", "overlayed", "livepill"].into_iter().map(str::to_string);
+        assert_eq!(protected_capture_labels(protected), vec!["island".to_string(), "overlay-0".to_string(), "livepill".to_string()]);
     }
 
     #[test]

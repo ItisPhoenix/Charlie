@@ -21,6 +21,7 @@ export type NotchState =
   | { kind: "speak"; caption: string; output?: string; audio_output?: string }
   | { kind: "act"; caption: string; sub?: string; progress?: string; step?: number; total?: number; output?: string; audio_output?: string }
   | { kind: "hand"; caption: string; resume?: boolean; collapsed?: boolean }
+  | { kind: "ask"; caption: string }
   | { kind: "paused"; caption?: string }
   | { kind: "reconnecting"; seconds?: number; caption?: string };
 /** A state as an overlay sends it, with the overlay's label so a late "idle" from a monitor that lost the turn is ignored. */
@@ -53,9 +54,9 @@ export function notchWindowSize(shape: Size): Size {
   return { width: shape.width + SHOULDER * 2, height: shape.height };
 }
 
-/** The island's hit rect already covers its shoulders, so the window is exactly that rect. */
-export function islandWindowSize(rect: Size): Size {
-  return { width: rect.width, height: rect.height };
+/** The island's hit rect already covers its shoulders, so the window is exactly that rect; a hidden island keeps no window that takes clicks. */
+export function islandWindowSize(rect: Size | null): Size {
+  return rect ? { width: rect.width, height: rect.height } : { width: 1, height: 1 };
 }
 
 /** True when the payload is active always listening (Gemini Live or a local/wake loop). */
@@ -97,7 +98,7 @@ export function islandVisible(state: NotchState & { from?: string }, settingsOpe
 
 /** True when a speak/listen/status payload is accompanied by an audio output label. */
 export function outputLabel(state: NotchState): string | undefined {
-  return state.kind === "idle" || state.kind === "think" || state.kind === "hand" || state.kind === "paused" || state.kind === "reconnecting"
+  return state.kind === "idle" || state.kind === "think" || state.kind === "hand" || state.kind === "ask" || state.kind === "paused" || state.kind === "reconnecting"
     ? undefined
     : state.output ?? state.audio_output;
 }
@@ -117,6 +118,8 @@ export function pillWidth(state: NotchState, captions: Place, _live = false): nu
       return 290;
     case "paused":
       return PAUSED_SIZE.width;
+    case "ask":
+      return HAND_SIZE.width;
     case "hand":
       return state.collapsed ? HAND_COLLAPSED_SIZE.width : HAND_SIZE.width;
     case "listen":
@@ -187,6 +190,11 @@ export const PAUSED_MS = 3000;
 export function handClick(state: NotchState): "resume" | "dismiss" | null {
   if (state.kind !== "hand") return null;
   return state.resume ? "resume" : "dismiss";
+}
+
+/** Whether an open question stays on the pill: listening and speech go on around it, and only a new act, a hand-back or its end replaces it. */
+export function questionStays(state: NotchState, next: NotchState["kind"]): boolean {
+  return state.kind === "ask" && next !== "ask" && next !== "act" && next !== "hand";
 }
 
 /** How long a hand-back or paused state shows before timing out; collapsed hard stops stay until dismissed. */
@@ -276,6 +284,9 @@ export const SETTINGS_SIZE: Size = {
   width: SETTINGS_PANEL.width + SETTINGS_SHADOW_PAD.x * 2,
   height: SETTINGS_PANEL.height + SETTINGS_SHADOW_PAD.bottom,
 };
+
+/** The welcome hangs from the notch like Settings, narrower. */
+export const WELCOME_PANEL: Size = { width: 560, height: 620 };
 
 /** Settings stays open when focus leaves; only Esc, the close X or the fold button dismiss it. */
 type SettingsTrigger = "esc" | "x" | "fold" | "blur";

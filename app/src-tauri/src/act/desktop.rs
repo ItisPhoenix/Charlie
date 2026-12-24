@@ -101,6 +101,9 @@ use primitives::*;
     pub app: Option<String>,
     #[serde(default)]
     pub window: Option<String>,
+    /// Set by the model on a step the user is asked about first: "pay", "delete" or "send".
+    #[serde(default)]
+    pub asks: Option<String>,
     /// Arguments object for local tool steps (`assist`, `system`).
     #[serde(default)]
     pub args: Option<Value>,
@@ -166,6 +169,8 @@ struct Snapshot {
     /// The window the list was read from; keyboard and id steps act only while it is in front.
     window: isize,
     elements: Vec<Element>,
+    /// What was on the screen too but did not fit in the list. Only a name can reach it.
+    unlisted: Vec<Element>,
     generation: u64,
     focused: String,
     foreground: isize,
@@ -230,6 +235,7 @@ fn snapshot_with(key: String, window: isize, page: u32, elements: Vec<Element>) 
         key,
         window,
         elements,
+        unlisted: Vec::new(),
         generation: next_snapshot_generation(),
         focused: focused_descriptor(),
         foreground: foreground(),
@@ -501,7 +507,21 @@ fn check_ground_point_name(expected_name: &str, point_role: &str, point_name: &s
     Ok(())
 }
 
-/// Physical pixel snap radius for checked clicks carrying both `name` and `(x, y)` (matches Open Skydive).
+/// Pure: a click on a spot that was described must not press a control with quite another name.
+fn check_described_point(description: &str, point_role: &str, point_name: &str) -> Result<(), String> {
+    let words = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() > 2).map(str::to_lowercase).collect() };
+    let (described, found) = (words(description), words(point_name));
+    let comparable = !described.is_empty() && point_name.is_ascii() == description.is_ascii() && !found.is_empty();
+    let control = CLICKABLE.iter().any(|candidate| point_role.eq_ignore_ascii_case(candidate));
+    if !control || !comparable || described.iter().any(|word| found.contains(word)) {
+        return Ok(());
+    }
+    Err(format!(
+        "aim_missed: expected \"{description}\" at that spot, but {point_role} \"{point_name}\" is there, so it was not pressed; click it by its name if it is the right one, otherwise look for another way"
+    ))
+}
+
+/// Physical pixel snap radius for checked clicks carrying both `name` and `(x, y)`.
 const AIM_SNAP_PX: i64 = 160;
 
 /// Pure: check a model's aim point against a target name in the current snapshot.
@@ -669,9 +689,22 @@ fn action_ignores_geometry(step: &Step) -> bool {
     }
 }
 
+/// Pure: the name in a list line given whole, such as `tab "Notes"`.
+fn name_after_role(given: &str) -> Option<&str> {
+    let (role, rest) = given.trim().split_once(" \"")?;
+    let name = rest.strip_suffix('"')?;
+    (CLICKABLE.contains(&role) || matches!(role, "edit" | "text" | "document" | "group" | "image")).then_some(name)
+}
+
 /// Pure: normalizes step geometry before validation. Models often send `at: {x, y}` outside track,
 /// or attach stray x/y/w/h to steps that do not use them.
 pub(crate) fn lift_point(mut step: Step) -> Step {
+    if matches!(step.action.as_str(), "keyboard_press" | "key_press" | "press_key" | "hotkey" | "shortcut") && !step.keys.is_empty() {
+        step.action = "key".into();
+    }
+    if let Some(name) = step.name.as_deref().and_then(name_after_role) {
+        step.name = Some(name.to_string());
+    }
     if step.action != "track" && step.x.is_none() && step.y.is_none() {
         if let Some(At { x: Some(x), y: Some(y) }) = step.at {
             step.x = Some(x);
@@ -810,6 +843,9 @@ pub(crate) fn validate(step: &Step) -> Result<(), String> {
         // An id alone can point at a different item (often a browser tab) once the page changes; its name catches that.
         "click" | "double_click" | "right_click" | "type" if step.id.is_some() && step.name.as_deref().is_none_or(|name| name.trim().is_empty()) => {
             Err("an id needs its name too: send the item's name with its id".into())
+        }
+        "click" | "double_click" | "right_click" if super::input::drag_modifier_vks(&step.keys).is_none() => {
+            Err("keys on a click are held while it is pressed: ctrl, shift or alt".into())
         }
         "click" | "double_click" | "right_click" if target => Ok(()),
         "click" | "double_click" | "right_click" => Err(format!("{} needs id, name, or x and y", step.action)),
@@ -1097,6 +1133,10 @@ pub(crate) fn run_reporting_traced(
         }
     }
     let watch = UiaEventWatch::start();
+    // Aiming and typing need a list; reading one now is faster than sending the model back to look.
+    if crate::lock_recovering(&LAST).is_none() && steps.iter().any(|step| step.id.is_some() || step.name.is_some() || matches!(step.action.as_str(), "key" | "press" | "type")) {
+        refresh_snapshot_for_wait();
+    }
     // The reaction after a screen watch passes the safety gate before the watch starts, so it fires the moment
     // the screen changes; `watched` is when the last watch returned.
     let mut armed: Option<(usize, Result<(), String>)> = None;
@@ -1218,6 +1258,7 @@ pub(crate) fn run_reporting_traced(
         }
         match outcome {
             Ok(line) => {
+                *crate::lock_recovering(&STEP_DONE) = Some(Instant::now());
                 let line = with_step_ms(line, step_started, &mut trace);
                 on_step(&line);
                 report.push(line);
@@ -1262,7 +1303,13 @@ pub(crate) fn run_reporting_traced(
         return (Err("stopped".into()), trace);
     }
     if needs_look {
-        let settle = should_settle(navigated, trace.outcome);
+        let shortcut = ends_with_a_shortcut(steps);
+        if shortcut {
+            // Its effect often needs a moment, and a list or picture from before it makes the model do it again.
+            let started = Instant::now();
+            while started.elapsed() < SETTLE_CAP && !stop() && !watch.wait(SETTLE_SLICE) {}
+        }
+        let settle = should_settle(navigated, trace.outcome) || shortcut;
         // The closing read is timed as one extra trailing entry in step_ms, after the steps' own entries.
         let look_started = Instant::now();
         super::stages::begin_step();
@@ -1355,6 +1402,9 @@ fn auto_undo_changed_elsewhere(step: &Step, outcome: VerifyOutcome) -> &'static 
     }
 }
 
+/// Follows a press that is only known to have changed something: what it did is for the picture to say.
+const PRESSED_ELSEWHERE: &str = " It was pressed once and something else on the screen changed. See in the picture what it did, and do not press it again if that is what was wanted.";
+
 fn halted(stop: &dyn Fn() -> bool) -> bool {
     stop() || super::take_back::check().is_err()
 }
@@ -1442,6 +1492,7 @@ fn perform_verified(
         let label = if bg.name.trim().is_empty() { step_label(step) } else { bg.name.clone() };
         let pattern_outcome = match pattern_result {
             Ok((line, outcome)) if outcome.is_changed() => return Ok(line),
+            Ok((_, outcome)) if answered_after_all(outcome, watch, stop, trace) => VerifyOutcome::ChangedElsewhere,
             Ok((_, outcome)) => outcome,
             Err(error) if error == "stopped" => return Err(error),
             Err(_) => VerifyOutcome::NoChange,
@@ -1456,7 +1507,7 @@ fn perform_verified(
             true,
         );
         match decision {
-            super::StepDecision::Continue => return Ok(format!("click \"{}\".", label)),
+            super::StepDecision::Continue => return Ok(format!("click \"{label}\".{PRESSED_ELSEWHERE}")),
             super::StepDecision::RetryViaRealInput => {
                 if halted(stop) {
                     return Err("stopped".into());
@@ -1497,7 +1548,7 @@ fn perform_verified(
                         Err(format!("{message}{retry_undo}"))
                     }
                     super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{retry_undo}")),
-                    super::StepDecision::Continue => Ok(format!("{retry_line}{retry_undo}")),
+                    super::StepDecision::Continue => Ok(format!("{retry_line}{retry_undo}{PRESSED_ELSEWHERE}")),
                     _ => Err(format!(
                         "{} \"{label}\" did not work after two tries; stopping to ask.{retry_undo}",
                         step.action.replace('_', " ")
@@ -1585,6 +1636,8 @@ fn perform_verified(
     if verification_passed(step, outcome, listed_role) || (outcome != VerifyOutcome::TargetLost && plain_click_can_type(step, cached.as_ref())) {
         return Ok(format!("{line}{undo_note}"));
     }
+    let pressed = matches!(step.action.as_str(), "click" | "double_click" | "right_click");
+    let outcome = if pressed && answered_after_all(outcome, watch, stop, trace) { VerifyOutcome::ChangedElsewhere } else { outcome };
     let retry_bg = bg_target.filter(|bg| super::background::drive_click_eligible(step, bg, uia));
     let decision = super::failure_policy(
         crate::behavior::ControlMode::Drive,
@@ -1596,7 +1649,7 @@ fn perform_verified(
         retry_bg.is_some(),
     );
     match decision {
-        super::StepDecision::Continue => Ok(format!("{line}{undo_note}")),
+        super::StepDecision::Continue => Ok(format!("{line}{undo_note}{PRESSED_ELSEWHERE}")),
         super::StepDecision::RetryViaPattern => {
             let Some(bg) = retry_bg else {
                 return Err(format!(
@@ -1634,7 +1687,7 @@ fn perform_verified(
                     Err(format!("{message}{undo_note}"))
                 }
                 super::StepDecision::StopAndAsk { prompt } => Err(format!("{prompt}{undo_note}")),
-                super::StepDecision::Continue => Ok(format!("{retry_line}{undo_note}")),
+                super::StepDecision::Continue => Ok(format!("{retry_line}{undo_note}{PRESSED_ELSEWHERE}")),
                 _ => Err(format!(
                     "{} \"{label}\" did not work after two tries; stopping to ask.{undo_note}",
                     step.action.replace('_', " ")
@@ -1844,6 +1897,7 @@ fn verify_and_aim_before_press(step: &Step, target: &ResolvedTarget) -> Result<(
     }
     if target.source.is_none() && step.id.is_none() && step.name.is_none() {
         if let Some((point_role, point_name, point_rect)) = uia_point_info(target.point) {
+            check_described_point(step.target.as_deref().unwrap_or_default(), &point_role, &point_name)?;
             if is_small_snap_control(&point_role, &point_name, point_rect) {
                 return Ok(snap_plain_point(target.point, &point_role, &point_name, point_rect));
             }
@@ -2053,7 +2107,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
             } else {
                 super::input::MouseButton::Left
             };
-            super::input::mouse_click_pixels_button(px, py, button, step.action == "double_click")?;
+            super::input::holding(&step.keys, || super::input::mouse_click_pixels_button(px, py, button, step.action == "double_click"))?;
             if coordinate {
                 sync_snapshot_to_foreground(before, root);
             } else if step.id.is_some() {
@@ -2151,8 +2205,7 @@ fn perform_action(step: &Step, stop: &dyn Fn() -> bool) -> Result<String, String
                 foreground_center().ok_or("no window to scroll")?
             };
             let direction = step.direction.as_deref().unwrap_or("down");
-            // An aimed scroll is checked with the other aimed steps.
-            let before = (!verifiable_action(step)).then(capture_frame_probe).flatten();
+            let before = capture_frame_probe();
             let asked = step.amount.unwrap_or(5);
             scroll(px, py, direction, asked.clamp(1, MAX_NOTCHES))?;
             if step.id.is_some() {
@@ -2334,6 +2387,14 @@ fn phrase_matching_indices(elements: &[Element], name: &str, role: Option<&str>)
         })
         .map(|(index, _)| index)
         .collect()
+}
+
+/// Pure: several items with one name are one control when a single clickable one holds all the others, as a menu entry holds its label.
+fn is_one_control(elements: &[Element], matches: &[usize]) -> bool {
+    let mut controls = matches.iter().filter(|&&index| CLICKABLE.iter().any(|role| elements[index].role.eq_ignore_ascii_case(role)));
+    let (Some(&control), None) = (controls.next(), controls.next()) else { return false };
+    let middle = |(left, top, right, bottom): (i32, i32, i32, i32)| ((left + right) / 2, (top + bottom) / 2);
+    matches.iter().all(|&index| point_inside_rect(middle(elements[index].rect), elements[control].rect))
 }
 
 /// Named targets match one current UI Automation element exactly (case-insensitive) on the front window.
@@ -2555,6 +2616,65 @@ fn uia_verified(step: &Step, before: &StepSignals, after: &StepSignals, target: 
     }
     let target_name = target.or(before.target_name.as_deref()).or(after.target_name.as_deref()).unwrap_or("").trim();
     !uia_evidence(step, before, after, target_name, event_target).is_empty()
+}
+
+/// Pure: whether the last thing a plan did was a shortcut, whose effect nothing has checked yet.
+fn ends_with_a_shortcut(steps: &[Step]) -> bool {
+    steps.last().is_some_and(|step| step.action == "key")
+}
+
+/// Pure: whether a listed control or text is gone or reads differently now.
+fn words_changed(listed: &[Element], now: &[Element]) -> bool {
+    listed.iter().filter(|item| item.source == ItemSource::Uia).any(|item| !now.iter().any(|other| other.role == item.role && other.name == item.name))
+}
+
+/// How long a press that seems to have done nothing gets before it is pressed again.
+const LATE_ANSWER: Duration = Duration::from_millis(250);
+
+/// Whether a press that showed no change did arrive: the change came late, or is one the coarse picture check cannot see,
+/// such as a single digit. Asked only before a second press, so a press that worked at once is never slowed down.
+fn answered_after_all(outcome: VerifyOutcome, watch: &UiaEventWatch, stop: &dyn Fn() -> bool, trace: &mut RunTrace) -> bool {
+    if outcome != VerifyOutcome::NoChange {
+        return false;
+    }
+    let changed = || {
+        let listed = crate::lock_recovering(&LAST).as_ref().map(|last| (last.window, last.elements.clone()));
+        let here = front_window().map_or(0, |window| window as isize);
+        listed.is_some_and(|(window, items)| window != here || read_front_window().is_ok_and(|(_, _, now)| words_changed(&items, &now)))
+    };
+    let first = capture_frame_probe();
+    let mut arrived = changed();
+    if !arrived {
+        let started = Instant::now();
+        while started.elapsed() < LATE_ANSWER && !stop() {
+            watch.wait(SETTLE_SLICE);
+        }
+        arrived = frame_changed_box(first.as_ref(), capture_frame_probe().as_ref()).is_some() || changed();
+    }
+    if arrived {
+        trace.outcome = Some(VerifyOutcome::ChangedElsewhere);
+    }
+    arrived
+}
+
+/// Pure: reading order, row by row and from left to right.
+fn sort_for_reading(elements: &mut [Element]) {
+    let height = |e: &Element| (e.rect.3 - e.rect.1).max(1);
+    let middle = |e: &Element| (e.rect.1 + e.rect.3) / 2;
+    let holds = |outer: &Element, inner: &Element| (outer.rect.1..outer.rect.3).contains(&middle(inner));
+    elements.sort_by_key(|e| (e.rect.1, e.rect.0));
+    let mut start = 0;
+    for index in 1..=elements.len() {
+        // A page or a panel is no row: only things of about the same height stand beside each other.
+        let same_row = elements.get(index).is_some_and(|next| {
+            let first = &elements[start];
+            holds(first, next) && holds(next, first) && height(first).max(height(next)) <= 4 * height(first).min(height(next))
+        });
+        if !same_row {
+            elements[start..index].sort_by_key(|e| e.rect.0);
+            start = index;
+        }
+    }
 }
 
 fn should_settle(navigated: bool, outcome: Option<VerifyOutcome>) -> bool {
@@ -3202,9 +3322,43 @@ fn nearest_listed(elements: &[Element], matches: &[usize], id: usize) -> Option<
 
 /// Exact visible label matched against the current snapshot, with the local
 /// judge ranking snapshot items only when the exact name does not uniquely match.
+/// When the last step of a plan finished: what it opened may still be on its way.
+static STEP_DONE: Mutex<Option<Instant>> = Mutex::new(None);
+const STILL_OPENING: Duration = Duration::from_secs(2);
+/// A menu can take a second to show its entries.
+const NAME_WAIT: Duration = Duration::from_millis(1200);
+
+/// Pure: a name the list had no room for joins it with the next free number; the numbers already given stay.
+fn bring_in_unlisted(snapshot: &mut Snapshot, name: &str, role: Option<&str>) {
+    if !matching_element_indices(&snapshot.elements, name, role).is_empty() {
+        return;
+    }
+    for index in matching_element_indices(&snapshot.unlisted, name, role) {
+        let mut element = snapshot.unlisted[index].clone();
+        element.id = snapshot.elements.len() + 1;
+        snapshot.elements.push(element);
+    }
+}
+
+/// Right after a step, a name that is not in the list yet is looked for again before anything that only resembles it is taken.
+fn await_exact_name(name: &str, role: Option<&str>, just_acted: bool, read: impl Fn()) {
+    let started = Instant::now();
+    let missing = || {
+        crate::lock_recovering(&LAST).as_mut().is_some_and(|snapshot| {
+            bring_in_unlisted(snapshot, name, role);
+            matching_element_indices(&snapshot.elements, name, role).is_empty() && tolerant_prefix_match_indices(&snapshot.elements, name, role).is_empty()
+        })
+    };
+    while missing() && just_acted && started.elapsed() < NAME_WAIT && super::take_back::check().is_ok() {
+        read();
+    }
+}
+
 fn named_target(step: &Step) -> Result<(usize, Element), String> {
     let name = step.name.as_deref().unwrap_or_default().trim();
     let role = step.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
+    let just_acted = crate::lock_recovering(&STEP_DONE).is_some_and(|at| at.elapsed() < STILL_OPENING);
+    await_exact_name(name, role, just_acted, refresh_snapshot_for_wait);
     let snapshot = crate::lock_recovering(&LAST)
         .clone()
         .ok_or_else(|| format!("target_not_in_list: there is no element list yet to find \"{name}\"; look again before acting"))?;
@@ -3230,6 +3384,10 @@ fn named_target(step: &Step) -> Result<(usize, Element), String> {
                 },
             },
         },
+        many if is_one_control(elements, many) => {
+            let index = first_clickable(elements, many);
+            (index + 1, elements[index].clone())
+        }
         many => {
             // Asked for the same ambiguous name again instead of an id: take the top-most clickable one rather than loop.
             let key = format!("{}|{}", name.to_ascii_lowercase(), role.unwrap_or_default().to_ascii_lowercase());
@@ -3476,11 +3634,26 @@ pub(crate) fn screen_has_text(needle: &str) -> bool {
     }
     let last = crate::lock_recovering(&LAST);
     last.as_ref().is_some_and(|snapshot| {
-        snapshot.elements.iter().any(|element| {
+        snapshot.elements.iter().chain(&snapshot.unlisted).any(|element| {
             element.name.to_lowercase().contains(&needle)
                 || element.value.to_lowercase().contains(&needle)
                 || element.window_title.to_lowercase().contains(&needle)
         })
+    })
+}
+
+/// Words found only inside a longer text may have been there all along, such as "Folder" in "File folder": an item with exactly
+/// that name gets this long to show up first.
+const EXACT_NAME_WAIT: Duration = Duration::from_millis(600);
+
+/// Pure: whether a wait for words to appear is over.
+fn has_appeared(found: bool, exact: bool, waited: Duration) -> bool {
+    found && (exact || waited >= EXACT_NAME_WAIT)
+}
+
+fn screen_has_exact_name(name: &str) -> bool {
+    crate::lock_recovering(&LAST).as_ref().is_some_and(|snapshot| {
+        [&snapshot.elements, &snapshot.unlisted].into_iter().any(|elements| !matching_element_indices(elements, name, None).is_empty())
     })
 }
 
@@ -3614,7 +3787,8 @@ fn wait_for_text(text: &str, absent: bool, timeout_ms: u64, stop: &dyn Fn() -> b
         }
         let found = screen_has_text(text);
         stats.record(check_started.elapsed());
-        if found != absent {
+        let over = if absent { !found } else { has_appeared(found, screen_has_exact_name(text), started.elapsed()) };
+        if over {
             let elapsed = started.elapsed().as_millis();
             return Ok(if absent {
                 format!("Gone: \"{text}\" {}.", stats.note(elapsed))
@@ -3786,6 +3960,7 @@ fn type_verified_inner(
         refuse_command_line()?;
     }
     let password_focused = super::stops::password_focused_guard();
+    let holder = holder_once_ready(keyboard_holder, stop);
     let (pace, real_keys) = typing_pace(text, foreground_is_notepad());
     let mut send_keys = |keys: &[&str]| -> Result<(), String> {
         let owned: Vec<String> = keys.iter().map(|key| (*key).to_string()).collect();
@@ -3802,7 +3977,7 @@ fn type_verified_inner(
     let window = foreground();
     let field = text_cursor();
     let mut unseen = super::typing::unseen(window);
-    let typed = super::typing::type_verified(text, state, password_focused, window, &mut unseen, stop, &mut send_keys, &mut read, &mut send_text);
+    let typed = super::typing::type_verified(text, state, password_focused, holder, window, &mut unseen, stop, &mut send_keys, &mut read, &mut send_text);
     if typed.is_ok() && may_be_lost(text, field.as_ref(), focused_text().as_deref()) {
         super::typing::remember_unseen(None);
         return Err("no text field had the text cursor, so this text may have gone nowhere. Look: if it is not there, click the place it belongs and type it again".into());
@@ -3813,6 +3988,21 @@ fn type_verified_inner(
         Some(field) => format!("{line} Field: {} \"{}\".", field.role, clip(field.name.trim(), 80)),
         None => line,
     })
+}
+
+/// How long a name box gets to open in a list after the key that asked for it.
+const NAME_BOX_WAIT: Duration = Duration::from_millis(600);
+
+/// What has the keyboard, once a name box that is still opening in a list had its time.
+fn holder_once_ready(read: impl Fn() -> super::typing::Holder, stop: &dyn Fn() -> bool) -> super::typing::Holder {
+    let started = Instant::now();
+    loop {
+        let holder = read();
+        if holder != super::typing::Holder::Row || started.elapsed() >= NAME_BOX_WAIT || stop() {
+            return holder;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 /// Pure: long text sent while no text field had the keyboard, and nothing that has it now shows any text. Short text is left alone:
@@ -3951,6 +4141,12 @@ fn desktop_frame_arrived() -> bool {
 #[cfg(not(windows))]
 fn desktop_frame_arrived() -> bool {
     false
+}
+
+/// Waits up to the given time for the screen to do something: a new frame, or a focus or structure event.
+pub(super) fn screen_activity() -> impl FnMut(Duration) -> bool {
+    let watch = UiaEventWatch::start();
+    move |slice| watch.wait(slice) | desktop_frame_arrived()
 }
 
 /// Waits with no full window reads until no new desktop frame or UIA focus/structure event arrives for
@@ -4122,7 +4318,7 @@ fn look_settled_with(settle: bool, request: LookPage, watch: &UiaEventWatch, sto
         text.push('\n');
         text.push_str(&overview);
     }
-    let snapshot = snapshot_with(key, hwnd, rendered.page, rendered.elements);
+    let snapshot = Snapshot { unlisted: rendered.unlisted, ..snapshot_with(key, hwnd, rendered.page, rendered.elements) };
     let mut last = crate::lock_recovering(&LAST);
     if ITEMS_GEN.load(std::sync::atomic::Ordering::Acquire) == items_gen {
         *last = Some(snapshot);
@@ -4176,24 +4372,35 @@ pub(crate) fn start_items_read() -> ItemsRead {
         use crate::platform::traits::{backend, Seeing, SnapshotRequest};
         let snapshot = Seeing::snapshot(backend(), SnapshotRequest::front()).ok()?;
         let (hwnd, title, process, controls) = snapshot_parts(snapshot);
-        let cursor_controls = read_cursor_window(hwnd);
-        Some(FrontItems { hwnd, title, process, controls, cursor_controls })
+        let (mut on_top, cursor_controls) = read_other_windows(hwnd, &controls);
+        // An open menu comes first, so that a long window behind it cannot push it off the list.
+        on_top.extend(controls);
+        Some(FrontItems { hwnd, title, process, controls: on_top, cursor_controls })
     }))
 }
 
 #[cfg(windows)]
-fn read_cursor_window(front: isize) -> Vec<Element> {
-    cursor_position()
+fn read_other_windows(front: isize, controls: &[Element]) -> (Vec<Element>, Vec<Element>) {
+    let app = process_of(front);
+    let shown = desktop_focus::windows_from_top();
+    let windows = windows_on_top(controls, front, |x, y| desktop_focus::highest_at(&shown, x, y), |window| process_of(window) == app);
+    let read = |window: isize| read_window_for_platform(window).map(|(_, _, controls)| controls).unwrap_or_default();
+    let under_cursor = cursor_position()
         .and_then(|(x, y)| window_at_point(x, y))
-        .filter(|window| *window != 0 && *window != front)
-        .and_then(|window| read_window_for_platform(window).ok())
-        .map(|(_, _, controls)| controls)
-        .unwrap_or_default()
+        .filter(|window| *window != 0 && *window != front && !windows.contains(window));
+    (windows.iter().copied().flat_map(read).collect(), under_cursor.map(read).unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn process_of(window: isize) -> u32 {
+    let mut process = 0u32;
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(window as _, &mut process) };
+    process
 }
 
 #[cfg(not(windows))]
-fn read_cursor_window(_front: isize) -> Vec<Element> {
-    Vec::new()
+fn read_other_windows(_front: isize, _controls: &[Element]) -> (Vec<Element>, Vec<Element>) {
+    (Vec::new(), Vec::new())
 }
 
 #[cfg(windows)]
@@ -4225,7 +4432,8 @@ impl ItemsRead {
             }
             None => (0, String::new(), String::new(), Vec::new()),
         };
-        let controls = visible_controls(on_monitor(raw_controls, monitor), root_window_at_point);
+        let windows = desktop_focus::windows_from_top();
+        let controls = visible_controls(on_monitor(raw_controls, monitor), |x, y| desktop_focus::highest_at(&windows, x, y));
         // OCR is expensive; normal windows expose plenty through UI Automation already.
         let words = if controls.len() < 8 {
             frame.and_then(|frame| crate::platform::ocr::recognize_frame(frame).ok()).map(crate::platform::ocr::lines).unwrap_or_default()
@@ -4254,7 +4462,7 @@ impl ItemsRead {
         }
         let key = lesson_key(&process, controls.iter().chain(text.iter()));
         let rendered = render_items_page(&title, &process, hwnd, &controls, &text, &notes_for(&key), focus, last_target_rect(), ITEMS_RENDER_CHARS, MAX_ITEMS, 1);
-        let snapshot = snapshot_with(key, hwnd, rendered.page, rendered.elements);
+        let snapshot = Snapshot { unlisted: rendered.unlisted, ..snapshot_with(key, hwnd, rendered.page, rendered.elements) };
         Items { text: rendered.text, snapshot }
     }
 }
@@ -4377,6 +4585,7 @@ fn element_line(element: &Element, id: usize, front_window: isize) -> String {
 struct RenderedPage {
     text: String,
     elements: Vec<Element>,
+    unlisted: Vec<Element>,
     page: u32,
 }
 
@@ -4575,7 +4784,12 @@ fn render_items_page(
     } else if total > listed.len() {
         body.push_str(&format!("\n({} more elements not listed: scroll, or use a photo step)", total - listed.len()));
     }
-    RenderedPage { text: format!("{header}{body}{lessons}"), elements: listed, page: actual_page }
+    let left_out = |all: &[Element], picked: &[usize]| -> Vec<Element> {
+        all.iter().enumerate().filter(|(index, _)| picked.binary_search(index).is_err()).map(|(_, element)| element.clone()).collect()
+    };
+    let mut unlisted = left_out(controls, &picked_controls);
+    unlisted.extend(left_out(text, &picked_text));
+    RenderedPage { text: format!("{header}{body}{lessons}"), elements: listed, unlisted, page: actual_page }
 }
 
 /// Makes these items the list ids resolve against, and returns their text for the model.
@@ -4849,6 +5063,21 @@ fn on_monitor(elements: Vec<Element>, (mx, my, mw, mh): (i32, i32, u32, u32)) ->
             (mx as i64..right).contains(&cx) && (my as i64..bottom).contains(&cy)
         })
         .collect()
+}
+
+/// Pure: the app's own windows that lie over the one in front, such as an open menu. What stands in them is read from them,
+/// because everything else at that spot is hidden.
+fn windows_on_top(controls: &[Element], front: isize, top_window: impl Fn(i32, i32) -> Option<isize>, same_app: impl Fn(isize) -> bool) -> Vec<isize> {
+    let mut found: Vec<isize> = Vec::new();
+    for control in controls.iter().filter(|control| has_area(control.rect)) {
+        let (x, y) = centre(control.rect);
+        if let Some(window) = top_window(x, y).filter(|window| *window != 0 && *window != front && !found.contains(window)) {
+            if same_app(window) {
+                found.push(window);
+            }
+        }
+    }
+    found
 }
 
 /// Controls with a real rectangle whose centre is not covered by another window.
@@ -5793,7 +6022,7 @@ fn focus_browser_tab(_query: &str) -> Option<String> {
         }
         name_tab_close_buttons(&mut elements);
         // Reading order; the caller keeps the first page of items and says how many it left out.
-        elements.sort_by_key(|e| (e.rect.1 / 8, e.rect.0));
+        sort_for_reading(&mut elements);
         elements.dedup_by(|a, b| a.role == b.role && a.name == b.name && a.rect == b.rect);
         Ok((title, process, elements))
     }
@@ -5917,6 +6146,20 @@ fn focused_descriptor() -> String {
 }
 
 #[cfg(not(windows))] fn focus_element(_target: &super::background::ResolvedTarget) {}
+
+#[cfg(windows)] fn keyboard_holder() -> super::typing::Holder {
+    use windows::Win32::UI::Accessibility::*;
+    let read = || unsafe {
+        let element = automation().ok()?.GetFocusedElement().ok()?;
+        let shows_text = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok();
+        Some(super::typing::Holder::of(element.CurrentControlType().ok()?.0, shows_text))
+    };
+    read().unwrap_or(super::typing::Holder::Other)
+}
+
+#[cfg(not(windows))] fn keyboard_holder() -> super::typing::Holder {
+    super::typing::Holder::Field
+}
 
 #[cfg(not(windows))] fn focused_text() -> Option<String> {
     None
@@ -6691,7 +6934,7 @@ fn verifiable_action(step: &Step) -> bool {
     let aimed = step.id.is_some() || step.name.is_some() || step.x.is_some();
     match step.action.as_str() {
         "click" | "double_click" | "right_click" | "type" | "drag" => true,
-        "key" | "scroll" => aimed,
+        "key" => aimed,
         _ => false,
     }
 }

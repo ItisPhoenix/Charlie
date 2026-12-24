@@ -103,6 +103,10 @@ pub(crate) trait Clicking: Send + Sync {
         stop: &dyn Fn() -> bool,
     ) -> Result<usize, usize>;
     fn send_chord(&self, keys: &[String]) -> Result<(), String>;
+    /// Presses keys and leaves them down until `release_controls`.
+    fn hold_keys(&self, _vks: &[u16]) -> Result<(), String> {
+        Err("holding a key while clicking is not available on this platform".into())
+    }
     fn release_controls(&self, controls: &[HeldControl]);
 }
 

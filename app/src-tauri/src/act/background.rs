@@ -96,6 +96,7 @@ pub(crate) enum DriveTypeOutcome {
 /// For a tab or a radio button, being selected is the whole effect.
 pub(crate) fn drive_click_eligible(step: &Step, target: &ResolvedTarget, uia: &dyn Uia) -> bool {
     step.action == "click"
+        && step.keys.is_empty()
         && target.root != 0
         && !target.runtime_id.trim().is_empty()
         && !target.password
@@ -599,6 +600,8 @@ mod tests {
         assert!(!drive_click_eligible(&parse_step(json!({"action": "double_click", "id": 1})), &target, &fake));
         assert!(!drive_click_eligible(&parse_step(json!({"action": "right_click", "id": 1})), &target, &fake));
         assert!(!drive_click_eligible(&parse_step(json!({"action": "drag", "id": 1})), &target, &fake));
+
+        assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1, "keys": ["ctrl"]})), &target, &fake), "a held key needs the real mouse");
 
         let password = ResolvedTarget { password: true, ..target.clone() };
         assert!(!drive_click_eligible(&parse_step(json!({"action": "click", "id": 1})), &password, &fake));

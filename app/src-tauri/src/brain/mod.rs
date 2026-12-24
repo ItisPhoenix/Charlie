@@ -17,8 +17,8 @@ mod local_tools;
 pub mod providers;
 pub use cli::Provider;
 
-const PROMPT: &str = concat!(include_str!("prompt_core.md"), "\n\n", include_str!("prompt.md"));
-const PROMPT_COMPACT: &str = include_str!("prompt_compact.md");
+const PROMPT: &str = concat!(include_str!("../persona/soul.md"), "\n", include_str!("prompt_core.md"), "\n\n", include_str!("prompt.md"));
+const PROMPT_COMPACT: &str = concat!(include_str!("../persona/soul.md"), "\n", include_str!("prompt_compact.md"));
 const KEY_FILE: &str = "brain.key";
 const LIVE_KEY_FILE: &str = "live.key";
 const SETTINGS_FILE: &str = "brain.json";
@@ -441,6 +441,7 @@ pub(crate) fn reply_schema() -> Value {
             "id": { "type": "integer" }, "to_id": { "type": "integer" },
             "name": text, "to_name": text, "role": text, "text": text, "app": text, "window": text,
             "state": { "type": "string", "enum": states },
+            "asks": { "type": "string", "enum": ["pay", "delete", "send"] },
             "edge": { "type": "string", "enum": crate::act::desktop_windows_edges() },
             "from": { "type": "string", "enum": crate::act::desktop_windows_edges() },
             "percent": number,
@@ -1388,9 +1389,9 @@ where
     let progress = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
     let mut schema_available = compatible && sends_local_schema(&settings) && !schema_refused_before(&base, &settings.model);
     let memory = crate::memory::recall_context(input.text.as_deref()).await;
-    let lessons = crate::memory::lessons_block();
+    let about_user = crate::memory::about_user();
     let capabilities = crate::capabilities::describe(&crate::capabilities::gather());
-    let capabilities = if lessons.is_empty() { capabilities } else { format!("{capabilities}\n\n{lessons}") };
+    let capabilities = if about_user.is_empty() { capabilities } else { format!("{capabilities}\n\n{about_user}") };
     let skills = crate::learning::skills_for_current(input.text.as_deref());
     let goal = input.text.clone().unwrap_or_default();
     let (key, mut messages, mut spoken, mut acted) = (load_key(app), messages_for(&input, &memory, &capabilities, &skills, local_fast), 0, false);
@@ -1401,7 +1402,7 @@ where
             base: &base,
             model: &settings.model,
             key: key.clone(),
-            messages: messages_with(local_tools::PROMPT, &input, &memory, &lessons, &skills, true),
+            messages: messages_with(local_tools::PROMPT, &input, &memory, &about_user, &skills, true),
             goal: &goal,
             list: input.items.clone().unwrap_or_default(),
             pointer: pointer_model_configured(),
@@ -1805,7 +1806,7 @@ pub fn brain_save(
     pointer_url: Option<String>,
     pointer_model: Option<String>,
 ) -> Result<(), String> {
-    crate::require_window(&window, &["island", "onboarding"])?;
+    crate::require_window(&window, &["island"])?;
     let previous = load_settings(&app);
     let base_url = resolve_base_url(&previous.base_url, &base_url, brain_kind, provider)?;
     let pointer_url = match pointer_url {
@@ -2421,7 +2422,7 @@ mod tests {
                 assert!(prompt.contains(phrase), "prompt missing get-it-done rule: {phrase}");
             }
         }
-        assert!(PROMPT.starts_with(include_str!("prompt_core.md").trim()));
+        assert!(PROMPT.contains(include_str!("prompt_core.md").trim()));
         assert!(crate::live::PROMPT.contains("click that exact point"));
         let rule = "Prefer one plan with repeat/wait/track/sound so the local runner acts at full speed; only ask to see the screen again when you need to understand something new.";
         assert!(PROMPT.contains(rule), "brain prompt missing local primitives rule");
@@ -2431,6 +2432,24 @@ mod tests {
             assert!(crate::live::PROMPT.contains(action), "live prompt missing {action}");
         }
         assert!(crate::act::STATES.contains(&"color") && crate::act::STATES.contains(&"sound"));
+    }
+
+    #[test]
+    fn every_prompt_that_talks_has_the_same_personality_first() {
+        let soul = include_str!("../persona/soul.md");
+        for (name, prompt) in [
+            ("classic", PROMPT),
+            ("compact", PROMPT_COMPACT),
+            ("local tools", local_tools::PROMPT),
+            ("live", crate::live::PROMPT),
+            ("live talker", crate::live::PROMPT_TALKER),
+        ] {
+            assert!(prompt.starts_with(soul), "{name}");
+            for old in ["Don't bring up being an AI", "sharp, warm friend", "language model"] {
+                assert!(!prompt.contains(old), "{name} still says {old}");
+            }
+        }
+        assert!(!crate::live::PROMPT_WORKER.contains(soul), "the hands never talk, so they do not carry it on every turn");
     }
 
     #[test]

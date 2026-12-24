@@ -62,8 +62,7 @@ html[data-theme="light"][data-glass="true"] .pv-stage.pv-desk {
   box-shadow: var(--ink-pSh);
   overflow: hidden;
 }
-.pv-welcome-hang { width: 560px; margin: 40px auto 0; }
-.pv-welcome-shell { height: 700px; border-radius: 28px; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, .55); }
+.pv-welcome-hang { width: 560px; }
 
 .pv-notch-closed { display: flex; flex-direction: column; align-items: center; gap: 180px; }
 .pv-notch-closed p { margin: 0; font-size: 15px; color: var(--ink-deskFg); }

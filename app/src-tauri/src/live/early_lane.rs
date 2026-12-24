@@ -1,7 +1,7 @@
 //! Early acting lane: parses the running speech transcript into clear local steps and
 //! dispatches each completed clause once while the user keeps talking.
 
-use super::continuous::refers_back;
+use super::continuous::{describes_typing, refers_back};
 use super::speech::{self, NameMatch, StreamItem};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -126,7 +126,7 @@ fn spoken_step_for(
         }
         let value = rest.trim().trim_end_matches(['.', '!', '?']).trim();
         // "type it" or "type the answer" points back at the conversation: only Gemini knows what to type.
-        return (!value.is_empty() && !refers_back(value))
+        return (!value.is_empty() && !refers_back(value) && !describes_typing(value))
             .then(|| json!({ "action": "type", "text": value }));
     }
     if let Some(rest) = verb_rest(clause, &lower, "double click") {
@@ -340,6 +340,9 @@ fn stream_step_allowed(step: &Value) -> bool {
     )
     .is_some()
     {
+        return false;
+    }
+    if crate::confirm::asks(step.asks.as_deref(), &step.action, step.name.as_deref(), &step.keys).is_some() {
         return false;
     }
     if step

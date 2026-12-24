@@ -1,5 +1,23 @@
 # Release notes
 
+## 0.1.5
+
+- **Calls you by your name:** the new welcome opens in the notch, asks what Charlie should call you and ends with a real try. To see it again, choose Welcome tour in Settings → About.
+- **Files are safe while typing:** when Charlie cleared a field before typing while a list of files was in front, it could delete the files in it. It now clears only a text field.
+- **Fewer wrong clicks:** Charlie looks for things by their exact name, also in long lists and open menus, waits for a menu to open, and presses nothing when something else is in that spot.
+- **No double presses:** it presses once and checks. After three tries that change nothing it takes another way.
+- **Files:** it can select several items with Ctrl or Shift and drag them together.
+- **Asks when it matters:** what you ask for still runs at once. Charlie asks only before paying, deleting for good, or sending or deleting something you did not ask for. One switch in Settings → Control turns it off.
+- **Shows up when needed:** the comet appears while you talk or Charlie works, then leaves.
+- **Quiet in games and films:** in full screen Charlie answers only to its name or Ctrl+Alt, and hides its pill.
+- **Goes on where it stopped:** cut in while it talks, say "continue", and it carries on from the same word.
+- **Small mouse bumps no longer stop the work.** A real move or Esc still does.
+- **Does instead of only saying:** when Charlie says it did something, or cannot do it, without having tried, it is told to try.
+- **Learns from mistakes:** it remembers what failed for a task, and your newest correction counts at once.
+- **Long jobs use fewer tokens**, and long waits end as soon as the screen is ready.
+- **Hermes:** answers to long tasks arrive even after Charlie was restarted.
+- **One personality** in every mode.
+
 ## 0.1.4
 
 - **Sees the screen as it is now:** in Realtime mode Charlie could answer from an old picture of the screen. It now gets a new one each time you talk, and again when the screen changes while you talk.

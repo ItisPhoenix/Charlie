@@ -5,16 +5,21 @@ import { Group } from "../ink/Group";
 import { Note } from "../ink/Note";
 import { useSaved } from "../ink/saved";
 import { Segmented } from "../ink/Segmented";
+import { Toggle } from "../ink/Toggle";
 import { CONTROL_MODE_OPTIONS, controlModeNote } from "../settingsModel";
 
 export interface BehaviorView {
   mode: "drive" | "background";
   judge_enabled?: boolean;
+  ask_first?: boolean;
+  quiet_full_screen?: boolean;
 }
 
 const DEFAULTS: BehaviorView = {
   mode: "drive",
   judge_enabled: true,
+  ask_first: true,
+  quiet_full_screen: true,
 };
 
 export function ControlPage() {
@@ -48,6 +53,8 @@ export function ControlPage() {
     void invoke<BehaviorView>("behavior_save", {
       mode: next.mode,
       judgeEnabled: Boolean(next.judge_enabled),
+      askFirst: Boolean(next.ask_first),
+      quietFullScreen: Boolean(next.quiet_full_screen),
     }).then(
       (saved) => {
         setView({ ...next, ...saved });
@@ -67,6 +74,12 @@ export function ControlPage() {
       <Group title="How Charlie moves">
         <Segmented label="Mode" value={view.mode} options={CONTROL_MODE_OPTIONS} onChange={(next) => change({ mode: next as BehaviorView["mode"] })} wide />
         <Note>{controlModeNote(view.mode)}</Note>
+      </Group>
+      <Group title="Asking first">
+        <Toggle label="Ask before paying or deleting for good" hint="Also before sending or deleting something you didn't ask for." checked={Boolean(view.ask_first)} onChange={(next) => change({ ask_first: next })} />
+      </Group>
+      <Group title="Games and films">
+        <Toggle label="Quiet in full screen" hint="Charlie answers only to its name or Ctrl+Alt." checked={Boolean(view.quiet_full_screen)} onChange={(next) => change({ quiet_full_screen: next })} />
       </Group>
       <Group title="Never allowed">
         <Note>Charlie never closes apps by keyboard (Alt+F4, Ctrl+Q), locks or signs you out, shuts down, or runs destructive terminal commands. It stops at password, card and CAPTCHA fields and hands them to you.</Note>

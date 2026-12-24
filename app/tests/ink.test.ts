@@ -240,7 +240,7 @@ describe("Ink foundation", () => {
     const source = read("src/notch/notch.ts");
     expect(source).not.toContain("onFocusChanged");
     expect(source).not.toMatch(/BLUR_GRACE_MS/);
-    expect(source).not.toMatch(/!focused[\s\S]{0,80}closeSettings/);
+    expect(source).not.toMatch(/!focused[\s\S]{0,80}kind === "welcome"/);
   });
 
   it("settings_closes_on_esc_x_and_fold", () => {
@@ -253,8 +253,8 @@ describe("Ink foundation", () => {
     expect(settingsSource).toContain('aria-label="Close Settings"');
     expect(settingsSource).toContain('data-shell="fold"');
     expect(settingsSource).toContain('data-shell="close"');
-    expect(source).toContain('e.key === "Escape" && settings && settingsClosesOn("esc")');
-    expect(source).toMatch(/shell\.dataset\.shell === "fold"[\s\S]{0,120}closeSettings\(true\)/);
+    expect(source).toContain('e.key === "Escape" && panelKind === "settings" && settingsClosesOn("esc")');
+    expect(source).toMatch(/shell\.dataset\.shell === "fold"[\s\S]{0,120}closePanel\(true\)/);
   });
 
   it("island_tab_heights_match", () => {
@@ -430,7 +430,7 @@ describe("Ink foundation", () => {
     }
     const source = read("src/notch/notch.ts");
     expect(source).toContain("pillOpensSettings(state.kind)");
-    expect(source).toMatch(/if \(!action\) \{\s*if \(!settings && pillOpensSettings\(state\.kind\)\) openSettings\(\);/);
+    expect(source).toMatch(/if \(!action\) \{\s*if \(!panelKind && pillOpensSettings\(state\.kind\)\) openSettings\(\);/);
   });
 
   it("speaking_pill_shows_output_icon", () => {

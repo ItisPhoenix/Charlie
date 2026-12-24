@@ -77,9 +77,39 @@ pub(super) fn perform_wait(step: &super::Step, stop: &dyn Fn() -> bool) -> Resul
                 let timeout = u64::from(step.amount.unwrap_or(5_000).min(15_000));
                 return super::wait_for_text(text, false, timeout, stop);
             }
-            sleep_wait(u64::from(step.amount.unwrap_or(1_000).min(5_000)), stop)
+            settled_wait(u64::from(step.amount.unwrap_or(1_000).min(5_000)), stop, super::screen_activity())
         }
         Some(_) => Err("wait state must be appear, disappear, change, color or sound".into()),
+    }
+}
+
+/// A shorter wait is timing, such as the beat of a game, and is kept to the millisecond.
+const SETTLED_WAIT_MIN_MS: u64 = 1_000;
+/// How long the screen has to stay still after a change before the rest of a wait is dropped.
+const SETTLED_QUIET: Duration = Duration::from_millis(300);
+
+/// Waits for the screen: ends early once something changed and it went quiet again. A screen that has not reacted yet gets
+/// the whole time. `activity` waits up to the given time and says whether anything moved.
+fn settled_wait(millis: u64, stop: &dyn Fn() -> bool, mut activity: impl FnMut(Duration) -> bool) -> Result<String, String> {
+    if millis < SETTLED_WAIT_MIN_MS {
+        return sleep_wait(millis, stop);
+    }
+    let deadline = Instant::now() + Duration::from_millis(millis);
+    let mut last_change: Option<Instant> = None;
+    loop {
+        if stopped(stop) {
+            return Err("stopped".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok("Waited.".into());
+        }
+        if last_change.is_some_and(|at| now - at >= SETTLED_QUIET) {
+            return Ok("Waited until the screen settled.".into());
+        }
+        if activity((deadline - now).min(Duration::from_millis(15))) {
+            last_change = Some(Instant::now());
+        }
     }
 }
 
@@ -789,6 +819,25 @@ mod tests {
         assert_eq!(gone.describe(), "text \"Busy\" disappeared");
         let color = PreparedUntil::Color { target: [0, 255, 128], tolerance: 24, rect: (0, 0, 10, 10) };
         assert_eq!(color.describe(), "color #00ff80 matched");
+    }
+
+    #[test]
+    fn a_long_wait_ends_once_the_screen_changed_and_went_quiet() {
+        let timed = |millis: u64, changes_until: u64| {
+            let started = Instant::now();
+            let report = settled_wait(millis, &|| false, |slice| {
+                std::thread::sleep(slice);
+                started.elapsed() < Duration::from_millis(changes_until)
+            });
+            (report.unwrap(), started.elapsed().as_millis() as u64)
+        };
+        let (report, took) = timed(1_500, 100);
+        assert!(report.contains("settled") && took < 1_000, "{report} {took}");
+        let (report, took) = timed(1_000, 0);
+        assert!(report == "Waited." && took >= 1_000, "a screen that has not reacted yet gets the whole wait: {took}");
+        assert!(timed(1_000, 5_000).1 >= 1_000, "a screen that keeps moving gets the whole wait");
+        assert!(timed(600, 50).1 >= 600, "a short wait is timing, not waiting for a page");
+        assert_eq!(settled_wait(1_500, &|| true, |_| false).unwrap_err(), "stopped");
     }
 
     #[test]

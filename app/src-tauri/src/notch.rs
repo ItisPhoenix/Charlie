@@ -385,7 +385,7 @@ pub(crate) fn set_listening_stopped(app: &AppHandle, stopped: bool) -> Result<()
 
 #[tauri::command]
 pub fn ui_prefs_save(window: tauri::WebviewWindow, app: AppHandle, mut prefs: UiPrefs) -> Result<(), String> {
-    crate::require_window(&window, &[LABEL, "onboarding"])?;
+    crate::require_window(&window, &[LABEL])?;
     let saved = load_prefs(&app);
     // The floating Live pill and listening lifecycle own these; Settings saves must not reset them to stale copies.
     prefs.live_pill_pos = saved.live_pill_pos;

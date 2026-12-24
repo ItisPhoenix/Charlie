@@ -164,7 +164,7 @@ fn open_known_folder(name: &str) -> Option<String> {
 
 /// Pure: local quick commands only act in Drive mode and never on a blocked target.
 pub(crate) fn may_run_locally(mode: crate::behavior::ControlMode, target: Option<&str>) -> bool {
-    mode == crate::behavior::ControlMode::Drive && target.is_none_or(|name| crate::confirm::blocked("click", Some(name), None, &[], "", "").is_none())
+    mode == crate::behavior::ControlMode::Drive && target.is_none_or(|name| crate::confirm::blocked("click", Some(name), None, &[], "", "").is_none() && crate::confirm::asks(None, "click", Some(name), &[]).is_none())
 }
 
 /// Click report for the local fast lane: an unverified click never claims a plain "Clicked X.".
@@ -324,6 +324,7 @@ mod tests {
         assert!(may_run_locally(ControlMode::Drive, Some("Save")));
         assert!(may_run_locally(ControlMode::Drive, Some("Delete")));
         assert!(!may_run_locally(ControlMode::Drive, Some("Sign out")));
+        assert!(!may_run_locally(ControlMode::Drive, Some("Pay now")), "a payment is asked about first");
         assert!(!may_run_locally(ControlMode::Background, None));
     }
 

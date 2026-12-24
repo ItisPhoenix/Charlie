@@ -117,6 +117,14 @@ fn should_lift(visible: bool, class: &str, in_menu: bool) -> bool {
 }
 
 /// Pure: whether a window under the pointer is the shell's. The desktop itself takes clicks through the overlays.
+/// Whether a window belongs to the shell, the desktop included.
+pub(crate) fn is_shell(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) }.max(0) as usize;
+    SHELL_CLASSES.contains(&String::from_utf16_lossy(&name[..length]).as_str())
+}
+
 fn is_shell_surface(class: &str) -> bool {
     SHELL_CLASSES.contains(&class) && !matches!(class, "Progman" | "WorkerW")
 }

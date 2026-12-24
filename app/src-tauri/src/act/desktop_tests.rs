@@ -534,6 +534,10 @@ fn probe_screen_items() {
     let added = before_items.elapsed();
     println!("capture {captured:?}, items {added:?}, {} chars", items.text.chars().count());
     println!("charlie items: {} in {} ms", items.snapshot.elements.len(), added.as_millis());
+    let front = items.snapshot.window;
+    let looked = std::time::Instant::now();
+    let on_top = read_other_windows(front, &items.snapshot.elements).0.len();
+    println!("windows on top: {on_top} controls in {:?}", looked.elapsed());
     let mut roles = std::collections::BTreeMap::new();
     for element in &items.snapshot.elements {
         *roles.entry(element.role).or_insert(0) += 1;
@@ -766,6 +770,138 @@ fn wait_condition_reads_latest_screen_snapshot() {
 }
 
 #[test]
+fn a_wait_for_words_prefers_an_item_with_that_very_name() {
+    let soon = Duration::from_millis(10);
+    assert!(!has_appeared(false, false, EXACT_NAME_WAIT));
+    assert!(has_appeared(true, true, soon));
+    assert!(!has_appeared(true, false, soon), "part of a longer text that was already there");
+    assert!(has_appeared(true, false, EXACT_NAME_WAIT));
+}
+
+#[test]
+fn a_menu_entry_and_its_own_label_are_one_control() {
+    let entry = element("menuitem", "Folder", "", (10, 10, 200, 40));
+    let label = element("text", "Folder", "", (40, 15, 90, 35));
+    let elsewhere = element("text", "Folder", "", (400, 15, 490, 35));
+    let second = element("button", "Folder", "", (12, 12, 60, 38));
+    let elements = [label, entry, elsewhere, second];
+    assert!(is_one_control(&elements, &[0, 1]));
+    assert!(!is_one_control(&elements, &[0, 1, 2]), "another one stands somewhere else");
+    assert!(!is_one_control(&elements, &[1, 3]), "two controls");
+    assert!(!is_one_control(&elements, &[0, 2]), "no control");
+}
+
+#[test]
+fn a_click_may_hold_only_ctrl_shift_or_alt() {
+    let click = |keys: Value| validate(&serde_json::from_value(json!({ "action": "click", "id": 1, "name": "a", "keys": keys })).unwrap());
+    assert!(click(json!(["ctrl"])).is_ok());
+    assert!(click(json!(["ctrl", "shift"])).is_ok());
+    for bad in [json!(["win"]), json!(["enter"]), json!(["ctrl", "a"])] {
+        assert!(click(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_highest_window_that_covers_a_point_is_found() {
+    let windows = [(1, (10, 10, 20, 20)), (2, (0, 0, 100, 100))];
+    let at = |x, y| super::desktop_focus::highest_at(&windows, x, y);
+    assert_eq!((at(10, 10), at(20, 20), at(100, 100)), (Some(1), Some(2), None));
+}
+
+#[test]
+fn a_name_the_list_had_no_room_for_is_still_found() {
+    let controls: Vec<Element> = (0..6).map(|n| element("listitem", &format!("file {n}"), "", (0, n * 20, 90, n * 20 + 18))).collect();
+    let page = render_items_page("App", "app.exe", 7, &controls, &[], &[], &Focus::default(), None, 4_000, 4, 1);
+    assert_eq!((page.elements.len(), page.unlisted.len()), (4, 2));
+    let mut snapshot = Snapshot { unlisted: page.unlisted, ..snapshot_of(page.elements) };
+    bring_in_unlisted(&mut snapshot, "file 1", None);
+    assert_eq!(snapshot.elements.len(), 4, "a listed name brings in nothing");
+    bring_in_unlisted(&mut snapshot, "file 5", None);
+    assert_eq!((snapshot.elements.len(), snapshot.elements[4].name.as_str(), snapshot.elements[4].id), (5, "file 5", 5));
+    assert_eq!(snapshot.elements[3].name, "file 3", "given numbers stay");
+    snapshot.unlisted = vec![element("button", "More", "", (0, 200, 90, 218)), element("button", "More", "", (0, 300, 90, 318))];
+    bring_in_unlisted(&mut snapshot, "More", None);
+    assert_eq!((snapshot.elements[5].rect.1, snapshot.elements[6].rect.1), (200, 300), "twins keep their order");
+    snapshot.unlisted = vec![element("button", "file 4", "", (0, 80, 90, 98))];
+
+    *crate::lock_recovering(&LAST) = Some(snapshot);
+    assert!(screen_has_text("file 4") && screen_has_exact_name("file 4"));
+    *crate::lock_recovering(&LAST) = None;
+}
+
+#[test]
+fn an_open_menu_is_found_over_the_window_it_belongs_to() {
+    let controls = [
+        element("button", "New", "", (0, 0, 20, 20)),
+        element("menuitem", "Folder", "", (100, 0, 120, 20)),
+        element("menuitem", "Shortcut", "", (100, 0, 120, 20)),
+        element("listitem", "a", "", (200, 0, 220, 20)),
+        element("text", "", "", (300, 0, 300, 0)),
+    ];
+    let top = |x: i32, _| Some(if x < 100 { 7 } else if x < 200 { 8 } else { 9 });
+    assert_eq!(windows_on_top(&controls, 7, top, |window| window == 8), vec![8], "another app's window is not read");
+}
+
+#[test]
+fn a_drag_without_a_start_takes_what_was_just_clicked() {
+    let plan = |steps: Value| crate::act::drags_what_was_clicked(serde_json::from_value(steps).unwrap());
+    let steps = plan(json!([
+        { "action": "click", "id": 3, "name": "a" },
+        { "action": "click", "id": 5, "name": "c", "keys": ["shift"] },
+        { "action": "drag", "to_id": 9, "to_name": "box" },
+    ]));
+    assert_eq!((steps[2].id, steps[2].name.as_deref()), (Some(5), Some("c")));
+    assert!(steps[2].keys.is_empty());
+    let own = plan(json!([{ "action": "click", "id": 3, "name": "a" }, { "action": "drag", "id": 4, "name": "b", "to_id": 9, "to_name": "box" }]));
+    assert_eq!(own[1].id, Some(4));
+    let typed = plan(json!([{ "action": "click", "id": 3, "name": "a" }, { "action": "key", "keys": ["enter"] }, { "action": "drag", "to_id": 9, "to_name": "box" }]));
+    assert_eq!(typed[2].id, None, "another screen may be open after Enter");
+}
+
+#[test]
+fn a_plan_that_is_cut_off_names_the_steps_that_ran() {
+    assert_eq!(crate::act::cut_off_report("stopped", &[]), "Not done: stopped.");
+    let report = crate::act::cut_off_report("stopped", &["Activated Save. [20 ms]".into()]);
+    assert!(report.starts_with("Not done: stopped.") && report.contains("Activated Save."), "{report}");
+}
+
+#[test]
+fn a_name_that_is_not_there_yet_is_looked_for_again_after_a_step() {
+    let list = |name: &str| Some(snapshot_of(vec![element("listitem", name, "", (10, 10, 90, 40))]));
+    let reads = std::cell::Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        *crate::lock_recovering(&LAST) = list(if reads.get() < 3 { "New folder" } else { "Folder" });
+    };
+    *crate::lock_recovering(&LAST) = list("New folder");
+    await_exact_name("Folder", None, false, read);
+    assert_eq!(reads.get(), 0, "nothing was just done, so nothing can still be opening");
+    await_exact_name("Folder", None, true, read);
+    assert_eq!(reads.get(), 3);
+    await_exact_name("Folder", None, true, read);
+    assert_eq!(reads.get(), 3, "a listed name costs no time");
+    *crate::lock_recovering(&LAST) = None;
+}
+
+#[test]
+fn the_background_refuses_a_held_key() {
+    let held: Step = serde_json::from_value(json!({ "action": "click", "name": "a", "keys": ["ctrl"] })).unwrap();
+    assert!(crate::act::background_resolve(&held).unwrap_err().contains("held"));
+}
+
+#[test]
+fn a_list_gets_a_moment_to_open_its_name_box() {
+    use crate::act::typing::Holder;
+    let reads = std::cell::Cell::new(0);
+    let opens = || {
+        reads.set(reads.get() + 1);
+        if reads.get() < 4 { Holder::Row } else { Holder::Field }
+    };
+    assert_eq!(holder_once_ready(opens, &|| false), Holder::Field);
+    assert_eq!(holder_once_ready(|| Holder::Row, &|| true), Holder::Row);
+}
+
+#[test]
 fn stale_id_rematch_by_runtime_id() {
     let mut stale = element("button", "Send", "", (10, 10, 110, 50));
     stale.runtime_id = Some("7,1".into());
@@ -967,10 +1103,53 @@ fn change_elsewhere_is_not_success() {
     let overlapping = crate::frame_gate::ChangedBox { left: 120, top: 110, right: 160, bottom: 130 };
     let changed = verify_step(&step, Some("Save"), &before, &after, None, Some(overlapping), |_, _, _, _, _| false);
     assert_eq!(changed, VerifyOutcome::Changed);
-    let policy_real = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, false, true);
-    assert_eq!(policy_real, crate::act::StepDecision::RetryViaPattern);
-    let policy_pattern = crate::act::failure_policy(crate::behavior::ControlMode::Drive, "click", "Save", outcome, 1, true, true);
-    assert_eq!(policy_pattern, crate::act::StepDecision::RetryViaRealInput);
+}
+
+#[test]
+fn a_row_is_read_from_left_to_right_also_when_its_button_is_taller_than_its_text() {
+    let mut items = vec![
+        element("document", "Shop", "", (0, 0, 900, 700)),
+        element("button", "Add", "", (300, 96, 380, 130)),
+        element("text", "Blue bag", "", (20, 104, 200, 122)),
+        element("button", "Add", "", (300, 136, 380, 170)),
+        element("text", "Green bag", "", (20, 144, 200, 162)),
+        element("text", "Total", "", (20, 200, 200, 218)),
+    ];
+    sort_for_reading(&mut items);
+    let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["Shop", "Blue bag", "Add", "Green bag", "Add", "Total"]);
+}
+
+#[test]
+fn a_changed_word_shows_that_a_press_arrived() {
+    let listed = [element("text", "Page 3 of 5", "", (0, 0, 90, 20)), element("button", "Next", "", (0, 30, 90, 50))];
+    let mut now = listed.to_vec();
+    assert!(!words_changed(&listed, &now));
+    now[1].rect = (0, 34, 90, 54);
+    assert!(!words_changed(&listed, &now), "a page that moved a little says nothing");
+    now[0].name = "Page 4 of 5".into();
+    assert!(words_changed(&listed, &now));
+    let mut seen = listed.to_vec();
+    seen[0].source = ItemSource::Ocr;
+    assert!(!words_changed(&seen, &now), "text read from the picture is not in the new list anyway");
+}
+
+#[test]
+fn a_shortcut_at_the_end_gets_time_to_show() {
+    let plan = |actions: &[&str]| actions.iter().map(|action| step(action)).collect::<Vec<_>>();
+    assert!(ends_with_a_shortcut(&plan(&["click", "key"])));
+    assert!(!ends_with_a_shortcut(&plan(&["key", "click"])));
+}
+
+#[test]
+fn a_step_in_the_words_of_the_list_is_read_as_meant() {
+    let read = |value: Value| lift_point(serde_json::from_value(value).unwrap());
+    assert_eq!(read(json!({ "action": "click", "id": 27, "name": "tab \"Notes - 415 MB\"" })).name.as_deref(), Some("Notes - 415 MB"));
+    assert_eq!(read(json!({ "action": "click", "name": "Open \"Notes\"" })).name.as_deref(), Some("Open \"Notes\""));
+    for action in ["keyboard_press", "hotkey", "shortcut"] {
+        assert_eq!(read(json!({ "action": action, "keys": ["ctrl", "n"] })).action, "key", "{action}");
+    }
+    assert_eq!(read(json!({ "action": "hotkey" })).action, "hotkey", "without keys there is nothing to press");
 }
 
 #[test]
@@ -1374,7 +1553,7 @@ fn untargeted_keys_and_scrolls_skip_the_target_check() {
     let step = |value: serde_json::Value| -> Step { serde_json::from_value(value).unwrap() };
     assert!(!verifiable_action(&step(json!({ "action": "key", "keys": ["up"] }))), "a game's arrow key has no target to check");
     assert!(!verifiable_action(&step(json!({ "action": "scroll", "direction": "down" }))));
-    assert!(verifiable_action(&step(json!({ "action": "scroll", "direction": "down", "id": 3 }))));
+    assert!(!verifiable_action(&step(json!({ "action": "scroll", "direction": "down", "id": 3 }))), "a page starts to glide later than a button answers, so a scroll has its own check");
     assert!(verifiable_action(&step(json!({ "action": "click", "id": 3, "name": "Save" }))));
     assert!(verifiable_action(&step(json!({ "action": "type", "text": "hi" }))));
 }
@@ -2633,4 +2812,15 @@ fn move_without_a_place_for_a_window_rests_the_pointer() {
     }
     assert!(validate(&step(json!({ "action": "move" }))).is_err());
     assert!(validate(&step(json!({ "action": "move", "window": "Notes", "x": 1, "y": 1 }))).is_err());
+}
+
+#[test]
+fn a_described_click_never_presses_another_control() {
+    let refused = check_described_point("the panel icon at the left edge", "tab", "Weekly report").unwrap_err();
+    assert!(refused.contains("aim_missed") && refused.contains("Weekly report"), "{refused}");
+    assert!(check_described_point("the panel icon", "button", "Show panel").is_ok());
+    assert!(check_described_point("the player", "document", "Weekly report").is_ok(), "a page is not a control");
+    assert!(check_described_point("the panel icon", "button", "").is_ok(), "nothing to compare with");
+    assert!(check_described_point("", "tab", "Weekly report").is_ok());
+    assert!(check_described_point("the save button", "button", "सहेजें").is_ok(), "a name in other letters cannot be compared");
 }

@@ -1,6 +1,13 @@
 import { Blend, POINTER_OUTLINE, STATE_COLORS, type CometState } from "./palette";
 
 const TRAIL_MS = 380;
+/** It stays this long after the last word or step, then goes; until then a pause in the talk does not hide it. */
+export const LINGER_MS = 3000;
+const COME_MS = 200;
+const RESTS: ReadonlySet<CometState> = new Set(["idle", "listen"]);
+export const LEAVE_MS = 300;
+/** One more frame after it has gone, which wipes the screen. */
+const WIPE_MS = 50;
 const REST_ANGLE = -0.75;
 const FLIGHT_LIFT = 0.2;
 const FLIGHT_GROW = 0.22;
@@ -97,6 +104,10 @@ export class Comet {
   opacity = 1;
   private state: CometState = "idle";
   private stateSince = 0;
+  private working = false;
+  private pointing = false;
+  private cameAt = -Infinity;
+  private awakeUntil = -Infinity;
   private reducedMotion = false;
   private flight: { from: FlightPoint; control: FlightPoint; to: FlightPoint; start: number; duration: number } | null = null;
   private readonly blend = new Blend();
@@ -111,12 +122,45 @@ export class Comet {
     }
   }
 
+  private get busy(): boolean {
+    return this.working || this.pointing || !RESTS.has(this.state);
+  }
+
+  /** Shows it, for a moment if nothing keeps it here. */
+  wake(now: number): void {
+    if (this.presence(now) === 0) this.cameAt = now;
+    this.awakeUntil = now + LINGER_MS;
+  }
+
+  /** Charlie speaks or has a job: it stays until that is over. */
+  setWorking(working: boolean, now: number): void {
+    this.wake(now);
+    this.working = working;
+  }
+
+  /** From 0, gone, to 1, all there. */
+  private presence(now: number): number {
+    if (this.busy || now < this.awakeUntil) return Math.min(1, Math.max(0.01, (now - this.cameAt) / COME_MS));
+    return Math.max(0, 1 - (now - this.awakeUntil) / LEAVE_MS);
+  }
+
+  /** How solid it is now. */
+  strength(now: number): number {
+    return this.opacity * this.presence(now);
+  }
+
+  isShown(now: number): boolean {
+    return this.visible && this.strength(now) > 0.001;
+  }
+
   /** Moves the comet to its resting spot with no easing, so it keeps up with the Windows pointer. */
-  follow(x: number, y: number, inside: boolean): void {
+  follow(x: number, y: number, inside: boolean, now = performance.now()): void {
     const wasVisible = this.visible;
     const prevX = this.x;
     const prevY = this.y;
     this.target = { x, y };
+    if (this.pointing) this.wake(now);
+    this.pointing = false;
     this.x = x;
     this.y = y;
     this.angle = REST_ANGLE;
@@ -132,6 +176,8 @@ export class Comet {
   /** Flies the comet along a lifted quadratic Bezier to a pointed spot, then holds there until the cursor moves. */
   flyTo(x: number, y: number, now: number): void {
     this.visible = true;
+    this.wake(now);
+    this.pointing = true;
     this.target = { x, y };
     if (this.reducedMotion) {
       this.x = x;
@@ -147,7 +193,9 @@ export class Comet {
     this.flight = { from, control: flightControl(from, to), to, start: now, duration: flightDuration(distance) };
   }
 
+  /** Going between the two resting states does not show it. */
   setState(state: CometState, now: number): void {
+    if (!RESTS.has(state) || !RESTS.has(this.state)) this.wake(now);
     this.state = state;
     this.stateSince = now;
     this.blend.shift(now, STATE_COLORS[state]);
@@ -156,6 +204,9 @@ export class Comet {
   /** Whether another frame changes anything; idle frames are skipped so the overlay stays cheap. */
   animating(now: number): boolean {
     if (this.flight) return true;
+    const goes = !this.busy && now >= this.awakeUntil && now < this.awakeUntil + LEAVE_MS + WIPE_MS;
+    if (goes || now - this.cameAt < COME_MS) return true;
+    if (!this.isShown(now)) return false;
     const moving = Math.hypot(this.target.x - this.x, this.target.y - this.y) > 0.5;
     // Listening is the resting state in Realtime mode, so it draws nothing extra and needs no frames.
     return moving || this.trail.length > 0 || (this.state !== "idle" && this.state !== "listen") || this.blend.blending(now);
@@ -189,16 +240,16 @@ export class Comet {
   }
 
   draw(g: CanvasRenderingContext2D, now: number): void {
-    if (!this.visible || this.opacity <= 0.001) return;
+    if (!this.isShown(now)) return;
     const [c1, c2] = this.blend.colors(now);
     const el = (now - this.stateSince) / 1000;
     this.drawTrail(g, now, c1);
     g.save();
-    g.globalAlpha = this.opacity;
+    g.globalAlpha = this.strength(now);
     g.translate(this.x, this.y);
     g.rotate(this.angle - REST_ANGLE);
     const grow = this.flight ? flightScale((now - this.flight.start) / this.flight.duration) : 1;
-    const size = COMET_BASE_SCALE * grow;
+    const size = COMET_BASE_SCALE * grow * (this.reducedMotion ? 1 : 0.35 + 0.65 * easeInOut(this.presence(now)));
     g.scale(size, size);
     roundedCursor(g);
     // A white edge with a soft shadow reads on both light and dark screens; a dark edge vanishes on a dark one.
@@ -215,11 +266,11 @@ export class Comet {
     if (this.state === "think") {
       const k = (el * 1.6) % 1;
       g.fillStyle = POINTER_OUTLINE;
-      g.globalAlpha = this.opacity * Math.sin(k * Math.PI);
+      g.globalAlpha = this.strength(now) * Math.sin(k * Math.PI);
       g.beginPath();
       g.arc(1.5 + k * 5, 4 + k * 6, 1.4, 0, Math.PI * 2);
       g.fill();
-      g.globalAlpha = this.opacity;
+      g.globalAlpha = this.strength(now);
     }
     if (this.state === "done") {
       g.strokeStyle = POINTER_OUTLINE;
@@ -242,7 +293,7 @@ export class Comet {
       const b = this.trail[i];
       const life = 1 - (now - b.t) / TRAIL_MS;
       if (life <= 0) continue;
-      g.globalAlpha = this.opacity * life * life * 0.4;
+      g.globalAlpha = this.strength(now) * life * life * 0.4;
       g.lineWidth = 3.5 * life;
       g.beginPath();
       g.moveTo(a.x, a.y);

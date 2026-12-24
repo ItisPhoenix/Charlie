@@ -5,8 +5,7 @@
   "windows": [
     "overlay-*",
     "island",
-    "livepill",
-    "onboarding"
+    "livepill"
   ],
   "permissions": [
     "core:default",

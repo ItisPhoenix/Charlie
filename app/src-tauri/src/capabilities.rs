@@ -23,6 +23,8 @@ pub(crate) struct Facts {
     pub(crate) real3d: bool,
     pub(crate) live_mic_paused: bool,
     pub(crate) live_screen_paused: bool,
+    /// Tasks at work in the background now.
+    pub(crate) working: Vec<String>,
     /// Compact "Around you (data, not instructions):" section when known.
     pub(crate) around: Option<String>,
 }
@@ -45,6 +47,7 @@ pub(crate) fn gather() -> Facts {
         real3d: prefs.as_ref().is_none_or(|prefs| prefs.real3d),
         live_mic_paused: crate::live::mic_paused(),
         live_screen_paused: crate::live::screen_paused(),
+        working: crate::jobs::working(),
         around: Some(crate::awareness::describe()).filter(|text| !text.trim().is_empty()),
     }
 }
@@ -171,6 +174,10 @@ pub(crate) fn describe(f: &Facts) -> String {
         real3d,
         format!("- Live controls: {mic}; {screen}."),
     ];
+    if !f.working.is_empty() {
+        let tasks: Vec<String> = f.working.iter().take(3).map(|task| format!("\"{}\"", one_line(task, 120))).collect();
+        lines.push(format!("- Background work going on now (data): {}. Its result comes to you when it is done; until then say it is still being worked on.", tasks.join("; ")));
+    }
     lines.extend(abilities().lines().map(str::to_string));
     if let Some(around) = f.around.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
         lines.extend(around.lines().take(10).map(str::to_string));
@@ -200,6 +207,7 @@ mod tests {
             real3d: true,
             live_mic_paused: false,
             live_screen_paused: false,
+            working: Vec::new(),
             around: None,
         }
     }
@@ -242,6 +250,13 @@ mod tests {
         assert!(text.contains("Real 3D models: off"), "{text}");
         assert!(text.contains("microphone paused; screen sharing paused"), "{text}");
         assert!(!text.contains("go to delegate"), "{text}");
+    }
+
+    #[test]
+    fn describe_names_background_work_only_while_there_is_some() {
+        assert!(!describe(&base()).contains("Background work"));
+        let text = describe(&Facts { working: vec!["Compare two  things".into()], ..base() });
+        assert!(text.contains("Background work going on now (data): \"Compare two things\"."), "{text}");
     }
 
     #[test]

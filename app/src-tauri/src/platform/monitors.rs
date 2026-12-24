@@ -251,6 +251,32 @@ pub(crate) fn front_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     (!hwnd.is_null()).then_some(hwnd)
 }
 
+/// Whether the user's front window hides everything else on its monitor.
+#[cfg(windows)]
+pub(crate) fn front_is_full_screen() -> bool {
+    front_window().is_some_and(is_full_screen)
+}
+
+/// The desktop and other shell surfaces do not count.
+#[cfg(windows)]
+fn is_full_screen(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GetWindowRect, GWL_STYLE, WS_CAPTION};
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if super::topmost::is_shell(hwnd) || unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return false;
+    }
+    let window = (rect.left, rect.top, (rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32);
+    let titled = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION == WS_CAPTION;
+    monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }).is_some_and(|monitor| crate::quiet::fills(window, monitor, titled))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn front_is_full_screen() -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 pub(crate) fn cursor_monitor_rect() -> Option<(i32, i32, u32, u32)> {
     None
@@ -264,6 +290,29 @@ pub(crate) fn front_monitor_rect() -> Option<(i32, i32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_window_is_full_screen_only_without_a_title_bar() {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetShellWindow, WS_OVERLAPPEDWINDOW, WS_POPUP};
+        let Some((x, y, width, height)) = monitor_rect(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }) else { return };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // The window is never shown.
+        let check = |style, height: u32| unsafe {
+            let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), style, x, y, width as i32, height as i32, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!hwnd.is_null());
+            let full = is_full_screen(hwnd);
+            DestroyWindow(hwnd);
+            full
+        };
+        assert!(check(WS_POPUP, height));
+        assert!(!check(WS_POPUP, height - 1));
+        assert!(!check(WS_OVERLAPPEDWINDOW, height));
+        let desktop = unsafe { GetShellWindow() };
+        assert!(desktop.is_null() || !is_full_screen(desktop), "the desktop is not an app");
+    }
 
     #[test]
     fn dpi_awareness_is_per_monitor_aware_v2() {

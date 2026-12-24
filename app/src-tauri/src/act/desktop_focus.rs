@@ -105,48 +105,49 @@ pub(super) fn settle_foreground_after_click(before: isize, click_root: Option<is
     }
 }
 
-/// Top-level app window covering a screen pixel, skipping click-through overlays (including Charlie's own overlay),
-/// so coordinate typing verifies against the app that actually receives the click.
+/// The app windows on the screen, highest first, skipping click-through overlays (including Charlie's own overlay).
 #[cfg(windows)]
-pub(super) fn root_window_at_point(px: i32, py: i32) -> Option<isize> {
+pub(super) fn windows_from_top() -> Vec<(isize, (i32, i32, i32, i32))> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
-    struct Search {
-        x: i32,
-        y: i32,
-        own_pid: u32,
-        found: isize,
-    }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
-        let search = &mut *(param as *mut Search);
+        let found = &mut *(param as *mut Vec<(isize, (i32, i32, i32, i32))>);
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == search.own_pid || window_is_click_through(hwnd as isize) {
+        if pid == std::process::id() || window_is_click_through(hwnd as isize) {
             return 1;
         }
         let mut rect: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            return 1;
-        }
-        if search.x >= rect.left && search.x < rect.right && search.y >= rect.top && search.y < rect.bottom {
-            search.found = hwnd as isize;
-            return 0;
+        if GetWindowRect(hwnd, &mut rect) != 0 {
+            found.push((hwnd as isize, (rect.left, rect.top, rect.right, rect.bottom)));
         }
         1
     }
-    let mut search = Search {
-        x: px,
-        y: py,
-        own_pid: std::process::id(),
-        found: 0,
-    };
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
-    (search.found != 0).then_some(search.found)
+    let mut found = Vec::new();
+    unsafe { EnumWindows(Some(visit), &mut found as *mut Vec<_> as LPARAM) };
+    found
+}
+
+#[cfg(not(windows))]
+pub(super) fn windows_from_top() -> Vec<(isize, (i32, i32, i32, i32))> {
+    Vec::new()
+}
+
+/// Pure: the highest of these windows that covers a point.
+pub(super) fn highest_at(windows: &[(isize, (i32, i32, i32, i32))], x: i32, y: i32) -> Option<isize> {
+    windows.iter().find(|(_, (left, top, right, bottom))| x >= *left && x < *right && y >= *top && y < *bottom).map(|(window, _)| *window)
+}
+
+/// Top-level app window covering a screen pixel,
+/// so coordinate typing verifies against the app that actually receives the click.
+#[cfg(windows)]
+pub(super) fn root_window_at_point(px: i32, py: i32) -> Option<isize> {
+    highest_at(&windows_from_top(), px, py)
 }
 
 #[cfg(not(windows))]

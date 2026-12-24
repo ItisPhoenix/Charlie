@@ -767,7 +767,7 @@ describe("Island", () => {
       island.update(input());
       expect(el.dataset.mode).toBe("open");
       expect(island.rect()?.height).toBe(198);
-      expect(islandWindowSize(island.rect()!)).toEqual({ width: 520, height: 198 });
+      expect(islandWindowSize(island.rect())).toEqual({ width: 520, height: 198 });
       expect(el.style.height).toBe("198px");
     } finally {
       spy.mockRestore();

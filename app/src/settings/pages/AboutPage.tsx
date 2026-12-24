@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { plainError } from "../../ui/plainError";
 import { Button, Buttons } from "../ink/Buttons";
@@ -119,7 +119,7 @@ export function AboutPage() {
   };
 
   const openTour = (): void => {
-    void invoke("onboarding_open").catch((error_: unknown) => setError(String(error_)));
+    void emit("notch://welcome").catch((error_: unknown) => setError(String(error_)));
   };
 
   const errorInfo = error ? plainError(error, "That didn't work. Try again.") : null;

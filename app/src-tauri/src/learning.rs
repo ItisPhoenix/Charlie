@@ -219,11 +219,40 @@ pub(crate) fn render_skills(scope: &str, skills: &[SkillView]) -> String {
         .join("\n")
 }
 
+const MAX_FAILED_WAYS: usize = 2;
+
+/// Pure: a stop by the user says nothing about the steps.
+fn stopped_by_user(report: &str) -> bool {
+    report.contains("you moved the mouse") || report.contains("Not done: stopped") || report.contains(crate::act::NO_YES)
+}
+
+/// Pure: tries at the same task that never worked, newest first, so they are not made again.
+fn failed_ways(scope: &str, goal: &str, skills: &[SkillView]) -> String {
+    let (scope, goal) = (normalize_scope(scope), normalize_goal(goal));
+    let mut failed: Vec<&SkillView> = skills
+        .iter()
+        .filter(|skill| skill.successes == 0 && normalize_scope(&skill.scope) == scope && !stopped_by_user(&skill.notes) && !skill_is_sensitive(skill))
+        .filter(|skill| goal_similarity(&goal, &skill.goal) >= 0.5)
+        .collect();
+    failed.sort_by_key(|skill| std::cmp::Reverse(skill.updated_ms));
+    failed
+        .iter()
+        .take(MAX_FAILED_WAYS)
+        .map(|skill| {
+            let steps: Vec<String> = skill.steps.iter().filter_map(crate::act::describe_step_value).collect();
+            let steps = if steps.is_empty() { String::new() } else { format!(" -> {}", steps.join("; ")) };
+            format!("Did not work in {scope}, so take another way: {}{steps} ({})", normalize_goal(&skill.goal), compact_lesson(&skill.notes))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn skills_context(scope: &str, goal: Option<&str>) -> String {
     let scope = normalize_scope(scope);
     let Ok(skills) = crate::memory::agent::skills_list(Some(&scope)) else { return String::new() };
+    let failed = goal.map(|goal| failed_ways(&scope, goal, &skills)).unwrap_or_default();
     let ranked = rank_skills(&scope, goal, skills, 3);
-    render_skills(&scope, &ranked)
+    [render_skills(&scope, &ranked), failed].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 pub(crate) fn skills_for_current(goal: Option<&str>) -> String {
@@ -296,7 +325,7 @@ pub(crate) fn record_act_result_with(
         }
         return;
     }
-    if failed {
+    if failed && !stopped_by_user(report) {
         let lesson = lesson_for(outcome, report);
         if crate::memory::looks_sensitive(&lesson) {
             return;
@@ -305,19 +334,24 @@ pub(crate) fn record_act_result_with(
             .ok()
             .flatten()
             .and_then(|valid| serde_json::to_string(&valid).ok())
-            .filter(|json| !crate::memory::looks_sensitive(json));
+            .filter(|json| !crate::memory::looks_sensitive(json))
+            // Steps that cannot be done again, such as clicks on a bare point, still leave why they failed.
+            .or_else(|| Some("[]".into()));
         let _ = crate::memory::agent::skill_record_failure(&scope, &goal, attempted.as_deref(), &lesson, now_ms());
     }
 }
 
-fn lesson_for(outcome: Option<crate::act::VerifyOutcome>, report: &str) -> String {
-    let undone = report.contains("Pressed Ctrl+Z");
-    let failure_line = report
+pub(crate) fn failure_line(report: &str) -> &str {
+    report
         .lines()
         .find(|line| line.starts_with("Step ") && line.contains("failed"))
         .or_else(|| report.lines().find(|line| !line.trim().is_empty()))
         .unwrap_or("the step did not verify")
-        .trim();
+        .trim()
+}
+
+fn lesson_for(outcome: Option<crate::act::VerifyOutcome>, report: &str) -> String {
+    let undone = report.contains("Pressed Ctrl+Z");
     match outcome {
         Some(crate::act::VerifyOutcome::ChangedElsewhere) => {
             if undone {
@@ -326,7 +360,7 @@ fn lesson_for(outcome: Option<crate::act::VerifyOutcome>, report: &str) -> Strin
                 "changed_elsewhere: wrong thing changed instead of the target; verify before retrying.".into()
             }
         }
-        _ => failure_line.chars().take(200).collect(),
+        _ => failure_line(report).chars().take(200).collect(),
     }
 }
 
@@ -486,5 +520,25 @@ mod tests {
         secret.steps = vec![json!({"action": "type", "text": "my password is hunter2"})];
         assert!(render_skills("x.test", std::slice::from_ref(&secret)).is_empty());
         assert!(rank_skills("x.test", Some("save it"), vec![secret], 3).is_empty());
+    }
+
+    #[test]
+    fn what_did_not_work_is_told_before_the_same_task() {
+        let mut failed = skill(1, "board.test", "open the side panel", 100);
+        failed.successes = 0;
+        failed.failures = 3;
+        failed.stale = true;
+        failed.notes = "aim_missed: a tab is there".into();
+        let told = failed_ways("board.test", "open the side panel again", &[failed.clone()]);
+        assert!(told.contains("open the side panel") && told.contains("aim_missed"), "{told}");
+        assert!(failed_ways("board.test", "play the next song", &[failed.clone()]).is_empty(), "another task");
+        assert!(failed_ways("other.test", "open the side panel", &[failed.clone()]).is_empty(), "another place");
+        let mut worked = failed.clone();
+        worked.successes = 1;
+        assert!(failed_ways("board.test", "open the side panel", &[worked]).is_empty(), "a way that worked is offered as a skill");
+        failed.steps = Vec::new();
+        assert!(failed_ways("board.test", "JOB\nGoal: open the side panel\n1. open the side panel", &[failed.clone()]).contains("aim_missed"), "a job asks for it in its own form");
+        failed.notes = "Not done: you moved the mouse, so Charlie stopped.".into();
+        assert!(failed_ways("board.test", "open the side panel", &[failed]).is_empty(), "a stop by the user is no mistake");
     }
 }

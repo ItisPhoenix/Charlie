@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { Onboarding } from "../onboarding/Onboarding";
 import { Settings } from "../settings/Settings";
 import { Island, type IslandInput } from "../island/island";
 import { islandBridge, type MediaWidgetState, type SystemChange } from "../island/bridge";
@@ -11,7 +12,7 @@ import { OPTIONAL_TABS, POPUP_KINDS, enabledTabs } from "../island/model";
 import { applyAmbient, applyGlass, applyTheme, ambientTintHtml } from "../ui/themeMode";
 import "../ui/theme.css";
 import "../island/island.css";
-import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, acceptMessage, afterHandTimeout, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
+import { DEFAULT_PREFS, PILL_HEIGHT, SETTINGS_PANEL, SETTINGS_SIZE, WELCOME_PANEL, acceptMessage, afterHandTimeout, isAlwaysListening, isListeningStatus, islandVisible, handClick, handLifetime, islandWindowSize, normalizeClosedStyle, notchPillShown, notchWindowSize, pillOpensSettings, questionStays, rewindStep, settingsClosesOn, stateTarget, windowDuring, type ListenStyle, type NotchMessage, type NotchState, type RewindEntry, type Size, type UiPrefs } from "./model";
 import { pillView, rewindCardView } from "./pills";
 import { createLiveControls } from "./liveControls";
 import "./notch.css";
@@ -41,7 +42,9 @@ export function startNotch(): void {
 
   let state: NotchState = { kind: "idle" };
   let prefs: UiPrefs = DEFAULT_PREFS;
-  let settings: Root | null = null;
+  /** Settings or the welcome: the panel hanging from the notch; null when it is folded. */
+  let panelKind: "settings" | "welcome" | null = null;
+  let panelRoot: Root | null = null;
   let windowSize: Size = { width: 176, height: PILL_HEIGHT };
   let owner: string | null = null;
   let windowTarget: Size = windowSize;
@@ -63,6 +66,7 @@ export function startNotch(): void {
   let listeningStyle: ListenStyle = "wake";
   let configuredListen: ListenStyle = "wake";
   let listeningPillVisible = false;
+  let isQuiet = false;
   let audioOutput: string | undefined;
   let shownKey = "";
   let ambientCover: string | null = null;
@@ -125,7 +129,7 @@ export function startNotch(): void {
   };
 
   /** Settings, Rewind and active states take the notch; Gemini Live listening leaves the island at the top. */
-  const pillShown = (): boolean => notchPillShown(state, settings !== null, rewind !== null, listeningPillVisible);
+  const pillShown = (): boolean => notchPillShown(state, panelKind !== null, rewind !== null, listeningPillVisible);
 
   const resize = (width: number, height: number, windowNext?: Size): void => {
     shape.style.width = `${width}px`;
@@ -135,10 +139,10 @@ export function startNotch(): void {
 
   const islandInput = (): IslandInput => ({
     viewportWidth: innerWidth,
-    foreground: "normal",
+    foreground: isQuiet ? "fullscreen" : "normal",
     decisionPending: false,
     busy: false,
-    visible: islandVisible(state, settings !== null, rewind !== null, listeningPillVisible),
+    visible: islandVisible(state, panelKind !== null, rewind !== null, listeningPillVisible),
     dotColor: "var(--ink-pFg)",
     media,
     scene: null,
@@ -147,7 +151,7 @@ export function startNotch(): void {
     ambientArt: prefs.ambientArt,
     tabs: enabledTabs(OPTIONAL_TABS),
     surface: prefs.glassNotch ? "glass" : "solid",
-    hideInFullscreen: false,
+    hideInFullscreen: true,
     openDelayMs: 250,
     closeDelayMs: 350,
     popupMs: 1800,
@@ -163,8 +167,7 @@ export function startNotch(): void {
   const frame = (): void => {
     frameQueued = false;
     island.update(islandInput());
-    const rect = island.rect();
-    if (!pillShown() && rect) fitWindow(islandWindowSize(rect));
+    if (!pillShown()) fitWindow(islandWindowSize(island.rect()));
   };
   const schedule = (): void => {
     if (frameQueued) return;
@@ -210,11 +213,12 @@ export function startNotch(): void {
   });
 
   const renderPill = (): void => {
-    const kind = settings ? "settings" : rewind ? "rewind" : state.kind;
+    // The welcome wears the Settings look: the same paper, corners and drop.
+    const kind = panelKind ? "settings" : rewind ? "rewind" : state.kind;
     shape.dataset.kind = kind;
     // Always listening floats below the top edge in the separate livepill window; every other state is the notch.
-    shape.dataset.float = String(!settings && !rewind && isAlwaysListening(state));
-    shape.classList.toggle("open", settings !== null);
+    shape.dataset.float = String(!panelKind && !rewind && isAlwaysListening(state));
+    shape.classList.toggle("open", panelKind !== null);
 
     let view: { width: number; height: number; html: string } | null;
     if (rewind) {
@@ -229,7 +233,14 @@ export function startNotch(): void {
       content.innerHTML = html;
     }
 
-    if (settings) {
+    if (panelKind === "welcome") {
+      shape.hidden = false;
+      renderPanel();
+      resize(WELCOME_PANEL.width, WELCOME_PANEL.height, WELCOME_PANEL);
+      schedule();
+      return;
+    }
+    if (panelKind) {
       shape.hidden = false;
       resize(SETTINGS_PANEL.width, SETTINGS_PANEL.height, SETTINGS_SIZE);
       schedule();
@@ -286,7 +297,7 @@ export function startNotch(): void {
     if (rewind) return stepRewind(1);
     // Presses while the list loads step once it has arrived instead of opening Rewind again.
     if (pressesWhileLoading !== null) return void (pressesWhileLoading += 1);
-    if (settings || state.kind !== "idle") return;
+    if (panelKind || state.kind !== "idle") return;
     pressesWhileLoading = 0;
     const entries = await invoke<RewindEntry[]>("rewind_list").catch((): RewindEntry[] => []);
     const extra = pressesWhileLoading;
@@ -297,8 +308,31 @@ export function startNotch(): void {
     renderPill();
   };
 
+  const renderPanel = (): void => {
+    if (panelKind === "welcome") panelRoot?.render(createElement(Onboarding, { state, onClose: () => closePanel(true) }));
+    else if (panelKind) panelRoot?.render(createElement(Settings, { onClose: () => closePanel(true) }));
+  };
+
+  const showPanel = (kind: "settings" | "welcome"): void => {
+    if (panelKind === kind) return;
+    island.close();
+    panelRoot ??= createRoot(settingsHost);
+    panelKind = kind;
+    renderPanel();
+    renderPill();
+    // Settings without the keyboard could never close on Esc, so a refused focus folds it straight back; the welcome waits for a click.
+    void invoke<boolean>("notch_focus", { open: true, giveBack: false }).then((focused) => {
+      if (!focused && kind === "settings" && panelKind === "settings") closePanel(false);
+    });
+  };
+
+  const openWelcome = (): void => {
+    endRewind(true);
+    showPanel("welcome");
+  };
+
   const openSettings = (): void => {
-    if (settings) return;
+    if (panelKind) return;
     if (state.kind === "hand") {
       handUntil = 0;
       clearTimeout(handTimer);
@@ -333,19 +367,15 @@ export function startNotch(): void {
       if (entry) void invoke("rewind_reopen", { atMs: entry.at_ms });
       return;
     }
-    island.close();
-    settings = createRoot(settingsHost);
-    settings.render(createElement(Settings, { onClose: () => closeSettings(true) }));
-    renderPill();
-    // Settings without the keyboard could never close on Esc, so a refused focus folds it straight back.
-    void invoke<boolean>("notch_focus", { open: true, giveBack: false }).then((focused) => focused || closeSettings(false));
+    showPanel("settings");
   };
 
-  const closeSettings = (giveBack: boolean): void => {
-    if (!settings) return;
+  const closePanel = (giveBack: boolean): void => {
+    if (!panelKind) return;
     void invoke("notch_focus", { open: false, giveBack });
-    settings.unmount();
-    settings = null;
+    panelRoot?.unmount();
+    panelRoot = null;
+    panelKind = null;
     renderPill();
   };
 
@@ -353,18 +383,19 @@ export function startNotch(): void {
     const target = event.target as Element | null;
     const shell = target?.closest<HTMLElement>("[data-shell]");
     if (shell) {
-      if (!settings) return;
-      if (shell.dataset.shell === "fold" || shell.dataset.shell === "close") closeSettings(true);
+      if (!panelKind) return;
+      if (shell.dataset.shell === "fold" || shell.dataset.shell === "close") closePanel(true);
       return;
     }
     const control = target?.closest<HTMLElement>("[data-action]");
     const action = control?.dataset.action;
     if (!action) {
-      if (!settings && pillOpensSettings(state.kind)) openSettings();
+      if (!panelKind && pillOpensSettings(state.kind)) openSettings();
       return;
     }
     event.stopPropagation();
     if (action === "hand" || action === "rewind-open") return openSettings();
+    if (action === "ask-yes" || action === "ask-no") return void invoke("companion_answer", { yes: action === "ask-yes" });
     if (action === "rewind-prev") return stepRewind(-1);
     if (action === "rewind-next") return stepRewind(1);
     if (liveControls.handle(action)) return;
@@ -397,6 +428,13 @@ export function startNotch(): void {
       pulseTick();
       return;
     }
+    if ((payload as { kind?: string }).kind === "asked") {
+      if (state.kind === "ask") {
+        state = { kind: "idle" };
+        renderPill();
+      }
+      return;
+    }
     // The floating pill owns listening-session status/errors while it is visible; never duplicate them on the notch.
     if (stateTarget(payload, listeningPillVisible) === "pill" && isListeningStatus(payload)) {
       if (!isAlwaysListening(state)) {
@@ -418,6 +456,7 @@ export function startNotch(): void {
     owner = next.owner;
     if (!next.accept) return;
     const { from: _from, ...rest } = payload;
+    if (questionStays(state, rest.kind)) return;
     if ((payload.from === "live" || payload.from === "listen") && rest.kind === "idle") {
       livePaused = false;
       liveScreenPaused = false;
@@ -459,25 +498,30 @@ export function startNotch(): void {
     if (state.kind !== "idle") endRewind(true);
     renderPill();
   });
+  void self.listen<boolean>("notch://quiet", ({ payload }) => {
+    isQuiet = payload;
+    renderPill();
+  });
   void self.listen("notch://settings", () => {
     endRewind(true);
-    if (!settings && state.kind === "hand") {
+    if (!panelKind && state.kind === "hand") {
       handUntil = 0;
       clearTimeout(handTimer);
       state = { kind: "idle" };
     }
     openSettings();
   });
-  void self.listen("notch://settings-closed", () => closeSettings(true));
+  void self.listen("notch://settings-closed", () => closePanel(true));
+  void listen("notch://welcome", openWelcome);
   void self.listen("notch://rewind", () => void startRewind());
   void self.listen("notch://rewind-end", () => endRewind(true));
   addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && settings && settingsClosesOn("esc")) closeSettings(true);
+    if (e.key === "Escape" && panelKind === "settings" && settingsClosesOn("esc")) closePanel(true);
   });
   setInterval(() => void refreshMedia(), MEDIA_POLL_MS);
   void listen<SystemChange>("island://system-change", ({ payload }) => island.notify(payload));
   void self.onDragDropEvent(({ payload }) => {
-    if (settings) return;
+    if (panelKind) return;
     if (payload.type === "drop") island.drop(payload.paths);
     else island.dragOver(payload.type !== "leave");
   });
@@ -485,7 +529,7 @@ export function startNotch(): void {
   addEventListener("pointermove", (e) => island.pointer(e.clientX, e.clientY));
   document.documentElement.addEventListener("pointerleave", () => island.pointer(-1, -1));
   addEventListener("pointerdown", (e) => {
-    if (settings || e.button !== 0 || !island.click(e.clientX, e.clientY)) return;
+    if (panelKind || e.button !== 0 || !island.click(e.clientX, e.clientY)) return;
     document.documentElement.setPointerCapture(e.pointerId);
   });
   for (const end of ["pointerup", "pointercancel", "lostpointercapture"]) addEventListener(end, () => island.release());
@@ -493,4 +537,8 @@ export function startNotch(): void {
   addEventListener("wheel", (e) => (rewind ? stepRewind(e.deltaY) : island.wheel(e.deltaY, e.clientX, e.clientY)), { passive: true });
   addEventListener("resize", schedule);
   renderPill();
+  // The page asks, so a first run cannot be missed while it is still loading.
+  void invoke<boolean>("onboarding_due").then((due) => {
+    if (due) openWelcome();
+  }, () => undefined);
 }

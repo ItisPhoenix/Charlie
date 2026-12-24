@@ -219,6 +219,7 @@ export function startOverlay(): void {
     bubble.textContent = text;
     bubble.title = detail;
     bubble.classList.toggle("show", Boolean(text));
+    if (text) comet.wake(performance.now());
     clearTimeout(messageTimer);
     if (text && ms) messageTimer = window.setTimeout(() => say(""), ms);
     dirty = true;
@@ -474,6 +475,7 @@ export function startOverlay(): void {
       if (payload.next && payload.next.length > 0) showNext(payload.next);
       dirty = true;
       if (!payload.say) return;
+      comet.wake(performance.now());
       if (!payload.hands_free) notch({ kind: "speak", caption: payload.say });
       const last = chat.at(-1);
       if (chatOpen() && last) {
@@ -489,6 +491,10 @@ export function startOverlay(): void {
     handsFree = payload.active;
     comet.setState(handsFree ? "listen" : "idle", performance.now());
     if (!handsFree) notch({ kind: "idle" });
+    dirty = true;
+  });
+  void self.listen<boolean>("companion://working", ({ payload }) => {
+    comet.setWorking(payload, performance.now());
     dirty = true;
   });
   void self.listen<{ text: string; draw: DrawPayload | null }>("companion://hint", ({ payload }) => publishHint(payload.text, payload.draw));

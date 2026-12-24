@@ -91,6 +91,10 @@ impl Clicking for WindowsBackend {
         crate::act::input::send_chord_native_windows(&vks)
     }
 
+    fn hold_keys(&self, vks: &[u16]) -> Result<(), String> {
+        crate::act::input::hold_keys_windows(vks)
+    }
+
     fn release_controls(&self, controls: &[HeldControl]) {
         let controls: Vec<crate::act::input::HeldControl> = controls
             .iter()

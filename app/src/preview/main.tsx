@@ -113,10 +113,12 @@ function SettingsScene() {
 
 function WelcomeScene() {
   return (
-    <Stage minHeight={790}>
-      <div className="pv-welcome-hang">
-        <div className="pv-welcome-shell">
-          <Onboarding initialStep={step} />
+    <Stage minHeight={700}>
+      <div className="pv-panel-hang pv-welcome-hang">
+        <span className="pv-shoulder left" aria-hidden="true" />
+        <span className="pv-shoulder right" aria-hidden="true" />
+        <div className="pv-settings-shell">
+          <Onboarding initialStep={step} state={{ kind: "listen", continuous: true, style: "wake" }} />
         </div>
       </div>
     </Stage>
@@ -333,6 +335,7 @@ function pillItems(): PillItem[] {
       cap: "Hand back. Amber frame around the field, Charlie never types it.",
       password: true,
     },
+    { w: 420, h: 36, kind: "ask", render: renderPill({ kind: "ask", caption: "Pay now? (Place order)" }), cap: "Before paying, deleting for good, or its own idea." },
     { w: 240, h: 36, kind: "paused", render: renderPill({ kind: "paused" }), cap: "You touched the mouse while Charlie was working." },
     {
       w: 290,
@@ -540,6 +543,7 @@ function ControlPane({ dark, action, frozen }: { dark: boolean; action: ControlA
     const pointer = { x: 260, y: 185 };
     const rest = { x: pointer.x + 22, y: pointer.y + 18 };
     comet.follow(rest.x, rest.y, true);
+    comet.setWorking(true, -1000);
     control.setPointer(pointer.x, pointer.y);
     control.setRest(rest.x, rest.y);
 

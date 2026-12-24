@@ -2,6 +2,7 @@
 
 pub(crate) mod conditions;
 pub(crate) mod desktop;
+pub(crate) mod ask;
 pub(crate) mod background;
 pub(crate) mod input;
 pub(crate) mod refine;
@@ -71,6 +72,9 @@ pub(crate) enum Status {
     /// Charlie's own cursor gliding to or clicking a background target.
     Pointer(PointerHint),
     HandBack(HandBack),
+    /// A yes or no question is open; `Asked` closes it, whatever the answer was.
+    Ask(String),
+    Asked,
 }
 
 /// Folder for the per-app lessons file, set once at startup.
@@ -90,8 +94,9 @@ pub(crate) mod take_back {
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Movement smaller than this is a hand resting on the mouse, not taking it back.
-    const SLACK: i32 = 4;
+    /// Movement up to this is a bumped desk or a hand resting on the mouse, not taking it back: more than half of the
+    /// stops in the log were moves this small.
+    const SLACK: i32 = 24;
 
     /// Where Charlie's pointer is: the last spot it placed, and where its own move in flight will land.
     #[derive(Clone, Copy)]
@@ -265,6 +270,7 @@ pub(crate) fn local_click_allowed(target: &str) -> bool {
         return false;
     }
     crate::confirm::blocked("click", Some(target), None, &[], &front.title, &front.process).is_none()
+        && crate::confirm::asks(None, "click", Some(target), &[]).is_none()
 }
 
 /// Who is asking for the single acting lock: a direct user/Live action, or a background job that yields between steps.
@@ -635,7 +641,7 @@ fn stamp_act_ms(mut metrics: ActMetrics, started: std::time::Instant) -> ActMetr
 
 fn plan_failed(report: &str, outcome: Option<VerifyOutcome>) -> bool {
     let lower = report.to_ascii_lowercase();
-    matches!(outcome, Some(VerifyOutcome::NoChange | VerifyOutcome::ChangedElsewhere | VerifyOutcome::TargetLost))
+    matches!(outcome, Some(VerifyOutcome::NoChange | VerifyOutcome::TargetLost))
         || report.starts_with("Not done")
         || report.starts_with("Stopped")
         || report.lines().any(|line| line.starts_with("Step ") && line.contains("failed"))
@@ -647,7 +653,7 @@ fn plan_failed(report: &str, outcome: Option<VerifyOutcome>) -> bool {
 }
 
 fn counts_as_repeat_failure(failed: bool, report: &str) -> bool {
-    failed && !report.contains("moved the mouse")
+    failed && !report.contains("moved the mouse") && !report.contains(NO_YES)
 }
 
 fn finish_plan_report(goal: &str, scope: &str, raw_steps: &[serde_json::Value], signature: Option<&str>, outcome: Option<VerifyOutcome>, failed: bool, mut report: String) -> String {
@@ -666,6 +672,27 @@ fn finish_plan_report(goal: &str, scope: &str, raw_steps: &[serde_json::Value], 
     report
 }
 
+/// Pure: what a plan that was cut off reports. The steps that did run are named, so nobody takes them for undone.
+fn cut_off_report(error: &str, done: &[String]) -> String {
+    if done.is_empty() {
+        return format!("Not done: {error}.");
+    }
+    format!("Not done: {error}.\nThese steps ran before that, so do not do them again: {}", done.join("; "))
+}
+
+/// Pure: a drag without a start picks up what the click before it chose.
+fn drags_what_was_clicked(mut steps: Vec<Step>) -> Vec<Step> {
+    for index in 1..steps.len() {
+        let (earlier, rest) = steps.split_at_mut(index);
+        let (clicked, drag) = (&earlier[index - 1], &mut rest[0]);
+        let no_start = drag.id.is_none() && drag.name.is_none() && drag.x.is_none() && drag.y.is_none();
+        if drag.action == "drag" && no_start && clicked.action == "click" {
+            (drag.id, drag.name, drag.role, drag.x, drag.y) = (clicked.id, clicked.name.clone(), clicked.role.clone(), clicked.x, clicked.y);
+        }
+    }
+    steps
+}
+
 async fn call_with_progress_inner<L, S, P>(steps: &serde_json::Value, goal: &str, live: L, hands: &Hands<S>, mut on_step: P) -> ActResult
 where
     L: Fn() -> bool + Send + 'static,
@@ -674,7 +701,7 @@ where
 {
     let raw_steps: Vec<serde_json::Value> = steps.as_array().cloned().unwrap_or_default();
     let signature = normalized_steps(steps);
-    let parsed = steps.as_array().map(|steps| steps.iter().take(MAX_STEPS + 1).map(|s| serde_json::from_value::<Step>(s.clone()).map(desktop::lift_point)).collect::<Result<Vec<_>, _>>());
+    let parsed = steps.as_array().map(|steps| steps.iter().take(MAX_STEPS + 1).map(|s| serde_json::from_value::<Step>(s.clone()).map(desktop::lift_point)).collect::<Result<Vec<_>, _>>().map(drags_what_was_clicked));
     let steps = match parsed {
         Some(Ok(steps)) if !steps.is_empty() && steps.len() <= MAX_STEPS => steps,
         Some(Ok(_)) | None => return ActResult::report_only(format!("act needs 1 to {MAX_STEPS} steps")),
@@ -697,7 +724,12 @@ where
     let goal = goal.to_string();
     let ran = tauri::async_runtime::spawn_blocking(move || {
         crate::platform::com::on_com_thread(move || {
-            let (report, metrics) = run_with_progress_metrics(&steps, &|| !live(), &status, priority, &mut |line| on_step(line.to_string()));
+            let mut done = Vec::new();
+            let (report, metrics) = run_with_progress_metrics(&steps, &|| !live(), &status, priority, &mut |line| {
+                done.push(line.to_string());
+                on_step(line.to_string());
+            });
+            let report = report.map_err(|error| cut_off_report(&error, &done));
             let metrics = stamp_act_ms(metrics, started);
             record_turn_metrics(generation, &metrics);
             let (photo, pixel_signature) = if capture_photo {
@@ -738,7 +770,7 @@ where
         }
         Ok((Err(error), metrics, photo, pixel_signature, screen)) => {
             let outcome = metrics.outcome;
-            let report = finish_plan_report(&goal, &scope, &raw_steps, signature.as_deref(), outcome, true, format!("Not done: {error}."));
+            let report = finish_plan_report(&goal, &scope, &raw_steps, signature.as_deref(), outcome, true, error);
             ActResult {
                 report,
                 photo,
@@ -827,7 +859,7 @@ pub(crate) enum StepDecision {
 }
 
 /// Failure policy shared by Drive and Background paths: target loss re-reads once, a failed pattern press in
-/// Drive retries with real input, a failed real-input press retries via pattern on the resolved runtime id
+/// Drive retries with real input unless the screen changed, a failed real-input press retries via pattern on the resolved runtime id
 /// when supported, Background asks Hands on, and the same step failing twice stops and asks.
 pub(crate) fn failure_policy(
     mode: crate::behavior::ControlMode,
@@ -844,6 +876,8 @@ pub(crate) fn failure_policy(
         desktop::VerifyOutcome::TargetLost => StepDecision::ReportTargetLost {
             message: format!("target_lost: {verb} \"{target}\" is no longer on screen; re-read once and ask instead of clicking nearby"),
         },
+        // The press arrived and the screen answered in another place: pressing again would undo it or send twice.
+        desktop::VerifyOutcome::ChangedElsewhere if matches!(action, "click" | "double_click" | "right_click") => StepDecision::Continue,
         desktop::VerifyOutcome::NoChange | desktop::VerifyOutcome::ChangedElsewhere => {
             if failures >= 2 {
                 return StepDecision::StopAndAsk {
@@ -970,11 +1004,39 @@ fn run_background(steps: &[Step], stop: &dyn Fn() -> bool, status: &dyn Fn(Statu
     (outcome, metrics)
 }
 
+/// Why a step the user was asked about did not run. The work waits, as it does when they stop it.
+pub(crate) const NO_YES: &str = "the user did not say yes, so this waits until they say continue";
+
+/// Asks the user first where `confirm::asks` says so. `Ok(true)` when they were asked and said yes.
+fn ask_first(step: &Step, aimed: Option<&str>, status: &dyn Fn(Status), stop: &dyn Fn() -> bool) -> Result<bool, String> {
+    let Some(ask) = crate::confirm::asks(step.asks.as_deref(), &step.action, aimed, &step.keys) else { return Ok(false) };
+    if !crate::behavior::load().ask_first {
+        return Ok(false);
+    }
+    status(Status::Ask(ask.question(aimed)));
+    let answer = ask::wait(ask::WAIT, stop);
+    status(Status::Asked);
+    match answer {
+        Some(true) => Ok(true),
+        Some(false) => Err(NO_YES.into()),
+        None => Err("stopped".into()),
+    }
+}
+
+/// After a question got no yes: keeps the step at `index` and what follows for "continue", and gives the pill that says so.
+fn held_for_yes(reason: &str, steps: &[Step], index: usize) -> Option<Status> {
+    (reason == NO_YES).then(|| {
+        remember_resume(remaining_after(steps, index));
+        paused_status("Not done. Say \"continue\" to go on.", None)
+    })
+}
+
 fn background_gate(
     step: &Step,
     target: Option<&background::ResolvedTarget>,
     front: &stops::Front,
     status: &dyn Fn(Status),
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let aimed = target.map(|target| target.name.clone()).or_else(|| step.name.clone());
     let hard = stops::classify(front, &step.action, aimed.as_deref());
@@ -983,9 +1045,7 @@ fn background_gate(
     }
     match crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
         Some(reason) => Err(format!("{} was not done: {reason}.", describe(step))),
-        None => {
-            Ok(())
-        }
+        None => ask_first(step, aimed.as_deref(), status, stop).map(|_| ()),
     }
 }
 
@@ -1020,6 +1080,9 @@ fn background_outcome(
 }
 
 fn background_resolve(step: &Step) -> Result<background::ResolvedTarget, String> {
+    if !step.keys.is_empty() {
+        return Err("a key cannot be held in the background; switch to Hands on.".into());
+    }
     let snapshot = desktop::background_snapshot_targets();
     background::resolve_target(step, &snapshot, desktop::foreground_root(), desktop::background_uia()).map_err(|error| {
         if error.starts_with("target_lost") {
@@ -1040,12 +1103,14 @@ fn run_background_steps(
     let mut report: Vec<String> = Vec::new();
     let mut trace = desktop::RunTrace::default();
     let mut calls = 0usize;
+    let mut reached = 0usize;
     let result = (|| -> Result<String, String> {
         let mut emit = |line: String| {
             on_step(&line);
             report.push(line);
         };
-        'steps: for step in steps {
+        'steps: for (index, step) in steps.iter().enumerate() {
+            reached = index;
             let _step_permit = if background {
                 match acquire_acting(ActingPriority::Background, stop) {
                     Ok(permit) => Some(permit),
@@ -1060,6 +1125,10 @@ fn run_background_steps(
                 return Err("stopped".into());
             }
             status(Status::Doing { what: describe(step), light: None });
+            // Clicks, typing and scrolling ask once their target is known.
+            if !matches!(step.action.as_str(), "click" | "double_click" | "right_click" | "type" | "scroll") {
+                ask_first(step, None, status, stop)?;
+            }
             match step.action.as_str() {
                 "look" => emit("Looked.".into()),
                 "photo" => emit("Photo requested.".into()),
@@ -1091,7 +1160,7 @@ fn run_background_steps(
                         }
                     };
                     let front = desktop::window_front_for(target.root, &step.action, Some(&target.name));
-                    background_gate(step, Some(&target), &front, status)?;
+                    background_gate(step, Some(&target), &front, status, stop)?;
                     if !uia.invoke_supported(target.root, &target.runtime_id) {
                         if let Some(route) = desktop::keyboard_route_for(&target.name) {
                             emit(route.offer());
@@ -1131,7 +1200,7 @@ fn run_background_steps(
                     if let Some(stop) = background::type_stop(&target, &front) {
                         background_stop_status(stop, &front, Some(&target), step, status)?;
                     }
-                    background_gate(step, Some(&target), &front, status)?;
+                    background_gate(step, Some(&target), &front, status, stop)?;
                     calls += 1;
                     let result = desktop::verify_background_action(step, Some(&target), || {
                         background::set_value_target(step, &target, uia).map_err(|failure| match failure {
@@ -1161,7 +1230,7 @@ fn run_background_steps(
                         || desktop::front_window_for(&step.action, None),
                         |target| desktop::window_front_for(target.root, &step.action, Some(&target.name)),
                     );
-                    background_gate(step, target.as_ref(), &front, status)?;
+                    background_gate(step, target.as_ref(), &front, status, stop)?;
                     let actions = background::scroll_actions(step.direction.as_deref().unwrap_or("down"), step.amount)?;
                     calls += 1;
                     let result = desktop::verify_background_action(step, target.as_ref(), || {
@@ -1187,6 +1256,9 @@ fn run_background_steps(
         }
         Ok(report.join("\n"))
     })();
+    if let Some(held) = result.as_ref().err().and_then(|reason| held_for_yes(reason, steps, reached)) {
+        status(held);
+    }
     let metrics = ActMetrics {
         first_action_at: trace.first_action_at,
         judge_ms: trace.judge_ms,
@@ -1365,7 +1437,10 @@ fn run_with_behavior(
             handed_back = Some(paused_status(&format!("Paused: {reason}."), None));
             return Err(reason);
         }
-        if touches_window(step) {
+        // The target a yes was given for. The screen may have changed while the question was open, so the step is checked
+        // again from the start, and only that same target goes ahead.
+        let mut agreed: Option<(Option<String>, isize)> = None;
+        while touches_window(step) {
             desktop::focus_item_window(step)?;
             let judge_started = std::time::Instant::now();
             let target_result = stages::timed(stages::Stage::Resolve, || desktop::resolve_target(step));
@@ -1400,7 +1475,36 @@ fn run_with_behavior(
             if let Some(reason) = crate::confirm::blocked(&step.action, aimed.as_deref(), step.text.as_deref(), &step.keys, &front.title, &front.process) {
                 return Err(format!("{} was not done: {reason}.", describe(step)));
             }
+            let window = desktop::foreground_root();
+            match &agreed {
+                None => match ask_first(step, aimed.as_deref(), status, stop) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        // The mouse went to the pill to answer; that is not taking it back.
+                        take_back::start();
+                        agreed = Some((aimed, window));
+                        continue;
+                    }
+                    Err(reason) => {
+                        handed_back = held_for_yes(&reason, steps, index);
+                        return Err(reason);
+                    }
+                },
+                Some(agreed) if *agreed != (aimed, window) => return Err("the screen changed while the user was asked; look again".into()),
+                Some(_) => {}
+            }
             desktop::cache_resolved_target(target);
+            break;
+        }
+        if !touches_window(step) {
+            match ask_first(step, None, status, stop) {
+                Ok(true) => take_back::start(),
+                Ok(false) => {}
+                Err(reason) => {
+                    handed_back = held_for_yes(&reason, steps, index);
+                    return Err(reason);
+                }
+            }
         }
         status(Status::Doing { what: describe(step), light: Some(step.action.clone()) });
         Ok(())
@@ -1606,6 +1710,7 @@ mod tests {
     #[test]
     fn the_mouse_is_taken_back_only_by_real_movement() {
         assert!(!take_back::moved((100, 100), (103, 98)));
+        assert!(!take_back::moved((100, 100), (124, 76)), "a bumped desk is not taking the mouse back");
         assert!(take_back::moved((100, 100), (130, 100)));
     }
 
@@ -1625,8 +1730,8 @@ mod tests {
         assert!(!take_back::taken(Some((1400, 120)), Some((500, 20)), (1400, 120)), "still at old spot");
         assert!(!take_back::taken(Some((1400, 120)), Some((500, 20)), (500, 20)), "late arrival at intended spot");
         assert!(take_back::taken(Some((1400, 120)), Some((500, 20)), (900, 400)), "real user move away from both ends");
-        assert!(take_back::taken(Some((500, 0)), None, (505, 0)), "user move > 4 px still stops Charlie");
-        assert!(!take_back::taken(Some((500, 0)), None, (504, 0)), "4 px slack is not a take-back");
+        assert!(take_back::taken(Some((500, 0)), None, (525, 0)), "a move past the slack stops Charlie");
+        assert!(!take_back::taken(Some((500, 0)), None, (524, 0)));
     }
 
     #[test]
@@ -1652,12 +1757,12 @@ mod tests {
                 assert!(!hand.resume);
                 assert!(hand.why.contains("human check"), "{}", hand.why);
             }
-            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
+            _ => panic!("expected a hand-back"),
         }
         let password = stop_status(stops::Stop::Password, Some((1, 2, 3, 4)), false);
         match password {
             Status::HandBack(hand) => assert_eq!(hand.at, Some((1, 2, 3, 4))),
-            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
+            _ => panic!("expected a hand-back"),
         }
     }
 
@@ -1694,13 +1799,26 @@ mod tests {
                 assert!(hand.why.contains("moved the mouse"));
                 assert_eq!(hand.at, None);
             }
-            Status::Doing { .. } | Status::Pointer(_) => panic!("expected a hand-back"),
+            _ => panic!("expected a hand-back"),
         }
         let remaining = take_resume().expect("paused steps remembered");
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].amount, Some(2));
         assert!(take_resume().is_none());
         clear_resume();
+    }
+
+    #[test]
+    fn a_no_keeps_the_step_and_what_follows_for_continue() {
+        let _lock = RESUME_STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let steps: Vec<Step> = (1..=3)
+            .map(|amount| serde_json::from_value(serde_json::json!({ "action": "wait", "amount": amount })).unwrap())
+            .collect();
+        clear_resume();
+        assert!(held_for_yes(NO_YES, &steps, 1).is_some_and(|status| matches!(status, Status::HandBack(hand) if hand.resume)));
+        assert_eq!(take_resume().expect("kept").len(), 2);
+        assert!(held_for_yes("stopped", &steps, 1).is_none());
+        assert!(take_resume().is_none(), "a stop keeps nothing");
     }
 
     #[test]
@@ -1727,10 +1845,21 @@ mod tests {
             false,
             true,
         );
-        assert!(matches!(elsewhere, StepDecision::AskHandsOn { .. }));
-        assert_ne!(elsewhere, StepDecision::RetryViaPattern);
-        assert_ne!(elsewhere, StepDecision::RetryViaRealInput);
-        assert_ne!(elsewhere, StepDecision::Continue);
+        assert_eq!(elsewhere, StepDecision::Continue, "a press that changed the screen is not pressed again");
+    }
+
+    #[test]
+    fn a_press_that_changed_the_screen_elsewhere_is_never_repeated_nor_called_a_failure() {
+        for action in ["click", "double_click", "right_click"] {
+            for tried in [false, true] {
+                let decision = failure_policy(crate::behavior::ControlMode::Drive, action, "Mute", desktop::VerifyOutcome::ChangedElsewhere, 1, tried, true);
+                assert_eq!(decision, StepDecision::Continue, "{action}");
+            }
+        }
+        let typed = failure_policy(crate::behavior::ControlMode::Drive, "type", "Name", desktop::VerifyOutcome::ChangedElsewhere, 1, true, true);
+        assert_ne!(typed, StepDecision::Continue, "text that went somewhere else is still wrong");
+        assert!(!plan_failed("Activated Mute. [700 ms]", Some(desktop::VerifyOutcome::ChangedElsewhere)));
+        assert!(plan_failed("Step 1 (type) failed: it went elsewhere.", Some(desktop::VerifyOutcome::ChangedElsewhere)));
     }
 
     #[test]
@@ -1787,7 +1916,7 @@ mod tests {
             true,
             true,
         );
-        assert!(matches!(elsewhere_second, StepDecision::StopAndAsk { .. }));
+        assert_eq!(elsewhere_second, StepDecision::Continue);
         let lost = failure_policy(
             crate::behavior::ControlMode::Drive,
             "click",

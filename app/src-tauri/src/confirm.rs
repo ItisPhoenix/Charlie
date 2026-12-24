@@ -31,6 +31,62 @@ fn chord_is(chords: &[Vec<String>], want: &[&str]) -> bool {
     chords.iter().any(|chord| *chord == want)
 }
 
+/// What Charlie asks about before it does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Pay,
+    Delete,
+    Send,
+}
+
+impl Ask {
+    pub(crate) fn question(self, target: Option<&str>) -> String {
+        let what = match self {
+            Self::Pay => "Pay now?",
+            Self::Delete => "Delete this?",
+            Self::Send => "Send this?",
+        };
+        match target.map(str::trim).filter(|name| !name.is_empty() && !crate::memory::looks_sensitive(name)) {
+            Some(name) => format!("{what} ({})", name.chars().take(60).collect::<String>()),
+            None => what.to_string(),
+        }
+    }
+}
+
+/// Pure: whether the user is asked before this step. What the user asked for is done at once, and only the model knows
+/// that, so it marks a send or delete that was not their idea. Paying and deleting for good are also known by the name
+/// of the button. ponytail: English names only; the mark covers other languages.
+pub(crate) fn asks(marked: Option<&str>, action: &str, target: Option<&str>, keys: &[String]) -> Option<Ask> {
+    match marked.unwrap_or_default().trim().to_lowercase().as_str() {
+        "pay" => return Some(Ask::Pay),
+        "delete" => return Some(Ask::Delete),
+        "send" => return Some(Ask::Send),
+        _ => {}
+    }
+    if matches!(action, "key" | "hotkey" | "press") && chord_is(&key_chords(keys), &["shift", "delete"]) {
+        return Some(Ask::Delete);
+    }
+    if !action.contains("click") {
+        return None;
+    }
+    let words = crate::tts_text::normalized_words(target?);
+    let has = |word: &str| words.iter().any(|have| have == word);
+    let name = words.join(" ");
+    let pays = match name.as_str() {
+        "pay" | "pay now" | "buy now" | "place order" | "place your order" | "complete purchase" | "complete order" => true,
+        "confirm purchase" | "confirm payment" | "confirm and pay" | "submit payment" => true,
+        // "Pay $12.50"
+        _ => words.len() > 1 && words[0] == "pay" && words[1..].iter().any(|word| word.starts_with(|c: char| c.is_ascii_digit())),
+    };
+    let deletes = has("delete") && (has("permanently") || has("forever") || has("account"))
+        || words.first().is_some_and(|word| word == "empty") && (has("bin") || has("trash"));
+    match (pays, deletes) {
+        (true, _) => Some(Ask::Pay),
+        (_, true) => Some(Ask::Delete),
+        _ => None,
+    }
+}
+
 /// Pure: actions Charlie never takes, whatever it is asked: closing or quitting by keyboard, locking or signing out
 /// of Windows, shutting down, and destructive shell commands. Returns why, for the report the model reads.
 pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, keys: &[String], window_title: &str, process: &str) -> Option<&'static str> {
@@ -62,6 +118,31 @@ pub(crate) fn blocked(action: &str, target: Option<&str>, text: Option<&str>, ke
 
 #[cfg(test)]
 mod tests {
+    use super::{asks, Ask};
+
+    #[test]
+    fn asks_only_before_paying_deleting_for_good_or_what_the_model_marks_as_its_own_idea() {
+        let click = |name: &str| asks(None, "click", Some(name), &[]);
+        for name in ["Pay", "Pay now", "Pay $12.50", "Place your order", "Buy now", "Confirm payment"] {
+            assert_eq!(click(name), Some(Ask::Pay), "{name}");
+        }
+        for name in ["Delete forever", "Permanently delete", "Delete permanently", "Empty Recycle Bin", "Delete account"] {
+            assert_eq!(click(name), Some(Ask::Delete), "{name}");
+        }
+        for name in ["Send", "Post", "Delete", "Submit", "Payments", "Pay bills", "Order history", "Buy", "Paypal", "Save"] {
+            assert_eq!(click(name), None, "{name} is done at once when the user asked for it");
+        }
+        assert_eq!(asks(None, "type", Some("Pay now"), &[]), None);
+        assert_eq!(asks(None, "key", None, &["shift".into(), "delete".into()]), Some(Ask::Delete));
+        assert_eq!(asks(None, "key", None, &["delete".into()]), None);
+        assert_eq!(asks(Some("send"), "key", None, &["enter".into()]), Some(Ask::Send));
+        assert_eq!(asks(Some("Delete"), "click", Some("Delete"), &[]), Some(Ask::Delete));
+        assert_eq!(asks(Some("pay"), "click", Some("Continue"), &[]), Some(Ask::Pay));
+        for mark in ["", "none", "no"] {
+            assert_eq!(asks(Some(mark), "click", Some("Continue"), &[]), None);
+        }
+    }
+
     #[test]
     fn blocks_close_quit_system_keys_and_destructive_shell_only() {
         let keys = |list: &[&str]| list.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();

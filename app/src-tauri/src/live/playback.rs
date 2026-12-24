@@ -31,6 +31,8 @@ pub(crate) struct Queue {
     /// Samples ever queued and ever played (or skipped), so a caption can wait for the point in the voice it belongs to.
     pub pushed: u64,
     pub played: u64,
+    /// Samples played when the voice was cut, until someone asks.
+    cut_at: Option<u64>,
     clock: RateClock,
     current: i16,
     refilling: bool,
@@ -49,7 +51,13 @@ impl Queue {
     /// Drops what is queued; everything waiting on it counts as played.
     pub(crate) fn clear(&mut self) {
         let pushed = self.pushed;
-        *self = Self { pushed, played: pushed, ..Self::default() };
+        let cut_at = self.cut_at.or(Some(self.played));
+        *self = Self { pushed, played: pushed, cut_at, ..Self::default() };
+    }
+
+    /// How much had been played when the voice was last cut.
+    pub(crate) fn take_cut(&mut self) -> Option<u64> {
+        self.cut_at.take()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -186,6 +194,18 @@ mod tests {
         assert_eq!((queue.pushed, queue.played), (REFILL as u64, 2));
         queue.clear();
         assert_eq!(queue.played, queue.pushed, "cleared audio counts as heard");
+    }
+
+    #[test]
+    fn a_cut_voice_remembers_how_much_was_heard() {
+        let mut queue = Queue::default();
+        queue.push_pcm(&[0x00, 0x40].repeat(REFILL));
+        queue.next(RATE);
+        queue.next(RATE);
+        queue.clear();
+        queue.clear();
+        assert_eq!(queue.take_cut(), Some(2), "a second clear keeps the place of the first");
+        assert_eq!(queue.take_cut(), None);
     }
 
     #[test]

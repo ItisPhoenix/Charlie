@@ -580,7 +580,7 @@ async fn run(app: AppHandle, id: u64, style: ListenStyle, mut detector: WakeDete
                         continue;
                     }
                 }
-            } else if direct_vad_allowed(style, now, follow_up_until) {
+            } else if direct_vad_allowed(crate::quiet::ear(style, crate::quiet::active(), false), now, follow_up_until) {
                 ring.extend(chunk.iter().map(|sample| f32::from(*sample) / 32768.0));
                 if ring.len() > PRE_ROLL_SAMPLES {
                     let excess = ring.len() - PRE_ROLL_SAMPLES;

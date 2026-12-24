@@ -45,6 +45,9 @@ pub struct Job {
     pub checklist: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_needed: Vec<String>,
+    /// The run on the Hermes server, by which its answer is found again after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Checked/total progress shown on the floating pill job row.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub progress: String,
@@ -402,6 +405,7 @@ fn enqueue(app: &tauri::AppHandle, task: &str, trim_finished: bool) -> Result<Jo
         goal: None,
         checklist: Vec::new(),
         data_needed: Vec::new(),
+        run_id: None,
         progress: String::new(),
     };
     start_job(app, job, trim_finished)
@@ -442,6 +446,7 @@ pub(crate) fn enqueue_delegate(app: &tauri::AppHandle, task: &str, needs_screen:
         goal: None,
         checklist: Vec::new(),
         data_needed: Vec::new(),
+        run_id: None,
         progress: String::new(),
     };
     let job_id = job.id.clone();
@@ -474,6 +479,7 @@ pub(crate) fn enqueue_local_task(app: &tauri::AppHandle, spec: crate::executor::
         goal: Some(spec.goal),
         checklist,
         data_needed: spec.data_needed,
+        run_id: None,
         progress: format!("0/{total}"),
     };
     let job_id = job.id.clone();
@@ -662,6 +668,56 @@ fn finish_live_link(id: &str, link: Option<LiveJobLink>, result: &Result<String,
     }
 }
 
+async fn run_on_hermes(job: &Job, link: Option<LiveJobLink>) -> Result<String, String> {
+    // A run picked up again asks its questions in whichever session is open now.
+    let session = link.as_ref().map(|link| link.session).or(job.run_id.as_ref().map(|_| 0));
+    let run_id = match job.run_id.clone() {
+        Some(run_id) => run_id,
+        None => {
+            let run_id = crate::hermes::start_task(&job.task).await?;
+            update_job(&job.id, |job| job.run_id = Some(run_id.clone()))?;
+            run_id
+        }
+    };
+    let progress = move |line: String| {
+        if let Some(link) = &link {
+            notify_live_progress(link, &line);
+        }
+    };
+    crate::hermes::follow_task(&run_id, Some(&job.id), session, progress, || cancelled_flag(&job.id)).await
+}
+
+/// Jobs the last run of the app left unfinished: the ids of those that went on elsewhere; the others ended with it.
+fn left_over() -> Result<Vec<String>, String> {
+    let mut jobs = load();
+    let mut going = Vec::new();
+    for job in jobs.iter_mut().filter(|job| !terminal_status(&job.status)) {
+        job.pending_question = None;
+        if job.run_id.is_some() {
+            going.push(job.id.clone());
+        } else {
+            job.status = "failed".into();
+            job.output = "Charlie was closed before this finished.".into();
+            job.updated_at = now_ms();
+        }
+    }
+    save(&jobs)?;
+    Ok(going)
+}
+
+/// Picks up at startup what still runs on Hermes.
+pub(crate) fn resume(app: &tauri::AppHandle) {
+    match left_over() {
+        Ok(ids) => ids.iter().for_each(|id| launch_job(app, id)),
+        Err(error) => eprintln!("charlie jobs: {error}"),
+    }
+}
+
+/// What works in the background now, for Charlie to name when asked.
+pub(crate) fn working() -> Vec<String> {
+    load().into_iter().filter(|job| !terminal_status(&job.status)).map(|job| job.task).collect()
+}
+
 async fn run_job(app: tauri::AppHandle, id: String) {
     let Some(job) = load().into_iter().find(|job| job.id == id) else {
         with_links(|links| links.remove(&id));
@@ -675,23 +731,10 @@ async fn run_job(app: tauri::AppHandle, id: String) {
         return;
     }
     let _ = update_job(&id, |job| job.status = "running".into());
+    crate::capabilities::changed(&app);
     crate::livepill::refresh(&app);
     let result = if job.runner == "hermes" {
-        let session = link.as_ref().map(|link| link.session);
-        let progress_link = link.clone();
-        let cancel_id = id.clone();
-        crate::hermes::run_task_with_cancel(
-            &job.task,
-            Some(&id),
-            session,
-            move |line| {
-                if let Some(link) = &progress_link {
-                    notify_live_progress(link, &line);
-                }
-            },
-            move || cancelled_flag(&cancel_id),
-        )
-        .await
+        run_on_hermes(&job, link.clone()).await
     } else if job.runner == "local" {
         let spec = crate::executor::TaskSpec {
             goal: job.goal.clone().unwrap_or_else(|| job.task.clone()),
@@ -734,6 +777,7 @@ async fn run_job(app: tauri::AppHandle, id: String) {
             remember_job(&job, "failed", error);
         }
     }
+    crate::capabilities::changed(&app);
     finish_live_link(&id, link, &result);
     crate::livepill::refresh(&app);
     crate::livepill::expire_notice_later(app.clone());
@@ -827,6 +871,7 @@ mod tests {
             goal: None,
             checklist: Vec::new(),
             data_needed: Vec::new(),
+            run_id: None,
             progress: String::new(),
         }
     }
@@ -880,6 +925,21 @@ mod tests {
         assert!(frame.get("toolResponse").is_none());
         let stored = load();
         assert!(stored[0].delivered, "delivery is marked before it can happen again");
+    }
+
+    #[test]
+    fn a_restart_picks_up_what_runs_elsewhere_and_ends_the_rest() {
+        let _serial = crate::lock_recovering(&JOBS_TEST);
+        let _file = ScopedJobsFile::new();
+        let away = Job { runner: "hermes".into(), run_id: Some("run-1".into()), delivered: false, ..job("away", "running", 3) };
+        let here = Job { delivered: false, ..job("here", "running", 2) };
+        save(&[away.clone(), here, job("old", "done", 1)]).unwrap();
+        assert_eq!(left_over().unwrap(), ["away"]);
+        let jobs = load();
+        assert_eq!(jobs[0], away, "its run id is still there");
+        assert_eq!((jobs[1].status.as_str(), jobs[1].delivered), ("failed", false), "the user still hears that it did not finish");
+        assert_eq!(jobs[2].status, "done");
+        assert_eq!(working(), ["task away"]);
     }
 
     #[test]

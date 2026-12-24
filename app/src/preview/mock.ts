@@ -139,6 +139,8 @@ export function installMock(params: URLSearchParams): void {
   let behavior = {
     mode: "drive",
     judge_enabled: true,
+    ask_first: true,
+    quiet_full_screen: true,
   };
   const dictation = {
     language: "en",
@@ -332,6 +334,8 @@ export function installMock(params: URLSearchParams): void {
         behavior_save: (input) => {
           behavior = {
             mode: String(input.mode ?? "drive"),
+            ask_first: input.askFirst === undefined ? behavior.ask_first : Boolean(input.askFirst),
+            quiet_full_screen: input.quietFullScreen === undefined ? behavior.quiet_full_screen : Boolean(input.quietFullScreen),
             judge_enabled: input.judgeEnabled === undefined ? behavior.judge_enabled : Boolean(input.judgeEnabled),
           };
           return behavior;
@@ -356,7 +360,9 @@ export function installMock(params: URLSearchParams): void {
           return { manifest_url: "", public_key: "", current_version: "0.1.0", ...update, ready: null };
         },
         update_check: () => ({ available: false, current_version: "0.1.0", version: "0.1.0", notes: "", url: "", sha256: "", published_at: "" }),
-        onboarding_open: () => null,
+        user_name: () => params.get("name") ?? "",
+        user_name_save: () => null,
+        onboarding_due: () => false,
         onboarding_finish: () => null,
         onboarding_mic_level: () => 0.2,
         onboarding_mic_name: () => "Headset Microphone (USB)",

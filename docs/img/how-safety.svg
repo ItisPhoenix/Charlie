@@ -29,7 +29,7 @@
               </g>
               <text class="s13" x="48" y="72">You always win</text>
               <text class="s11" x="48" y="96">Esc stops speech and acting</text>
-              <text class="s11" x="48" y="114">mouse moves &gt; 4 px → pause Hands on</text>
+              <text class="s11" x="48" y="114">mouse moves &gt; 24 px → pause Hands on</text>
               <text class="s11" x="48" y="132">held keys + buttons released on stop</text>
               <text class="s11" x="48" y="150">amber "Your turn" on a hard stop</text>
 
@@ -60,7 +60,7 @@
               <text class="s11" x="912" y="128">card typing or payment</text>
               <text class="s11" x="912" y="146">elevated / UAC / admin windows</text>
 
-              <text class="s12" x="32" y="194">Every allowed action runs at once — no confirmation prompts.</text>
+              <text class="s12" x="32" y="194">What you ask for runs at once. Charlie asks only before paying or deleting for good.</text>
 
               <!-- step pipeline -->
               <g>

@@ -5,7 +5,7 @@
 <h3 align="center">A cursor companion for Windows that sees your screen, talks with you and uses your PC.</h3>
 
 <p align="center">
-  <img alt="Version 0.1.4" src="https://img.shields.io/badge/version-0.1.4-7F77DD?style=flat-square">
+  <img alt="Version 0.1.5" src="https://img.shields.io/badge/version-0.1.5-7F77DD?style=flat-square">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.92+-000000?style=flat-square&logo=rust&logoColor=white">
@@ -31,7 +31,7 @@
 
 ---
 
-Charlie is an open-source AI companion that lives on your mouse pointer. A comet rides beside the Windows cursor, reads the screen through UI Automation and OCR, answers out loud, and clicks, types and scrolls for you while you stay in control. Talk to it hands-free with **Gemini Live**, or run a **Classic** brain on your own PC (LM Studio, Ollama), an online provider, or the Codex / Claude Code CLI.
+Charlie is an open-source AI companion that lives on your mouse pointer. A comet comes to the Windows cursor when you talk to it, reads the screen through UI Automation and OCR, answers out loud, and clicks, types and scrolls for you while you stay in control. Talk to it hands-free with **Gemini Live**, or run a **Classic** brain on your own PC (LM Studio, Ollama), an online provider, or the Codex / Claude Code CLI.
 
 ## See it work
 
@@ -72,14 +72,14 @@ Watch them on the [website](https://itisphoenix.github.io/Charlie/#demo).
 
 ## Install
 
-1. Download `Charlie_0.1.4_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
+1. Download `Charlie_0.1.5_x64-setup.exe` from [**Releases**](https://github.com/ItisPhoenix/Charlie/releases/latest) and run it. It installs for your user only, with no admin rights needed.
 2. Optional: check the download.
    ```powershell
-   Get-FileHash .\Charlie_0.1.4_x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\Charlie_0.1.5_x64-setup.exe -Algorithm SHA256
    ```
    Compare it with `SHA256SUMS.txt` on the release.
 3. If Windows SmartScreen says "Windows protected your PC", that is because the installer isn't code-signed yet. Check the hash above, then choose **More info → Run anyway**.
-4. Launch Charlie. A four-step welcome picks a brain, checks the microphone and screen, and tries a first request.
+4. Launch Charlie. The welcome asks what to call you, picks a brain, checks the microphone and screen, and tries a first request.
 5. Settings open from the notch gear or a left-click on the tray icon.
 
 Updates arrive by themselves: Charlie checks a signed manifest, installs silently and reopens.
@@ -109,9 +109,9 @@ Updates arrive by themselves: Charlie checks a signed manifest, installs silentl
   <img src="docs/img/charlie-your-turn.webp" alt="Charlie stops at a password field and shows the amber Your turn pill" width="85%">
 </p>
 
-- **Hands on** (default) uses the real mouse and keyboard. Moving the mouse more than 4 px or pressing `Esc` pauses it, and held keys and buttons are always released.
+- **Hands on** (default) uses the real mouse and keyboard. Moving the mouse more than 24 px or pressing `Esc` pauses it, and held keys and buttons are always released.
 - **Background** works through UI Automation without moving your pointer, with its own overlay cursor.
-- **No confirmation prompts.** A fixed block list refuses keyboard close/quit, `Win+L`, `Ctrl+Alt+Del`, `Ctrl+Shift+Esc`, sign-out or shut-down clicks and destructive terminal commands.
+- **What you ask for runs at once.** Charlie asks only before paying, deleting for good, or sending or deleting something you did not ask for. A fixed block list refuses keyboard close/quit, `Win+L`, `Ctrl+Alt+Del`, `Ctrl+Shift+Esc`, sign-out or shut-down clicks and destructive terminal commands.
 - **Hard stops** hand control back with an amber "Your turn" pill on password fields, CAPTCHAs, card typing and UAC/elevated windows.
 - One action runs at a time, and each step is verified.
 </details>
@@ -206,7 +206,7 @@ Also: [`RELEASE_NOTES.md`](RELEASE_NOTES.md), [`SECURITY.md`](SECURITY.md), [`CO
 
 ## Contribute
 
-Charlie is at 0.1.4 and there is plenty to do. Good places to start:
+Charlie is at 0.1.5 and there is plenty to do. Good places to start:
 
 - **Try it and report what breaks.** [Open an issue](https://github.com/ItisPhoenix/Charlie/issues/new) with what you asked for, what happened and your Windows version.
 - **Bring it to macOS or Linux.** OS calls sit behind `app/src-tauri/src/platform/`. Linux has backend code that isn't built or tested right now; macOS has none yet.

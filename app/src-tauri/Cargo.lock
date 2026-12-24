@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "charlie"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ashpd",
  "atspi",

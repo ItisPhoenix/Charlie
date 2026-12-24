@@ -1,4 +1,4 @@
-import type { ListenStyle } from "../notch/model";
+import type { ListenStyle, NotchState } from "../notch/model";
 import type { BrainKind, CliProviderId } from "./brainUrl";
 
 export type PageId = "brain" | "voice" | "control" | "island" | "downloads" | "shortcuts" | "connections" | "advanced" | "diagnostics" | "about";
@@ -261,15 +261,35 @@ export function cliAppName(provider: string): string {
 }
 
 export const WELCOME_STEPS = [
-  { label: "Brain", title: "Pick a brain", line: "This is the same form as Settings, Brain. You can change it any time." },
-  { label: "Mic and screen", title: "Check your mic and screen", line: "Then pick how Charlie should listen." },
-  { label: "Try it", title: "Try it once", line: "Ask about whatever is on your screen right now." },
-  { label: "Extras", title: "A few extras", line: "All of these live in Settings too." },
+  { label: "Name", title: "What should I call you?" },
+  { label: "Brain", title: "Pick a brain" },
+  { label: "Mic and screen", title: "Check your mic and screen" },
+  { label: "Extras", title: "A few extras" },
+  { label: "Try it", title: "Try it once" },
 ] as const;
 
-/** Try-step copy follows the listening style picked in the previous step. */
-export function tryCopy(style: ListenStyle): { pill: string; line: string } {
-  if (style === "hold") return { pill: "Listening", line: 'Hold Ctrl+Alt and ask: "What is on my screen?"' };
-  if (style === "wake") return { pill: 'Say "Hey Charlie"', line: 'Say: "Hey Charlie, what is on my screen?"' };
-  return { pill: "Listening", line: 'Just ask: "What is on my screen?"' };
+const TRY_LINE: Record<ListenStyle, string> = {
+  hold: 'Hold Ctrl+Alt and ask: "What is on my screen?"',
+  wake: 'Say: "Hey Charlie, what is on my screen?"',
+  always: 'Just ask: "What is on my screen?"',
+};
+
+/** The last step shows what Charlie is really doing; when listening has not started after a wait, it offers the hold keys. */
+export function tryCopy(style: ListenStyle, state: NotchState, waited: boolean): { pill: string; line: string; active: boolean } {
+  const line = TRY_LINE[style];
+  switch (state.kind) {
+    case "listen":
+      if (state.paused) return { pill: "Paused", line, active: false };
+      return { pill: style === "wake" ? 'Say "Hey Charlie"' : "Listening", line, active: true };
+    case "think":
+      return { pill: "Thinking", line, active: true };
+    case "speak":
+      return { pill: "Answering", line, active: true };
+    case "act":
+    case "status":
+      return { pill: state.caption, line, active: state.kind === "act" };
+    default:
+      if (style === "hold") return { pill: "Ready", line, active: false };
+      return waited ? { pill: "Not listening", line: TRY_LINE.hold, active: false } : { pill: "Starting", line, active: false };
+  }
 }

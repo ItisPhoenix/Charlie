@@ -51,6 +51,12 @@ pub(crate) struct Behavior {
     /// Check before every click: lets the local judge use its optional backends.
     #[serde(default = "yes")]
     pub judge_enabled: bool,
+    /// Ask before paying, deleting for good, or sending or deleting what the user did not ask for.
+    #[serde(default = "yes")]
+    pub ask_first: bool,
+    /// While an app fills the screen, wait for the name, take no pictures and hide the pill.
+    #[serde(default = "yes")]
+    pub quiet_full_screen: bool,
     #[serde(default = "default_judge_click_top")]
     pub judge_click_top: f32,
     #[serde(default = "default_judge_click_margin")]
@@ -69,6 +75,10 @@ struct StoredBehavior {
     frame_threshold: f32,
     #[serde(default = "yes")]
     judge_enabled: bool,
+    #[serde(default = "yes")]
+    ask_first: bool,
+    #[serde(default = "yes")]
+    quiet_full_screen: bool,
     #[serde(default = "default_judge_click_top")]
     judge_click_top: f32,
     #[serde(default = "default_judge_click_margin")]
@@ -85,6 +95,8 @@ impl From<StoredBehavior> for Behavior {
             mode: stored.mode,
             frame_threshold: stored.frame_threshold,
             judge_enabled: stored.judge_enabled,
+            ask_first: stored.ask_first,
+            quiet_full_screen: stored.quiet_full_screen,
             judge_click_top: stored.judge_click_top,
             judge_click_margin: stored.judge_click_margin,
             judge_absent: stored.judge_absent,
@@ -99,6 +111,8 @@ impl Default for Behavior {
             mode: ControlMode::Drive,
             frame_threshold: default_frame_threshold(),
             judge_enabled: true,
+            ask_first: true,
+            quiet_full_screen: true,
             judge_click_top: default_judge_click_top(),
             judge_click_margin: default_judge_click_margin(),
             judge_absent: default_judge_absent(),
@@ -149,12 +163,16 @@ pub fn behavior_save(
     app: tauri::AppHandle,
     mode: ControlMode,
     judge_enabled: Option<bool>,
+    ask_first: Option<bool>,
+    quiet_full_screen: Option<bool>,
 ) -> Result<Behavior, String> {
     crate::require_window(&window, &["island"])?;
     let previous = load();
     let behavior = Behavior {
         mode,
         judge_enabled: judge_enabled.unwrap_or(previous.judge_enabled),
+        ask_first: ask_first.unwrap_or(previous.ask_first),
+        quiet_full_screen: quiet_full_screen.unwrap_or(previous.quiet_full_screen),
         ..previous
     };
     save(&behavior)?;
@@ -185,6 +203,10 @@ mod tests {
         let tuned: Behavior = serde_json::from_str(r#"{"mode":"drive","frame_threshold":7.5,"judge_enabled":false,"judge_click_top":0.9,"judge_click_margin":0.08,"judge_absent":0.6,"judge_done":0.75}"#).unwrap();
         assert_eq!(tuned.frame_threshold, 7.5);
         assert!(!tuned.judge_enabled);
+        assert!(parsed.ask_first && tuned.ask_first, "a file saved before the setting existed asks");
+        assert!(!serde_json::from_str::<Behavior>(r#"{"ask_first":false}"#).unwrap().ask_first);
+        assert!(parsed.quiet_full_screen, "a file saved before the setting existed stays quiet in full screen");
+        assert!(!serde_json::from_str::<Behavior>(r#"{"quiet_full_screen":false}"#).unwrap().quiet_full_screen);
         assert_eq!((tuned.judge_click_top, tuned.judge_click_margin, tuned.judge_absent, tuned.judge_done), (0.9, 0.08, 0.6, 0.75));
         for mode in [ControlMode::Background, ControlMode::Drive] {
             let json = serde_json::to_string(&mode).unwrap();

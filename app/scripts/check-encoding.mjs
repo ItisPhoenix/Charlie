@@ -16,7 +16,6 @@ const ROOT_DIRS = ["src", "src-tauri/src", "public", "scripts"];
 const ROOT_FILES = [
   "index.html",
   "island.html",
-  "onboarding.html",
   "package.json",
   "tsconfig.json",
   "vite.config.ts",

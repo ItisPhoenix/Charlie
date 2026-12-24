@@ -4,7 +4,7 @@ import capability from "../src-tauri/capabilities/default.json";
 
 describe("window scaffold", () => {
   it("declares the static windows; overlays are created per monitor at runtime", () => {
-    expect(conf.app.windows.map((w) => w.label)).toEqual(["island", "livepill", "onboarding"]);
+    expect(conf.app.windows.map((w) => w.label)).toEqual(["island", "livepill"]);
   });
 
   it("never lets a hidden window take focus from the user's app at launch", () => {

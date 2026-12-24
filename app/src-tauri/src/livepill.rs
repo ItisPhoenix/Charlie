@@ -195,7 +195,7 @@ fn listening_controls(runtime: &Runtime, realtime_continuous: bool) -> bool {
 fn snapshot(app: &AppHandle) -> (bool, bool, Option<Value>, Option<Value>) {
     let realtime = realtime_continuous(app);
     let runtime = crate::lock_recovering(&RUNTIME);
-    let controls = listening_controls(&runtime, realtime);
+    let controls = listening_controls(&runtime, realtime) && !crate::quiet::active();
     let state = if controls { effective_state(&runtime) } else { None };
     let status = if controls { runtime.status.clone() } else { None };
     (controls, runtime.shown, state, status)

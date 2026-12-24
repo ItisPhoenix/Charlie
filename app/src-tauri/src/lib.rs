@@ -40,6 +40,7 @@ mod log_file;
 mod memory;
 mod notch;
 mod onboarding;
+mod quiet;
 mod rewind;
 #[allow(dead_code)] mod speech;
 #[allow(dead_code)] mod tts;
@@ -105,6 +106,7 @@ pub fn run() {
             awareness::start(app.handle().clone());
             notch::start(app.handle());
             livepill::start(app.handle());
+            quiet::start(app.handle().clone());
             companion::apply_show_in_recordings(app.handle(), notch::load_prefs(app.handle()).show_in_recordings);
             #[cfg(windows)]
             companion::keep_on_top(app.handle());
@@ -112,11 +114,10 @@ pub fn run() {
             system::clipboard_history::spawn_watch();
             memory::start_background_flush();
             assist::start(app.handle().clone());
+            hermes::check_at_start(app.handle().clone());
+            jobs::resume(app.handle());
             live::start_live_supervisor(app.handle().clone());
             listen_loop::start(app.handle().clone());
-            if !autostart::background_launch() {
-                onboarding::maybe_show(app.handle());
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -126,11 +127,12 @@ pub fn run() {
             companion::overlay_pointer,
             companion::companion_open_chat,
             companion::companion_resume,
+            companion::companion_answer,
             behavior::behavior_get,
             behavior::behavior_save,
             autostart::autostart_get,
             autostart::autostart_set,
-            onboarding::onboarding_open,
+            onboarding::onboarding_due,
             onboarding::onboarding_finish,
             onboarding::onboarding_mic_level,
             onboarding::onboarding_mic_name,
@@ -148,6 +150,8 @@ pub fn run() {
             memory::memory_update_fact,
             memory::memory_delete_fact,
             memory::memory_set_preference,
+            memory::user_name,
+            memory::user_name_save,
             memory::memory_delete_preference,
             memory::memory_clear_chats,
             memory::memory_search,
@@ -254,7 +258,7 @@ mod tests {
         let island = &["island"];
         assert!(window_allowed("island", island));
         assert!(!window_allowed("overlay-0", island));
-        assert!(!window_allowed("onboarding", island));
+        assert!(!window_allowed("livepill", island));
 
         let overlay = &["overlay-*"];
         assert!(window_allowed("overlay-0", overlay));
@@ -262,9 +266,9 @@ mod tests {
         assert!(!window_allowed("island", overlay));
         assert!(!window_allowed("overlay", overlay));
 
-        let editable = &["island", "onboarding"];
+        let editable = &["island", "livepill"];
         assert!(window_allowed("island", editable));
-        assert!(window_allowed("onboarding", editable));
+        assert!(window_allowed("livepill", editable));
         assert!(!window_allowed("overlay-0", editable));
     }
 }

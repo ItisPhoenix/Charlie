@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PREFS, HAND_COLLAPSED_SIZE, HAND_MS, LIVE_PILL_WIDTH, PAUSED_MS, PILL_HEIGHT, acceptMessage, afterHandTimeout, cloudAudioTag, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState } from "../src/notch/model";
+import { DEFAULT_PREFS, HAND_COLLAPSED_SIZE, HAND_MS, LIVE_PILL_WIDTH, PAUSED_MS, PILL_HEIGHT, acceptMessage, afterHandTimeout, cloudAudioTag, handClick, handLifetime, isAlwaysListening, islandVisible, listenCaption, normalizeClosedStyle, notchPillShown, pillWidth, questionStays, rewindStep, screenControl, showsLiveControls, stateTarget, tickerMs, windowDuring, withCloudAudioLabel, withOutputLabel, type NotchState, islandWindowSize } from "../src/notch/model";
 import { pillView } from "../src/notch/pills";
 
 describe("notch pill", () => {
@@ -168,6 +168,19 @@ describe("acting", () => {
   });
 });
 
+describe("question", () => {
+  it("shows Yes and No and stays while Charlie listens or speaks", () => {
+    const state: NotchState = { kind: "ask", caption: 'Pay now? (<b>"Place order"</b>)' };
+    const html = pillView(state)?.html ?? "";
+    expect(html).toContain('data-action="ask-yes"');
+    expect(html).toContain('data-action="ask-no"');
+    expect(html).not.toContain("<b>");
+    for (const kind of ["idle", "listen", "speak", "think", "status"] as const) expect(questionStays(state, kind)).toBe(true);
+    for (const kind of ["act", "hand", "ask"] as const) expect(questionStays(state, kind)).toBe(false);
+    expect(questionStays({ kind: "act", caption: "Click" }, "idle")).toBe(false);
+  });
+});
+
 describe("hand-back", () => {
   it("offers resume for paused steps and dismiss for a hard stop", () => {
     expect(handClick({ kind: "hand", caption: "Paused: you moved the mouse.", resume: true })).toBe("resume");
@@ -217,5 +230,12 @@ describe("showing Charlie in recordings", () => {
       expect(source).toContain("prefs.captions");
       expect(source).not.toMatch(/showInRecordings[^\n]*(captions|say\()/);
     }
+  });
+});
+
+describe("quiet in full screen", () => {
+  it("leaves nothing over the app that takes clicks", () => {
+    expect(islandWindowSize({ width: 208, height: 36 })).toEqual({ width: 208, height: 36 });
+    expect(islandWindowSize(null)).toEqual({ width: 1, height: 1 });
   });
 });

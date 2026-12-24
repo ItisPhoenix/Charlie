@@ -197,6 +197,16 @@ export function pillView(state: NotchState, opts: PillOptions = {}): PillRender 
         `<button type="button" class="pill-stop cbtn" data-action="act-stop" aria-label="Stop acting">Stop</button></div></div>`,
     };
   }
+  if (state.kind === "ask") {
+    return {
+      width,
+      height,
+      html:
+        `<div class="pill-card pill-ask" role="alertdialog" aria-label="${attr(state.caption)}">` +
+        `<span class="pill-label" title="${attr(state.caption)}">${esc(state.caption)}</span>` +
+        `<button type="button" class="pill-stop cbtn" data-action="ask-no">No</button><button type="button" class="pill-stop pill-yes cbtn" data-action="ask-yes">Yes</button></div>`,
+    };
+  }
   if (state.kind === "hand") {
     const title = state.resume ? "Paused" : "Your turn";
     if (state.collapsed) {

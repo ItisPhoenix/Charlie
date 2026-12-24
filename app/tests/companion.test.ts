@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ACTOR_MOVE_MS, CharlieCursor, easeOutCubic } from "../src/companion/actor";
-import { COMET_BASE_SCALE, restBeside, restSide, REST_HYSTERESIS, CURSOR_VERTICES, Comet, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
+import { COMET_BASE_SCALE, restBeside, restSide, REST_HYSTERESIS, CURSOR_VERTICES, Comet, LEAVE_MS, LINGER_MS, flightControl, flightDuration, flightPoint, flightScale } from "../src/companion/comet";
 import {
   ControlLight,
   LIGHT_FADE_IN_MS,
@@ -46,6 +46,46 @@ describe("comet palette", () => {
     expect(pairs.size).toBe(6);
     expect(STATE_COLORS.done).toEqual([SUPPORT, INK]);
     expect(STATE_COLORS.hand).toEqual(["#fbbf24", "#fde68a"]);
+  });
+});
+
+describe("comet presence", () => {
+  const waiting = (): Comet => {
+    const comet = new Comet();
+    comet.showTrail = false;
+    comet.follow(400, 300, true, 0);
+    return comet;
+  };
+
+  it("is not there until it is talked to, whatever the mouse does", () => {
+    const comet = waiting();
+    comet.setState("listen", 1000);
+    comet.follow(500, 300, true, 1100);
+    expect(comet.isShown(1100)).toBe(false);
+    expect(comet.animating(9000)).toBe(false);
+  });
+
+  it("stays through the answer, leaves a moment after it and wipes the screen", () => {
+    const comet = waiting();
+    comet.setState("think", 1000);
+    comet.setState("listen", 3000);
+    comet.setWorking(true, 3500);
+    expect(comet.isShown(60_000)).toBe(true);
+    comet.setWorking(false, 60_000);
+    expect(comet.isShown(60_000 + LINGER_MS)).toBe(true);
+    const gone = 60_000 + LINGER_MS + LEAVE_MS + 1;
+    expect(comet.strength(gone - LEAVE_MS / 2)).toBeCloseTo(0.5, 1);
+    expect(comet.isShown(gone)).toBe(false);
+    expect(comet.animating(gone)).toBe(true);
+    expect(comet.animating(gone + 1000)).toBe(false);
+  });
+
+  it("stays at what it points at until the mouse moves", () => {
+    const comet = waiting();
+    comet.flyTo(800, 400, 1000);
+    expect(comet.isShown(90_000)).toBe(true);
+    comet.follow(400, 300, true, 90_000);
+    expect(comet.isShown(90_000 + LINGER_MS + LEAVE_MS + 1)).toBe(false);
   });
 });
 
@@ -227,6 +267,7 @@ describe("speech failure", () => {
 describe("comet beside the pointer", () => {
   it("moves with no easing and keeps the trail setting", () => {
     const comet = new Comet();
+    comet.setWorking(true, -1000);
     comet.follow(100, 100, true);
     expect([comet.x, comet.y]).toEqual([100, 100]);
     comet.follow(400, 250, true);

@@ -121,6 +121,45 @@ pub(super) struct LiveItemsNote {
     pub(super) signature: u64,
 }
 
+/// Below this many unchanged lines a whole list is as short as the note about what changed.
+const MIN_SAME_LINES: usize = 10;
+
+/// The control list the voice session has, so a change goes out once and only as what is different.
+#[derive(Default)]
+pub(super) struct SentList {
+    signature: Option<u64>,
+    lines: Vec<String>,
+    /// The screen changed while nothing could be sent; it goes out as soon as Charlie is free, even if the screen is still by then.
+    owed: bool,
+}
+
+impl SentList {
+    pub(super) fn sent(note: &LiveItemsNote) -> Self {
+        Self { signature: Some(note.signature), lines: note.text.lines().map(str::to_string).collect(), owed: false }
+    }
+
+    pub(super) fn signature(&self) -> Option<u64> {
+        self.signature
+    }
+
+    /// The text to send for the screen as it is now, or nothing when it is the same list or Charlie is `busy`.
+    fn next(&mut self, note: &LiveItemsNote, busy: bool) -> Option<String> {
+        let changed = self.signature != Some(note.signature);
+        self.owed = changed && busy;
+        if !changed || busy {
+            return None;
+        }
+        let before = std::mem::replace(self, Self::sent(note)).lines;
+        let (kept, new): (Vec<&String>, Vec<&String>) = self.lines.iter().partition(|line| before.contains(line));
+        if kept.len() < MIN_SAME_LINES || kept.len() * 5 < self.lines.len() * 4 {
+            return Some(note.text.clone());
+        }
+        let part = |title: &str, lines: Vec<&String>| if lines.is_empty() { String::new() } else { format!("\n{title}:\n{}", lines.into_iter().map(String::as_str).collect::<Vec<_>>().join("\n")) };
+        let gone = before.iter().filter(|line| !self.lines.contains(line)).collect();
+        Some(format!("The screen items changed; the others are the same.{}{}", part("New", new), part("Gone", gone)))
+    }
+}
+
 pub(super) struct LiveCapture {
     pub(super) jpeg: Option<Vec<u8>>,
     pub(super) items_note: Option<LiveItemsNote>,
@@ -291,8 +330,9 @@ fn capture_live_fallback(monitor: Monitor, focus: crate::act::Focus, started: In
 
 #[allow(clippy::too_many_arguments)]
 /// Forced looks bypass the 1 s upload throttle; changed frames wait for the next upload tick instead of being dropped.
-fn upload_due(now: Instant, last_upload: Instant, forced: bool) -> bool {
-    forced || now.duration_since(last_upload) >= UPLOAD_EVERY
+/// `settled` is a changed screen that went still: a dialog or menu that just opened is shown at once.
+fn upload_due(now: Instant, last_upload: Instant, forced: bool, settled: bool) -> bool {
+    forced || settled || now.duration_since(last_upload) >= UPLOAD_EVERY
 }
 
 /// The screen as it is now, for a message that needs its own picture.
@@ -318,9 +358,11 @@ async fn finish_upload(
     gate: &mut crate::frame_gate::FrameGate,
     activity: &Activity,
     last_upload: &mut Instant,
-    last_items_sig: &mut Option<u64>,
+    list: &mut SentList,
+    working: &(dyn Fn() -> bool + Send + Sync),
     monitor: Monitor,
     capture: LiveCapture,
+    changed_at: Instant,
     forced: bool,
 ) -> bool {
     let step = gate.preview_live(capture.pixels.as_ref(), capture.screen.as_ref(), forced);
@@ -335,21 +377,15 @@ async fn finish_upload(
     gate.commit_live_send(capture.pixels.as_ref(), capture.screen.as_ref(), &step, jpeg.len());
     *last_upload = Instant::now();
     // Promote the offered list to the held list only when we actually send it, so ids stay valid for the next act.
-    // Skip while model audio or an act is running; the next uploaded frame will pick up the unchanged signature.
-    let should_send_items = !activity.speaking()
-        && !activity.acting()
-        && capture
-            .items_note
-            .as_ref()
-            .is_some_and(|note| *last_items_sig != Some(note.signature));
-    let item_text = if should_send_items {
+    // A running job aims by the numbers of its last act result, so they stay as they are until it is done.
+    let busy = activity.speaking() || activity.acting() || working();
+    let changes = capture.items_note.as_ref().and_then(|note| list.next(note, busy));
+    let item_text = if let Some(changes) = changes {
         let promoted = crate::act::use_items(capture.raw_items);
-        if let Some(note) = &capture.items_note {
-            if send_out(sink, context_note(&note.text)).await.is_err() {
-                return false;
-            }
-            *last_items_sig = Some(note.signature);
+        if send_out(sink, context_note(&changes)).await.is_err() {
+            return false;
         }
+        super::guards::log_live("screen_list", &format!("chars={} after_ms={}", changes.len(), changed_at.elapsed().as_millis()));
         promoted
     } else {
         crate::act::offer_items_with_summary(capture.raw_items).0
@@ -361,7 +397,7 @@ async fn finish_upload(
     if let Some(items) = item_text {
         latest.items = Some(items);
     }
-    if let Some(sig) = *last_items_sig {
+    if let Some(sig) = list.signature() {
         latest.items_sig = Some(sig);
     }
     true
@@ -377,12 +413,18 @@ pub(super) async fn screen_loop(
     mut gate: crate::frame_gate::FrameGate,
     share: ScreenShare,
     activity: Arc<Activity>,
-    mut last_items_sig: Option<u64>,
+    mut list: SentList,
+    working: impl Fn() -> bool + Send + Sync,
+    resting: impl Fn() -> bool + Send + Sync,
 ) {
     let mut forced_pending = false;
     let mut last_full = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut last_upload = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut requests = ScreenRequests::default();
+    // A changed screen is looked at again on the next tick; one that keeps moving, such as a video, only every `FULL_CAPTURE_EVERY`.
+    let mut moving = false;
+    let mut settled = false;
+    let mut changed_at = Instant::now();
     let mut pending: Option<(Monitor, crate::platform::capture_dxgi::CapturedFrame, crate::frame_gate::PixelSignature)> = None;
     loop {
         // A picture costs tokens in every later turn, so the voice gets one only while it is being asked something.
@@ -418,12 +460,19 @@ pub(super) async fn screen_loop(
         if screen_paused() {
             continue;
         }
+        // Quiet in full screen: the old picture goes too, so the next question never gets one from before.
+        if resting() {
+            crate::lock_recovering(&view).jpeg = None;
+            pending = None;
+            continue;
+        }
         if take_screen_request() {
             requests.request();
         }
         let requested = requests.take();
         let upload = share.sends(requested);
-        let forced = std::mem::take(&mut forced_pending) || (requested && share.request_sends());
+        let list_due = list.owed && !activity.speaking() && !activity.acting() && !working();
+        let forced = std::mem::take(&mut forced_pending) || (requested && share.request_sends()) || list_due;
         let monitor = monitor_override
             .or_else(|| crate::lock_recovering(&owner).screen_monitor())
             .or_else(crate::platform::monitors::active_monitor_rect)
@@ -437,7 +486,7 @@ pub(super) async fn screen_loop(
         if pending.as_ref().is_some_and(|(pending_monitor, _, _)| *pending_monitor != monitor) {
             pending = None;
         }
-        if forced || last_full.elapsed() >= FULL_CAPTURE_EVERY || pending.is_none() {
+        if forced || !moving || last_full.elapsed() >= FULL_CAPTURE_EVERY || pending.is_none() {
             last_full = Instant::now();
             let observed = tauri::async_runtime::spawn_blocking(move || {
                 crate::platform::screen_capture::capture_monitor_observation_if_new(monitor).map(|frame| {
@@ -450,13 +499,20 @@ pub(super) async fn screen_loop(
             .await;
             match observed {
                 Ok(Ok(Some((frame, pixels)))) => {
+                    settled = false;
+                    moving = pending.is_some();
                     if forced || !gate.pixels_unchanged(&pixels) {
+                        if !moving {
+                            changed_at = Instant::now();
+                        }
                         pending = Some((monitor, frame, pixels));
                     } else {
                         pending = None;
                     }
                 }
                 Ok(Ok(None)) => {
+                    settled = pending.is_some();
+                    moving = false;
                     if forced && pending.is_none() {
                         let captured = tauri::async_runtime::spawn_blocking(move || {
                             crate::platform::screen_capture::capture_monitor_observation(monitor).map(|frame| {
@@ -475,7 +531,7 @@ pub(super) async fn screen_loop(
                         let started = Instant::now();
                         let capture = tauri::async_runtime::spawn_blocking(move || capture_live_fallback(monitor, focus, started)).await;
                         if let Ok(capture) = capture {
-                            if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, monitor, capture, forced).await {
+                            if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut list, &working, monitor, capture, started, forced).await {
                                 break;
                             }
                         }
@@ -485,7 +541,7 @@ pub(super) async fn screen_loop(
                 Err(_) => continue,
             }
         }
-        if !upload_due(Instant::now(), last_upload, forced) {
+        if !upload_due(Instant::now(), last_upload, forced, settled) {
             continue;
         }
         let Some((pending_monitor, frame, pixels)) = pending.take() else { continue };
@@ -495,7 +551,7 @@ pub(super) async fn screen_loop(
             Ok(capture) => capture,
             Err(_) => continue,
         };
-        if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut last_items_sig, pending_monitor, capture, forced).await {
+        if !finish_upload(&sink, &view, &mut gate, &activity, &mut last_upload, &mut list, &working, pending_monitor, capture, changed_at, forced).await {
             break;
         }
     }
@@ -510,9 +566,10 @@ mod tests {
         let last = Instant::now();
         let after_200ms = last + Duration::from_millis(200);
         let after_1000ms = last + UPLOAD_EVERY;
-        assert!(!upload_due(after_200ms, last, false), "a changed frame inside the throttle waits for the next tick instead of being dropped");
-        assert!(upload_due(after_1000ms, last, false));
-        assert!(upload_due(after_200ms, last, true), "forced looks bypass the 1 s upload throttle");
+        assert!(!upload_due(after_200ms, last, false, false), "a changed frame inside the throttle waits for the next tick instead of being dropped");
+        assert!(upload_due(after_1000ms, last, false, false));
+        assert!(upload_due(after_200ms, last, false, true), "a dialog that opened and stands still is shown at once");
+        assert!(upload_due(after_200ms, last, true, false), "forced looks bypass the 1 s upload throttle");
     }
 
     #[test]
@@ -538,11 +595,11 @@ mod tests {
         }
         let changed = crate::frame_gate::pixel_signature(&changed_frame, width, height);
         // 200 ms after the upload the change must wait, not move the baseline; the screen is static afterwards.
-        assert!(!upload_due(last_upload + Duration::from_millis(200), last_upload, false));
+        assert!(!upload_due(last_upload + Duration::from_millis(200), last_upload, false, false));
         let waiting = gate.preview_live(Some(&changed), Some(&screen), false);
         assert!(waiting.send_image);
         assert!(gate.preview_live(Some(&changed), Some(&screen), false).send_image, "baseline stayed on the last sent frame");
-        assert!(upload_due(last_upload + UPLOAD_EVERY, last_upload, false));
+        assert!(upload_due(last_upload + UPLOAD_EVERY, last_upload, false, false));
         let sent = gate.preview_live(Some(&changed), Some(&screen), false);
         assert!(sent.send_image);
         gate.commit_live_send(Some(&changed), Some(&screen), &sent, 700);
@@ -550,7 +607,7 @@ mod tests {
         // A forced look within 1 s of the upload still encodes and sends the same screen.
         let forced = gate.preview_live(Some(&changed), Some(&screen), true);
         assert!(forced.send_image && forced.forced);
-        assert!(upload_due(last_upload + Duration::from_millis(300), last_upload, true));
+        assert!(upload_due(last_upload + Duration::from_millis(300), last_upload, true, false));
         let _ = std::fs::remove_file(path);
     }
 
@@ -577,6 +634,35 @@ mod tests {
         assert_ne!(base, live_items_signature(&[&renamed]));
         assert_ne!(base, live_items_signature(&[&re_ided]));
         assert_ne!(base, live_items_signature(&[&re_roled]));
+    }
+
+    #[test]
+    fn a_changed_list_goes_out_once_and_only_as_what_changed() {
+        let note = |names: &[String]| {
+            let items = names.iter().enumerate().map(|(id, name)| snap_item(id, "button", name, "", (0, 0, 10, 10))).collect();
+            let summary = crate::act::ScreenSummary { generation: 1, items, focused: String::new(), foreground: 1 };
+            build_live_items_note(&summary, &crate::act::Focus::default()).unwrap()
+        };
+        let mut names: Vec<String> = (0..20).map(|id| format!("Item {id}")).collect();
+        let first = note(&names);
+        let mut list = SentList::default();
+        assert_eq!(list.next(&first, false).as_deref(), Some(first.text.as_str()), "the first list goes whole");
+        assert_eq!(list.next(&first, false), None);
+
+        names[19] = "Other".into();
+        names.push("Save changes?".into());
+        let changed = note(&names);
+        assert_eq!(list.next(&changed, true), None);
+        assert!(list.owed, "a change seen while Charlie is busy is not lost");
+        let text = list.next(&changed, false).unwrap();
+        assert!(text.contains("New:\n19 button \"Other\"\n20 button \"Save changes?\"") && text.contains("Gone:\n19 button \"Item 19\""), "{text}");
+        assert!(!text.contains("Item 3") && !list.owed, "{text}");
+
+        let page = note(&(0..20).map(|id| format!("Page {id}")).collect::<Vec<_>>());
+        assert_eq!(list.next(&page, false).as_deref(), Some(page.text.as_str()), "a new page goes whole");
+        list.next(&first, true);
+        assert_eq!(list.next(&page, false), None);
+        assert!(!list.owed, "the screen went back by itself");
     }
 
     #[test]

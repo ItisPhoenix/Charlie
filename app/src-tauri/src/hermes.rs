@@ -12,6 +12,10 @@ const FILE: &str = "hermes.dpapi";
 /// One stable Hermes session so long tasks keep their context across turns and restarts.
 const SESSION_ID: &str = "charlie";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The network may come up after the app does.
+const START_CHECKS: usize = 10;
+/// How often a run is asked for once its event stream is gone.
+const POLL: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(5) };
 pub(crate) const NOT_CONNECTED: &str = "Hermes is not connected. Add it in Settings → Connections.";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,10 +80,34 @@ pub struct Status {
     pub key_tail: Option<String>,
 }
 
+/// Until it was reached in this run of the app, a saved connection is unverified, not missing.
+fn link_state(configured: bool, known: &'static str) -> &'static str {
+    match (configured, known) {
+        (false, _) => "unconfigured",
+        (true, "unconfigured") => "unverified",
+        (true, known) => known,
+    }
+}
+
+/// Finds out at startup whether a saved connection works, so Charlie never says that Hermes is missing when it is not.
+pub(crate) fn check_at_start(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..START_CHECKS {
+            let Some(config) = load() else { return };
+            let is_reached = probe(&config).await.is_ok();
+            crate::capabilities::changed(&app);
+            if is_reached {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+}
+
 #[tauri::command]
 pub fn hermes_status() -> Status {
     let config = load();
-    let state = if config.is_some() { crate::lock_recovering(&LINK).0 } else { "unconfigured" };
+    let state = link_state(config.is_some(), crate::lock_recovering(&LINK).0);
     let key_tail = crate::brain::key_tail(config.as_ref().map(|c| c.key.as_str()));
     Status { configured: config.is_some(), url: config.map(|c| c.url), state, message: None, ms: None, key_tail }
 }
@@ -440,6 +468,79 @@ async fn stop_run(config: &Config, run_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What the server keeps of a run, also after its event stream is gone: nothing while it still works.
+fn run_answer(status: &Value) -> Option<Result<String, String>> {
+    let error = || first_str(status, &["error"]).unwrap_or("unknown error").to_owned();
+    match status.get("status").and_then(Value::as_str)? {
+        "completed" => Some(Ok(first_str(status, &["output"]).unwrap_or("").to_owned())),
+        "failed" => Some(Err(format!("Hermes run failed: {}", error()))),
+        "cancelled" | "interrupted" => Some(Err("Hermes run was cancelled.".into())),
+        _ => None,
+    }
+}
+
+const ASKS: &str = "waiting_for_approval";
+
+/// Whether the run waits for a yes or no; so it does when the server can't tell.
+async fn still_asks(config: &Config, run_id: &str) -> bool {
+    let Ok(call) = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}")) else { return true };
+    let Ok(response) = call.timeout(CALL_TIMEOUT).send().await else { return true };
+    let status: Value = response.json().await.unwrap_or_default();
+    status["status"].as_str().is_none_or(|status| status == ASKS)
+}
+
+/// Puts a question of the run to the user and sends the answer back.
+async fn ask(config: &Config, run_id: &str, control: &Control, job_id: Option<&str>, session: Option<u64>) -> Result<(), String> {
+    if crate::act::stops::text_needs_owner(&control.text) {
+        let _ = stop_run(config, run_id).await;
+        return Err("needs the owner".into());
+    }
+    let (Some(job_id), Some(session)) = (job_id, session) else {
+        return Err(format!("Hermes needs input: {}", control.text));
+    };
+    let answer = wait_for_answer(control, job_id, session).await?;
+    respond_control(config, run_id, control, &answer).await
+}
+
+/// Asks for a run until it has finished. A lost connection is waited out for as long as a silent stream is.
+async fn poll_run(config: &Config, run_id: &str, job_id: Option<&str>, session: Option<u64>, cancel: &(dyn Fn() -> bool + Sync)) -> Result<String, String> {
+    let mut reached = Instant::now();
+    loop {
+        if cancel() {
+            return Err("Cancelled.".into());
+        }
+        let sent = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}"))?.timeout(CALL_TIMEOUT).send().await;
+        let error = match sent {
+            Ok(response) if response.status().is_success() => {
+                note("connected");
+                reached = Instant::now();
+                let status: Value = response.json().await.map_err(|_| "Hermes sent an unreadable reply.".to_string())?;
+                if let Some(answer) = run_answer(&status) {
+                    return answer;
+                }
+                if status["status"] == ASKS {
+                    if let Some(control) = parse_control(&status["approval"], ControlKind::Approval) {
+                        ask(config, run_id, &control, job_id, session).await?;
+                    }
+                }
+                None
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => return Err("Hermes no longer has that job.".into()),
+            Ok(response) if response.status().is_client_error() => return Err(http_error(response.status())),
+            Ok(response) => Some(http_error(response.status())),
+            Err(error) => Some(reach_error(&error)),
+        };
+        if let Some(error) = error.filter(|_| reached.elapsed() >= SSE_IDLE_TIMEOUT) {
+            return Err(error);
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < POLL && !cancel() {
+            tokio::time::sleep(POLL.min(Duration::from_millis(250))).await;
+        }
+    }
+}
+
+/// Follows a run to its end: nothing when its event stream was lost before that.
 async fn wait_for_run<P: FnMut(String)>(
     config: &Config,
     run_id: &str,
@@ -447,14 +548,11 @@ async fn wait_for_run<P: FnMut(String)>(
     session: Option<u64>,
     on_progress: &mut P,
     cancel: &(dyn Fn() -> bool + Sync),
-) -> Result<String, String> {
-    let mut response = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}/events"))?
-        .header("accept", "text/event-stream")
-        .send()
-        .await
-        .map_err(|error| reach_error(&error))?;
+) -> Result<Option<String>, String> {
+    let sent = request(config, reqwest::Method::GET, &format!("/v1/runs/{run_id}/events"))?.header("accept", "text/event-stream").send().await;
+    let Ok(mut response) = sent.map_err(|error| reach_error(&error)) else { return Ok(None) };
     if !response.status().is_success() {
-        return Err(http_error(response.status()));
+        return Ok(None);
     }
     let mut sse = Sse::default();
     let mut tail = Vec::new();
@@ -464,13 +562,16 @@ async fn wait_for_run<P: FnMut(String)>(
             return Err("Cancelled.".into());
         }
         if last_chunk.elapsed() >= SSE_IDLE_TIMEOUT {
-            return Err("Hermes stopped sending events.".into());
+            return Ok(None);
         }
         let chunk = match tokio::time::timeout(Duration::from_millis(250), response.chunk()).await {
             Err(_) => continue,
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Ok(None)) => break,
-            Ok(Err(error)) => return Err(reach_error(&error)),
+            Ok(Err(error)) => {
+                reach_error(&error);
+                break;
+            }
         };
         last_chunk = Instant::now();
         tail.extend_from_slice(&chunk);
@@ -487,49 +588,58 @@ async fn wait_for_run<P: FnMut(String)>(
                         on_progress(line.chars().take(160).collect());
                     }
                 }
-                Some(RunEvent::Completed(output)) => return Ok(output),
+                Some(RunEvent::Completed(output)) => return Ok(Some(output)),
                 Some(RunEvent::Failed(error)) => return Err(format!("Hermes run failed: {error}")),
                 Some(RunEvent::Cancelled) => return Err("Hermes run was cancelled.".into()),
-                Some(RunEvent::Control(control)) => {
-                    if crate::act::stops::text_needs_owner(&control.text) {
-                        let _ = stop_run(config, run_id).await;
-                        return Err("needs the owner".into());
-                    }
-                    let (Some(job_id), Some(session)) = (job_id, session) else {
-                        return Err(format!("Hermes needs input: {}", control.text));
-                    };
-                    let answer = wait_for_answer(&control, job_id, session).await?;
-                    respond_control(config, run_id, &control, &answer).await?;
-                }
+                // A stream that is opened again repeats the questions that were answered before.
+                Some(RunEvent::Control(control)) if control.kind == ControlKind::Approval && !still_asks(config, run_id).await => {}
+                Some(RunEvent::Control(control)) => ask(config, run_id, &control, job_id, session).await?,
             }
         }
     }
-    Err("Hermes closed the run stream before finishing.".into())
+    Ok(None)
 }
 
 /// Runs one long task in Hermes and returns its completed output.
 pub(crate) async fn run_task(task: &str) -> Result<String, String> {
-    run_task_with_cancel(task, None, None, |_| {}, || false).await
+    run_task_with_cancel(task, || false).await
 }
 
 /// Runs one Hermes task with a cancellation check; cancelling stops the remote run and reports Cancelled.
-pub(crate) async fn run_task_with_cancel<P, C>(
-    task: &str,
-    job_id: Option<&str>,
-    session: Option<u64>,
-    mut on_progress: P,
-    cancel: C,
-) -> Result<String, String>
+pub(crate) async fn run_task_with_cancel<C>(task: &str, cancel: C) -> Result<String, String>
+where
+    C: Fn() -> bool + Send + Sync,
+{
+    let run_id = start_task(task).await?;
+    follow_task(&run_id, None, None, |_| {}, cancel).await
+}
+
+/// Starts one long task in Hermes and returns its run id, which finds the answer again after a restart.
+pub(crate) async fn start_task(task: &str) -> Result<String, String> {
+    start_run(&require()?, task, &uuid::Uuid::new_v4().to_string()).await
+}
+
+/// Waits for a started run and returns its output; cancelling stops the remote run and reports Cancelled.
+pub(crate) async fn follow_task<P, C>(run_id: &str, job_id: Option<&str>, session: Option<u64>, on_progress: P, cancel: C) -> Result<String, String>
 where
     P: FnMut(String) + Send,
     C: Fn() -> bool + Send + Sync,
 {
-    let config = require()?;
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let run_id = start_run(&config, task, &nonce).await?;
-    let result = wait_for_run(&config, &run_id, job_id, session, &mut on_progress, &cancel).await;
+    follow(&require()?, run_id, job_id, session, on_progress, cancel).await
+}
+
+async fn follow<P, C>(config: &Config, run_id: &str, job_id: Option<&str>, session: Option<u64>, mut on_progress: P, cancel: C) -> Result<String, String>
+where
+    P: FnMut(String) + Send,
+    C: Fn() -> bool + Send + Sync,
+{
+    let result = match wait_for_run(config, run_id, job_id, session, &mut on_progress, &cancel).await {
+        Ok(Some(output)) => Ok(output),
+        Ok(None) => poll_run(config, run_id, job_id, session, &cancel).await,
+        Err(error) => Err(error),
+    };
     if result.is_err() && cancel() {
-        let _ = tokio::time::timeout(Duration::from_secs(3), stop_run(&config, &run_id)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), stop_run(config, run_id)).await;
     }
     result
 }
@@ -537,6 +647,67 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers each request in turn with a status and a body, and gives back the paths that were asked for.
+    fn server(replies: Vec<(u16, String)>) -> (Config, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = [0u8; 4096];
+                let read = stream.read(&mut head).unwrap();
+                paths.push(String::from_utf8_lossy(&head[..read]).split(' ').nth(1).unwrap_or_default().to_owned());
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+            paths
+        });
+        (Config { url, key: "k".into() }, asked)
+    }
+
+    fn followed(replies: Vec<(u16, String)>) -> (Result<String, String>, Vec<String>) {
+        let (config, asked) = server(replies);
+        let answer = tauri::async_runtime::block_on(follow(&config, "r1", None, None, |_| {}, || false));
+        (answer, asked.join().unwrap())
+    }
+
+    #[test]
+    fn a_lost_stream_still_brings_the_answer() {
+        let (answer, asked) = followed(vec![
+            (200, "data: {\"event\":\"tool.started\",\"tool\":\"web\"}\n\n".into()),
+            (200, json!({ "status": "running" }).to_string()),
+            (503, String::new()),
+            (200, json!({ "status": "completed", "output": "Three models." }).to_string()),
+        ]);
+        assert_eq!(answer, Ok("Three models.".into()));
+        assert_eq!(asked, ["/v1/runs/r1/events", "/v1/runs/r1", "/v1/runs/r1", "/v1/runs/r1"]);
+    }
+
+    #[test]
+    fn a_question_answered_before_is_not_asked_again() {
+        let events = "data: {\"event\":\"approval.request\",\"request_id\":\"q\",\"text\":\"Go on?\"}\n\ndata: {\"event\":\"run.completed\",\"output\":\"Done.\"}\n\n";
+        assert_eq!(followed(vec![(200, events.into()), (200, json!({ "status": "running" }).to_string())]).0, Ok("Done.".into()));
+        let waiting = json!({ "status": "waiting_for_approval" }).to_string();
+        assert_eq!(followed(vec![(200, events.into()), (200, waiting)]).0, Err("Hermes needs input: Go on?".into()));
+    }
+
+    #[test]
+    fn an_answer_finished_while_nobody_listened_is_picked_up() {
+        let done = json!({ "status": "completed", "output": "Done." }).to_string();
+        assert_eq!(followed(vec![(404, String::new()), (200, done)]).0, Ok("Done.".into()));
+        let failed = json!({ "status": "failed", "error": "no quota" }).to_string();
+        assert_eq!(followed(vec![(404, String::new()), (200, failed)]).0, Err("Hermes run failed: no quota".into()));
+        assert_eq!(followed(vec![(404, String::new()), (404, String::new())]).0, Err("Hermes no longer has that job.".into()));
+    }
+
+    #[test]
+    fn a_saved_connection_is_never_called_missing() {
+        assert_eq!(link_state(true, "unconfigured"), "unverified");
+        assert_eq!(link_state(true, "connected"), "connected");
+        assert_eq!(link_state(false, "connected"), "unconfigured");
+    }
 
     #[test]
     fn sse_skips_comments_and_joins_split_frames() {

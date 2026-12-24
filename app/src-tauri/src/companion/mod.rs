@@ -101,7 +101,7 @@ pub(crate) fn control_end_stopped() {
 
 /// Whether a recording shows this window while `showInRecordings` is on.
 fn recordable(label: &str) -> bool {
-    label != "onboarding" && SCREEN_WATCHES.load(Ordering::Acquire) == 0 && !crate::lock_recovering(&PRIVATE_WINDOWS).iter().any(|l| l == label)
+    SCREEN_WATCHES.load(Ordering::Acquire) == 0 && !crate::lock_recovering(&PRIVATE_WINDOWS).iter().any(|l| l == label)
 }
 
 /// Keeps one window out of recordings, or lets it back in.
@@ -590,6 +590,7 @@ fn input_loop(app: AppHandle) {
     let mut last_refresh = Instant::now();
     let mut last_debug = Instant::now();
     let mut last_debug_gen: Option<u64> = None;
+    let mut was_working = false;
     let mut esc_was = false;
     let mut last_press_seen: Option<Instant> = crate::act::input::last_press();
     let mut was_mouse_held = false;
@@ -653,6 +654,14 @@ fn input_loop(app: AppHandle) {
         }
         if last_debug.elapsed() >= Duration::from_millis(250) {
             last_debug = Instant::now();
+            // The pointer shows only while Charlie is in use.
+            let working = is_speaking_local() || crate::live::at_work();
+            if working != was_working {
+                was_working = working;
+                for overlay in &overlays {
+                    let _ = app.emit_to(&overlay.label, "companion://working", working);
+                }
+            }
             let enabled = crate::notch::debug_boxes_enabled();
             let summary = if enabled { crate::act::debug_summary() } else { None };
             let current = summary.as_ref().map(|summary| summary.generation);
@@ -1248,6 +1257,8 @@ fn emit_status(app: &AppHandle, sink: &StatusSink, status: crate::act::Status) {
             crate::notch::emit_state(app, serde_json::json!({ "kind": "act", "caption": what, "from": sink.from }));
         }
         crate::act::Status::Pointer(hint) => emit_actor(app, hint),
+        crate::act::Status::Ask(question) => crate::notch::emit_state(app, serde_json::json!({ "kind": "ask", "caption": question, "from": sink.from })),
+        crate::act::Status::Asked => crate::notch::emit_state(app, serde_json::json!({ "kind": "asked", "from": sink.from })),
         crate::act::Status::HandBack(hand) => {
             control_hand(app);
             crate::notch::emit_state(app, serde_json::json!({ "kind": "hand", "caption": hand.why, "resume": hand.resume, "from": sink.from }));
@@ -1389,6 +1400,13 @@ pub(crate) fn resume_pending(app: &AppHandle) -> bool {
 pub async fn companion_resume(window: tauri::WebviewWindow, app: AppHandle) -> Result<bool, String> {
     crate::require_window(&window, &["island"])?;
     Ok(resume_pending(&app))
+}
+
+/// The Yes and No buttons of the question on the pill.
+#[tauri::command]
+pub fn companion_answer(window: tauri::WebviewWindow, yes: bool) -> Result<bool, String> {
+    crate::require_window(&window, &["island"])?;
+    Ok(crate::act::ask::answer(yes))
 }
 
 /// Stops Charlie's speech, marks and acting runs without asking a brain; short voice commands run locally.
@@ -1982,11 +2000,10 @@ mod tests {
     }
 
     #[test]
-    fn recordings_show_every_charlie_window_but_setup_and_private_ones() {
+    fn recordings_show_every_charlie_window_but_private_ones() {
         for label in ["overlay-7", "island", "livepill", "some-panel"] {
             assert!(recordable(label), "{label}");
         }
-        assert!(!recordable("onboarding"));
         crate::lock_recovering(&PRIVATE_WINDOWS).push("overlay-8".into());
         assert!(!recordable("overlay-8") && recordable("overlay-7"));
         crate::lock_recovering(&PRIVATE_WINDOWS).retain(|label| label != "overlay-8");

@@ -17,7 +17,7 @@ use crate::platform::audio_output::{self, OutputState};
 /// The detected default output for Settings' Auto row, same shape as `audio://output`.
 #[tauri::command]
 pub(crate) fn audio_output_state(window: tauri::WebviewWindow) -> Result<OutputState, String> {
-    crate::require_window(&window, &["island", "onboarding"])?;
+    crate::require_window(&window, &["island"])?;
     Ok(audio_output::current_state())
 }
 

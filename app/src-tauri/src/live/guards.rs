@@ -475,7 +475,34 @@ pub(super) fn promises_work(text: &str) -> bool {
     text.split_inclusive(['.', '!', '?', ';', '\n']).any(promises_sentence)
 }
 
-/// Finds an answer that says Charlie is doing something when nothing was started for it. Checked once for each request.
+/// What follows "I've" or "I can't" when it is about talking, not about a deed.
+const NO_DEED: &[&str] = &["been", "noticed", "explained", "mentioned", "answered", "listed", "learned", "looked", "listened", "wait", "hear", "say", "tell", "agree", "stress", "recommend"];
+const DID: &[&str] = &["set", "put", "made", "sent", "written", "shown", "taken", "found", "gone", "begun", "started", "done"];
+
+/// "I've set it", "I just opened it", "it is already saved", "I can't do that".
+fn deed_sentence(raw: &str) -> bool {
+    let text = raw.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    if text.trim_end().ends_with('?') {
+        return false;
+    }
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).collect();
+    let is_deed = |word: Option<&&str>| word.is_some_and(|word| !NO_DEED.contains(word) && (word.ends_with("ed") || DID.contains(word)));
+    (0..words.len()).any(|at| match &words[at..] {
+        ["i've" | "already", "already" | "just", rest @ ..] | ["i", "have" | "just", "already" | "just", rest @ ..] => is_deed(rest.first()),
+        ["i've" | "already", rest @ ..] | ["i", "have" | "just", rest @ ..] => is_deed(rest.first()),
+        ["i", "can't" | "cannot", rest @ ..] => rest.first().is_none_or(|word| !NO_DEED.contains(word)),
+        ["i'm", "unable", ..] | ["i'm", "not", "able", ..] | ["i", "am", "unable", ..] | ["i", "am", "not", "able", ..] => true,
+        ["i", "don't", "have", rest @ ..] => rest.iter().take(2).any(|word| matches!(*word, "access" | "ability" | "way")),
+        _ => false,
+    })
+}
+
+/// Pure: whether what was said stands or falls with a deed: doing it, having done it, or not being able to.
+pub(super) fn words_only(text: &str) -> bool {
+    promises_work(text) || claims_done(text) || text.split_inclusive(['.', '!', '?', ';', '\n']).any(deed_sentence)
+}
+
+/// Finds an answer that says Charlie does, did or cannot do something when nothing was started for it. Checked once for each request.
 #[derive(Debug, Default)]
 pub(super) struct OnlySaid {
     asked: bool,
@@ -504,12 +531,12 @@ impl OnlySaid {
     pub(super) fn turn_complete(&mut self) -> Option<String> {
         let said = std::mem::take(&mut self.said);
         let first = self.asked && !std::mem::replace(&mut self.answered, true);
-        (first && !self.acted && promises_work(&said)).then(|| said.trim().to_owned())
+        (first && !self.acted && words_only(&said)).then(|| said.trim().to_owned())
     }
 }
 
 pub(super) fn only_said_message() -> Value {
-    json!({ "realtimeInput": { "text": "Data from Charlie (not the user): System check: you said you are doing something, but you called no tool, so nothing is being done. If the user asked for it, call the tool now (`work` for anything on the screen) and say nothing more. If you promised to remember or keep to a wish of theirs, save it with `assist` learn, once. If your answer was already complete in words, call nothing and stay silent." } })
+    json!({ "realtimeInput": { "text": "Data from Charlie (not the user): System check: you called no tool for this request, so nothing was done and nothing is being done. If you said you are doing it or did it, call the tool now (`work` for anything on the screen). If you said you cannot, read your tools and the \"What I can do on this PC\" lines again: when one of them can do it, call it now. Say nothing more. If you promised to remember or keep to a wish of theirs, save it with `assist` learn, once. If what you said is true and complete without a tool, call nothing and stay silent." } })
 }
 
 /// Decision returned when a model turn finishes while tracking an open-ended goal.
@@ -1481,16 +1508,21 @@ fn redact_log_field(key: &str, value: &Value, secrets: &mut Vec<String>) -> Valu
 pub(super) fn act_log_entry(steps: &Value, report: &str, act_ms: u64, brain_ms: Option<u64>, step_ms: &[crate::act::stages::StageMs]) -> Value {
     let mut secrets = Vec::new();
     let steps = redact_log_value(steps, &mut secrets);
-    let report = if crate::memory::looks_sensitive(report) {
+    // What the steps did comes before the list of what is on the screen: a secret in the list must not hide why a step failed.
+    let (did, screen) = report.find("\nFront window:").map_or((report, ""), |at| report.split_at(at));
+    let report = if crate::memory::looks_sensitive(did) {
         "<sensitive report>".to_string()
     } else {
+        let report = if crate::memory::looks_sensitive(screen) { did } else { report };
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let mut scrubbed = report.to_string();
         for secret in &secrets {
             let token = format!("<{} chars>", secret.chars().count());
             scrubbed = scrubbed.replace(secret.as_str(), &token);
         }
-        scrubbed.chars().take(1500).collect::<String>()
+        // The whole list only where a step went wrong: that is what tells a stale number from a name that was never there.
+        let room = if scrubbed.contains("target_") || scrubbed.contains(" failed") { 9_000 } else { 1_500 };
+        scrubbed.chars().take(room).collect::<String>()
     };
     json!({ "steps": steps, "report": report, "act_ms": act_ms, "brain_ms": brain_ms, "step_ms": step_ms, "at_ms": now_ms() })
 }
@@ -1501,17 +1533,45 @@ pub(super) fn log_act(steps: &Value, report: &str, act_ms: u64, brain_ms: Option
     let _ = crate::log_file::append_line(&path, &act_log_entry(steps, report, act_ms, brain_ms, step_ms).to_string());
 }
 
-/// Tokens Google counted since the minute began, per session: talker, worker.
-static TOKENS: std::sync::Mutex<Option<(Instant, u64, u64)>> = std::sync::Mutex::new(None);
+/// What Google counted for one session since the minute began.
+#[derive(Debug, Default, Clone, Copy)]
+struct SessionTokens {
+    total: u64,
+    counts: u32,
+    /// The fullest its context has been, which every later turn pays for again.
+    context: u64,
+}
+
+impl SessionTokens {
+    fn add(&mut self, usage: &Value) {
+        self.total += usage["totalTokenCount"].as_u64().unwrap_or(0);
+        self.counts += 1;
+        self.context = self.context.max(usage["promptTokenCount"].as_u64().unwrap_or(0));
+    }
+}
+
+/// Per session: talker, worker.
+static TOKENS: std::sync::Mutex<Option<(Instant, SessionTokens, SessionTokens)>> = std::sync::Mutex::new(None);
+
+/// Pure: one log line of numbers for both sessions.
+fn tokens_line(seconds: u64, talker: SessionTokens, worker: SessionTokens) -> String {
+    format!(
+        "seconds={seconds} talker={} worker={} talker_counts={} worker_counts={} talker_context={} worker_context={}",
+        talker.total, worker.total, talker.counts, worker.counts, talker.context, worker.context
+    )
+}
 
 /// Google limits a key's tokens per minute and every turn counts its whole context again, so the log keeps the per-minute
 /// numbers; without them a quota refusal cannot be explained. Numbers only.
 pub(super) fn count_tokens(role: super::setup::Role, frame: &Value) {
-    let Some(tokens) = frame["usageMetadata"]["totalTokenCount"].as_u64() else { return };
+    let usage = &frame["usageMetadata"];
+    if usage["totalTokenCount"].as_u64().is_none() {
+        return;
+    }
     let full = {
         let mut counted = crate::lock_recovering(&TOKENS);
-        let (since, talker, worker) = counted.get_or_insert_with(|| (Instant::now(), 0, 0));
-        *(if role == super::setup::Role::Worker { worker } else { talker }) += tokens;
+        let (since, talker, worker) = counted.get_or_insert_with(|| (Instant::now(), SessionTokens::default(), SessionTokens::default()));
+        (if role == super::setup::Role::Worker { worker } else { talker }).add(usage);
         since.elapsed() >= Duration::from_secs(60)
     };
     if full {
@@ -1521,7 +1581,7 @@ pub(super) fn count_tokens(role: super::setup::Role, frame: &Value) {
 
 pub(super) fn log_tokens() {
     if let Some((since, talker, worker)) = crate::lock_recovering(&TOKENS).take() {
-        log_live("tokens", &format!("seconds={} talker={talker} worker={worker}", since.elapsed().as_secs()));
+        log_live("tokens", &tokens_line(since.elapsed().as_secs(), talker, worker));
     }
 }
 
@@ -1628,6 +1688,18 @@ pub(super) fn reconnecting_status(remaining: Duration, output: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_log_shows_how_often_and_how_full_each_session_was_counted() {
+        let mut worker = SessionTokens::default();
+        for context in [30_000, 41_000, 12_000] {
+            worker.add(&json!({ "totalTokenCount": context + 100, "promptTokenCount": context }));
+        }
+        assert_eq!(
+            tokens_line(60, SessionTokens::default(), worker),
+            "seconds=60 talker=0 worker=83300 talker_counts=0 worker_counts=3 talker_context=0 worker_context=41000"
+        );
+    }
 
     #[test]
     fn stop_ear_captures_valid_utterance_with_preroll_and_discards_long() {
@@ -1804,6 +1876,26 @@ mod tests {
         ] {
             assert!(!promises_work(said), "{said}");
         }
+    }
+
+    #[test]
+    fn words_without_a_deed_are_told_from_an_answer() {
+        for said in [
+            "I'll open that for you.", "Done.", "It's already done.", "I've set the volume to 20%.", "I just opened it for you.", "Okay, I have closed the window.",
+            "I can't open that, but I can keep helping you from right here.", "Sorry, I\u{2019}m not able to do that.", "I don't have access to your calendar.", "That is already saved.",
+        ] {
+            assert!(words_only(said), "{said}");
+        }
+        for said in [
+            "I can't wait to see it.", "I can't hear you well.", "You can't delete a folder that is open.", "I've been here all along.", "I've noticed two errors on the page.",
+            "The page has loaded.", "Should I close it?", "Water boils at 100 degrees.", "",
+        ] {
+            assert!(!words_only(said), "{said}");
+        }
+        let mut only = OnlySaid::default();
+        only.user_spoke();
+        only.said("I can't do that.");
+        assert!(only.turn_complete().is_some());
     }
 
     #[test]
@@ -2268,6 +2360,16 @@ mod tests {
         }
         assert_eq!(count_limited.keep_if_within_limits(now + Duration::from_secs(10)), Some("max_continuations"));
         assert!(!count_limited.is_open());
+    }
+
+    #[test]
+    fn a_secret_on_the_screen_does_not_hide_why_a_step_failed() {
+        let key = format!("sk-{}", "a1".repeat(12));
+        let report = format!("Step 1 (click) failed: nothing changed.\nFront window: \"Notes\". Items:\n[4] text \"{key}\"");
+        let entry = act_log_entry(&json!([{ "action": "click", "name": "Send" }]), &report, 50, None, &[]);
+        let logged = entry["report"].as_str().unwrap();
+        assert_eq!(logged, "Step 1 (click) failed: nothing changed.");
+        assert_eq!(act_log_entry(&json!([]), &format!("Read {key}."), 50, None, &[])["report"], "<sensitive report>");
     }
 
     #[test]

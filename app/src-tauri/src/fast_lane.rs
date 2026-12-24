@@ -1044,11 +1044,7 @@ pub(crate) fn poll_take_back(cursor: Option<(i32, i32)>) -> bool {
         if let Some(cursor) = cursor {
             let mut expected = crate::lock_recovering(&EXPECTED_CURSOR);
             match *expected {
-                Some((ex, ey)) => {
-                    if (cursor.0 - ex).abs() > 8 || (cursor.1 - ey).abs() > 8 {
-                        abort = true;
-                    }
-                }
+                Some(expected) => abort = crate::act::take_back::moved(expected, cursor),
                 None => *expected = Some(cursor),
             }
         }

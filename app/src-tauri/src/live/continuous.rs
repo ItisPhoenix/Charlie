@@ -4,7 +4,7 @@ use super::*;
 use super::guards::{connecting_status, failure_status, is_correction, log_live, reconnecting_status, set_listen_style, set_screen_paused, screen_paused, style_name, Activity, BargeInDetector, BargeInStats, EchoGate, LiveKeyCache, PendingBarge, PreRoll, ScreenShare, StopEar, StopMute, BARGE_IN_SERVER_WAIT};
 use super::early_lane::{fast_spoken_clauses, filter_known_targets, stream_dispatch_reason, strip_filler, StreamDispatch};
 use super::screen::{capture_live, fresh_picture, request_screen, screen_loop, user_asks, FocusRequest, OwnerState};
-use super::speech;
+use super::{cut_off, speech};
 use crate::brain::{BrainSettings, Line};
 use crate::draw::draw_ops::RawDrawOp;
 use crate::listen::{ListenStyle, VoiceCommand, WakeGate};
@@ -34,6 +34,7 @@ struct Handle {
     activity: Arc<Activity>,
     focus: tokio::sync::broadcast::Sender<FocusRequest>,
     note: tokio::sync::broadcast::Sender<String>,
+    wake_gate: Arc<StdMutex<WakeGate>>,
 }
 
 struct LiveOutput {
@@ -202,6 +203,12 @@ pub(crate) fn continuous_active() -> bool {
     crate::lock_recovering(handle_slot()).as_ref().is_some_and(|handle| handle.ready.load(Ordering::Acquire) && !handle.stop.load(Ordering::Acquire))
 }
 
+/// Charlie speaks now or has a screen job.
+pub(crate) fn at_work() -> bool {
+    let is_speaking = crate::lock_recovering(&LIVE_QUEUE).as_ref().is_some_and(|(_, queue)| crate::lock_recovering(queue).len() > 0);
+    is_speaking || worker::has_job()
+}
+
 /// False while connecting, backing off or after a failure, so companion_ask can use the backup brain.
 pub(crate) fn live_ready() -> bool {
     continuous_active()
@@ -211,6 +218,7 @@ pub(crate) fn live_ready() -> bool {
 pub(crate) fn focus_continuous(owner: &str, monitor: Monitor, focus: crate::act::Focus) {
     if let Some(handle) = crate::lock_recovering(handle_slot()).as_ref() {
         let _ = handle.focus.send(FocusRequest { owner: owner.to_string(), monitor, focus });
+        crate::lock_recovering(&handle.wake_gate).on_wake(Instant::now());
         user_asks();
     }
     // A receiver exists only while connected; a focus that arrives between reconnects is simply dropped.
@@ -275,6 +283,16 @@ pub(super) fn refers_back(value: &str) -> bool {
     let lower = value.to_lowercase();
     let first = lower.split_whitespace().next().unwrap_or_default();
     REFERENCES.iter().any(|reference| lower == *reference || lower.starts_with(&format!("{reference} ")) || first == *reference && reference.split(' ').count() == 1)
+}
+
+/// Pure: whether what follows "type" names a place or describes the words ("in the chat to ...", "a short message", "hello on that page").
+/// Such a request typed word for word puts the wrong text on the screen; Gemini writes the right one a moment later.
+pub(super) fn describes_typing(value: &str) -> bool {
+    const PLACES: [&str; 7] = ["in", "into", "inside", "on", "onto", "at", "to"];
+    let lower = value.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let starts = words.len() > 1 && (PLACES.contains(&words[0]) || matches!(words[0], "here" | "there" | "a" | "an" | "the" | "my" | "some" | "something"));
+    starts || words.windows(2).any(|pair| PLACES.contains(&pair[0]) && matches!(pair[1], "the" | "this" | "that" | "my" | "here" | "there"))
 }
 
 /// Adds a short context note (such as a circled area) to the running hands-free session.
@@ -630,6 +648,7 @@ pub(crate) fn sync(app: &AppHandle) {
     let activity = Arc::new(Activity::default());
     let (focus, _) = tokio::sync::broadcast::channel(8);
     let (note, _) = tokio::sync::broadcast::channel(8);
+    let wake_gate = Arc::new(StdMutex::new(WakeGate::new()));
     let session = SESSION_ID.fetch_add(1, Ordering::AcqRel) + 1;
     *crate::lock_recovering(handle_slot()) = Some(Handle {
         key: key.clone(),
@@ -645,6 +664,7 @@ pub(crate) fn sync(app: &AppHandle) {
         activity: activity.clone(),
         focus: focus.clone(),
         note: note.clone(),
+        wake_gate: wake_gate.clone(),
     });
     WAS_LIVE.store(true, Ordering::Release);
     let app = app.clone();
@@ -652,7 +672,7 @@ pub(crate) fn sync(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let end = SessionEnd { session, ready: ready.clone(), app: Some(app.clone()) };
         let started = Instant::now();
-        let result = run_session(&app, session, key, model, options, style, activity, stop, interrupt, hush, ready, paused, focus, note).await;
+        let result = run_session(&app, session, key, model, options, style, activity, stop, interrupt, hush, ready, paused, focus, note, wake_gate).await;
         if let Err(error) = &result {
             let summary: String = crate::brain::redact(error).chars().take(240).collect();
             eprintln!("charlie live: {summary}");
@@ -1041,6 +1061,7 @@ async fn run_session(
     paused: Arc<AtomicBool>,
     focus_tx: tokio::sync::broadcast::Sender<FocusRequest>,
     note_tx: tokio::sync::broadcast::Sender<String>,
+    wake_gate: Arc<StdMutex<WakeGate>>,
 ) -> Result<(), String> {
     let mut resumption: Option<String> = None;
     let mut quiet_connect = false;
@@ -1048,6 +1069,7 @@ async fn run_session(
     let view = Arc::new(StdMutex::new(SessionView::default()));
     let owner = Arc::new(StdMutex::new(OwnerState::default()));
     let (shared, worker_rx) = worker::Shared::new(owner.clone(), view.clone());
+    shared.opened();
     let worker_handle = tokio::spawn(worker::run(
         app.clone(),
         key.clone(),
@@ -1078,7 +1100,7 @@ async fn run_session(
             })?),
             _ => None,
         };
-        let wake_gate = Arc::new(StdMutex::new(WakeGate::new()));
+        crate::lock_recovering(&wake_gate).end_turn();
         if quiet_connect {
             quiet_connect = false;
         } else if let Some(sticky) = crate::lock_recovering(failures()).sticky_error().map(str::to_string) {
@@ -1113,7 +1135,7 @@ async fn run_session(
 
         let initial_monitor = crate::lock_recovering(&owner).screen_monitor().or_else(crate::platform::monitors::active_monitor_rect).unwrap_or((0, 0, 1920, 1080));
         let mut gate = crate::frame_gate::FrameGate::new(crate::behavior::frame_threshold());
-        let mut initial_items_sig: Option<u64> = None;
+        let mut list = super::screen::SentList::default();
         let initial = tauri::async_runtime::spawn_blocking(move || capture_live(initial_monitor, crate::act::Focus::default())).await;
         if let Ok(capture) = initial {
             let item_text = if share.sends(false) {
@@ -1126,7 +1148,7 @@ async fn run_session(
                                 if let Some(note) = capture.items_note {
                                     let promoted = crate::act::use_items(capture.raw_items);
                                     if send_out(&sink, context_note(&note.text)).await.is_ok() {
-                                        initial_items_sig = Some(note.signature);
+                                        list = super::screen::SentList::sent(&note);
                                     }
                                     promoted
                                 } else {
@@ -1153,7 +1175,7 @@ async fn run_session(
             if let Some(items) = item_text {
                 latest.items = Some(items);
             }
-            if let Some(sig) = initial_items_sig {
+            if let Some(sig) = list.signature() {
                 latest.items_sig = Some(sig);
             }
             latest.monitor = Some(initial_monitor);
@@ -1197,6 +1219,7 @@ async fn run_session(
             let mut wake_ring: Vec<f32> = Vec::new();
             let mut last_wake_check = Instant::now().checked_sub(Duration::from_millis(WAKE_CHECK_INTERVAL_MS)).unwrap_or_else(Instant::now);
             let mut wake_error_logged = false;
+            let mut wake_tried = false;
             let mut keepalive = crate::companion::mic::SparseKeepalive::new(Instant::now());
             // Barge-in and local stop run on the raw microphone, before the echo gate decides what may be uploaded.
             let mut vad = crate::voice::vad::Vad::load().ok();
@@ -1213,15 +1236,25 @@ async fn run_session(
                 if audio_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let allowed = match style {
+                let now = Instant::now();
+                let queue_len = crate::lock_recovering(&audio_queue).len();
+                let work_active = audio_shared.active() || audio_shared.acts_running() || audio_activity.acting();
+                if work_active || queue_len > 0 || audio_activity.speaking() {
+                    crate::lock_recovering(&audio_wake_gate).heard(now);
+                }
+                let ear = crate::quiet::ear(style, crate::quiet::active(), work_active);
+                if ear == ListenStyle::Wake && wake_detector.is_none() && !std::mem::replace(&mut wake_tried, true) {
+                    wake_detector = WakeDetector::load().inspect_err(|_| log_live("wake_unavailable", "quiet")).ok();
+                }
+                let allowed = match ear {
                     ListenStyle::Wake => {
-                        let open = crate::lock_recovering(&audio_wake_gate).allows_audio();
+                        let open = crate::lock_recovering(&audio_wake_gate).allows_audio(now);
                         if open {
                             true
                         } else if let Some(detector) = wake_detector.as_mut() {
-                            match feed_wake(&mut wake_ring, &chunk, detector, &mut last_wake_check, Instant::now()) {
+                            match feed_wake(&mut wake_ring, &chunk, detector, &mut last_wake_check, now) {
                                 Ok(true) => {
-                                    crate::lock_recovering(&audio_wake_gate).on_wake();
+                                    crate::lock_recovering(&audio_wake_gate).on_wake(now);
                                     wake_ring.clear();
                                     true
                                 }
@@ -1239,13 +1272,11 @@ async fn run_session(
                             false
                         }
                     }
-                    ListenStyle::Always => super::guards::mic_chunk_allowed(style, true),
+                    ListenStyle::Always => super::guards::mic_chunk_allowed(ear, true),
                     ListenStyle::Hold => false,
                 };
-                let now = Instant::now();
                 let (kind, tail) = current_output();
                 let aec = crate::echo::echo_cancellation_running();
-                let queue_len = crate::lock_recovering(&audio_queue).len();
                 let open = {
                     let mut gate = crate::lock_recovering(&audio_gate);
                     gate.set_output(kind, tail, aec);
@@ -1258,7 +1289,6 @@ async fn run_session(
                     let charlie_speaking = audio_activity.speaking() || queue_len > 0 || !open;
                     let speaking = charlie_speaking && !audio_local_barge.load(Ordering::Acquire);
                     let barge_allowed = speaking && crate::platform::audio_output::local_barge_in_allowed(kind, aec);
-                    let work_active = audio_shared.active() || audio_shared.acts_running() || audio_activity.acting();
                     // A barge-in silences Charlie mid-word, so the ear stays open a little longer to hear the whole "stop".
                     if work_active || charlie_speaking {
                         stop_ear_until = now + STOP_EAR_LINGER;
@@ -1278,6 +1308,7 @@ async fn run_session(
                             voiced_frames = if ask_allowed && probability >= ASK_VOICE { voiced_frames + 1 } else { 0 };
                             if voiced_frames >= ASK_FRAMES {
                                 user_asks();
+                                crate::lock_recovering(&audio_wake_gate).heard(now);
                             }
                             if barge_allowed {
                                 if let Some(local_vad_ms) = barge.feed(probability, now, kind, aec) {
@@ -1356,7 +1387,14 @@ async fn run_session(
                 }
             }
         });
-        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share, activity.clone(), initial_items_sig));
+        let working = shared.clone();
+        let (rest_gate, rest_shared, rest_activity) = (wake_gate.clone(), shared.clone(), activity.clone());
+        let resting = move || {
+            crate::quiet::active()
+                && !(rest_shared.active() || rest_activity.speaking() || rest_activity.acting())
+                && !crate::lock_recovering(&rest_gate).allows_audio(Instant::now())
+        };
+        let screen = tokio::spawn(screen_loop(sink.clone(), stop.clone(), focus_tx.subscribe(), view.clone(), owner.clone(), gate, share, activity.clone(), list, move || working.active(), resting));
         let mut note_rx = note_tx.subscribe();
         let note_sink = sink.clone();
         let note_stop = stop.clone();
@@ -1582,6 +1620,7 @@ async fn receive_loop(
     let mut heard = Heard::new();
     let mut only_said = super::guards::OnlySaid::default();
     let mut sentence_at = 0u64;
+    let mut speech = cut_off::Speech::default();
     let mut response_open = false;
     let mut speaking = false;
     let mut turn: Option<Turn> = None;
@@ -1603,6 +1642,7 @@ async fn receive_loop(
             crate::lock_recovering(&output_gate).interrupt();
             return Ok(ConnectionEnd::Stopped);
         }
+        let working = shared.active();
         if hush.swap(false, Ordering::AcqRel) {
             cut_voice(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &turn_active, &mut turn, &view);
         }
@@ -1647,6 +1687,12 @@ async fn receive_loop(
             local_barged = response_open;
             talked_over |= response_open;
             cut_voice(app, queue, &mut held, &mut transcript, &mut response_open, &mut speaking, &activity, &output_gate, &owner, &turn_active, &mut turn, &view);
+        }
+        let cut = crate::lock_recovering(queue).take_cut();
+        // While work runs, "continue" means the work: it may be what the user is about to stop.
+        if let Some(note) = cut.and_then(|played| speech.cut(played)).filter(|_| !working) {
+            log_live("speech_cut", &format!("chars={}", note.len()));
+            send_out(sink, context_note(&note)).await?;
         }
         // A fired barge-in always logs once, even when the server never sends its interrupted frame.
         let expired = {
@@ -1810,6 +1856,7 @@ async fn receive_loop(
         if speaking && !response_open && held.is_empty() && drained {
             speaking = false;
             activity.set_speaking(false);
+            speech.ended();
             if let Some(done) = turn.take() {
                 finish_turn(app, done, &view);
             }
@@ -1890,6 +1937,11 @@ async fn receive_loop(
                 let _ = app.emit("companion://heard", heard.partial.clone());
                 suppress_post_tool_speech = false;
                 heard.allow_speech = speech_allowed(&heard.user_text, heard.force_speech.load(Ordering::Acquire));
+                // A yes or no goes to the question Charlie's hands wait on; it needs no reply.
+                if crate::act::ask::hear(text) {
+                    heard.force_speech.store(false, Ordering::Release);
+                    heard.allow_speech = false;
+                }
                 heard.stream_changed_at = Some(Instant::now());
             }
             let should_halt_stop = stop_mute.on_transcript(&heard.partial, Instant::now());
@@ -1898,6 +1950,9 @@ async fn receive_loop(
                     VoiceCommand::Stop if should_halt_stop && heard.handled_command != Some(VoiceCommand::Stop) => {
                         heard.handled_command = Some(VoiceCommand::Stop);
                         shared.clear_says();
+                        if shared.active() {
+                            speech.ended();
+                        }
                         shared.halt(app, "voice_stop");
                         crate::turns::note_stop_requested();
                         crate::jobs::cancel_local_tasks();
@@ -1910,11 +1965,17 @@ async fn receive_loop(
                     VoiceCommand::GoOn if heard.handled_command != Some(VoiceCommand::GoOn) => {
                         heard.handled_command = Some(VoiceCommand::GoOn);
                         let (_, events) = crate::lock_recovering(&shared.board).work(&json!({ "do": "resume" }), Vec::new(), Instant::now());
-                        if !events.is_empty() {
+                        let resumed = !events.is_empty();
+                        if resumed {
                             log_live("job_resume", "voice_go_on");
                             shared.apply(app, events);
                         }
-                        crate::companion::resume_pending(app);
+                        // The job itself goes on; running its kept steps too would do them twice.
+                        if resumed {
+                            crate::act::clear_resume();
+                        } else {
+                            crate::companion::resume_pending(app);
+                        }
                         heard.partial.clear();
                     }
                     _ => {}
@@ -1978,6 +2039,10 @@ async fn receive_loop(
                 };
                 if transcript.trim().is_empty() {
                     sentence_at = played_now.max(pushed_now.saturating_sub(playback::RATE as u64 / 2));
+                }
+                // Text still on its way after a cut belongs to the reply that was cut.
+                if !local_barged {
+                    speech.said(text, pushed_now);
                 }
                 transcript.push_str(text);
                 for say in take_sentences(&mut transcript) {

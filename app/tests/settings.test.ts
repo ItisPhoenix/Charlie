@@ -421,18 +421,13 @@ describe("Ink settings pages", () => {
       "Each update is checked before it installs",
       "See the first steps again",
       "Welcome to Charlie",
+      "What should I call you?",
       "Pick a brain",
-      "This is the same form as Settings, Brain. You can change it any time.",
       "Check your mic and screen",
-      "Then pick how Charlie should listen.",
       "Try it once",
-      "Ask about whatever is on your screen right now.",
       "A few extras",
-      "All of these live in Settings too.",
-      "Hold Ctrl+Win anywhere to dictate.",
-      "Hermes and long tasks are in Settings, Connections.",
       "Skip for now",
-      "Step {step + 1} of 4",
+      "{step + 1} of {WELCOME_STEPS.length}",
       "Fluid Speech Pro",
       "Parakeet TDT v2",
       "Whisper Large v3 Turbo",
@@ -452,7 +447,7 @@ describe("Ink settings pages", () => {
       "Remove",
     ];
     for (const copy of expected) expect(settingsCopy, copy).toContain(copy);
-    expect(tryCopy("wake").line).toBe('Say: "Hey Charlie, what is on my screen?"');
+    expect(tryCopy("wake", { kind: "idle" }, false).line).toBe('Say: "Hey Charlie, what is on my screen?"');
     expect(PLACE_OPTIONS.map((option) => option.label)).toEqual(["At the cursor", "In the notch"]);
   });
 
@@ -555,7 +550,6 @@ describe("Ink settings pages", () => {
     for (const match of copy.matchAll(/Settings\s*(?:→|,)\s*([A-Z][A-Za-z]+)/g)) {
       expect(pageNames.has(match[1] ?? ""), match[0]).toBe(true);
     }
-    expect(onboardingSource).toContain("Hermes and long tasks are in Settings, Connections.");
   });
 
   it("version_read_from_app", () => {
@@ -704,7 +698,6 @@ function collectHints(): string[] {
     "Each update is checked before it installs",
     "See the first steps again",
     "Ctrl+Alt+Z steps back through the last 50",
-    "Then pick how Charlie should listen.",
   ];
   const hintAttrs = [...(pagesSource + inkSource + onboardingSource).matchAll(/\bhint="([^"]+)"/g)].map((match) => match[1] ?? "");
   hints.push(...hintAttrs, "Hears \"Hey Charlie\" on this PC.");
@@ -735,7 +728,7 @@ describe("owner regression fixes", () => {
 
   it("opening_settings_closes_the_island_and_hiding_clears_hover", () => {
     const notch = read("src/notch/notch.ts");
-    const openFn = notch.slice(notch.indexOf("const openSettings = ()"), notch.indexOf("const closeSettings = ()"));
+    const openFn = notch.slice(notch.indexOf("const showPanel = ("), notch.indexOf("const openSettings = ()"));
     expect(openFn).toContain("island.close();");
     const islandSrc = read("src/island/island.ts");
     expect(islandSrc).toMatch(/if \(mode === "hidden"\)\s*\{[^}]*this\.hover = false;/);
